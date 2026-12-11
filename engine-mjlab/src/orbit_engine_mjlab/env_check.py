@@ -8,7 +8,7 @@ import platform
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 _MINIMAL_MJCF = """
 <mujoco model="env_check">
@@ -220,6 +220,44 @@ def probe_mujoco_gl(backend: str, timeout_s: float = 20.0) -> dict[str, Any]:
     }
 
 
+class GraphicsModes(NamedTuple):
+    recommended_mode: str
+    active_mode: str
+
+
+def select_graphics_mode(
+    requested_gl: str | None,
+    egl_ok: bool,
+    osmesa_ok: bool,
+    cpu_ok: bool,
+) -> GraphicsModes:
+    """Choose MuJoCo rendering modes from probe results, without running any probe.
+
+    recommended_mode is the best mode that works on this machine, in the order
+    egl > osmesa > cpu_headless > unavailable.
+
+    active_mode honours an explicit MUJOCO_GL request. A failed explicit request
+    degrades to cpu_headless and never silently switches to the other GL backend.
+    """
+    if egl_ok:
+        recommended_mode = "egl"
+    elif osmesa_ok:
+        recommended_mode = "osmesa"
+    elif cpu_ok:
+        recommended_mode = "cpu_headless"
+    else:
+        recommended_mode = "unavailable"
+
+    if requested_gl == "egl":
+        active_mode = "egl" if egl_ok else ("cpu_headless" if cpu_ok else "unavailable")
+    elif requested_gl == "osmesa":
+        active_mode = "osmesa" if osmesa_ok else ("cpu_headless" if cpu_ok else "unavailable")
+    else:
+        active_mode = recommended_mode
+
+    return GraphicsModes(recommended_mode=recommended_mode, active_mode=active_mode)
+
+
 def run_env_check() -> dict[str, Any]:
     py_info = check_python()
     fs_info = check_filesystem()
@@ -242,29 +280,20 @@ def run_env_check() -> dict[str, Any]:
     osmesa_probe = probe_mujoco_gl("osmesa")
 
     cpu_headless_fallback = bool(mj_cpu["ok"])
-    if egl_probe["ok"]:
-        recommended_mode = "egl"
-    elif osmesa_probe["ok"]:
-        recommended_mode = "osmesa"
-    elif cpu_headless_fallback:
-        recommended_mode = "cpu_headless"
-    else:
-        recommended_mode = "unavailable"
-
-    if requested_gl == "egl":
-        active_mode = "egl" if egl_probe["ok"] else ("cpu_headless" if cpu_headless_fallback else "unavailable")
-    elif requested_gl == "osmesa":
-        active_mode = "osmesa" if osmesa_probe["ok"] else ("cpu_headless" if cpu_headless_fallback else "unavailable")
-    else:
-        active_mode = recommended_mode
+    modes = select_graphics_mode(
+        requested_gl=requested_gl,
+        egl_ok=bool(egl_probe["ok"]),
+        osmesa_ok=bool(osmesa_probe["ok"]),
+        cpu_ok=cpu_headless_fallback,
+    )
 
     graphics = {
         "requested_mujoco_gl": requested_gl,
         "egl": egl_probe,
         "osmesa": osmesa_probe,
         "cpu_headless_fallback": cpu_headless_fallback,
-        "recommended_mode": recommended_mode,
-        "active_mode": active_mode,
+        "recommended_mode": modes.recommended_mode,
+        "active_mode": modes.active_mode,
     }
 
     overall_ok = bool(
