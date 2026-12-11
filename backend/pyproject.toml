@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "orbit-backend"
+version = "0.1.0"
+description = "ORBIT (obit_robot_workshop) control plane backend"
+requires-python = ">=3.12, <3.13"
+dependencies = [
+    "fastapi>=0.115.0,<1.0.0",
+    "uvicorn[standard]>=0.32.0,<1.0.0",
+    "pydantic>=2.9.0,<3.0.0",
+    "mujoco>=3.2.0,<4.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0,<9.0.0",
+    "httpx>=0.27.0,<1.0.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/orbit_backend"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
