@@ -1,0 +1,258 @@
+"""Core ORBIT domain schemas (Pydantic v2).
+
+Mirrors docs/architecture/domain-model.md. Revisions, checkpoints and artifacts are
+immutable (``frozen``). Models forbid unknown fields so typos fail loudly.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from functools import partial
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+
+from orbit_backend.ids import id_pattern, new_id
+from orbit_backend.storage.paths import validate_relative_path
+
+
+def utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+def _id_type(prefix: str) -> Any:
+    return Annotated[str, StringConstraints(pattern=id_pattern(prefix))]
+
+
+ProjectId = _id_type("prj")
+ModelId = _id_type("mdl")
+ModelRevisionId = _id_type("mrev")
+TaskId = _id_type("tsk")
+TaskRevisionId = _id_type("trev")
+ExperimentId = _id_type("exp")
+RunId = _id_type("run")
+CheckpointId = _id_type("ckpt")
+EvaluationId = _id_type("evl")
+ArtifactId = _id_type("art")
+AuditId = _id_type("aud")
+
+Sha256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+AlgorithmId = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_\-]{0,63}$")]
+Name = Annotated[str, StringConstraints(min_length=1, max_length=200)]
+
+ValidationStatus = Literal["pending", "valid", "invalid"]
+CreatedBy = Literal["gui", "cli", "mcp"]
+RunKind = Literal["smoke", "train"]
+RunStatus = Literal[
+    "pending_approval",
+    "starting",
+    "running",
+    "paused",
+    "stopping",
+    "stopped",
+    "completed",
+    "failed",
+    "interrupted",
+]
+EvaluationStatus = Literal["running", "completed", "failed"]
+ArtifactKind = Literal[
+    "mjcf_bundle",
+    "compiled_mjcf",
+    "checkpoint_pt",
+    "policy_onnx",
+    "eval_video",
+    "trajectory",
+    "export_bundle",
+]
+BackendId = Literal["mujoco_cpu", "mjlab_warp"]
+ParameterTargetType = Literal["body", "joint", "geom", "site", "actuator", "sensor", "option"]
+
+
+class DomainModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class ImmutableDomainModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class Project(DomainModel):
+    id: ProjectId = Field(default_factory=partial(new_id, "prj"))
+    name: Name
+    description: str = ""
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
+
+
+class RobotModel(DomainModel):
+    id: ModelId = Field(default_factory=partial(new_id, "mdl"))
+    project_id: ProjectId
+    name: Name
+    base_asset_bundle_id: ArtifactId | None = None
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
+
+
+class ParameterOverride(DomainModel):
+    target_type: ParameterTargetType
+    target_name: str
+    attribute: str
+    value: Any
+    previous_value: Any | None = None
+
+
+class ModelRevision(ImmutableDomainModel):
+    id: ModelRevisionId = Field(default_factory=partial(new_id, "mrev"))
+    model_id: ModelId
+    revision_number: int = Field(ge=1)
+    parent_revision_id: ModelRevisionId | None = None
+    overrides: list[ParameterOverride] = Field(default_factory=list)
+    compiled_mjcf_artifact_id: ArtifactId | None = None
+    validation_status: ValidationStatus = "pending"
+    diagnostics: list[dict[str, Any]] = Field(default_factory=list)
+    content_sha256: Sha256
+    created_by: CreatedBy
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class TaskDefinition(DomainModel):
+    id: TaskId = Field(default_factory=partial(new_id, "tsk"))
+    project_id: ProjectId
+    name: Name
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
+
+
+class TaskComponentRef(DomainModel):
+    name: str
+    component_type: str
+    params: dict[str, Any] = Field(default_factory=dict)
+    weight: float | None = None
+
+
+class TaskRevision(ImmutableDomainModel):
+    id: TaskRevisionId = Field(default_factory=partial(new_id, "trev"))
+    task_id: TaskId
+    revision_number: int = Field(ge=1)
+    parent_revision_id: TaskRevisionId | None = None
+    control_dt: float = Field(gt=0)
+    decimation: int = Field(ge=1)
+    commands: list[TaskComponentRef] = Field(default_factory=list)
+    observations: list[TaskComponentRef] = Field(default_factory=list)
+    actions: list[TaskComponentRef] = Field(default_factory=list)
+    rewards: list[TaskComponentRef] = Field(default_factory=list)
+    terminations: list[TaskComponentRef] = Field(default_factory=list)
+    events: list[TaskComponentRef] = Field(default_factory=list)
+    randomization: list[TaskComponentRef] = Field(default_factory=list)
+    curriculum: list[TaskComponentRef] = Field(default_factory=list)
+    content_sha256: Sha256
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class SimulationBackend(DomainModel):
+    id: BackendId
+    display_name: str
+    requires_gpu: bool
+    default_gl: Literal["egl", "osmesa", "glfw"] = "egl"
+
+
+class AlgorithmProfile(DomainModel):
+    id: AlgorithmId
+    algorithm: Literal["rsl_rl_ppo"]
+    hyperparameters: dict[str, Any]
+
+
+class ExperimentSpec(DomainModel):
+    id: ExperimentId = Field(default_factory=partial(new_id, "exp"))
+    project_id: ProjectId
+    name: Name
+    model_revision_id: ModelRevisionId
+    task_revision_id: TaskRevisionId
+    backend_id: BackendId
+    algorithm_profile_id: AlgorithmId
+    num_envs: int = Field(ge=1, le=65536)
+    max_iterations: int = Field(ge=1)
+    save_interval: int = Field(ge=1)
+    seed: int = 42
+
+
+class ExperimentRun(DomainModel):
+    id: RunId = Field(default_factory=partial(new_id, "run"))
+    experiment_spec_id: ExperimentId
+    kind: RunKind
+    status: RunStatus
+    parent_run_id: RunId | None = None
+    # Deliberately no DB-level FK (Run <-> Checkpoint would be circular); validated in services.
+    resume_checkpoint_id: CheckpointId | None = None
+    spec_snapshot: dict[str, Any]
+    dependency_versions: dict[str, str]
+    created_by: CreatedBy
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
+
+
+class Checkpoint(ImmutableDomainModel):
+    id: CheckpointId = Field(default_factory=partial(new_id, "ckpt"))
+    run_id: RunId
+    iteration: int = Field(ge=0)
+    artifact_id: ArtifactId
+    metrics_snapshot: dict[str, float] = Field(default_factory=dict)
+    verified_finite: bool = False
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class Evaluation(DomainModel):
+    id: EvaluationId = Field(default_factory=partial(new_id, "evl"))
+    checkpoint_id: CheckpointId
+    num_episodes: int = Field(ge=1)
+    seed: int
+    status: EvaluationStatus
+    summary_metrics: dict[str, float] = Field(default_factory=dict)
+    trajectory_artifact_id: ArtifactId | None = None
+    video_artifact_id: ArtifactId | None = None
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class Artifact(ImmutableDomainModel):
+    id: ArtifactId = Field(default_factory=partial(new_id, "art"))
+    kind: ArtifactKind
+    relative_path: str
+    size_bytes: int = Field(ge=0)
+    sha256: Sha256
+    owner_type: str | None = None
+    owner_id: str | None = None
+    created_at: datetime = Field(default_factory=utcnow)
+
+    @field_validator("relative_path")
+    @classmethod
+    def _path_must_be_contained(cls, value: str) -> str:
+        return validate_relative_path(value).as_posix()
+
+
+class AuditLog(DomainModel):
+    id: AuditId = Field(default_factory=partial(new_id, "aud"))
+    actor: CreatedBy
+    tool: str = Field(min_length=1, max_length=120)
+    request_hash: Sha256
+    diff_summary: dict[str, Any] = Field(default_factory=dict)
+    status: str
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+DOMAIN_MODELS: tuple[type[BaseModel], ...] = (
+    Project,
+    RobotModel,
+    ParameterOverride,
+    ModelRevision,
+    TaskDefinition,
+    TaskComponentRef,
+    TaskRevision,
+    SimulationBackend,
+    AlgorithmProfile,
+    ExperimentSpec,
+    ExperimentRun,
+    Checkpoint,
+    Evaluation,
+    Artifact,
+    AuditLog,
+)

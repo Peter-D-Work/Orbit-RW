@@ -1,45 +1,126 @@
-"""FastAPI entrypoint and health check for ORBIT backend."""
+"""FastAPI application factory for the ORBIT backend."""
 
 from __future__ import annotations
 
 import platform
 import sys
-from pathlib import Path
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
 
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.openapi.utils import get_openapi
+from fastapi.responses import JSONResponse
+from pydantic.json_schema import models_json_schema
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from orbit_backend import __version__
+from orbit_backend.api import router
+from orbit_backend.config import Settings
+from orbit_backend.db.engine import make_engine, make_session_factory, session_scope
+from orbit_backend.db.migrate import upgrade_to_head
+from orbit_backend.db.seed import seed_simulation_backends
+from orbit_backend.domain import DOMAIN_MODELS
+from orbit_backend.security import error_response, install_security
+from orbit_backend.storage.artifacts import ArtifactStore
+from orbit_backend.storage.errors import ArtifactError
 
 
-def create_app() -> FastAPI:
-    app = FastAPI(
-        title="ORBIT Backend",
-        version=__version__,
-    )
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=[
-            "http://localhost:5173",
-            "http://127.0.0.1:5173",
-        ],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+def create_app(settings: Settings | None = None) -> FastAPI:
+    """Build the app. No disk access happens here; the lifespan prepares storage."""
+    settings = settings if settings is not None else Settings.from_env()
+    engine = make_engine(settings.db_url)
+    session_factory = make_session_factory(engine)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        settings.artifacts_root.mkdir(parents=True, exist_ok=True)
+        upgrade_to_head(settings.db_url)
+        with session_scope(session_factory) as session:
+            seed_simulation_backends(session)
+        try:
+            yield
+        finally:
+            engine.dispose()
+
+    app = FastAPI(title="ORBIT Backend", version=__version__, lifespan=lifespan)
+    app.state.settings = settings
+    app.state.session_factory = session_factory
+    app.state.artifact_store = ArtifactStore(settings.artifacts_root)
+
+    install_security(app, settings)
+    app.include_router(router)
+    app.add_exception_handler(ArtifactError, _artifact_error_handler)
+    app.add_exception_handler(RequestValidationError, _validation_error_handler)
+    app.add_exception_handler(StarletteHTTPException, _http_error_handler)
 
     @app.get("/health")
-    def health() -> dict[str, object]:
+    def health() -> dict[str, Any]:
         return {
             "status": "ok",
             "service": "orbit-backend",
             "version": __version__,
             "python_version": platform.python_version(),
             "platform": sys.platform,
-            "cwd": str(Path.cwd()),
         }
 
+    _install_openapi(app)
     return app
+
+
+async def _artifact_error_handler(_request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, ArtifactError)
+    return error_response(exc.http_status, exc.code, str(exc))
+
+
+async def _validation_error_handler(_request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, RequestValidationError)
+    return error_response(
+        422,
+        "VALIDATION_ERROR",
+        "Request validation failed",
+        details=jsonable_encoder(exc.errors()),
+    )
+
+
+_HTTP_ERROR_CODES = {400: "BAD_REQUEST", 404: "NOT_FOUND", 405: "METHOD_NOT_ALLOWED", 409: "CONFLICT"}
+
+
+async def _http_error_handler(_request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, StarletteHTTPException)
+    return error_response(
+        exc.status_code,
+        _HTTP_ERROR_CODES.get(exc.status_code, "HTTP_ERROR"),
+        str(exc.detail),
+        headers=dict(exc.headers) if exc.headers else None,
+    )
+
+
+def _install_openapi(app: FastAPI) -> None:
+    """Expose every domain model under components/schemas, not only those used by routes."""
+
+    def custom_openapi() -> dict[str, Any]:
+        if app.openapi_schema is not None:
+            return app.openapi_schema
+        schema = get_openapi(
+            title=app.title,
+            version=app.version,
+            routes=app.routes,
+            description=app.description,
+        )
+        _, definitions = models_json_schema(
+            [(model, "validation") for model in DOMAIN_MODELS],
+            ref_template="#/components/schemas/{model}",
+        )
+        components = schema.setdefault("components", {}).setdefault("schemas", {})
+        for name, definition in definitions["$defs"].items():
+            components.setdefault(name, definition)
+        app.openapi_schema = schema
+        return schema
+
+    app.openapi = custom_openapi  # type: ignore[method-assign]
 
 
 app = create_app()
