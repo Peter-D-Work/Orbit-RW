@@ -1,0 +1,31 @@
+sequenceDiagram
+    actor User as 机器人工程师 (GUI)
+    participant Agent as AI Agent (Cursor/Claude)
+    participant MCP as orw-mcp Server
+    participant API as ORBIT REST API + Audit
+    participant Svc as Model/Training Service
+
+    Agent->>MCP: inspect_model(model_id, rev)
+    MCP->>API: GET /api/v1/models/{id}/revisions/{rev}
+    API-->>Agent: 模型树、物理参数与诊断结果
+
+    Agent->>MCP: update_model_parameters(overrides, dry_run=true)
+    MCP->>API: POST /api/v1/models/{id}/revisions?dry_run=true
+    API->>Svc: MjSpec 试编译 + 计算 Diff
+    API-->>Agent: 返回结构化 Diff 与校验结果（未落盘）
+
+    Agent->>MCP: update_model_parameters(overrides, dry_run=false)
+    MCP->>API: POST /api/v1/models/{id}/revisions
+    API->>Svc: 生成新 ModelRevision + 写审计日志
+    API-->>User: WebSocket 推送新版本与参数 Diff
+    API-->>Agent: 返回新 revision_id
+
+    Agent->>MCP: start_training(experiment_id, kind="train")
+    MCP->>API: POST /api/v1/experiments/{id}/runs
+    API->>API: 检测到高成本训练 -> 状态置为 pending_approval
+    API-->>User: GUI 弹出确认卡片（显存/迭代/配置摘要）
+    API-->>Agent: 返回 pending_approval 与 approval_id
+
+    User->>API: 确认批准 (POST /api/v1/approvals/{id}/approve)
+    API->>Svc: 获取 GPU 锁并拉起 mjlab 子进程
+    API-->>User: 实时推送训练指标与资源状态

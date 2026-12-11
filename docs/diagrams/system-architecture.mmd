@@ -1,0 +1,50 @@
+flowchart TB
+    subgraph Clients["接入层 (Access Layer)"]
+        GUI["Web GUI\n(React + TS + Three.js)"]
+        CLI["orw CLI\n(Typer)"]
+        MCP["orw-mcp Server\n(MCP SDK)"]
+    end
+
+    subgraph ControlPlane["ORBIT 控制面 (FastAPI + Python 3.12, WSL2)"]
+        API["REST API + OpenAPI 3.1\n+ WebSocket/SSE Event Bus"]
+        Auth["Security & Approval Gate\n(Token / Host / Audit)"]
+        ModelSvc["ModelService\n(MjSpec + Overrides)"]
+        TaskSvc["TaskService\n(Schema + Plugin Registry)"]
+        TrainOrch["TrainingOrchestrator\n(Process Group + GPU Lock)"]
+        EvalSvc["EvaluationService\n(Rollout + Export)"]
+    end
+
+    subgraph Adapters["仿真与算法适配层 (Adapters)"]
+        MuJoCoCPU["MuJoCo CPU Adapter\n(解析 / 校验 / 轻量评估)"]
+        MjlabWarp["mjlab + MuJoCo Warp Adapter\n(uv 隔离 Python 3.12 + CUDA)"]
+        RslRl["RSL-RL PPO Adapter\n(OnPolicyRunner + ONNX)"]
+    end
+
+    subgraph Storage["本地持久化 (WSL2 Native FS)"]
+        SQLite[("SQLite (orbit.db)\nWAL 模式元数据与审计")]
+        FS[("Artifacts Filesystem\nMJCF / Mesh / PT / ONNX / MP4")]
+    end
+
+    GUI --> API
+    CLI --> API
+    MCP --> API
+    API --> Auth
+    Auth --> ModelSvc
+    Auth --> TaskSvc
+    Auth --> TrainOrch
+    Auth --> EvalSvc
+
+    ModelSvc --> MuJoCoCPU
+    TaskSvc --> MuJoCoCPU
+    TrainOrch --> MjlabWarp
+    MjlabWarp --> RslRl
+    EvalSvc --> MuJoCoCPU
+    EvalSvc --> MjlabWarp
+
+    ModelSvc --> SQLite
+    ModelSvc --> FS
+    TaskSvc --> SQLite
+    TrainOrch --> SQLite
+    TrainOrch --> FS
+    EvalSvc --> SQLite
+    EvalSvc --> FS

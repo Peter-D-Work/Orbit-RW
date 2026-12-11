@@ -1,0 +1,43 @@
+# ORBIT Agent-Native 接口设计（REST / OpenAPI / CLI / MCP）
+
+## 1. 核心原则
+
+1. **单一业务真源**：Web GUI、`orw` CLI 与 `orw-mcp` Server 全部调用同一套 FastAPI REST API（OpenAPI 3.1），不各自实现业务逻辑。
+2. **禁止任意 Shell 绕过**：Agent 只能调用白名单工具，绝不允许通过拼接 Shell 命令操作进程、文件系统或 GPU。
+3. **读写分离与安全门控**：
+   - **Read 工具**：无副作用，可直接执行。
+   - **Write（低风险）工具**：支持 `dry_run=true` 返回变更预览与结构化 Diff。
+   - **High-Cost / Destructive 工具**（如正式 GPU 训练启动、删除项目/模型）：返回 `pending_approval` 状态与确认令牌，需用户在 GUI 或终端显式批准后方可执行。
+4. **全量审计**：每次调用记录 `actor (gui|cli|mcp)`、`tool/endpoint`、`request_hash`、`diff_summary`、`status` 与时间戳。
+
+---
+
+## 2. 核心 API 与 MCP 工具映射
+
+| 类别 | MCP Tool / CLI (`orw ...`) | REST Endpoint | 权限等级 | 说明 |
+|---|---|---|---|---|
+| **Model** | `import_model` | `POST /api/v1/projects/{pid}/models` | Write | 导入 MJCF 及资产包，校验路径安全并生成 `mrev_1`。 |
+| **Model** | `inspect_model` | `GET /api/v1/models/{mid}/revisions/{rid}` | Read | 返回模型树、物理属性摘要与校验状态。 |
+| **Model** | `validate_model` | `POST /api/v1/models/{mid}/revisions/{rid}/validate` | Read/Compute | 针对指定后端执行 MuJoCo 编译与兼容性诊断。 |
+| **Model** | `update_model_parameters` | `POST /api/v1/models/{mid}/revisions` | Write (`dry_run`) | 提交 Structured Overrides，返回参数 Diff 与新 Revision（或预览）。 |
+| **Model** | `compare_model_versions` | `GET /api/v1/models/{mid}/diff?from=r1&to=r2` | Read | 返回两个 Revision 的结构化参数 Diff。 |
+| **Task** | `create_task` | `POST /api/v1/projects/{pid}/tasks` | Write (`dry_run`) | 创建或更新结构化 `TaskRevision`。 |
+| **Task** | `validate_task` | `POST /api/v1/tasks/{tid}/revisions/{rid}/validate` | Read | 校验维度、类型、单位、关节/传感器引用。 |
+| **Task** | `run_smoke_test` | `POST /api/v1/experiments/{eid}/runs` (`kind=smoke`) | Compute (Low) | 运行固定小规模（64 envs / 5 iters）短试跑验证链路。 |
+| **Training** | `create_experiment` | `POST /api/v1/projects/{pid}/experiments` | Write | 绑定 ModelRevision + TaskRevision + Algorithm + Backend。 |
+| **Training** | `start_training` | `POST /api/v1/experiments/{eid}/runs` (`kind=train`) | **High-Cost (需确认)** | 创建正式训练任务；若由 Agent 发起且超过资源阈值，进入 `pending_approval`。 |
+| **Training** | `pause_training` | `POST /api/v1/runs/{rid}/pause` | Write | 发送 Linux 进程组 `SIGSTOP`（保留显存）。 |
+| **Training** | `resume_training` | `POST /api/v1/runs/{rid}/resume` | Write | 暂停态发送 `SIGCONT`；停止态基于选定 Checkpoint 创建续训 Run。 |
+| **Training** | `stop_training` | `POST /api/v1/runs/{rid}/stop` | Write | 终止进程组并保留已落盘 Checkpoint。 |
+| **Training** | `get_training_metrics` | `GET /api/v1/runs/{rid}/metrics` | Read | 获取结构化训练曲线、资源读数与日志尾部。 |
+| **Training** | `compare_experiments` | `POST /api/v1/runs/compare` | Read | 对比多组实验的配置 Diff 与关键指标曲线。 |
+| **Eval/Export** | `evaluate_checkpoint` | `POST /api/v1/checkpoints/{cid}/evaluations` | Compute | 启动独立单环境评估，生成轨迹、Reward 分解与视频。 |
+| **Eval/Export** | `export_policy` | `POST /api/v1/checkpoints/{cid}/exports` | Compute | 导出 ONNX/PT 与 Manifest，并校验 PT/ONNX 数值一致性。 |
+
+---
+
+## 3. 统一响应与错误契约
+
+- 所有成功响应返回结构化 JSON，包含 `data` 与可选 `meta`（如 `dry_run`, `diff`, `approval_required`）。
+- 所有错误返回标准结构：`{"error": {"code": "VALIDATION_ERROR", "message": "...", "details": [...]}}`，HTTP 状态码严格语义化（400/401/403/404/409/422）。
+- GUI 通过 WebSocket/SSE（`GET /api/v1/events/stream`）实时接收 Agent 触发的模型修改、审批请求与训练状态变更，保证多端状态一致。

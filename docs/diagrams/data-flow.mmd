@@ -1,0 +1,21 @@
+flowchart LR
+    MJCF["原始 MJCF + Mesh/Texture\n(只读归档)"] --> Import["ModelService 导入\n路径安全校验 + SHA-256"]
+    Import --> BaseRev["ModelRevision v1"]
+    Overrides["Structured Overrides\n(GUI / Agent)"] --> Compile["MjSpec 编译与校验\n(MuJoCo CPU)"]
+    BaseRev --> Compile
+    Compile --> MRev["不可变 ModelRevision vN\n+ compiled.xml + Diagnostics"]
+
+    TaskCfg["Task Schema + 受控 Plugin"] --> TaskVal["TaskService 校验\n维度 / 关节 / 传感器引用"]
+    MRev --> TaskVal
+    TaskVal --> TRev["不可变 TaskRevision vM"]
+
+    MRev --> ExpSpec["ExperimentSpec"]
+    TRev --> ExpSpec
+    Algo["AlgorithmProfile (PPO)"] --> ExpSpec
+    Backend["SimulationBackend (mjlab)"] --> ExpSpec
+
+    ExpSpec --> Smoke["Smoke Run\n(64 envs / 5 iters)"]
+    Smoke -->|通过| Train["Formal Training Run\n(冻结快照 + 依赖版本)"]
+    Train --> Ckpt["Checkpoint (.pt)\n+ 有限性校验 + SHA-256"]
+    Ckpt --> Eval["Evaluation Lab\n(轨迹 / Reward 分解 / MP4)"]
+    Ckpt --> Export["Policy Export\n(ONNX + Manifest + 一致性校验)"]
