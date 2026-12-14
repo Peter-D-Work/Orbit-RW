@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { ApiError, ProjectOverview, getProjectOverview } from "./api";
+import { getProjectOverview, type ApiError, type ProjectOverview } from "./api";
+import { ModelLibraryPanel } from "./ModelLibraryPanel";
 
 type Props = {
   projectId: string;
@@ -93,11 +94,13 @@ export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
         </ul>
         {counts.models === 0 && counts.tasks === 0 && counts.experiments === 0 ? (
           <p className="ws-empty">
-            This project has no models, tasks, or experiments yet. Import and library flows come next;
-            no IDs need to be typed here.
+            This project has no models, tasks, or experiments yet. Import a model below instead of typing
+            internal IDs.
           </p>
         ) : null}
       </section>
+
+      <ModelLibraryPanel projectId={projectId} />
 
       <section className="ws-panel">
         <h2>Training</h2>

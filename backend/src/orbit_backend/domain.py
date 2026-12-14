@@ -92,6 +92,7 @@ class RobotModel(DomainModel):
     base_asset_bundle_id: ArtifactId | None = None
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
+    archived_at: datetime | None = None
 
 
 class ParameterOverride(DomainModel):
