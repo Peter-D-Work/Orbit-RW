@@ -10,8 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import IntegrityError
 
 from orbit_backend.db.engine import session_scope
-from orbit_backend.domain import CreatedBy
-from orbit_backend.mjcf.service import ImportResult, ModelImportService, SceneResult
+from orbit_backend.domain import CreatedBy, ParameterOverride, ParameterTargetType
+from orbit_backend.mjcf.service import CompileFailed, ImportResult, ModelImportService, SceneResult
 from orbit_backend.storage.artifacts import ArtifactStore
 
 router = APIRouter(tags=["models"])
@@ -25,17 +25,69 @@ class FileMetaOut(BaseModel):
     size_bytes: int = Field(ge=0)
 
 
+class ParameterOverrideIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_type: ParameterTargetType
+    target_name: str
+    attribute: str
+    value: Any
+    previous_value: Any | None = None
+
+
 class ModelRevisionOut(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     model_id: str
     revision_id: str
     name: str
+    revision_number: int = Field(ge=1)
+    parent_revision_id: str | None = None
+    overrides: list[dict[str, Any]] = Field(default_factory=list)
     validation_status: Literal["pending", "valid", "invalid"]
     diagnostics: list[dict[str, Any]]
     structure: dict[str, Any]
     files: list[FileMetaOut]
     content_sha256: str
+    dry_run: bool = False
+
+
+class OverrideRevisionCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    parent_revision_id: str
+    overrides: list[ParameterOverrideIn]
+    dry_run: bool = False
+    created_by: CreatedBy = "gui"
+
+
+class RollbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_revision_id: str
+    created_by: CreatedBy = "gui"
+
+
+class RevisionSummaryOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    revision_id: str
+    revision_number: int
+    parent_revision_id: str | None
+    overrides: list[dict[str, Any]]
+    validation_status: Literal["pending", "valid", "invalid"]
+    content_sha256: str
+    created_at: str
+
+
+class DiffOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    from_revision_id: str
+    to_revision_id: str
+    added: list[dict[str, Any]]
+    changed: list[dict[str, Any]]
+    removed: list[dict[str, Any]]
 
 
 class SceneBodyOut(BaseModel):
@@ -97,6 +149,123 @@ async def import_model(
             raise HTTPException(status_code=404, detail=f"project not found: {project_id}") from exc
         except IntegrityError as exc:
             raise HTTPException(status_code=409, detail="model name already exists") from exc
+        return _to_response(result)
+
+
+@router.get("/api/v1/models/{model_id}/revisions", response_model=list[RevisionSummaryOut])
+def list_model_revisions(model_id: str, request: Request) -> list[RevisionSummaryOut]:
+    store: ArtifactStore = request.app.state.artifact_store
+    with session_scope(request.app.state.session_factory) as session:
+        service = ModelImportService(session, store)
+        try:
+            revisions = service.list_revisions(model_id=model_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=f"model not found: {model_id}") from exc
+        return [
+            RevisionSummaryOut(
+                revision_id=item.id,
+                revision_number=item.revision_number,
+                parent_revision_id=item.parent_revision_id,
+                overrides=[override.model_dump(mode="json") for override in item.overrides],
+                validation_status=item.validation_status,
+                content_sha256=item.content_sha256,
+                created_at=item.created_at.isoformat(),
+            )
+            for item in revisions
+        ]
+
+
+@router.post("/api/v1/models/{model_id}/revisions", response_model=ModelRevisionOut)
+def create_override_revision(
+    model_id: str,
+    body: OverrideRevisionCreate,
+    request: Request,
+) -> ModelRevisionOut:
+    store: ArtifactStore = request.app.state.artifact_store
+    overrides = [
+        ParameterOverride(
+            target_type=item.target_type,
+            target_name=item.target_name,
+            attribute=item.attribute,
+            value=item.value,
+            previous_value=item.previous_value,
+        )
+        for item in body.overrides
+    ]
+    with session_scope(request.app.state.session_factory) as session:
+        service = ModelImportService(session, store)
+        try:
+            result = service.create_override_revision(
+                model_id=model_id,
+                parent_revision_id=body.parent_revision_id,
+                overrides=overrides,
+                created_by=body.created_by,
+                dry_run=body.dry_run,
+            )
+        except LookupError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail=f"model revision not found: {model_id}/{body.parent_revision_id}",
+            ) from exc
+        except CompileFailed as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _to_response(result, dry_run=body.dry_run)
+
+
+@router.get(
+    "/api/v1/models/{model_id}/revisions/{from_revision_id}/diff/{to_revision_id}",
+    response_model=DiffOut,
+)
+def diff_model_revisions(
+    model_id: str,
+    from_revision_id: str,
+    to_revision_id: str,
+    request: Request,
+) -> DiffOut:
+    store: ArtifactStore = request.app.state.artifact_store
+    with session_scope(request.app.state.session_factory) as session:
+        service = ModelImportService(session, store)
+        try:
+            payload = service.diff_revisions(
+                model_id=model_id,
+                from_revision_id=from_revision_id,
+                to_revision_id=to_revision_id,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail="model revision not found") from exc
+        return DiffOut(
+            from_revision_id=from_revision_id,
+            to_revision_id=to_revision_id,
+            added=payload["added"],
+            changed=payload["changed"],
+            removed=payload["removed"],
+        )
+
+
+@router.post(
+    "/api/v1/models/{model_id}/revisions/{revision_id}/rollback",
+    response_model=ModelRevisionOut,
+)
+def rollback_model_revision(
+    model_id: str,
+    revision_id: str,
+    body: RollbackRequest,
+    request: Request,
+) -> ModelRevisionOut:
+    store: ArtifactStore = request.app.state.artifact_store
+    with session_scope(request.app.state.session_factory) as session:
+        service = ModelImportService(session, store)
+        try:
+            result = service.rollback_revision(
+                model_id=model_id,
+                current_revision_id=revision_id,
+                target_revision_id=body.target_revision_id,
+                created_by=body.created_by,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail="model revision not found") from exc
+        except CompileFailed as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return _to_response(result)
 
 
@@ -165,11 +334,14 @@ def get_model_revision_file(
         return Response(content=data, media_type="application/octet-stream")
 
 
-def _to_response(result: ImportResult) -> ModelRevisionOut:
+def _to_response(result: ImportResult, *, dry_run: bool = False) -> ModelRevisionOut:
     return ModelRevisionOut(
         model_id=result.model.id,
         revision_id=result.revision.id,
         name=result.model.name,
+        revision_number=result.revision.revision_number,
+        parent_revision_id=result.revision.parent_revision_id,
+        overrides=[item.model_dump(mode="json") for item in result.revision.overrides],
         validation_status=result.revision.validation_status,
         diagnostics=list(result.revision.diagnostics),
         structure=result.structure,
@@ -182,6 +354,7 @@ def _to_response(result: ImportResult) -> ModelRevisionOut:
             for item in result.files
         ],
         content_sha256=result.revision.content_sha256,
+        dry_run=dry_run,
     )
 
 

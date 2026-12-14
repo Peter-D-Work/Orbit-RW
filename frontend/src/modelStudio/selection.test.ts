@@ -11,13 +11,13 @@ import type { ModelStructure } from "./types";
 
 const structure: ModelStructure = {
   bodies: [{ name: "base", mass: 1 }],
-  joints: [{ name: "shoulder", type: "hinge", range: [-1, 1] }],
+  joints: [{ name: "shoulder", type: "hinge", range: [-1, 1], damping: 0 }],
   geoms: [
     { name: "base_col", type: "box", visual: false },
     { name: "base_vis", type: "box", visual: true },
   ],
   sites: [{ name: "ee" }],
-  actuators: [{ name: "shoulder_motor", ctrlrange: [-1, 1] }],
+  actuators: [{ name: "shoulder_motor", ctrlrange: [-1, 1], gear: 1 }],
   sensors: [{ name: "shoulder_pos" }],
   tendons: [],
 };

@@ -62,6 +62,7 @@ def extract_structure(spec: mujoco.MjSpec) -> dict[str, Any]:
                 "name": joint.name or "",
                 "type": _JOINT_TYPE_NAMES.get(int(joint.type), f"unknown:{int(joint.type)}"),
                 "range": [float(joint.range[0]), float(joint.range[1])],
+                "damping": float(joint.damping[0]),
             }
         )
 
@@ -81,6 +82,7 @@ def extract_structure(spec: mujoco.MjSpec) -> dict[str, Any]:
         {
             "name": actuator.name or "",
             "ctrlrange": [float(actuator.ctrlrange[0]), float(actuator.ctrlrange[1])],
+            "gear": float(actuator.gear[0]),
         }
         for actuator in spec.actuators
     ]
