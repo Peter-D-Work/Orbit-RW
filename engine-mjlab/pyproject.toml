@@ -19,9 +19,16 @@ dependencies = [
 dev = [
     "pytest>=8.3.0,<9.0.0",
 ]
+# CPU-only CI group: MuJoCo CPU + pytest, without torch / CUDA / warp / mjlab.
+# Installed with `uv sync --only-group ci` in GitHub Actions.
+ci = [
+    { include-group = "dev" },
+    "mujoco==4.1.0",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/orbit_engine_mjlab"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["src"]
