@@ -1,0 +1,22 @@
+<mujoco model="warnings">
+  <worldbody>
+    <body name="base">
+      <inertial pos="0 0 0" mass="1.0" diaginertia="0.01 0.01 0.01"/>
+      <joint name="ball_a" type="ball" limited="true" range="0 0.5"/>
+      <geom name="base_sphere" type="sphere" size="0.05"/>
+      <site name="anchor" pos="0 0 0.05"/>
+      <body name="link" pos="0 0 0.1">
+        <inertial pos="0 0 0" mass="0.2" diaginertia="0.001 0.001 0.001"/>
+        <joint name="slide_a" type="slide" axis="0 0 1" range="0 0.2"/>
+        <geom name="link_sphere" type="sphere" size="0.03"/>
+        <site name="end" pos="0 0 0.05"/>
+      </body>
+    </body>
+  </worldbody>
+  <tendon>
+    <spatial name="cord" limited="true" range="0 0.3">
+      <site site="anchor"/>
+      <site site="end"/>
+    </spatial>
+  </tendon>
+</mujoco>

@@ -1,0 +1,15 @@
+<mujoco model="mesh_arm">
+  <asset>
+    <mesh name="link_mesh" file="assets/link.stl"/>
+  </asset>
+  <worldbody>
+    <body name="base">
+      <inertial pos="0 0 0" mass="1.0" diaginertia="0.01 0.01 0.01"/>
+      <geom name="base_mesh_col" type="mesh" mesh="link_mesh"/>
+      <body name="link1" pos="0 0 0.1">
+        <joint name="j1" type="hinge" axis="0 0 1" range="-1 1"/>
+        <geom name="link1_vis" type="capsule" fromto="0 0 0 0 0 0.2" size="0.02" contype="0" conaffinity="0"/>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>

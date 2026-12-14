@@ -63,6 +63,13 @@ class ArtifactStore:
         if target.is_file() and not target.is_symlink():
             target.unlink(missing_ok=True)
 
+    def read_bytes(self, relative_path: str) -> bytes:
+        """Read a contained artifact file. Missing paths raise ``FileNotFoundError``."""
+        target = self.resolve(relative_path)
+        if not target.is_file() or target.is_symlink():
+            raise FileNotFoundError(relative_path)
+        return target.read_bytes()
+
     def write_bytes_atomic(self, relative_path: str, data: bytes) -> StoredFile:
         target = self.resolve(relative_path)
         if target.exists():
