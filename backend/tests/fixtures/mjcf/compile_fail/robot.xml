@@ -1,0 +1,11 @@
+<mujoco model="compile_fail">
+  <worldbody>
+    <body name="base">
+      <geom name="base_col" type="box" size="0.1 0.1 0.1"/>
+      <joint name="j1" type="hinge" axis="0 0 1"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor name="bad_motor" joint="missing_joint" ctrlrange="-1 1"/>
+  </actuator>
+</mujoco>

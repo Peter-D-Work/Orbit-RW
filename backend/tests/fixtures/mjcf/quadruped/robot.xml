@@ -1,0 +1,44 @@
+<mujoco model="quadruped">
+  <worldbody>
+    <body name="trunk" pos="0 0 0.3">
+      <freejoint name="root"/>
+      <inertial pos="0 0 0" mass="8.0" diaginertia="0.1 0.1 0.1"/>
+      <geom name="trunk_col" type="box" size="0.2 0.1 0.05"/>
+      <body name="fl_hip" pos="0.15 0.1 0">
+        <inertial pos="0 0 -0.05" mass="0.5" diaginertia="0.001 0.001 0.001"/>
+        <joint name="fl_hip_joint" type="hinge" axis="0 1 0" range="-1 1"/>
+        <geom name="fl_thigh" type="capsule" fromto="0 0 0 0 0 -0.15" size="0.02"/>
+        <body name="fl_knee" pos="0 0 -0.15">
+          <inertial pos="0 0 -0.05" mass="0.3" diaginertia="0.001 0.001 0.001"/>
+          <joint name="fl_knee_joint" type="hinge" axis="0 1 0" range="-1.5 0"/>
+          <geom name="fl_shank" type="capsule" fromto="0 0 0 0 0 -0.15" size="0.015"/>
+        </body>
+      </body>
+      <body name="fr_hip" pos="0.15 -0.1 0">
+        <inertial pos="0 0 -0.05" mass="0.5" diaginertia="0.001 0.001 0.001"/>
+        <joint name="fr_hip_joint" type="hinge" axis="0 1 0" range="-1 1"/>
+        <geom name="fr_thigh" type="capsule" fromto="0 0 0 0 0 -0.15" size="0.02"/>
+      </body>
+      <body name="rl_hip" pos="-0.15 0.1 0">
+        <inertial pos="0 0 -0.05" mass="0.5" diaginertia="0.001 0.001 0.001"/>
+        <joint name="rl_hip_joint" type="hinge" axis="0 1 0" range="-1 1"/>
+        <geom name="rl_thigh" type="capsule" fromto="0 0 0 0 0 -0.15" size="0.02"/>
+      </body>
+      <body name="rr_hip" pos="-0.15 -0.1 0">
+        <inertial pos="0 0 -0.05" mass="0.5" diaginertia="0.001 0.001 0.001"/>
+        <joint name="rr_hip_joint" type="hinge" axis="0 1 0" range="-1 1"/>
+        <geom name="rr_thigh" type="capsule" fromto="0 0 0 0 0 -0.15" size="0.02"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor name="fl_hip_motor" joint="fl_hip_joint" ctrlrange="-1 1"/>
+    <motor name="fl_knee_motor" joint="fl_knee_joint" ctrlrange="-1 1"/>
+    <motor name="fr_hip_motor" joint="fr_hip_joint" ctrlrange="-1 1"/>
+    <motor name="rl_hip_motor" joint="rl_hip_joint" ctrlrange="-1 1"/>
+    <motor name="rr_hip_motor" joint="rr_hip_joint" ctrlrange="-1 1"/>
+  </actuator>
+  <sensor>
+    <framequat name="trunk_quat" objtype="body" objname="trunk"/>
+  </sensor>
+</mujoco>

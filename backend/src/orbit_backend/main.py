@@ -23,6 +23,8 @@ from orbit_backend.db.engine import make_engine, make_session_factory, session_s
 from orbit_backend.db.migrate import upgrade_to_head
 from orbit_backend.db.seed import seed_simulation_backends
 from orbit_backend.domain import DOMAIN_MODELS
+from orbit_backend.mjcf.errors import MjcfImportError
+from orbit_backend.mjcf.routes import router as models_router
 from orbit_backend.security import error_response, install_security
 from orbit_backend.storage.artifacts import ArtifactStore
 from orbit_backend.storage.errors import ArtifactError
@@ -52,7 +54,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     install_security(app, settings)
     app.include_router(router)
+    app.include_router(models_router)
     app.add_exception_handler(ArtifactError, _artifact_error_handler)
+    app.add_exception_handler(MjcfImportError, _mjcf_import_error_handler)
     app.add_exception_handler(RequestValidationError, _validation_error_handler)
     app.add_exception_handler(StarletteHTTPException, _http_error_handler)
 
@@ -72,6 +76,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
 async def _artifact_error_handler(_request: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, ArtifactError)
+    return error_response(exc.http_status, exc.code, str(exc))
+
+
+async def _mjcf_import_error_handler(_request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, MjcfImportError)
     return error_response(exc.http_status, exc.code, str(exc))
 
 

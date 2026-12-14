@@ -1,0 +1,29 @@
+<mujoco model="biped">
+  <worldbody>
+    <body name="pelvis" pos="0 0 0.8">
+      <freejoint name="root"/>
+      <inertial pos="0 0 0" mass="10.0" diaginertia="0.2 0.2 0.1"/>
+      <geom name="pelvis_col" type="box" size="0.1 0.08 0.05"/>
+      <body name="left_thigh" pos="0 0.08 -0.05">
+        <inertial pos="0 0 -0.15" mass="2.0" diaginertia="0.01 0.01 0.01"/>
+        <joint name="left_hip" type="hinge" axis="0 1 0" range="-1.2 1.2"/>
+        <geom name="left_thigh_col" type="capsule" fromto="0 0 0 0 0 -0.3" size="0.04"/>
+        <site name="left_foot_site" pos="0 0 -0.3"/>
+      </body>
+      <body name="right_thigh" pos="0 -0.08 -0.05">
+        <inertial pos="0 0 -0.15" mass="2.0" diaginertia="0.01 0.01 0.01"/>
+        <joint name="right_hip" type="hinge" axis="0 1 0" range="-1.2 1.2"/>
+        <geom name="right_thigh_col" type="capsule" fromto="0 0 0 0 0 -0.3" size="0.04"/>
+        <site name="right_foot_site" pos="0 0 -0.3"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor name="left_hip_motor" joint="left_hip" ctrlrange="-2 2"/>
+    <motor name="right_hip_motor" joint="right_hip" ctrlrange="-2 2"/>
+  </actuator>
+  <sensor>
+    <jointpos name="left_hip_pos" joint="left_hip"/>
+    <jointpos name="right_hip_pos" joint="right_hip"/>
+  </sensor>
+</mujoco>

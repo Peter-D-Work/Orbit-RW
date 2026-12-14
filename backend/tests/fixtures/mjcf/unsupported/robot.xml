@@ -1,0 +1,8 @@
+<mujoco model="unsupported">
+  <worldbody>
+    <body name="base">
+      <geom name="base_col" type="box" size="0.1 0.1 0.1"/>
+      <flexcomp name="soft" type="grid" count="2 2 2" spacing="0.05 0.05 0.05" pos="0 0 0.2"/>
+    </body>
+  </worldbody>
+</mujoco>

@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+<!DOCTYPE mujoco [
+  <!ENTITY xxe SYSTEM "file:///etc/passwd">
+]>
+<mujoco model="xxe">
+  <worldbody>
+    <body name="base">
+      <geom name="g" type="box" size="0.1 0.1 0.1"/>
+      <site name="leak" pos="0 0 0"/>
+    </body>
+  </worldbody>
+  <!-- &xxe; -->
+</mujoco>
