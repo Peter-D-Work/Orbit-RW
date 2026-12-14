@@ -46,7 +46,13 @@ ORBIT 让机器人工程师与 AI Agent 通过同一套结构化数据与后端�
 - **核心能力**：统一提供 REST API（OpenAPI 3.1）、`orw` CLI 与 MCP Server，与 GUI 共享同一业务层。
 - **治理原则**：读写分离、支持 `dry-run` 与变更 Diff 预览、高成本训练启动需用户确认、全量审计日志、禁止 Agent 通过任意 Shell 绕过权限边界。
 
-## 4. 首期非目标（Non-Goals）
+## 4. 工作空间入口
+
+浏览器工作空间的默认入口是**项目列表**（`/`）：用户在此创建、打开、重命名与归档项目，并从项目 Overview 进入后续建模与训练流程。
+
+工作空间**不以**手填 Model / Revision URL（例如 `/models/{modelId}/revisions/{revisionId}`）作为日常起点。Model Studio 修订页仍然可用，但它是打开已有修订后的工作室视图，而不是空白工作空间的首页。
+
+## 5. 首期非目标（Non-Goals）
 
 - 不开发多租户账户体系、云端计费或多人实时协作。
 - 不在首期同时实现 Isaac Lab / Newton / 多套 RL 算法（仅预留 Adapter 接口）。

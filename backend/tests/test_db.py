@@ -150,12 +150,19 @@ def test_update_and_delete(factory) -> None:  # type: ignore[no-untyped-def]
             Repository(session, domain.Project).update("prj_00000000000000000000000000", name="x")
 
 
-def test_unique_project_name_is_enforced(factory) -> None:  # type: ignore[no-untyped-def]
+def test_unique_active_project_name_is_enforced(factory) -> None:  # type: ignore[no-untyped-def]
     with session_scope(factory) as session:
         Repository(session, domain.Project).add(domain.Project(name="dup"))
     with pytest.raises(IntegrityError):
         with session_scope(factory) as session:
             Repository(session, domain.Project).add(domain.Project(name="dup"))
+
+    with session_scope(factory) as session:
+        active = Repository(session, domain.Project).find(name="dup")[0]
+        Repository(session, domain.Project).update(active.id, archived_at=datetime.now(UTC))
+        reused = Repository(session, domain.Project).add(domain.Project(name="dup"))
+        assert reused.archived_at is None
+        assert Repository(session, domain.Project).get(active.id) is not None
 
 
 def test_unique_model_revision_number_is_enforced(factory) -> None:  # type: ignore[no-untyped-def]

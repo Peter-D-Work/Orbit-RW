@@ -82,6 +82,7 @@ class Project(DomainModel):
     description: str = ""
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
+    archived_at: datetime | None = None
 
 
 class RobotModel(DomainModel):
