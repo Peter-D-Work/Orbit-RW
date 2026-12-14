@@ -7,6 +7,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.exc import IntegrityError
 
 from orbit_backend.db.engine import session_scope
 from orbit_backend.domain import CreatedBy
@@ -94,6 +95,8 @@ async def import_model(
             )
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=f"project not found: {project_id}") from exc
+        except IntegrityError as exc:
+            raise HTTPException(status_code=409, detail="model name already exists") from exc
         return _to_response(result)
 
 

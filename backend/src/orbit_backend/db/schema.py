@@ -82,7 +82,14 @@ robot_models = Table(
     Column("base_asset_bundle_id", ID, ForeignKey("artifacts.id"), nullable=True),
     _ts("created_at"),
     _ts("updated_at"),
-    UniqueConstraint("project_id", "name", name="uq_robot_models_project_name"),
+    Column("archived_at", DateTime, nullable=True),
+    Index(
+        "uq_robot_models_project_name_active",
+        "project_id",
+        "name",
+        unique=True,
+        sqlite_where=text("archived_at IS NULL"),
+    ),
 )
 
 model_revisions = Table(

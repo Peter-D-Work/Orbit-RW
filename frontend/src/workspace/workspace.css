@@ -118,3 +118,78 @@
   margin: 0.75rem 0 0;
   padding: 0;
 }
+
+.ws-import-form {
+  margin: 0.75rem 0 1rem;
+}
+
+.ws-progress {
+  color: var(--ms-accent);
+  margin: 0 0 0.75rem;
+}
+
+.ws-model-item {
+  border-top: 1px solid var(--ms-border);
+  padding: 0.9rem 0;
+}
+
+.ws-model-item:first-child {
+  border-top: none;
+  padding-top: 0;
+}
+
+.ws-model-heading {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  align-items: flex-start;
+}
+
+.ws-status-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+  gap: 0.55rem;
+  margin: 0.75rem 0;
+}
+
+.ws-status-cell {
+  border: 1px solid var(--ms-border);
+  padding: 0.45rem 0.55rem;
+  background: var(--ms-bg);
+}
+
+.ws-status-cell dt {
+  margin: 0;
+  color: var(--ms-muted);
+  font-size: 0.75rem;
+}
+
+.ws-status-cell dd {
+  margin: 0.2rem 0 0;
+  font-weight: 600;
+}
+
+.ws-status-cell dd[data-ok="false"] {
+  color: var(--ms-danger);
+}
+
+.ws-revision-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.45rem;
+}
+
+.ws-revision-list li {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.75rem;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.ws-revision-list a {
+  color: var(--ms-accent);
+  text-decoration: none;
+}

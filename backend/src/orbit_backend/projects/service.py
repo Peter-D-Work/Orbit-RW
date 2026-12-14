@@ -10,7 +10,8 @@ from sqlalchemy.orm import Session
 
 from orbit_backend.db import schema
 from orbit_backend.db.repository import Repository
-from orbit_backend.domain import ExperimentSpec, Project, RobotModel, TaskDefinition, utcnow
+from orbit_backend.domain import ExperimentSpec, Project, TaskDefinition, utcnow
+from orbit_backend.models.library import count_active_models
 
 
 class ProjectConflict(Exception):
@@ -87,7 +88,7 @@ def archive_project(session: Session, project_id: str) -> Project:
 
 def project_overview(session: Session, project_id: str) -> ProjectOverview:
     project = get_project(session, project_id, touch=True)
-    model_count = len(Repository(session, RobotModel).find(project_id=project_id, limit=10_000))
+    model_count = count_active_models(session, project_id)
     task_count = len(Repository(session, TaskDefinition).find(project_id=project_id, limit=10_000))
     experiment_count = len(Repository(session, ExperimentSpec).find(project_id=project_id, limit=10_000))
     return ProjectOverview(
