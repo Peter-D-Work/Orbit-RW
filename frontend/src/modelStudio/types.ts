@@ -7,23 +7,53 @@ export type Diagnostic = {
 
 export type ModelStructure = {
   bodies: Array<{ name: string; mass: number | null }>;
-  joints: Array<{ name: string; type: string; range: [number, number] }>;
+  joints: Array<{ name: string; type: string; range: [number, number]; damping: number }>;
   geoms: Array<{ name: string; type: string; visual: boolean }>;
   sites: Array<{ name: string }>;
-  actuators: Array<{ name: string; ctrlrange: [number, number] }>;
+  actuators: Array<{ name: string; ctrlrange: [number, number]; gear: number }>;
   sensors: Array<{ name: string }>;
   tendons: Array<{ name: string }>;
+};
+
+export type ParameterOverride = {
+  target_type: string;
+  target_name: string;
+  attribute: string;
+  value: unknown;
+  previous_value?: unknown;
 };
 
 export type ModelRevision = {
   model_id: string;
   revision_id: string;
   name: string;
+  revision_number?: number;
+  parent_revision_id?: string | null;
+  overrides?: ParameterOverride[];
   validation_status: string;
   diagnostics: Diagnostic[];
   structure: ModelStructure;
   files: Array<{ relative_path: string; sha256: string; size_bytes: number }>;
   content_sha256: string;
+  dry_run?: boolean;
+};
+
+export type RevisionSummary = {
+  revision_id: string;
+  revision_number: number;
+  parent_revision_id: string | null;
+  overrides: ParameterOverride[];
+  validation_status: string;
+  content_sha256: string;
+  created_at: string;
+};
+
+export type RevisionDiff = {
+  from_revision_id: string;
+  to_revision_id: string;
+  added: ParameterOverride[];
+  changed: Array<ParameterOverride & { from_value?: unknown; to_value?: unknown }>;
+  removed: ParameterOverride[];
 };
 
 export type SceneBody = {

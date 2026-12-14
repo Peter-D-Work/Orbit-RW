@@ -1,10 +1,18 @@
 import { useEffect, useMemo, useState } from "react";
-import { fetchRevision, fetchScene } from "./api";
+import {
+  createOverrideRevision,
+  diffRevisions,
+  fetchRevision,
+  fetchScene,
+  listRevisions,
+  rollbackRevision,
+} from "./api";
 import { DiagnosticsBar } from "./DiagnosticsBar";
 import { Inspector } from "./Inspector";
 import { ModelTree } from "./ModelTree";
 import { buildTreeNodes } from "./selection";
-import type { ModelRevision, ModelScene, SelectionId } from "./types";
+import type { ModelRevision, ModelScene, RevisionDiff, RevisionSummary, SelectionId } from "./types";
+import type { OverrideDraft } from "./undoStack";
 import { Viewport } from "./Viewport";
 import { toggleHidden, type LayerFilters } from "./visibility";
 import "./modelStudio.css";
@@ -22,6 +30,11 @@ export function ModelStudioPage(props: ModelStudioPageProps) {
   const [hiddenNames, setHiddenNames] = useState<Set<string>>(() => new Set());
   const [filters, setFilters] = useState<LayerFilters>({ showVisual: true, showCollision: true });
   const [frameToken, setFrameToken] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [history, setHistory] = useState<RevisionSummary[]>([]);
+  const [diff, setDiff] = useState<RevisionDiff | null>(null);
+  const [diffTarget, setDiffTarget] = useState<string>("");
+  const [redoRevisionId, setRedoRevisionId] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -30,16 +43,20 @@ export function ModelStudioPage(props: ModelStudioPageProps) {
     setScene(null);
     setSelectedId(null);
     setHiddenNames(new Set());
+    setDiff(null);
 
     void (async () => {
       try {
-        const [rev, scn] = await Promise.all([
+        const [rev, scn, revisions] = await Promise.all([
           fetchRevision(props.modelId, props.revisionId),
           fetchScene(props.modelId, props.revisionId),
+          listRevisions(props.modelId),
         ]);
         if (cancelled) return;
         setRevision(rev);
         setScene(scn);
+        setHistory(revisions);
+        setDiffTarget(revisions.find((item) => item.revision_id !== props.revisionId)?.revision_id ?? "");
       } catch (err) {
         if (cancelled) return;
         setError(err instanceof Error ? err.message : String(err));
@@ -56,6 +73,77 @@ export function ModelStudioPage(props: ModelStudioPageProps) {
     [revision],
   );
 
+  function navigateToRevision(revisionId: string) {
+    window.location.assign(`/models/${props.modelId}/revisions/${revisionId}`);
+  }
+
+  async function onOverride(draft: OverrideDraft) {
+    setBusy(true);
+    setError(null);
+    try {
+      // Instant recompile via dry-run preview, then commit a new immutable revision.
+      await createOverrideRevision(props.modelId, props.revisionId, [draft], true);
+      const committed = await createOverrideRevision(props.modelId, props.revisionId, [draft], false);
+      setRedoRevisionId(null);
+      navigateToRevision(committed.revision_id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setBusy(false);
+    }
+  }
+
+  async function onUndo() {
+    const parentId = revision?.parent_revision_id;
+    if (!parentId) {
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      setRedoRevisionId(props.revisionId);
+      navigateToRevision(parentId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setBusy(false);
+    }
+  }
+
+  function onRedo() {
+    if (!redoRevisionId) {
+      return;
+    }
+    const target = redoRevisionId;
+    setRedoRevisionId(null);
+    navigateToRevision(target);
+  }
+
+  async function onShowDiff() {
+    if (!diffTarget) {
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      setDiff(await diffRevisions(props.modelId, props.revisionId, diffTarget));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onRollback(targetRevisionId: string) {
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await rollbackRevision(props.modelId, props.revisionId, targetRevisionId);
+      navigateToRevision(result.revision_id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setBusy(false);
+    }
+  }
+
   return (
     <div className="ms-root" data-testid="model-studio">
       <header className="ms-header">
@@ -63,6 +151,7 @@ export function ModelStudioPage(props: ModelStudioPageProps) {
           <h1>Model Studio</h1>
           <p>
             {revision?.name ?? "Loading…"} · {props.modelId} / {props.revisionId}
+            {revision?.revision_number != null ? ` · r${revision.revision_number}` : ""}
           </p>
         </div>
         <div className="ms-toolbar">
@@ -89,12 +178,28 @@ export function ModelStudioPage(props: ModelStudioPageProps) {
           <button type="button" onClick={() => setFrameToken((value) => value + 1)}>
             Frame selection
           </button>
+          <button
+            type="button"
+            data-testid="undo-button"
+            disabled={busy || !revision?.parent_revision_id}
+            onClick={() => void onUndo()}
+          >
+            Undo
+          </button>
+          <button
+            type="button"
+            data-testid="redo-button"
+            disabled={busy || !redoRevisionId}
+            onClick={onRedo}
+          >
+            Redo
+          </button>
         </div>
       </header>
 
       {error ? <p className="ms-error">{error}</p> : null}
 
-      <div className="ms-main">
+      <div className="ms-main ms-main-with-history">
         <ModelTree
           nodes={nodes}
           selectedId={selectedId}
@@ -114,7 +219,89 @@ export function ModelStudioPage(props: ModelStudioPageProps) {
             onSelect={setSelectedId}
           />
         </div>
-        <Inspector structure={revision?.structure ?? null} selectedId={selectedId} />
+        <Inspector
+          structure={revision?.structure ?? null}
+          selectedId={selectedId}
+          disabled={busy}
+          onOverride={(draft) => void onOverride(draft)}
+        />
+        <aside className="ms-history" data-testid="revision-history">
+          <h2>Revisions</h2>
+          <ul>
+            {history.map((item) => (
+              <li key={item.revision_id}>
+                <button
+                  type="button"
+                  disabled={busy || item.revision_id === props.revisionId}
+                  onClick={() => navigateToRevision(item.revision_id)}
+                >
+                  r{item.revision_number}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy || item.revision_id === props.revisionId}
+                  onClick={() => void onRollback(item.revision_id)}
+                >
+                  Rollback
+                </button>
+              </li>
+            ))}
+          </ul>
+          <div className="ms-diff-controls">
+            <label>
+              Diff against
+              <select
+                value={diffTarget}
+                onChange={(event) => setDiffTarget(event.target.value)}
+                disabled={busy}
+              >
+                <option value="">Select…</option>
+                {history
+                  .filter((item) => item.revision_id !== props.revisionId)
+                  .map((item) => (
+                    <option key={item.revision_id} value={item.revision_id}>
+                      r{item.revision_number}
+                    </option>
+                  ))}
+              </select>
+            </label>
+            <button type="button" disabled={busy || !diffTarget} onClick={() => void onShowDiff()}>
+              Show Diff
+            </button>
+          </div>
+          {diff ? (
+            <div className="ms-diff" data-testid="revision-diff">
+              <p>
+                Diff {diff.from_revision_id.slice(-6)} → {diff.to_revision_id.slice(-6)}
+              </p>
+              <p>Added: {diff.added.length}</p>
+              <ul>
+                {diff.added.map((item) => (
+                  <li key={`a-${item.target_type}-${item.target_name}-${item.attribute}`}>
+                    + {item.target_type}.{item.target_name}.{item.attribute} = {String(item.value)}
+                  </li>
+                ))}
+              </ul>
+              <p>Changed: {diff.changed.length}</p>
+              <ul>
+                {diff.changed.map((item) => (
+                  <li key={`c-${item.target_type}-${item.target_name}-${item.attribute}`}>
+                    ~ {item.target_type}.{item.target_name}.{item.attribute}: {String(item.from_value)} →{" "}
+                    {String(item.to_value)}
+                  </li>
+                ))}
+              </ul>
+              <p>Removed: {diff.removed.length}</p>
+              <ul>
+                {diff.removed.map((item) => (
+                  <li key={`r-${item.target_type}-${item.target_name}-${item.attribute}`}>
+                    - {item.target_type}.{item.target_name}.{item.attribute}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+        </aside>
       </div>
 
       <DiagnosticsBar diagnostics={revision?.diagnostics ?? []} />

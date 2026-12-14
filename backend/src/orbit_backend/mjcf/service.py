@@ -11,9 +11,23 @@ import mujoco
 from sqlalchemy.orm import Session
 
 from orbit_backend.db.repository import Repository
-from orbit_backend.domain import Artifact, CreatedBy, ModelRevision, Project, RobotModel
+from orbit_backend.domain import (
+    Artifact,
+    CreatedBy,
+    ModelRevision,
+    ParameterOverride,
+    Project,
+    RobotModel,
+)
 from orbit_backend.ids import new_id
 from orbit_backend.mjcf.errors import InvalidMjcfPackage
+from orbit_backend.mjcf.overrides import (
+    OverrideError,
+    apply_overrides,
+    diff_overrides,
+    merge_overrides,
+    read_compiled_value,
+)
 from orbit_backend.mjcf.package import MjcfPackage, load_directory, load_upload
 from orbit_backend.mjcf.security import assert_package_paths_contained, collect_unsupported_features, parse_mjcf_xml
 from orbit_backend.mjcf.scene import empty_scene, extract_scene
@@ -39,6 +53,26 @@ class SceneResult:
     project_id: str
     original_prefix: str
     scene: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class CompileOutcome:
+    spec: mujoco.MjSpec | None
+    model: Any | None
+    compile_error: str | None
+    compiled_xml: str | None
+    structure: dict[str, Any]
+    diagnostics: list[dict[str, Any]]
+    validation_status: str
+
+
+class CompileFailed(InvalidMjcfPackage):
+    code = "COMPILE_FAILED"
+    http_status = 400
+
+    def __init__(self, message: str, *, diagnostics: list[dict[str, Any]]) -> None:
+        super().__init__(message)
+        self.diagnostics = diagnostics
 
 
 class ModelImportService:
@@ -98,7 +132,7 @@ class ModelImportService:
             root_rel = f"{original_prefix}/{package.root_mjcf}"
             root_stored = next(item for item in written if item.relative_path == root_rel)
 
-            spec, compile_error, compiled_xml = _compile_archived_root(
+            spec, compile_error, compiled_xml, _model = _compile_archived_root(
                 self._store,
                 original_prefix=original_prefix,
                 root_mjcf=package.root_mjcf,
@@ -178,16 +212,16 @@ class ModelImportService:
         robot, revision, bundle, original_prefix, root_mjcf = self._load_revision_context(
             model_id=model_id, revision_id=revision_id
         )
-        spec, _compile_error, _compiled_xml = _compile_archived_root(
-            self._store,
+        outcome = self._compile_revision(
             original_prefix=original_prefix,
             root_mjcf=root_mjcf,
+            overrides=list(revision.overrides),
+            unsupported_xml_paths=[],
         )
-        structure = extract_structure(spec) if spec is not None else _empty_structure()
         return ImportResult(
             model=robot,
             revision=revision,
-            structure=structure,
+            structure=outcome.structure,
             files=[
                 StoredFile(
                     relative_path=bundle.relative_path,
@@ -202,21 +236,265 @@ class ModelImportService:
         robot, revision, _bundle, original_prefix, root_mjcf = self._load_revision_context(
             model_id=model_id, revision_id=revision_id
         )
-        spec, compile_error, _compiled_xml = _compile_archived_root(
-            self._store,
+        outcome = self._compile_revision(
             original_prefix=original_prefix,
             root_mjcf=root_mjcf,
+            overrides=list(revision.overrides),
+            unsupported_xml_paths=[],
         )
-        if spec is None or compile_error is not None:
+        if outcome.spec is None or outcome.compile_error is not None:
             scene = empty_scene()
         else:
-            scene = extract_scene(spec)
+            scene = extract_scene(outcome.spec)
         return SceneResult(
             model=robot,
             revision=revision,
             project_id=robot.project_id,
             original_prefix=original_prefix,
             scene=scene,
+        )
+
+    def list_revisions(self, *, model_id: str) -> list[ModelRevision]:
+        robot = Repository(self._session, RobotModel).get(model_id)
+        if robot is None:
+            raise LookupError(model_id)
+        revisions = Repository(self._session, ModelRevision).find(model_id=model_id, limit=10_000)
+        return sorted(revisions, key=lambda item: (-item.revision_number, item.id))
+
+    def create_override_revision(
+        self,
+        *,
+        model_id: str,
+        parent_revision_id: str,
+        overrides: list[ParameterOverride],
+        created_by: CreatedBy = "gui",
+        dry_run: bool = False,
+    ) -> ImportResult:
+        robot, parent, bundle, original_prefix, root_mjcf = self._load_revision_context(
+            model_id=model_id, revision_id=parent_revision_id
+        )
+        cumulative = merge_overrides(list(parent.overrides), overrides)
+        outcome = self._compile_revision(
+            original_prefix=original_prefix,
+            root_mjcf=root_mjcf,
+            overrides=cumulative,
+            unsupported_xml_paths=[],
+        )
+        if outcome.compile_error is not None or outcome.model is None:
+            raise CompileFailed(
+                outcome.compile_error or "compile failed",
+                diagnostics=outcome.diagnostics,
+            )
+        for item in cumulative:
+            expected = float(item.value)
+            actual = read_compiled_value(outcome.model, item)
+            if abs(actual - expected) > 1e-6:
+                raise CompileFailed(
+                    f"compiled value mismatch for {item.target_type}.{item.attribute}: "
+                    f"expected {expected}, got {actual}",
+                    diagnostics=outcome.diagnostics,
+                )
+
+        if dry_run:
+            preview = ModelRevision(
+                id=parent.id,
+                model_id=model_id,
+                revision_number=parent.revision_number,
+                parent_revision_id=parent.parent_revision_id,
+                overrides=cumulative,
+                compiled_mjcf_artifact_id=parent.compiled_mjcf_artifact_id,
+                validation_status=outcome.validation_status,  # type: ignore[arg-type]
+                diagnostics=outcome.diagnostics,
+                content_sha256=parent.content_sha256,
+                created_by=created_by,
+            )
+            return ImportResult(
+                model=robot,
+                revision=preview,
+                structure=outcome.structure,
+                files=[
+                    StoredFile(
+                        relative_path=bundle.relative_path,
+                        size_bytes=bundle.size_bytes,
+                        sha256=bundle.sha256,
+                    )
+                ],
+                root_mjcf_relative_path=bundle.relative_path,
+            )
+
+        revision_id = new_id("mrev")
+        assert outcome.compiled_xml is not None
+        compiled_rel = f"{robot.project_id}/models/{model_id}/revisions/{revision_id}/compiled.xml"
+        compiled_stored = self._store.write_bytes_atomic(
+            compiled_rel, outcome.compiled_xml.encode("utf-8")
+        )
+        try:
+            compiled_row = Artifact(
+                kind="compiled_mjcf",
+                relative_path=compiled_stored.relative_path,
+                size_bytes=compiled_stored.size_bytes,
+                sha256=compiled_stored.sha256,
+                owner_type="model_revision",
+                owner_id=revision_id,
+            )
+            Repository(self._session, Artifact).add(compiled_row)
+            next_number = max((item.revision_number for item in self.list_revisions(model_id=model_id)), default=0) + 1
+            revision = ModelRevision(
+                id=revision_id,
+                model_id=model_id,
+                revision_number=next_number,
+                parent_revision_id=parent.id,
+                overrides=cumulative,
+                compiled_mjcf_artifact_id=compiled_row.id,
+                validation_status=outcome.validation_status,  # type: ignore[arg-type]
+                diagnostics=outcome.diagnostics,
+                content_sha256=compiled_stored.sha256,
+                created_by=created_by,
+            )
+            Repository(self._session, ModelRevision).add(revision)
+        except Exception:
+            self._store.discard(compiled_stored.relative_path)
+            raise
+
+        return ImportResult(
+            model=robot,
+            revision=revision,
+            structure=outcome.structure,
+            files=[
+                StoredFile(
+                    relative_path=bundle.relative_path,
+                    size_bytes=bundle.size_bytes,
+                    sha256=bundle.sha256,
+                ),
+                compiled_stored,
+            ],
+            root_mjcf_relative_path=bundle.relative_path,
+        )
+
+    def rollback_revision(
+        self,
+        *,
+        model_id: str,
+        current_revision_id: str,
+        target_revision_id: str,
+        created_by: CreatedBy = "gui",
+    ) -> ImportResult:
+        _robot, current, _bundle, _prefix, _root = self._load_revision_context(
+            model_id=model_id, revision_id=current_revision_id
+        )
+        _robot2, target, _b2, _p2, _r2 = self._load_revision_context(
+            model_id=model_id, revision_id=target_revision_id
+        )
+        return self._create_absolute_override_revision(
+            model_id=model_id,
+            parent_revision_id=current.id,
+            absolute_overrides=list(target.overrides),
+            created_by=created_by,
+        )
+
+    def diff_revisions(
+        self, *, model_id: str, from_revision_id: str, to_revision_id: str
+    ) -> dict[str, list[dict[str, Any]]]:
+        _r1, left, *_rest1 = self._load_revision_context(model_id=model_id, revision_id=from_revision_id)
+        _r2, right, *_rest2 = self._load_revision_context(model_id=model_id, revision_id=to_revision_id)
+        return diff_overrides(list(left.overrides), list(right.overrides))
+
+    def _create_absolute_override_revision(
+        self,
+        *,
+        model_id: str,
+        parent_revision_id: str,
+        absolute_overrides: list[ParameterOverride],
+        created_by: CreatedBy,
+    ) -> ImportResult:
+        robot, parent, bundle, original_prefix, root_mjcf = self._load_revision_context(
+            model_id=model_id, revision_id=parent_revision_id
+        )
+        outcome = self._compile_revision(
+            original_prefix=original_prefix,
+            root_mjcf=root_mjcf,
+            overrides=absolute_overrides,
+            unsupported_xml_paths=[],
+        )
+        if outcome.compile_error is not None or outcome.model is None:
+            raise CompileFailed(
+                outcome.compile_error or "compile failed",
+                diagnostics=outcome.diagnostics,
+            )
+        revision_id = new_id("mrev")
+        assert outcome.compiled_xml is not None
+        compiled_rel = f"{robot.project_id}/models/{model_id}/revisions/{revision_id}/compiled.xml"
+        compiled_stored = self._store.write_bytes_atomic(
+            compiled_rel, outcome.compiled_xml.encode("utf-8")
+        )
+        try:
+            compiled_row = Artifact(
+                kind="compiled_mjcf",
+                relative_path=compiled_stored.relative_path,
+                size_bytes=compiled_stored.size_bytes,
+                sha256=compiled_stored.sha256,
+                owner_type="model_revision",
+                owner_id=revision_id,
+            )
+            Repository(self._session, Artifact).add(compiled_row)
+            next_number = max((item.revision_number for item in self.list_revisions(model_id=model_id)), default=0) + 1
+            revision = ModelRevision(
+                id=revision_id,
+                model_id=model_id,
+                revision_number=next_number,
+                parent_revision_id=parent.id,
+                overrides=absolute_overrides,
+                compiled_mjcf_artifact_id=compiled_row.id,
+                validation_status=outcome.validation_status,  # type: ignore[arg-type]
+                diagnostics=outcome.diagnostics,
+                content_sha256=compiled_stored.sha256,
+                created_by=created_by,
+            )
+            Repository(self._session, ModelRevision).add(revision)
+        except Exception:
+            self._store.discard(compiled_stored.relative_path)
+            raise
+        return ImportResult(
+            model=robot,
+            revision=revision,
+            structure=outcome.structure,
+            files=[
+                StoredFile(
+                    relative_path=bundle.relative_path,
+                    size_bytes=bundle.size_bytes,
+                    sha256=bundle.sha256,
+                ),
+                compiled_stored,
+            ],
+            root_mjcf_relative_path=bundle.relative_path,
+        )
+
+    def _compile_revision(
+        self,
+        *,
+        original_prefix: str,
+        root_mjcf: str,
+        overrides: list[ParameterOverride],
+        unsupported_xml_paths: list[str],
+    ) -> CompileOutcome:
+        spec, compile_error, compiled_xml, compiled_model = _compile_archived_root(
+            self._store,
+            original_prefix=original_prefix,
+            root_mjcf=root_mjcf,
+            overrides=overrides,
+        )
+        structure = extract_structure(spec) if spec is not None else _empty_structure()
+        diag_objs = build_diagnostics(
+            spec, unsupported_xml_paths=unsupported_xml_paths, compile_error=compile_error
+        )
+        return CompileOutcome(
+            spec=spec,
+            model=compiled_model,
+            compile_error=compile_error,
+            compiled_xml=compiled_xml,
+            structure=structure,
+            diagnostics=[item.as_dict() for item in diag_objs],
+            validation_status=validation_status_for(diag_objs),
         )
 
     def read_revision_file(self, *, model_id: str, revision_id: str, file_path: str) -> bytes:
@@ -280,11 +558,12 @@ def _compile_archived_root(
     *,
     original_prefix: str,
     root_mjcf: str,
-) -> tuple[mujoco.MjSpec | None, str | None, str | None]:
-    """Materialize the archived original/ tree into a temp dir and compile the root MJCF."""
+    overrides: list[ParameterOverride] | None = None,
+) -> tuple[mujoco.MjSpec | None, str | None, str | None, Any | None]:
+    """Materialize original/, apply overrides, and compile. Never writes under original/."""
     root_dir = store.resolve(original_prefix)
     if not root_dir.is_dir():
-        return None, f"original archive missing: {original_prefix}", None
+        return None, f"original archive missing: {original_prefix}", None, None
 
     with tempfile.TemporaryDirectory(prefix="orbit-mjcf-") as tmp:
         tmp_root = Path(tmp)
@@ -297,16 +576,21 @@ def _compile_archived_root(
             target.write_bytes(path.read_bytes())
         mjcf_path = tmp_root / root_mjcf
         if not mjcf_path.is_file():
-            return None, f"root MJCF missing after archive: {root_mjcf}", None
+            return None, f"root MJCF missing after archive: {root_mjcf}", None, None
         try:
             spec = mujoco.MjSpec.from_file(str(mjcf_path))
         except Exception as exc:  # noqa: BLE001 - MuJoCo raises varied native errors
-            return None, str(exc), None
+            return None, str(exc), None, None
         try:
-            spec.compile()
-            return spec, None, spec.to_xml()
+            if overrides:
+                apply_overrides(spec, overrides)
+        except OverrideError:
+            raise
+        try:
+            model = spec.compile()
+            return spec, None, spec.to_xml(), model
         except Exception as exc:  # noqa: BLE001
-            return spec, str(exc), None
+            return spec, str(exc), None, None
 
 
 def _split_original_root(bundle_relative_path: str) -> tuple[str, str]:
