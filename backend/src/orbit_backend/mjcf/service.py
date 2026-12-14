@@ -16,8 +16,11 @@ from orbit_backend.ids import new_id
 from orbit_backend.mjcf.errors import InvalidMjcfPackage
 from orbit_backend.mjcf.package import MjcfPackage, load_directory, load_upload
 from orbit_backend.mjcf.security import assert_package_paths_contained, collect_unsupported_features, parse_mjcf_xml
+from orbit_backend.mjcf.scene import empty_scene, extract_scene
 from orbit_backend.mjcf.structure import build_diagnostics, extract_structure, validation_status_for
 from orbit_backend.storage.artifacts import ArtifactStore, StoredFile
+from orbit_backend.storage.errors import InvalidArtifactPath
+from orbit_backend.storage.paths import validate_relative_path
 
 
 @dataclass(frozen=True)
@@ -27,6 +30,15 @@ class ImportResult:
     structure: dict[str, Any]
     files: list[StoredFile]
     root_mjcf_relative_path: str
+
+
+@dataclass(frozen=True)
+class SceneResult:
+    model: RobotModel
+    revision: ModelRevision
+    project_id: str
+    original_prefix: str
+    scene: dict[str, Any]
 
 
 class ModelImportService:
@@ -163,19 +175,9 @@ class ModelImportService:
         )
 
     def get_revision(self, *, model_id: str, revision_id: str) -> ImportResult:
-        robot = Repository(self._session, RobotModel).get(model_id)
-        if robot is None:
-            raise LookupError(model_id)
-        revision = Repository(self._session, ModelRevision).get(revision_id)
-        if revision is None or revision.model_id != model_id:
-            raise LookupError(revision_id)
-        if robot.base_asset_bundle_id is None:
-            raise InvalidMjcfPackage("model has no base MJCF artifact")
-        bundle = Repository(self._session, Artifact).get(robot.base_asset_bundle_id)
-        if bundle is None:
-            raise InvalidMjcfPackage("base MJCF artifact is missing")
-
-        original_prefix, root_mjcf = _split_original_root(bundle.relative_path)
+        robot, revision, bundle, original_prefix, root_mjcf = self._load_revision_context(
+            model_id=model_id, revision_id=revision_id
+        )
         spec, _compile_error, _compiled_xml = _compile_archived_root(
             self._store,
             original_prefix=original_prefix,
@@ -195,6 +197,58 @@ class ModelImportService:
             ],
             root_mjcf_relative_path=bundle.relative_path,
         )
+
+    def get_scene(self, *, model_id: str, revision_id: str) -> SceneResult:
+        robot, revision, _bundle, original_prefix, root_mjcf = self._load_revision_context(
+            model_id=model_id, revision_id=revision_id
+        )
+        spec, compile_error, _compiled_xml = _compile_archived_root(
+            self._store,
+            original_prefix=original_prefix,
+            root_mjcf=root_mjcf,
+        )
+        if spec is None or compile_error is not None:
+            scene = empty_scene()
+        else:
+            scene = extract_scene(spec)
+        return SceneResult(
+            model=robot,
+            revision=revision,
+            project_id=robot.project_id,
+            original_prefix=original_prefix,
+            scene=scene,
+        )
+
+    def read_revision_file(self, *, model_id: str, revision_id: str, file_path: str) -> bytes:
+        """Read an archived original/ or compiled.xml file for this revision only."""
+        robot, revision, _bundle, original_prefix, _root_mjcf = self._load_revision_context(
+            model_id=model_id, revision_id=revision_id
+        )
+        target = resolve_allowed_revision_file_path(
+            project_id=robot.project_id,
+            model_id=model_id,
+            revision_id=revision_id,
+            original_prefix=original_prefix,
+            file_path=file_path,
+        )
+        return self._store.read_bytes(target)
+
+    def _load_revision_context(
+        self, *, model_id: str, revision_id: str
+    ) -> tuple[RobotModel, ModelRevision, Artifact, str, str]:
+        robot = Repository(self._session, RobotModel).get(model_id)
+        if robot is None:
+            raise LookupError(model_id)
+        revision = Repository(self._session, ModelRevision).get(revision_id)
+        if revision is None or revision.model_id != model_id:
+            raise LookupError(revision_id)
+        if robot.base_asset_bundle_id is None:
+            raise InvalidMjcfPackage("model has no base MJCF artifact")
+        bundle = Repository(self._session, Artifact).get(robot.base_asset_bundle_id)
+        if bundle is None:
+            raise InvalidMjcfPackage("base MJCF artifact is missing")
+        original_prefix, root_mjcf = _split_original_root(bundle.relative_path)
+        return robot, revision, bundle, original_prefix, root_mjcf
 
 
 def import_package_from_directory(
@@ -264,6 +318,29 @@ def _split_original_root(bundle_relative_path: str) -> tuple[str, str]:
     original_prefix = PurePosixPath(*parts[: idx + 1]).as_posix()
     root_mjcf = PurePosixPath(*parts[idx + 1 :]).as_posix()
     return original_prefix, root_mjcf
+
+
+def resolve_allowed_revision_file_path(
+    *,
+    project_id: str,
+    model_id: str,
+    revision_id: str,
+    original_prefix: str,
+    file_path: str,
+) -> str:
+    """Map a request path to a contained artifact path under the two allowed prefixes."""
+    requested = validate_relative_path(file_path).as_posix()
+    compiled_path = f"{project_id}/models/{model_id}/revisions/{revision_id}/compiled.xml"
+    original_root = original_prefix if original_prefix.endswith("/") else f"{original_prefix}/"
+
+    if requested in ("compiled.xml", compiled_path):
+        return compiled_path
+    if requested.startswith(original_root) or requested == original_prefix:
+        return requested
+    # Package-relative short form (e.g. assets/link.stl from scene.mesh).
+    if requested.startswith(f"{project_id}/models/"):
+        raise InvalidArtifactPath("path not allowed for this model revision")
+    return f"{original_prefix}/{requested}"
 
 
 def _empty_structure() -> dict[str, Any]:
