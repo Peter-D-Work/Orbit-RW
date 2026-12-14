@@ -13,12 +13,14 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     MetaData,
     String,
     Table,
     Text,
     UniqueConstraint,
+    text,
 )
 
 NAMING_CONVENTION = {
@@ -45,10 +47,17 @@ projects = Table(
     "projects",
     metadata,
     _id(),
-    Column("name", String(200), nullable=False, unique=True),
+    Column("name", String(200), nullable=False),
     Column("description", Text, nullable=False),
     _ts("created_at"),
     _ts("updated_at"),
+    Column("archived_at", DateTime, nullable=True),
+    Index(
+        "uq_projects_name_active",
+        "name",
+        unique=True,
+        sqlite_where=text("archived_at IS NULL"),
+    ),
 )
 
 artifacts = Table(
