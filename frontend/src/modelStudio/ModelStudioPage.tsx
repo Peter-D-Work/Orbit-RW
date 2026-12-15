@@ -1,18 +1,27 @@
 import { Badge, Brand, Button, Feedback, ProjectNav } from "../design";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  SimulationRequestError,
+  controlSimulation,
   createOverrideRevision,
+  createSimulation,
   diffRevisions,
   fetchRevision,
   fetchScene,
   listRevisions,
+  pauseSimulation,
+  playSimulation,
+  resetSimulation,
   rollbackRevision,
+  stepSimulation,
 } from "./api";
 import { DiagnosticsBar } from "./DiagnosticsBar";
 import { Inspector } from "./Inspector";
 import { ModelTree } from "./ModelTree";
+import { SimulationPanel } from "./SimulationPanel";
 import { buildTreeNodes } from "./selection";
-import type { ModelRevision, ModelScene, RevisionDiff, RevisionSummary, SelectionId } from "./types";
+import { studioModeLabel, type StudioMode, playTickPlan } from "./simMode";
+import type { ModelRevision, ModelScene, RevisionDiff, RevisionSummary, SelectionId, SimulationState } from "./types";
 import type { OverrideDraft } from "./undoStack";
 import { Viewport } from "./Viewport";
 import { toggleHidden, type LayerFilters } from "./visibility";
@@ -35,6 +44,11 @@ export function ModelStudioPage(props: ModelStudioPageProps) {
   const [diff, setDiff] = useState<RevisionDiff | null>(null);
   const [diffTarget, setDiffTarget] = useState<string>("");
   const [redoRevisionId, setRedoRevisionId] = useState<string | null>(null);
+  const [mode, setMode] = useState<StudioMode>("static");
+  const [sim, setSim] = useState<SimulationState | null>(null);
+  const [simError, setSimError] = useState<string | null>(null);
+  const [simBusy, setSimBusy] = useState(false);
+  const simEpoch = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -44,6 +58,10 @@ export function ModelStudioPage(props: ModelStudioPageProps) {
     setSelectedId(null);
     setHiddenNames(new Set());
     setDiff(null);
+    setMode("static");
+    setSim(null);
+    setSimError(null);
+    simEpoch.current += 1;
 
     void (async () => {
       try {
@@ -67,6 +85,24 @@ export function ModelStudioPage(props: ModelStudioPageProps) {
       cancelled = true;
     };
   }, [props.modelId, props.revisionId]);
+
+  useEffect(() => {
+    if (mode !== "simulation" || sim?.status !== "playing" || simBusy) return;
+    const epoch = simEpoch.current;
+    const { steps: stepsPerTick, intervalMs } = playTickPlan(sim.speed || 1);
+    const timer = window.setInterval(() => {
+      void stepSimulation(props.modelId, props.revisionId, stepsPerTick)
+        .then((next) => {
+          if (simEpoch.current === epoch) setSim(next);
+        })
+        .catch((err: unknown) => {
+          if (simEpoch.current !== epoch) return;
+          setSimError(err instanceof Error ? err.message : String(err));
+          setSim((current) => (current ? { ...current, status: "stopped" } : current));
+        });
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [mode, sim?.status, sim?.speed, simBusy, props.modelId, props.revisionId]);
 
   const nodes = useMemo(
     () => (revision ? buildTreeNodes(revision.structure) : []),
@@ -144,6 +180,58 @@ export function ModelStudioPage(props: ModelStudioPageProps) {
     }
   }
 
+  async function runSim(action: () => Promise<SimulationState>) {
+    const epoch = ++simEpoch.current;
+    setSimBusy(true);
+    setSimError(null);
+    try {
+      const next = await action();
+      if (simEpoch.current === epoch) setSim(next);
+    } catch (err) {
+      if (simEpoch.current !== epoch) return;
+      setSimError(err instanceof Error ? err.message : String(err));
+      if (err instanceof SimulationRequestError && err.status === 409) {
+        setSim((current) => (current ? { ...current, status: "stopped" } : current));
+      }
+    } finally {
+      if (simEpoch.current === epoch) setSimBusy(false);
+    }
+  }
+
+  async function onMode(next: StudioMode) {
+    if (next === mode) return;
+    setSimError(null);
+    if (next === "static") {
+      const epoch = ++simEpoch.current;
+      if (sim?.status === "playing") {
+        try {
+          const paused = await pauseSimulation(props.modelId, props.revisionId);
+          if (simEpoch.current === epoch) setSim(paused);
+        } catch (err) {
+          if (simEpoch.current === epoch) {
+            setSimError(err instanceof Error ? err.message : String(err));
+          }
+        }
+      }
+      setMode("static");
+      return;
+    }
+    const epoch = ++simEpoch.current;
+    setMode("simulation");
+    setSimBusy(true);
+    try {
+      const created = await createSimulation(props.modelId, props.revisionId);
+      if (simEpoch.current === epoch) setSim(created);
+    } catch (err) {
+      if (simEpoch.current === epoch) {
+        setSim(null);
+        setSimError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (simEpoch.current === epoch) setSimBusy(false);
+    }
+  }
+
   return (
     <div className="ms-root" data-testid="model-studio">
       <header className="ms-header">
@@ -154,6 +242,9 @@ export function ModelStudioPage(props: ModelStudioPageProps) {
         <div className="ms-title">
           <h1>Model Studio</h1>
           {revision && <Badge tone="neutral">r{revision.revision_number}</Badge>}
+          <span data-testid="studio-mode" data-mode={mode}>
+            <Badge tone={mode === "simulation" ? "lime" : "neutral"}>{studioModeLabel(mode)}</Badge>
+          </span>
           {revision ? <p>
             {revision.name} · {props.modelId} / {props.revisionId}
           </p> : !error && <Feedback kind="loading">Loading…</Feedback>}
@@ -220,7 +311,35 @@ export function ModelStudioPage(props: ModelStudioPageProps) {
             hiddenNames={hiddenNames}
             selectedId={selectedId}
             frameToken={frameToken}
+            liveBodies={mode === "simulation" ? (sim?.bodies ?? null) : null}
             onSelect={setSelectedId}
+          />
+          <SimulationPanel
+            mode={mode}
+            session={sim}
+            bodies={scene?.bodies ?? []}
+            busy={simBusy}
+            error={simError}
+            onMode={(next) => void onMode(next)}
+            onPlay={() => void runSim(() => playSimulation(props.modelId, props.revisionId, sim?.speed ?? 1))}
+            onPause={() => void runSim(() => pauseSimulation(props.modelId, props.revisionId))}
+            onReset={() => void runSim(() => resetSimulation(props.modelId, props.revisionId))}
+            onStep={() => void runSim(() => stepSimulation(props.modelId, props.revisionId))}
+            onSpeed={(speed) =>
+              void runSim(() => controlSimulation(props.modelId, props.revisionId, { speed }))
+            }
+            onActuator={(name, ctrl) =>
+              void runSim(() =>
+                controlSimulation(props.modelId, props.revisionId, { actuators: [{ name, ctrl }] }),
+              )
+            }
+            onForce={(body, force, torque) =>
+              void runSim(() =>
+                controlSimulation(props.modelId, props.revisionId, {
+                  forces: [{ body, force, torque }],
+                }),
+              )
+            }
           />
         </div>
         <Inspector
