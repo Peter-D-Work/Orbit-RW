@@ -26,6 +26,7 @@ from orbit_backend.domain import DOMAIN_MODELS
 from orbit_backend.mjcf.errors import MjcfImportError
 from orbit_backend.mjcf.routes import router as models_router
 from orbit_backend.models.routes import router as model_library_router
+from orbit_backend.envdiag.routes import router as environment_router
 from orbit_backend.projects.routes import router as projects_router
 from orbit_backend.security import error_response, install_security
 from orbit_backend.sim.errors import SimulationError
@@ -67,6 +68,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(models_router)
     app.include_router(tasks_router)
     app.include_router(simulation_router)
+    app.include_router(environment_router)
     app.add_exception_handler(ArtifactError, _artifact_error_handler)
     app.add_exception_handler(MjcfImportError, _mjcf_import_error_handler)
     app.add_exception_handler(SimulationError, _simulation_error_handler)

@@ -5,6 +5,7 @@ import "./modelStudio/modelStudio.css";
 import { SceneStudioPage } from "./sceneStudio/SceneStudioPage";
 import { parseSceneStudioRoute } from "./sceneStudio/route";
 import "./sceneStudio/sceneStudio.css";
+import { EnvironmentPage } from "./workspace/EnvironmentPage";
 import { ProjectListPage } from "./workspace/ProjectListPage";
 import { ProjectNotFoundPage } from "./workspace/ProjectNotFoundPage";
 import { ProjectOverviewPage } from "./workspace/ProjectOverviewPage";
@@ -42,9 +43,16 @@ export default function App() {
       </AppFrame>
     );
   }
+  if (workspaceRoute?.kind === "environment") {
+    return (
+      <AppFrame home={false} environment={true}>
+        <EnvironmentPage serviceLabel={getServiceLabel()} />
+      </AppFrame>
+    );
+  }
   if (workspaceRoute?.kind === "overview") {
     return (
-      <AppFrame home={false}>
+      <AppFrame home={false} projectId={workspaceRoute.projectId}>
         <ProjectOverviewPage projectId={workspaceRoute.projectId} serviceLabel={getServiceLabel()} />
       </AppFrame>
     );
