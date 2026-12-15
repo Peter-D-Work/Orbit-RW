@@ -1,0 +1,57 @@
+import { expect, test } from "@playwright/test";
+
+test("workspace retains projects and supports project management on narrow screens", async ({ page }) => {
+  const name = "Orbital Arm " + String(Date.now()).slice(-4);
+  await page.goto("/");
+  await page.getByLabel("Project name").fill(name);
+  await page.getByRole("button", { name: "Create" }).click();
+  const link = page.getByRole("link", { name, exact: true });
+  await expect(link).toBeVisible();
+  await page.reload();
+  await expect(link).toBeVisible();
+  await page.screenshot({ path: "test-results/home.png" });
+  await link.click();
+  await expect(page.getByRole("heading", { name: "Model library" })).toBeVisible();
+  await page.getByLabel("MJCF file").setInputFiles("../backend/tests/fixtures/mjcf/arm/robot.xml");
+  await page.getByRole("button", { name: "Import" }).click();
+  await expect(page.getByText("Open Model Studio")).toBeVisible();
+  await expect(page.locator(".ws-counts strong").first()).toHaveText("1");
+  await page.screenshot({ path: "test-results/overview.png", fullPage: true });
+  await page.getByText("Open Model Studio").click();
+  const tree = page.getByTestId("model-tree");
+  await tree.getByRole("button", { name: "shoulder", exact: true }).click();
+  await expect(page.getByTestId("inspector-name")).toHaveText("shoulder");
+  await page.getByLabel("Collision").check();
+  await page.evaluate(() => document.fonts.ready);
+  await page.screenshot({ path: "test-results/studio.png" });
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+  await page.screenshot({ path: "test-results/studio-mobile.png", fullPage: true });
+  await page.goBack();
+  await expect(page.getByText("Open Model Studio")).toBeVisible();
+  await page.setViewportSize({ width: 360, height: 800 });
+  await expect(page.getByRole("heading", { name })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(360);
+  await page.screenshot({ path: "test-results/overview-mobile.png", fullPage: true });
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("button", { name: "Archive" }).click();
+  await expect(page.locator(".ws-counts strong").first()).toHaveText("0");
+  await page.getByText("Back to projects").click();
+  const renamed = name + " B";
+  page.once("dialog", dialog => dialog.accept(renamed));
+  await page.getByRole("listitem").filter({ hasText: name }).getByText("Rename").click();
+  const row = page.getByRole("listitem").filter({ hasText: renamed });
+  await expect(row).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(360);
+  page.once("dialog", dialog => dialog.accept());
+  await row.getByText("Archive").click();
+  await expect(row).toHaveCount(0);
+});
+
+test("unknown project links provide a way back to projects", async ({ page }) => {
+  await page.goto("/projects/prj_00000000000000000000000000");
+  await expect(page.getByRole("alert")).toBeVisible();
+  await page.screenshot({ path: "test-results/error.png" });
+  await page.getByText("Back to projects").click();
+  await expect(page.getByLabel("Project name")).toBeVisible();
+});

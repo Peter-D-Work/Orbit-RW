@@ -1,3 +1,4 @@
+import { Badge, Brand } from "../ui/Orbit";
 import { useEffect, useMemo, useState } from "react";
 import {
   createOverrideRevision,
@@ -147,11 +148,12 @@ export function ModelStudioPage(props: ModelStudioPageProps) {
   return (
     <div className="ms-root" data-testid="model-studio">
       <header className="ms-header">
+        <Brand />
         <div>
           <h1>Model Studio</h1>
+          {revision && <Badge tone="blue">r{revision.revision_number}</Badge>}
           <p>
             {revision?.name ?? "Loading…"} · {props.modelId} / {props.revisionId}
-            {revision?.revision_number != null ? ` · r${revision.revision_number}` : ""}
           </p>
         </div>
         <div className="ms-toolbar">
@@ -232,6 +234,7 @@ export function ModelStudioPage(props: ModelStudioPageProps) {
               <li key={item.revision_id}>
                 <button
                   type="button"
+                  aria-current={item.revision_id === props.revisionId ? "page" : undefined}
                   disabled={busy || item.revision_id === props.revisionId}
                   onClick={() => navigateToRevision(item.revision_id)}
                 >

@@ -1,3 +1,4 @@
+import { CheckRow } from "../ui/Orbit";
 import { useEffect, useState, type FormEvent } from "react";
 import {
   archiveProjectModel,
@@ -11,13 +12,14 @@ import {
 
 type Props = {
   projectId: string;
+  onCount: (count: number) => void;
 };
 
 const READINESS_LABELS: Array<{ key: keyof ModelReadiness; label: string }> = [
   { key: "files_archived", label: "Files archived" },
   { key: "mujoco_compile_ok", label: "MuJoCo compile" },
   { key: "cpu_simulation_ready", label: "CPU simulation" },
-  { key: "mjlab_warp_compatible", label: "mjlab_warp compatible" },
+  { key: "mjlab_warp_compatible", label: "MJLab Warp compatibility" },
   { key: "task_configured", label: "Task configured" },
 ];
 
@@ -28,7 +30,7 @@ function readinessValue(value: boolean, key: keyof ModelReadiness): string {
   return value ? "Yes" : "No";
 }
 
-export function ModelLibraryPanel({ projectId }: Props) {
+export function ModelLibraryPanel({ projectId, onCount }: Props) {
   const [models, setModels] = useState<ModelLibraryItem[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [file, setFile] = useState<File | null>(null);
@@ -39,7 +41,9 @@ export function ModelLibraryPanel({ projectId }: Props) {
   async function refresh() {
     setError(null);
     try {
-      setModels(await listProjectModels(projectId));
+      const items = await listProjectModels(projectId);
+      setModels(items);
+      onCount(items.length);
     } catch (err) {
       const apiError = err as ApiError;
       setError(apiError.message || "Failed to load models");
@@ -51,17 +55,19 @@ export function ModelLibraryPanel({ projectId }: Props) {
     void refresh();
   }, [projectId]);
 
-  async function onImport(event: FormEvent) {
+  async function onImport(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!file || busy) {
       return;
     }
+    const form = event.currentTarget;
     setBusy(true);
     setError(null);
     setProgress(`Uploading ${file.name}…`);
     try {
       setProgress(`Importing ${file.name}…`);
       await importProjectModel(projectId, file, name);
+      form.reset();
       setFile(null);
       setName("");
       setProgress(null);
@@ -147,7 +153,7 @@ export function ModelLibraryPanel({ projectId }: Props) {
       </form>
 
       {models === null ? <p className="ws-muted">Loading models…</p> : null}
-      {models && models.length === 0 ? (
+      {!error && models && models.length === 0 ? (
         <p className="ws-empty">No models yet. Choose an XML or ZIP above to import.</p>
       ) : null}
 
@@ -173,14 +179,14 @@ export function ModelLibraryPanel({ projectId }: Props) {
                 </div>
               </div>
 
-              <dl className="ws-status-grid">
+              <dl className="ws-status-grid orbit-stack">
                 {READINESS_LABELS.map(({ key, label }) => (
-                  <div key={key} className="ws-status-cell">
-                    <dt>{label}</dt>
-                    <dd data-ok={model.readiness[key] ? "true" : "false"}>
-                      {readinessValue(model.readiness[key], key)}
-                    </dd>
-                  </div>
+                  <CheckRow
+                    key={key}
+                    label={label}
+                    ok={model.readiness[key]}
+                    result={readinessValue(model.readiness[key], key)}
+                  />
                 ))}
               </dl>
 
