@@ -1,0 +1,88 @@
+.task-studio-layout {
+  gap: var(--space-6);
+}
+
+.task-studio-grid {
+  display: grid;
+  grid-template-columns: minmax(280px, 1fr) minmax(260px, 340px);
+  gap: var(--space-6);
+  align-items: start;
+}
+
+/* orbit-form defaults to flex-wrap; Task Studio needs a vertical module stack. */
+.task-form.orbit-form {
+  display: grid;
+  gap: var(--space-4);
+  align-content: start;
+}
+
+.task-header-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  justify-content: flex-end;
+}
+
+.task-field {
+  display: grid;
+  gap: var(--space-1);
+  color: var(--inverse-key);
+  font: 500 var(--caption) / 1.4 var(--mono);
+}
+
+.task-section-head,
+.task-component-bar,
+.task-actions,
+.task-add,
+.task-order,
+.task-check {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
+}
+
+.task-section-head {
+  justify-content: space-between;
+  margin-bottom: var(--space-3);
+}
+
+.task-component {
+  border: var(--rule);
+  border-radius: var(--panel-radius);
+  padding: var(--space-3);
+  background: var(--plate);
+  display: grid;
+  gap: var(--space-2);
+}
+
+.task-component[data-enabled="false"] {
+  opacity: 0.55;
+}
+
+.task-component-bar code {
+  color: var(--muted);
+  font: 500 var(--caption) / 1.2 var(--mono);
+}
+
+.task-component-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.task-validation .task-report,
+.task-diagnostics {
+  margin-top: var(--space-4);
+}
+
+.task-diagnostics {
+  list-style: none;
+  padding: 0;
+}
+
+@media (max-width: 960px) {
+  .task-studio-grid {
+    grid-template-columns: 1fr;
+  }
+}

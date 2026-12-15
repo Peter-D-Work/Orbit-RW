@@ -1,0 +1,216 @@
+import { Button, NumericInput } from "../design";
+import type { BuiltinComponent, ModelCatalog, TaskComponent, TaskSection } from "./types";
+
+type Props = {
+  section: TaskSection;
+  items: TaskComponent[];
+  catalog: BuiltinComponent[];
+  modelCatalog: ModelCatalog | null;
+  onChange: (items: TaskComponent[]) => void;
+};
+
+const REF_KIND_TO_CATALOG: Record<string, keyof ModelCatalog> = {
+  body: "bodies",
+  joint: "joints",
+  sensor: "sensors",
+  actuator: "actuators",
+  geom: "geoms",
+  site: "sites",
+};
+
+function suggestionsFor(
+  refKind: string | undefined,
+  modelCatalog: ModelCatalog | null,
+  allowStar: boolean,
+): string[] {
+  if (!modelCatalog || !refKind) {
+    return allowStar ? ["*"] : [];
+  }
+  const key = REF_KIND_TO_CATALOG[refKind];
+  const names = key ? modelCatalog[key] : [];
+  return allowStar ? ["*", ...names] : names;
+}
+
+export function SectionEditor({ section, items, catalog, modelCatalog, onChange }: Props) {
+  const addable = catalog.filter((item) => item.section === section);
+
+  function updateAt(index: number, next: TaskComponent) {
+    onChange(items.map((item, i) => (i === index ? next : item)));
+  }
+
+  function move(index: number, delta: number) {
+    const target = index + delta;
+    if (target < 0 || target >= items.length) return;
+    const copy = [...items];
+    const [row] = copy.splice(index, 1);
+    copy.splice(target, 0, row!);
+    onChange(copy);
+  }
+
+  function addComponent(componentType: string) {
+    const meta = addable.find((item) => item.component_type === componentType);
+    if (!meta) return;
+    const params: Record<string, unknown> = {};
+    for (const [key, spec] of Object.entries(meta.params_schema)) {
+      if (spec.default !== undefined && spec.default !== null) {
+        params[key] = spec.default;
+      }
+    }
+    onChange([
+      ...items,
+      {
+        name: `${meta.component_type}_${items.length + 1}`,
+        component_type: meta.component_type,
+        params,
+        weight: section === "rewards" ? 1 : null,
+        enabled: true,
+      },
+    ]);
+  }
+
+  return (
+    <section className="ws-panel task-section" aria-label={`${section} section`} data-section={section}>
+      <header className="task-section-head">
+        <h2>{section}</h2>
+        <label className="task-add">
+          <span className="ws-muted">Add</span>
+          <select
+            aria-label={`Add ${section} component`}
+            defaultValue=""
+            onChange={(event) => {
+              if (event.target.value) {
+                addComponent(event.target.value);
+                event.target.value = "";
+              }
+            }}
+          >
+            <option value="" disabled>
+              component…
+            </option>
+            {addable.map((item) => (
+              <option key={item.component_type} value={item.component_type}>
+                {item.component_type}
+              </option>
+            ))}
+          </select>
+        </label>
+      </header>
+
+      {items.length === 0 ? <p className="ws-muted">No components in this section.</p> : null}
+
+      <ul className="orbit-stack task-component-list">
+        {items.map((item, index) => {
+          const meta = addable.find((entry) => entry.component_type === item.component_type);
+          return (
+            <li key={`${item.name}-${index}`} className="task-component" data-enabled={item.enabled}>
+              <div className="task-component-bar">
+                <label className="task-check">
+                  <input
+                    type="checkbox"
+                    name="component.enabled"
+                    checked={item.enabled}
+                    aria-label={`Enable ${item.name}`}
+                    onChange={(event) => updateAt(index, { ...item, enabled: event.target.checked })}
+                  />
+                  <span>On</span>
+                </label>
+                <input
+                  className="orbit-number"
+                  name="component.name"
+                  aria-label={`${section} component name`}
+                  value={item.name}
+                  onChange={(event) => updateAt(index, { ...item, name: event.target.value })}
+                />
+                <code>{item.component_type}</code>
+                <div className="task-order">
+                  <Button type="button" aria-label={`Move ${item.name} up`} onClick={() => move(index, -1)}>
+                    ↑
+                  </Button>
+                  <Button type="button" aria-label={`Move ${item.name} down`} onClick={() => move(index, 1)}>
+                    ↓
+                  </Button>
+                  <Button
+                    type="button"
+                    aria-label={`Remove ${item.name}`}
+                    onClick={() => onChange(items.filter((_, i) => i !== index))}
+                  >
+                    Remove
+                  </Button>
+                </div>
+              </div>
+
+              {section === "rewards" ? (
+                <label className="task-field">
+                  <span>Weight</span>
+                  <NumericInput
+                    label={`${item.name} weight`}
+                    name="rewards.weight"
+                    value={item.weight ?? 0}
+                    onChange={(event) =>
+                      updateAt(index, { ...item, weight: Number(event.target.value) })
+                    }
+                  />
+                </label>
+              ) : null}
+
+              {meta
+                ? Object.entries(meta.params_schema).map(([key, spec]) => {
+                    const refKind = meta.ref_params[key];
+                    const listId = `${section}-${index}-${key}-suggest`;
+                    const value = item.params[key];
+                    const isList = spec.type === "string_list" || spec.type === "float_list";
+                    const display =
+                      value === undefined || value === null
+                        ? ""
+                        : Array.isArray(value)
+                          ? value.join(", ")
+                          : String(value);
+                    return (
+                      <label key={key} className="task-field">
+                        <span>
+                          {key}
+                          {spec.unit ? ` (${spec.unit})` : ""}
+                        </span>
+                        <input
+                          className="orbit-number"
+                          name={`params.${key}`}
+                          list={refKind ? listId : undefined}
+                          aria-label={`${item.name} ${key}`}
+                          value={display}
+                          onChange={(event) => {
+                            const raw = event.target.value;
+                            let next: unknown = raw;
+                            if (spec.type === "float") next = raw === "" ? "" : Number(raw);
+                            if (spec.type === "int") next = raw === "" ? "" : Number.parseInt(raw, 10);
+                            if (spec.type === "bool") next = raw === "true";
+                            if (isList) {
+                              next = raw
+                                .split(",")
+                                .map((part) => part.trim())
+                                .filter(Boolean)
+                                .map((part) => (spec.type === "float_list" ? Number(part) : part));
+                            }
+                            updateAt(index, {
+                              ...item,
+                              params: { ...item.params, [key]: next },
+                            });
+                          }}
+                        />
+                        {refKind ? (
+                          <datalist id={listId}>
+                            {suggestionsFor(refKind, modelCatalog, spec.allow_star).map((name) => (
+                              <option key={name} value={name} />
+                            ))}
+                          </datalist>
+                        ) : null}
+                      </label>
+                    );
+                  })
+                : null}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
