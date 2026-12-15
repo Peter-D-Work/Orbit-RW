@@ -283,6 +283,7 @@ def bind_walking_template(task: TaskRevision, *, base_body: str) -> TaskRevision
         randomization=_bind_list(task.randomization),
         curriculum=_bind_list(task.curriculum),
         scene=task.scene,
+        role_binding=task.role_binding,
         content_sha256=task.content_sha256,
         created_at=task.created_at,
     )

@@ -7,6 +7,11 @@ import json
 from typing import Any
 
 from orbit_backend.domain import TaskComponentRef
+from orbit_backend.tasks.binding import (
+    TaskRoleBinding,
+    binding_to_hash_dict,
+    default_task_role_binding,
+)
 from orbit_backend.tasks.scene import TaskScene, default_task_scene, scene_to_hash_dict
 
 
@@ -23,6 +28,7 @@ def task_content_sha256(
     randomization: list[TaskComponentRef],
     curriculum: list[TaskComponentRef],
     scene: TaskScene | None = None,
+    role_binding: TaskRoleBinding | None = None,
 ) -> str:
     payload = {
         "control_dt": control_dt,
@@ -36,6 +42,9 @@ def task_content_sha256(
         "randomization": [_component_dict(item) for item in randomization],
         "curriculum": [_component_dict(item) for item in curriculum],
         "scene": scene_to_hash_dict(scene if scene is not None else default_task_scene()),
+        "role_binding": binding_to_hash_dict(
+            role_binding if role_binding is not None else default_task_role_binding()
+        ),
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()

@@ -1,0 +1,58 @@
+.binding-studio-layout {
+  display: grid;
+  gap: 1.5rem;
+}
+
+.binding-studio-grid {
+  display: grid;
+  gap: 1.25rem;
+  grid-template-columns: minmax(0, 1.4fr) minmax(16rem, 0.8fr);
+}
+
+@media (max-width: 960px) {
+  .binding-studio-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.binding-field {
+  display: grid;
+  gap: 0.35rem;
+}
+
+.binding-field select,
+.binding-field textarea {
+  width: 100%;
+  min-height: 2.4rem;
+  font: inherit;
+}
+
+.binding-field textarea {
+  min-height: 5.5rem;
+  resize: vertical;
+}
+
+.binding-status[data-status="valid"] {
+  color: var(--orbit-ok, #2f6b4f);
+}
+
+.binding-status[data-status="invalid"] {
+  color: var(--orbit-danger, #8a3b32);
+}
+
+.binding-status[data-status="unbound"] {
+  color: var(--orbit-muted, #6b6b73);
+}
+
+.binding-diagnostics {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.5rem;
+}
+
+.binding-diagnostics li {
+  border-left: 2px solid currentColor;
+  padding-left: 0.6rem;
+}

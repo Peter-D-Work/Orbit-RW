@@ -148,6 +148,22 @@ def _coerce_task_scene(value: Any) -> Any:
     return TaskScene.model_validate(value)
 
 
+def _default_task_role_binding() -> Any:
+    from orbit_backend.tasks.binding import default_task_role_binding
+
+    return default_task_role_binding()
+
+
+def _coerce_task_role_binding(value: Any) -> Any:
+    from orbit_backend.tasks.binding import TaskRoleBinding, default_task_role_binding
+
+    if value is None or value == {}:
+        return default_task_role_binding()
+    if isinstance(value, TaskRoleBinding):
+        return value
+    return TaskRoleBinding.model_validate(value)
+
+
 class TaskRevision(ImmutableDomainModel):
     id: TaskRevisionId = Field(default_factory=partial(new_id, "trev"))
     task_id: TaskId
@@ -165,6 +181,8 @@ class TaskRevision(ImmutableDomainModel):
     curriculum: list[TaskComponentRef] = Field(default_factory=list)
     # Nested TaskScene (see orbit_backend.tasks.scene); Any avoids import cycle at class body.
     scene: Any = Field(default_factory=_default_task_scene)
+    # Nested TaskRoleBinding (see orbit_backend.tasks.binding); Any avoids import cycle.
+    role_binding: Any = Field(default_factory=_default_task_role_binding)
     content_sha256: Sha256
     created_at: datetime = Field(default_factory=utcnow)
 
@@ -172,6 +190,11 @@ class TaskRevision(ImmutableDomainModel):
     @classmethod
     def _coerce_scene(cls, value: Any) -> Any:
         return _coerce_task_scene(value)
+
+    @field_validator("role_binding", mode="before")
+    @classmethod
+    def _coerce_role_binding(cls, value: Any) -> Any:
+        return _coerce_task_role_binding(value)
 
 
 class SimulationBackend(DomainModel):

@@ -1,3 +1,6 @@
+import { BindingStudioPage } from "./bindingStudio/BindingStudioPage";
+import { parseBindingStudioRoute } from "./bindingStudio/route";
+import "./bindingStudio/bindingStudio.css";
 import { ModelStudioPage } from "./modelStudio/ModelStudioPage";
 import { parseModelStudioRoute } from "./modelStudio/route";
 import "./design/orbit.css";
@@ -49,6 +52,17 @@ export default function App() {
         projectId={sceneStudioRoute.projectId}
         taskId={sceneStudioRoute.taskId}
         revisionId={sceneStudioRoute.revisionId}
+      />
+    );
+  }
+
+  const bindingStudioRoute = parseBindingStudioRoute(pathname);
+  if (bindingStudioRoute) {
+    return (
+      <BindingStudioPage
+        projectId={bindingStudioRoute.projectId}
+        taskId={bindingStudioRoute.taskId}
+        revisionId={bindingStudioRoute.revisionId}
       />
     );
   }

@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from orbit_backend.db.engine import session_scope
 from orbit_backend.domain import TaskComponentRef
+from orbit_backend.tasks.binding import BindingValidationError, TaskRoleBinding
 from orbit_backend.tasks.registry import TASK_SECTIONS, TaskSection, list_components
 from orbit_backend.tasks.scene import TaskScene
 from orbit_backend.tasks.service import TASK_TEMPLATES, TaskService
@@ -64,6 +65,7 @@ class TaskCreateIn(BaseModel):
     randomization: list[TaskComponentIn] = Field(default_factory=list)
     curriculum: list[TaskComponentIn] = Field(default_factory=list)
     scene: dict[str, Any] | None = None
+    role_binding: dict[str, Any] | None = None
     dry_run: bool = False
 
 
@@ -72,6 +74,8 @@ class TaskRevisionCreateIn(BaseModel):
 
     parent_revision_id: str
     scene: dict[str, Any] | None = None
+    role_binding: dict[str, Any] | None = None
+    model_revision_id: str | None = None
     control_dt: float | None = Field(default=None, gt=0)
     decimation: int | None = Field(default=None, ge=1)
     commands: list[TaskComponentIn] | None = None
@@ -104,6 +108,7 @@ class TaskRevisionOut(BaseModel):
     randomization: list[dict[str, Any]]
     curriculum: list[dict[str, Any]]
     scene: dict[str, Any]
+    role_binding: dict[str, Any]
     content_sha256: str
     dry_run: bool = False
 
@@ -166,6 +171,29 @@ class SmokeTaskOut(BaseModel):
     steps_run: int
     sim_time: float | None = None
     error: str | None = None
+
+
+class RoleBindingStatusIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model_revision_id: str
+    role_binding: dict[str, Any] | None = None
+
+
+class RoleBindingStatusOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: str
+    diagnostics: list[dict[str, str]]
+    suggestions: dict[str, Any] = Field(default_factory=dict)
+    observation_dim: int | None = None
+    action_dim: int | None = None
+
+
+class RoleBindingSuggestionsOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    suggestions: dict[str, Any]
 
 
 @router.get("/api/v1/task-templates", response_model=list[TaskTemplateOut])
@@ -271,6 +299,7 @@ def create_task(project_id: str, body: TaskCreateIn, request: Request) -> TaskRe
         service = TaskService(session, plugins_root=settings.plugins_root)
         try:
             scene = _parse_scene(body.scene)
+            role_binding = _parse_binding(body.role_binding)
             result = service.create_task(
                 project_id=project_id,
                 name=body.name,
@@ -285,6 +314,7 @@ def create_task(project_id: str, body: TaskCreateIn, request: Request) -> TaskRe
                 randomization=_to_refs(body.randomization),
                 curriculum=_to_refs(body.curriculum),
                 scene=scene,
+                role_binding=role_binding,
                 dry_run=body.dry_run,
             )
         except LookupError as exc:
@@ -331,10 +361,14 @@ def create_task_revision(
         try:
             task = service.get_task(task_id=task_id)
             scene = _parse_scene(body.scene) if body.scene is not None else None
+            role_binding = _parse_binding(body.role_binding) if body.role_binding is not None else None
             revision = service.create_revision(
                 task_id=task_id,
                 parent_revision_id=body.parent_revision_id,
                 scene=scene,
+                role_binding=role_binding,
+                validate_model_revision_id=body.model_revision_id,
+                artifact_store=request.app.state.artifact_store,
                 control_dt=body.control_dt,
                 decimation=body.decimation,
                 commands=_to_refs(body.commands) if body.commands is not None else None,
@@ -348,6 +382,10 @@ def create_task_revision(
             )
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=f"resource not found: {exc}") from exc
+        except BindingValidationError:
+            raise
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=exc.errors()) from exc
         return _to_task_response(task.name, task.project_id, revision, dry_run=False)
@@ -422,10 +460,69 @@ def smoke_task(
         )
 
 
+@router.post(
+    "/api/v1/tasks/{task_id}/revisions/{revision_id}/role-binding/status",
+    response_model=RoleBindingStatusOut,
+)
+def role_binding_status(
+    task_id: str,
+    revision_id: str,
+    body: RoleBindingStatusIn,
+    request: Request,
+) -> RoleBindingStatusOut:
+    settings = request.app.state.settings
+    with session_scope(request.app.state.session_factory) as session:
+        service = TaskService(session, plugins_root=settings.plugins_root)
+        try:
+            binding = _parse_binding(body.role_binding) if body.role_binding is not None else None
+            result = service.role_binding_status(
+                task_id=task_id,
+                revision_id=revision_id,
+                model_revision_id=body.model_revision_id,
+                artifact_store=request.app.state.artifact_store,
+                binding=binding,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=f"resource not found: {exc}") from exc
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=exc.errors()) from exc
+        return RoleBindingStatusOut(
+            status=result.status,
+            diagnostics=[item.as_dict() for item in result.diagnostics],
+            suggestions=result.suggestions,
+            observation_dim=result.observation_dim,
+            action_dim=result.action_dim,
+        )
+
+
+@router.get(
+    "/api/v1/model-revisions/{model_revision_id}/role-binding/suggestions",
+    response_model=RoleBindingSuggestionsOut,
+)
+def role_binding_suggestions(model_revision_id: str, request: Request) -> RoleBindingSuggestionsOut:
+    settings = request.app.state.settings
+    with session_scope(request.app.state.session_factory) as session:
+        service = TaskService(session, plugins_root=settings.plugins_root)
+        try:
+            suggestions = service.role_binding_suggestions(
+                model_revision_id=model_revision_id,
+                artifact_store=request.app.state.artifact_store,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=f"resource not found: {exc}") from exc
+        return RoleBindingSuggestionsOut(suggestions=suggestions)
+
+
 def _parse_scene(payload: dict[str, Any] | None) -> TaskScene | None:
     if payload is None:
         return None
     return TaskScene.model_validate(payload)
+
+
+def _parse_binding(payload: dict[str, Any] | None) -> TaskRoleBinding | None:
+    if payload is None:
+        return None
+    return TaskRoleBinding.model_validate(payload)
 
 
 def _to_refs(items: list[TaskComponentIn]) -> list[TaskComponentRef]:
@@ -444,6 +541,12 @@ def _scene_dict(scene: Any) -> dict[str, Any]:
     if isinstance(scene, TaskScene):
         return scene.model_dump(mode="json")
     return TaskScene.model_validate(scene).model_dump(mode="json")
+
+
+def _binding_dict(binding: Any) -> dict[str, Any]:
+    if isinstance(binding, TaskRoleBinding):
+        return binding.model_dump(mode="json")
+    return TaskRoleBinding.model_validate(binding).model_dump(mode="json")
 
 
 def _to_task_response(
@@ -471,6 +574,7 @@ def _to_task_response(
         randomization=[item.model_dump() for item in revision.randomization],
         curriculum=[item.model_dump() for item in revision.curriculum],
         scene=_scene_dict(revision.scene),
+        role_binding=_binding_dict(revision.role_binding),
         content_sha256=revision.content_sha256,
         dry_run=dry_run,
     )
