@@ -27,6 +27,12 @@ from orbit_backend.tasks.binding import (
     evaluate_role_binding,
     is_binding_empty,
 )
+from orbit_backend.tasks.debug import (
+    MAX_DEBUG_STEPS,
+    TaskDebugRejected,
+    TaskDebugSession,
+    TaskDebugStore,
+)
 from orbit_backend.tasks.hashing import task_content_sha256
 from orbit_backend.tasks.scene import TaskScene, default_task_scene
 from orbit_backend.tasks.smoke import run_cpu_smoke
@@ -424,6 +430,56 @@ class TaskService:
             model_id=model_revision.model_id, revision_id=model_revision_id
         )
         return suggest_role_binding(inspected.structure)
+
+    def open_debug_session(
+        self,
+        *,
+        task_id: str,
+        revision_id: str,
+        model_revision_id: str,
+        artifact_store: Any,
+        debug_store: TaskDebugStore,
+        max_steps: int = MAX_DEBUG_STEPS,
+    ) -> TaskDebugSession:
+        revision = self.get_revision(task_id=task_id, revision_id=revision_id)
+        binding = _as_binding(revision.role_binding)
+        if is_binding_empty(binding):
+            raise TaskDebugRejected("role_binding is required before single-environment debug")
+
+        evaluation = self.evaluate_role_binding(
+            revision=revision,
+            model_revision_id=model_revision_id,
+            artifact_store=artifact_store,
+            binding=binding,
+        )
+        if evaluation.status != "valid":
+            missing = "; ".join(item.message for item in evaluation.diagnostics if item.level == "ERROR")
+            raise TaskDebugRejected(f"role_binding invalid for model revision: {missing}")
+
+        model_revision = Repository(self._session, ModelRevision).get(model_revision_id)
+        if model_revision is None:
+            raise LookupError(model_revision_id)
+        importer = ModelImportService(self._session, artifact_store)
+        try:
+            model = importer.compile_for_simulation(
+                model_id=model_revision.model_id,
+                revision_id=model_revision_id,
+            )
+        except CompileFailed as exc:
+            raise TaskDebugRejected(f"model compile failed: {exc}") from exc
+
+        session = TaskDebugSession(
+            model_id=model_revision.model_id,
+            model_revision_id=model_revision_id,
+            task_id=task_id,
+            task_revision_id=revision_id,
+            task=revision,
+            scene=_as_scene(revision.scene),
+            binding=binding,
+            model=model,
+            max_steps=max_steps,
+        )
+        return debug_store.put(session)
 
     def run_smoke(
         self,
