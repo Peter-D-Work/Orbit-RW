@@ -4,6 +4,7 @@ import { MetricRow, Feedback } from "../design";
 import { ModelLibraryPanel } from "./ModelLibraryPanel";
 import { bindingStudioHref } from "../bindingStudio/api";
 import { listProjectTasks, sceneStudioHref } from "../sceneStudio/api";
+import { taskDebuggerHref } from "../taskDebugger/api";
 import type { TaskSummary } from "../sceneStudio/types";
 import { taskCreateHref, taskStudioHref } from "../taskStudio/api";
 
@@ -137,6 +138,8 @@ export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
                 <a href={sceneStudioHref(projectId, task.task_id, task.latest_revision_id)}>scene</a>
                 {" · "}
                 <a href={bindingStudioHref(projectId, task.task_id, task.latest_revision_id)}>binding</a>
+                {" · "}
+                <a href={taskDebuggerHref(projectId, task.task_id, task.latest_revision_id)}>debug</a>
               </li>
             ))}
           </ul>

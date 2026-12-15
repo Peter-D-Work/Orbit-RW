@@ -292,6 +292,19 @@ def _build_registry() -> dict[str, BuiltinComponent]:
             params_schema={},
         ),
         BuiltinComponent(
+            component_type="constant_reward",
+            section="rewards",
+            description="Constant scalar reward (useful for debugger probes).",
+            params_schema={
+                "value": _p("float", default=0.0, description="Scalar reward value"),
+                "inject_non_finite": _p(
+                    "bool",
+                    default=False,
+                    description="When true, emit NaN so the debugger can prove non-finite stop handling",
+                ),
+            },
+        ),
+        BuiltinComponent(
             component_type="bad_orientation",
             section="terminations",
             description="Terminate when base tilt exceeds a limit.",

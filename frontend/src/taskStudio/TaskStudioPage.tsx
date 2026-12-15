@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Brand, Button, Feedback, Form, NumericInput, ProjectNav } from "../design";
 import { bindingStudioHref } from "../bindingStudio/api";
 import { sceneStudioHref } from "../sceneStudio/api";
+import { taskDebuggerHref } from "../taskDebugger/api";
 import { listProjectModels } from "../workspace/api";
 import {
   fetchModelRevisionStructure,
@@ -224,6 +225,7 @@ export function TaskStudioPage(props: Props) {
           <div className="task-header-links">
             <a href={sceneStudioHref(props.projectId, props.taskId, currentRevisionId)}>Open Scene</a>
             <a href={bindingStudioHref(props.projectId, props.taskId, currentRevisionId)}>Open Binding</a>
+            <a href={taskDebuggerHref(props.projectId, props.taskId, currentRevisionId)}>Open Debugger</a>
             <a href={`/projects/${props.projectId}`}>Back to project</a>
           </div>
         </header>

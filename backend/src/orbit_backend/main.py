@@ -35,6 +35,7 @@ from orbit_backend.sim.store import SimulationSessionStore
 from orbit_backend.storage.artifacts import ArtifactStore
 from orbit_backend.storage.errors import ArtifactError
 from orbit_backend.tasks.binding import BindingValidationError
+from orbit_backend.tasks.debug import TaskDebugError, TaskDebugStore
 from orbit_backend.tasks.routes import router as tasks_router
 
 
@@ -61,6 +62,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.session_factory = session_factory
     app.state.artifact_store = ArtifactStore(settings.artifacts_root)
     app.state.sim_sessions = SimulationSessionStore()
+    app.state.task_debug_sessions = TaskDebugStore()
 
     install_security(app, settings)
     app.include_router(router)
@@ -74,6 +76,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_exception_handler(MjcfImportError, _mjcf_import_error_handler)
     app.add_exception_handler(SimulationError, _simulation_error_handler)
     app.add_exception_handler(BindingValidationError, _binding_error_handler)
+    app.add_exception_handler(TaskDebugError, _task_debug_error_handler)
     app.add_exception_handler(RequestValidationError, _validation_error_handler)
     app.add_exception_handler(StarletteHTTPException, _http_error_handler)
 
@@ -110,6 +113,11 @@ async def _simulation_error_handler(_request: Request, exc: Exception) -> JSONRe
 async def _binding_error_handler(_request: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, BindingValidationError)
     return error_response(exc.http_status, exc.code, str(exc), details=exc.diagnostics)
+
+
+async def _task_debug_error_handler(_request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, TaskDebugError)
+    return error_response(exc.http_status, exc.code, str(exc))
 
 
 async def _validation_error_handler(_request: Request, exc: Exception) -> JSONResponse:

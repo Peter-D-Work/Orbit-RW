@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from orbit_backend.db.engine import session_scope
 from orbit_backend.domain import TaskComponentRef
 from orbit_backend.tasks.binding import BindingValidationError, TaskRoleBinding
+from orbit_backend.tasks.debug import MAX_DEBUG_STEPS, TaskDebugError
 from orbit_backend.tasks.registry import TASK_SECTIONS, TaskSection, list_components
 from orbit_backend.tasks.scene import TaskScene
 from orbit_backend.tasks.service import TASK_TEMPLATES, TaskService
@@ -194,6 +195,44 @@ class RoleBindingSuggestionsOut(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     suggestions: dict[str, Any]
+
+
+class TaskDebugOpenIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model_revision_id: str
+    max_steps: int = Field(default=MAX_DEBUG_STEPS, ge=1, le=MAX_DEBUG_STEPS)
+
+
+class TaskDebugStepIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    steps: int = Field(default=1, ge=1, le=MAX_DEBUG_STEPS)
+    actions: list[float] | None = None
+
+
+class TaskDebugSnapshotOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str
+    task_id: str
+    task_revision_id: str
+    model_id: str
+    model_revision_id: str
+    status: str
+    step: int
+    sim_time: float
+    max_steps: int
+    commands: list[dict[str, Any]]
+    observations: list[dict[str, Any]]
+    observation_dim: int
+    observation_vector: list[float]
+    actions: list[dict[str, Any]]
+    rewards: list[dict[str, Any]]
+    terminations: list[dict[str, Any]]
+    terminated: bool
+    stop_reason: str | None = None
+    non_finite_field: str | None = None
 
 
 @router.get("/api/v1/task-templates", response_model=list[TaskTemplateOut])
@@ -511,6 +550,78 @@ def role_binding_suggestions(model_revision_id: str, request: Request) -> RoleBi
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=f"resource not found: {exc}") from exc
         return RoleBindingSuggestionsOut(suggestions=suggestions)
+
+
+@router.post(
+    "/api/v1/tasks/{task_id}/revisions/{revision_id}/debug/sessions",
+    status_code=201,
+    response_model=TaskDebugSnapshotOut,
+)
+def open_task_debug_session(
+    task_id: str,
+    revision_id: str,
+    body: TaskDebugOpenIn,
+    request: Request,
+) -> TaskDebugSnapshotOut:
+    settings = request.app.state.settings
+    with session_scope(request.app.state.session_factory) as session:
+        service = TaskService(session, plugins_root=settings.plugins_root)
+        try:
+            debug_session = service.open_debug_session(
+                task_id=task_id,
+                revision_id=revision_id,
+                model_revision_id=body.model_revision_id,
+                artifact_store=request.app.state.artifact_store,
+                debug_store=request.app.state.task_debug_sessions,
+                max_steps=body.max_steps,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=f"resource not found: {exc}") from exc
+        except TaskDebugError:
+            raise
+        return TaskDebugSnapshotOut(**debug_session.snapshot())
+
+
+@router.get(
+    "/api/v1/task-debug/sessions/{session_id}",
+    response_model=TaskDebugSnapshotOut,
+)
+def get_task_debug_session(session_id: str, request: Request) -> TaskDebugSnapshotOut:
+    try:
+        debug_session = request.app.state.task_debug_sessions.get(session_id)
+    except TaskDebugError:
+        raise
+    return TaskDebugSnapshotOut(**debug_session.snapshot())
+
+
+@router.post(
+    "/api/v1/task-debug/sessions/{session_id}/reset",
+    response_model=TaskDebugSnapshotOut,
+)
+def reset_task_debug_session(session_id: str, request: Request) -> TaskDebugSnapshotOut:
+    try:
+        debug_session = request.app.state.task_debug_sessions.get(session_id)
+        snapshot = debug_session.reset()
+    except TaskDebugError:
+        raise
+    return TaskDebugSnapshotOut(**snapshot)
+
+
+@router.post(
+    "/api/v1/task-debug/sessions/{session_id}/step",
+    response_model=TaskDebugSnapshotOut,
+)
+def step_task_debug_session(
+    session_id: str,
+    body: TaskDebugStepIn,
+    request: Request,
+) -> TaskDebugSnapshotOut:
+    try:
+        debug_session = request.app.state.task_debug_sessions.get(session_id)
+        snapshot = debug_session.step(steps=body.steps, actions=body.actions)
+    except TaskDebugError:
+        raise
+    return TaskDebugSnapshotOut(**snapshot)
 
 
 def _parse_scene(payload: dict[str, Any] | None) -> TaskScene | None:
