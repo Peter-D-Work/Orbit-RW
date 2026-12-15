@@ -1,22 +1,41 @@
 import { Brand } from "./Orbit";
 import type { ReactNode } from "react";
 
-export function ProjectNav({ home, projectId }: { home?: boolean; projectId?: string }) {
+export function ProjectNav({
+  home,
+  projectId,
+  environment,
+}: {
+  home?: boolean;
+  projectId?: string;
+  environment?: boolean;
+}) {
   return (
     <nav className="orbit-nav" aria-label="Workspace">
       <a href="/" aria-current={home ? "page" : undefined}>Projects</a>
-      {projectId ? <a href={`/projects/${projectId}`}>Back to project</a> :
-        home === false && <span aria-current="page">Overview</span>}
+      <a href="/environment" aria-current={environment ? "page" : undefined}>Environment</a>
+      {projectId ? <a href={`/projects/${projectId}`}>Back to project</a> : null}
+      {!projectId && home === false && !environment ? <span aria-current="page">Overview</span> : null}
     </nav>
   );
 }
 
-export function AppFrame({ children, home }: { children: ReactNode; home: boolean }) {
+export function AppFrame({
+  children,
+  home,
+  projectId,
+  environment = false,
+}: {
+  children: ReactNode;
+  home: boolean;
+  projectId?: string;
+  environment?: boolean;
+}) {
   return (
     <div className="ws">
       <header className="ws-bar">
         <Brand />
-        <ProjectNav home={home} />
+        <ProjectNav home={home} projectId={projectId} environment={environment} />
       </header>
       {children}
       <footer className="ws-bar">

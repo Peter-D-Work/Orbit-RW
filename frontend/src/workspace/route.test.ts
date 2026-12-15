@@ -6,6 +6,11 @@ describe("parseWorkspaceRoute", () => {
     expect(parseWorkspaceRoute("/")).toEqual({ kind: "list" });
   });
 
+  it("maps /environment to the diagnostics panel", () => {
+    expect(parseWorkspaceRoute("/environment")).toEqual({ kind: "environment" });
+    expect(parseWorkspaceRoute("/environment/")).toEqual({ kind: "environment" });
+  });
+
   it("maps a valid project id to overview", () => {
     expect(parseWorkspaceRoute("/projects/prj_01HZXK6R8N2M3P4Q5R6S7T8V9W")).toEqual({
       kind: "overview",
