@@ -1,5 +1,5 @@
-import { Badge } from "../ui/Orbit";
-import { OrbitDiagram } from "./Workspace";
+import { Badge, OrbitDiagram, Button, Feedback, Form } from "../design";
+
 import { useEffect, useState, type FormEvent } from "react";
 import { archiveProject, createProject, listProjects, renameProject, type ApiError, type Project } from "./api";
 
@@ -98,12 +98,12 @@ export function ProjectListPage({ serviceLabel }: Props) {
         </div>
       </header>
 
-      {error ? <p className="ws-error" role="alert">{error}</p> : null}
+      {error ? <Feedback kind="error">{error}</Feedback> : null}
 
       <section className="ws-panel">
         <OrbitDiagram />
         <h2>Create project</h2>
-        <form className="ws-form" onSubmit={onCreate}>
+        <Form onSubmit={onCreate}>
           <input
             aria-label="Project name"
             value={name}
@@ -112,19 +112,19 @@ export function ProjectListPage({ serviceLabel }: Props) {
             id="project-name"
             disabled={busy}
           />
-          <button type="submit" disabled={busy || !name.trim()}>
+          <Button variant="primary" type="submit" disabled={busy || !name.trim()}>
             Create
-          </button>
-        </form>
+          </Button>
+        </Form>
       </section>
 
       <section className="ws-panel">
         <h2>Projects <Badge tone="lime">{projects?.length ?? "–"}</Badge></h2>
-        {projects === null ? <p className="ws-muted">Loading projects…</p> : null}
+        {projects === null ? <Feedback kind="loading">Loading projects…</Feedback> : null}
         {empty ? (
-          <p className="ws-empty">
+          <Feedback kind="empty">
             No projects yet. <a href="#project-name">Create your first project</a> to import a model.
-          </p>
+          </Feedback>
         ) : null}
         {projects && projects.length > 0 ? (
           <ul className="ws-list">
@@ -137,12 +137,12 @@ export function ProjectListPage({ serviceLabel }: Props) {
                 </div>
                 <div className="ws-actions">
                   <a href={`/projects/${project.id}`}>Open ↗</a>
-                  <button type="button" disabled={busy} onClick={() => void onRename(project)}>
+                  <Button type="button" disabled={busy} onClick={() => void onRename(project)}>
                     Rename
-                  </button>
-                  <button type="button" disabled={busy} onClick={() => void onArchive(project)}>
+                  </Button>
+                  <Button type="button" disabled={busy} onClick={() => void onArchive(project)}>
                     Archive
-                  </button>
+                  </Button>
                 </div>
               </li>
             ))}

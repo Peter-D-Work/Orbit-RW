@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 200" role="img" aria-labelledby="label">
+  <title id="label">组件示例 · 静态关节速度，最后采样为 8 秒，1.6 rad/s</title>
+  <rect width="640" height="200" fill="#17171b"/>
+  <g fill="#ededee" font-family="monospace" font-size="14">
+    <text x="20" y="26">SAMPLE / SHOULDER (rad/s)</text>
+    <text x="455" y="26" fill="#c0ef00">8 s • 1.6 rad/s</text>
+    <path d="M54 52H600M54 152H600" stroke="#404148"/>
+    <path d="M54 102H600" stroke="#adaeb7" stroke-dasharray="5 5"/>
+    <text x="568" y="94">REF</text>
+    <text x="25" y="57">2</text><text x="25" y="107">1</text><text x="25" y="157">0</text>
+    <text x="50" y="181">0</text><text x="323" y="181">4</text><text x="584" y="181">8 s</text>
+    <path d="M54 152L122 130 190 112 258 84 327 93 395 88 463 65 531 75 600 72" stroke="#c0ef00" stroke-width="3" fill="none"/>
+  </g>
+</svg>

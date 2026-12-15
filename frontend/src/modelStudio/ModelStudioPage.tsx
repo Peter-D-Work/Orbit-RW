@@ -1,4 +1,4 @@
-import { Badge, Brand } from "../ui/Orbit";
+import { Badge, Brand, Button, Feedback, ProjectNav } from "../design";
 import { useEffect, useMemo, useState } from "react";
 import {
   createOverrideRevision,
@@ -16,7 +16,6 @@ import type { ModelRevision, ModelScene, RevisionDiff, RevisionSummary, Selectio
 import type { OverrideDraft } from "./undoStack";
 import { Viewport } from "./Viewport";
 import { toggleHidden, type LayerFilters } from "./visibility";
-import "./modelStudio.css";
 
 type ModelStudioPageProps = {
   modelId: string;
@@ -148,13 +147,16 @@ export function ModelStudioPage(props: ModelStudioPageProps) {
   return (
     <div className="ms-root" data-testid="model-studio">
       <header className="ms-header">
-        <Brand />
-        <div>
+        <div className="ms-identity">
+          <Brand />
+          <ProjectNav projectId={scene?.project_id} />
+        </div>
+        <div className="ms-title">
           <h1>Model Studio</h1>
-          {revision && <Badge tone="blue">r{revision.revision_number}</Badge>}
-          <p>
-            {revision?.name ?? "Loading…"} · {props.modelId} / {props.revisionId}
-          </p>
+          {revision && <Badge tone="neutral">r{revision.revision_number}</Badge>}
+          {revision ? <p>
+            {revision.name} · {props.modelId} / {props.revisionId}
+          </p> : !error && <Feedback kind="loading">Loading…</Feedback>}
         </div>
         <div className="ms-toolbar">
           <label>
@@ -177,29 +179,29 @@ export function ModelStudioPage(props: ModelStudioPageProps) {
             />
             Collision
           </label>
-          <button type="button" onClick={() => setFrameToken((value) => value + 1)}>
+          <Button variant="primary" type="button" onClick={() => setFrameToken((value) => value + 1)}>
             Frame selection
-          </button>
-          <button
+          </Button>
+          <Button
             type="button"
             data-testid="undo-button"
             disabled={busy || !revision?.parent_revision_id}
             onClick={() => void onUndo()}
           >
             Undo
-          </button>
-          <button
+          </Button>
+          <Button
             type="button"
             data-testid="redo-button"
             disabled={busy || !redoRevisionId}
             onClick={onRedo}
           >
             Redo
-          </button>
+          </Button>
         </div>
       </header>
 
-      {error ? <p className="ms-error">{error}</p> : null}
+      {error ? <Feedback kind="error">{error}</Feedback> : null}
 
       <div className="ms-main ms-main-with-history">
         <ModelTree
@@ -232,21 +234,21 @@ export function ModelStudioPage(props: ModelStudioPageProps) {
           <ul>
             {history.map((item) => (
               <li key={item.revision_id}>
-                <button
+                <Button
                   type="button"
                   aria-current={item.revision_id === props.revisionId ? "page" : undefined}
                   disabled={busy || item.revision_id === props.revisionId}
                   onClick={() => navigateToRevision(item.revision_id)}
                 >
                   r{item.revision_number}
-                </button>
-                <button
+                </Button>
+                <Button
                   type="button"
                   disabled={busy || item.revision_id === props.revisionId}
                   onClick={() => void onRollback(item.revision_id)}
                 >
                   Rollback
-                </button>
+                </Button>
               </li>
             ))}
           </ul>
@@ -268,9 +270,9 @@ export function ModelStudioPage(props: ModelStudioPageProps) {
                   ))}
               </select>
             </label>
-            <button type="button" disabled={busy || !diffTarget} onClick={() => void onShowDiff()}>
+            <Button type="button" disabled={busy || !diffTarget} onClick={() => void onShowDiff()}>
               Show Diff
-            </button>
+            </Button>
           </div>
           {diff ? (
             <div className="ms-diff" data-testid="revision-diff">

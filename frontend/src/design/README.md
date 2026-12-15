@@ -1,6 +1,6 @@
 # Orbit Studio UI
 
-Import orbit.css once from App.tsx before page styles. Import React components from ui/Orbit.
+Import orbit.css once from App.tsx before page styles. Import React components from ../design.
 Keep data loading, mutations and navigation in page components. The shared components render supplied values.
 
 ## Typography and layout
@@ -27,3 +27,5 @@ Brand links to the project list. Badge pairs a short label with a tone. Use Metr
 
 The training count comes from the project overview. It does not expose start or stop actions.
 Run npm test, npm run build and npm run test:e2e from frontend. The workspace test captures desktop and narrow screenshots in test-results.
+
+See the [design system](../../../docs/ui/design-system.md) for navigation, controls, feedback, viewport and telemetry rules.

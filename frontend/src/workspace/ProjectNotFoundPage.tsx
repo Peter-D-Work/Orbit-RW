@@ -1,3 +1,4 @@
+import { Feedback } from "../design";
 type Props = {
   projectId: string;
   serviceLabel: string;
@@ -13,9 +14,9 @@ export function ProjectNotFoundPage({ projectId, serviceLabel }: Props) {
         </div>
         <a href="/">Back to projects</a>
       </header>
-      <p className="ws-error" role="alert">
+      <Feedback kind="error">
         Unknown project ID: {projectId}
-      </p>
+      </Feedback>
       <p className="ws-muted">Check the project link or return to the project list.</p>
     </main>
   );
