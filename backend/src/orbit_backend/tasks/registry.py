@@ -331,7 +331,7 @@ def _build_registry() -> dict[str, BuiltinComponent]:
         BuiltinComponent(
             component_type="reset_root_state",
             section="events",
-            description="Reset root body pose/velocity (coarse; detailed scene pose is PET-54).",
+            description="Reset root body pose/velocity (coarse; detailed scene pose lives on TaskRevision.scene).",
             params_schema={
                 "body_name": _p("string", required=True),
             },

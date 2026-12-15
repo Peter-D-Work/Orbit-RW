@@ -2,6 +2,9 @@ import { ModelStudioPage } from "./modelStudio/ModelStudioPage";
 import { parseModelStudioRoute } from "./modelStudio/route";
 import "./design/orbit.css";
 import "./modelStudio/modelStudio.css";
+import { SceneStudioPage } from "./sceneStudio/SceneStudioPage";
+import { parseSceneStudioRoute } from "./sceneStudio/route";
+import "./sceneStudio/sceneStudio.css";
 import { ProjectListPage } from "./workspace/ProjectListPage";
 import { ProjectNotFoundPage } from "./workspace/ProjectNotFoundPage";
 import { ProjectOverviewPage } from "./workspace/ProjectOverviewPage";
@@ -18,6 +21,17 @@ export default function App() {
   const modelStudioRoute = parseModelStudioRoute(pathname);
   if (modelStudioRoute) {
     return <ModelStudioPage modelId={modelStudioRoute.modelId} revisionId={modelStudioRoute.revisionId} />;
+  }
+
+  const sceneStudioRoute = parseSceneStudioRoute(pathname);
+  if (sceneStudioRoute) {
+    return (
+      <SceneStudioPage
+        projectId={sceneStudioRoute.projectId}
+        taskId={sceneStudioRoute.taskId}
+        revisionId={sceneStudioRoute.revisionId}
+      />
+    );
   }
 
   const workspaceRoute = parseWorkspaceRoute(pathname);

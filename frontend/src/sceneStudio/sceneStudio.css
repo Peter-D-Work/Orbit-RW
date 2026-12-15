@@ -1,0 +1,50 @@
+.scene-studio-layout {
+  gap: var(--space-6);
+}
+
+.scene-studio-grid {
+  display: grid;
+  grid-template-columns: minmax(280px, 380px) minmax(0, 1fr);
+  gap: var(--space-6);
+  align-items: start;
+}
+
+.scene-form-panel .scene-field {
+  display: grid;
+  gap: var(--space-1);
+  color: var(--inverse-key);
+  font: 500 var(--caption) / 1.4 var(--mono);
+}
+
+.scene-form-panel .scene-check {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.scene-obstacle {
+  border: var(--rule);
+  border-radius: var(--panel-radius);
+  padding: var(--space-3);
+  margin: 0;
+}
+
+.scene-obstacle legend {
+  padding: 0 var(--space-2);
+  color: var(--muted);
+  font: 600 var(--caption) / 1.2 var(--mono);
+}
+
+.scene-preview-panel .scene-preview {
+  width: 100%;
+  height: min(62vh, 560px);
+  border: var(--rule);
+  border-radius: var(--panel-radius);
+  background: var(--plate);
+}
+
+@media (max-width: 960px) {
+  .scene-studio-grid {
+    grid-template-columns: 1fr;
+  }
+}
