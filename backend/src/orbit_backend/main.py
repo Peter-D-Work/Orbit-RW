@@ -26,13 +26,14 @@ from orbit_backend.domain import DOMAIN_MODELS
 from orbit_backend.mjcf.errors import MjcfImportError
 from orbit_backend.mjcf.routes import router as models_router
 from orbit_backend.models.routes import router as model_library_router
+from orbit_backend.projects.routes import router as projects_router
+from orbit_backend.security import error_response, install_security
 from orbit_backend.sim.errors import SimulationError
 from orbit_backend.sim.routes import router as simulation_router
 from orbit_backend.sim.store import SimulationSessionStore
-from orbit_backend.projects.routes import router as projects_router
-from orbit_backend.security import error_response, install_security
 from orbit_backend.storage.artifacts import ArtifactStore
 from orbit_backend.storage.errors import ArtifactError
+from orbit_backend.tasks.routes import router as tasks_router
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -44,6 +45,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         settings.artifacts_root.mkdir(parents=True, exist_ok=True)
+        settings.plugins_root.mkdir(parents=True, exist_ok=True)
         upgrade_to_head(settings.db_url)
         with session_scope(session_factory) as session:
             seed_simulation_backends(session)
@@ -63,6 +65,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(projects_router)
     app.include_router(model_library_router)
     app.include_router(models_router)
+    app.include_router(tasks_router)
     app.include_router(simulation_router)
     app.add_exception_handler(ArtifactError, _artifact_error_handler)
     app.add_exception_handler(MjcfImportError, _mjcf_import_error_handler)
