@@ -5,6 +5,12 @@ Environment variables:
   Defaults to ``~/orbit-workspace``.
 - ``ORBIT_HOST``: bind address. Defaults to ``127.0.0.1``.
 - ``ORW_ACCESS_TOKEN``: bearer token. Mandatory when binding to a non-loopback address.
+- ``ORBIT_ENGINE_PYTHON``: optional absolute path to the engine-mjlab Python
+  interpreter used for GPU stack diagnostics.
+- ``ORBIT_ENGINE_ROOT``: optional path to the ``engine-mjlab`` package root
+  (used with ``uv run`` when ``ORBIT_ENGINE_PYTHON`` is unset).
+- ``ORBIT_ENGINE_CHECK_TIMEOUT_S``: subprocess timeout for engine env_check
+  (default 90).
 """
 
 from __future__ import annotations
@@ -18,6 +24,7 @@ from pathlib import Path
 MIN_TOKEN_LENGTH = 16
 DEFAULT_BIND_HOST = "127.0.0.1"
 LOOPBACK_NAMES = frozenset({"localhost"})
+DEFAULT_ENGINE_CHECK_TIMEOUT_S = 90.0
 
 
 class ConfigError(ValueError):
@@ -39,6 +46,9 @@ class Settings:
     workspace: Path
     bind_host: str = DEFAULT_BIND_HOST
     access_token: str | None = None
+    engine_python: Path | None = None
+    engine_root: Path | None = None
+    engine_check_timeout_s: float = DEFAULT_ENGINE_CHECK_TIMEOUT_S
 
     def __post_init__(self) -> None:
         if not is_loopback(self.bind_host):
@@ -49,6 +59,8 @@ class Settings:
             raise ConfigError(
                 f"ORW_ACCESS_TOKEN must be at least {MIN_TOKEN_LENGTH} characters and contain no whitespace"
             )
+        if self.engine_check_timeout_s <= 0:
+            raise ConfigError("ORBIT_ENGINE_CHECK_TIMEOUT_S must be positive")
 
     @property
     def db_path(self) -> Path:
@@ -79,8 +91,20 @@ class Settings:
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
         source = os.environ if env is None else env
         workspace = source.get("ORBIT_WORKSPACE") or str(Path.home() / "orbit-workspace")
+        engine_python_raw = (source.get("ORBIT_ENGINE_PYTHON") or "").strip()
+        engine_root_raw = (source.get("ORBIT_ENGINE_ROOT") or "").strip()
+        timeout_raw = (source.get("ORBIT_ENGINE_CHECK_TIMEOUT_S") or "").strip()
+        timeout = DEFAULT_ENGINE_CHECK_TIMEOUT_S
+        if timeout_raw:
+            try:
+                timeout = float(timeout_raw)
+            except ValueError as exc:
+                raise ConfigError("ORBIT_ENGINE_CHECK_TIMEOUT_S must be a number") from exc
         return cls(
             workspace=Path(workspace).expanduser().resolve(),
             bind_host=source.get("ORBIT_HOST") or DEFAULT_BIND_HOST,
             access_token=(source.get("ORW_ACCESS_TOKEN") or "").strip() or None,
+            engine_python=Path(engine_python_raw).expanduser().resolve() if engine_python_raw else None,
+            engine_root=Path(engine_root_raw).expanduser().resolve() if engine_root_raw else None,
+            engine_check_timeout_s=timeout,
         )

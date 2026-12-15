@@ -9,6 +9,7 @@ import { TaskCreatePage } from "./taskStudio/TaskCreatePage";
 import { TaskStudioPage } from "./taskStudio/TaskStudioPage";
 import { parseTaskStudioRoute } from "./taskStudio/route";
 import "./taskStudio/taskStudio.css";
+import { EnvironmentPage } from "./workspace/EnvironmentPage";
 import { ProjectListPage } from "./workspace/ProjectListPage";
 import { ProjectNotFoundPage } from "./workspace/ProjectNotFoundPage";
 import { ProjectOverviewPage } from "./workspace/ProjectOverviewPage";
@@ -60,9 +61,16 @@ export default function App() {
       </AppFrame>
     );
   }
+  if (workspaceRoute?.kind === "environment") {
+    return (
+      <AppFrame home={false} environment={true}>
+        <EnvironmentPage serviceLabel={getServiceLabel()} />
+      </AppFrame>
+    );
+  }
   if (workspaceRoute?.kind === "overview") {
     return (
-      <AppFrame home={false}>
+      <AppFrame home={false} projectId={workspaceRoute.projectId}>
         <ProjectOverviewPage projectId={workspaceRoute.projectId} serviceLabel={getServiceLabel()} />
       </AppFrame>
     );
