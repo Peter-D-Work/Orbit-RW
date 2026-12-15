@@ -1,0 +1,402 @@
+"""Smoke / train JSON spec parsing and rejection (no mjlab / torch / warp)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlparse
+
+# Mirrored from backend ``BUILTIN_COMPONENTS`` component_type keys (PET-40/56).
+BUILTIN_COMPONENT_TYPES: frozenset[str] = frozenset(
+    {
+        "uniform_velocity",
+        "base_lin_vel",
+        "base_ang_vel",
+        "projected_gravity",
+        "joint_pos",
+        "joint_vel",
+        "last_action",
+        "velocity_commands",
+        "contact",
+        "sensor_reading",
+        "joint_position",
+        "joint_effort",
+        "track_lin_vel_xy",
+        "track_ang_vel_z",
+        "flat_orientation_l2",
+        "action_rate_l2",
+        "joint_torques_l2",
+        "undesired_contacts",
+        "termination_penalty",
+        "constant_reward",
+        "bad_orientation",
+        "illegal_contact",
+        "time_out",
+        "reset_joints",
+        "reset_root_state",
+        "joint_friction_randomize",
+        "actuator_gain_randomize",
+        "reward_weight_curriculum",
+    }
+)
+
+TASK_SECTIONS: tuple[str, ...] = (
+    "commands",
+    "observations",
+    "actions",
+    "rewards",
+    "terminations",
+    "events",
+    "randomization",
+    "curriculum",
+)
+
+
+class SpecRejected(Exception):
+    """Spec validation failed before GPU training starts."""
+
+    def __init__(self, code: str, message: str, target: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.target = target
+
+    def as_error(self) -> dict[str, str | None]:
+        return {"code": self.code, "message": self.message, "target": self.target}
+
+
+@dataclass(frozen=True)
+class SmokeSpec:
+    workspace_root: Path
+    compiled_mjcf_path: Path
+    task_revision: dict[str, Any]
+    num_envs: int
+    max_iterations: int
+    seed: int
+    resume_checkpoint: Path | None
+    output_dir: Path
+    plugin_hashes: dict[str, str] = field(default_factory=dict)
+    raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+
+def build_launch_argv(
+    *,
+    project_dir: str | Path,
+    spec_path: str | Path,
+    output_dir: str | Path,
+) -> list[str]:
+    """Argv list for the process contract (never shell=True)."""
+    return [
+        "uv",
+        "run",
+        "--frozen",
+        "--no-sync",
+        "--offline",
+        "--project",
+        str(project_dir),
+        "python",
+        "-m",
+        "orbit_engine_mjlab.smoke",
+        "--spec",
+        str(spec_path),
+        "--output-dir",
+        str(output_dir),
+    ]
+
+
+def _resolve_absolute(path_value: Any, *, field_name: str) -> Path:
+    if not isinstance(path_value, str) or not path_value.strip():
+        raise SpecRejected("PATH_ESCAPE", f"{field_name} must be a non-empty absolute path", field_name)
+    path = Path(path_value).expanduser()
+    if not path.is_absolute():
+        raise SpecRejected("PATH_ESCAPE", f"{field_name} must be absolute", field_name)
+    return path.resolve()
+
+
+def ensure_within_root(path: Path, root: Path, *, field_name: str) -> Path:
+    resolved = path.resolve()
+    root_resolved = root.resolve()
+    try:
+        resolved.relative_to(root_resolved)
+    except ValueError as exc:
+        raise SpecRejected(
+            "PATH_ESCAPE",
+            f"{field_name} escapes workspace_root",
+            str(resolved),
+        ) from exc
+    return resolved
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _parse_plugin_ref(component_type: str) -> str | None:
+    if not component_type.startswith("plugin://"):
+        return None
+    parsed = urlparse(component_type)
+    # plugin://relative/path.py → path starts with /
+    rel = unquote(parsed.path.lstrip("/"))
+    if parsed.netloc:
+        rel = f"{parsed.netloc}/{rel}" if rel else parsed.netloc
+    return rel
+
+
+@dataclass(frozen=True)
+class MjcfNameCatalog:
+    bodies: set[str]
+    joints: set[str]
+    actuators: set[str]
+    sensors: set[str]
+    sites: set[str]
+    actuator_targets: dict[str, str]
+
+
+def extract_mjcf_names(compiled_mjcf_path: Path) -> MjcfNameCatalog:
+    """Collect body / joint / actuator / sensor / site names from compiled MJCF."""
+    tree = ET.parse(compiled_mjcf_path)
+    root = tree.getroot()
+    bodies: set[str] = set()
+    joints: set[str] = set()
+    actuators: set[str] = set()
+    sensors: set[str] = set()
+    sites: set[str] = set()
+    actuator_targets: dict[str, str] = {}
+
+    for body in root.iter("body"):
+        name = body.get("name")
+        if name:
+            bodies.add(name)
+    for joint in root.iter("joint"):
+        name = joint.get("name")
+        if name:
+            joints.add(name)
+    for freejoint in root.iter("freejoint"):
+        name = freejoint.get("name")
+        if name:
+            joints.add(name)
+    for site in root.iter("site"):
+        name = site.get("name")
+        if name:
+            sites.add(name)
+
+    sensor_parent = root.find("sensor")
+    if sensor_parent is not None:
+        for child in list(sensor_parent):
+            name = child.get("name")
+            if name:
+                sensors.add(name)
+
+    actuator_parent = root.find("actuator")
+    if actuator_parent is not None:
+        for child in list(actuator_parent):
+            name = child.get("name")
+            if not name:
+                continue
+            actuators.add(name)
+            target = child.get("joint") or child.get("site") or child.get("tendon")
+            if target:
+                actuator_targets[name] = target
+
+    return MjcfNameCatalog(
+        bodies=bodies,
+        joints=joints,
+        actuators=actuators,
+        sensors=sensors,
+        sites=sites,
+        actuator_targets=actuator_targets,
+    )
+
+
+def _iter_components(task_revision: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    found: list[tuple[str, dict[str, Any]]] = []
+    for section in TASK_SECTIONS:
+        items = task_revision.get(section, [])
+        if items is None:
+            continue
+        if not isinstance(items, list):
+            raise SpecRejected(
+                "UNKNOWN_COMPONENT",
+                f"task_revision.{section} must be a list",
+                section,
+            )
+        for item in items:
+            if not isinstance(item, dict):
+                raise SpecRejected(
+                    "UNKNOWN_COMPONENT",
+                    f"component in {section} must be an object",
+                    section,
+                )
+            ctype = item.get("component_type")
+            if not isinstance(ctype, str) or not ctype.strip():
+                raise SpecRejected(
+                    "UNKNOWN_COMPONENT",
+                    f"component in {section} missing component_type",
+                    section,
+                )
+            found.append((section, item))
+    return found
+
+
+def validate_components(
+    task_revision: dict[str, Any],
+    *,
+    workspace_root: Path,
+    plugin_hashes: dict[str, str],
+) -> None:
+    plugins_root = (workspace_root / "plugins").resolve()
+    for _section, item in _iter_components(task_revision):
+        ctype = str(item["component_type"])
+        plugin_rel = _parse_plugin_ref(ctype)
+        if plugin_rel is not None:
+            plugin_path = (plugins_root / plugin_rel).resolve()
+            try:
+                plugin_path.relative_to(plugins_root)
+            except ValueError as exc:
+                raise SpecRejected(
+                    "PLUGIN_REJECTED",
+                    "plugin path escapes workspace_root/plugins/",
+                    ctype,
+                ) from exc
+            if not plugin_path.is_file():
+                raise SpecRejected(
+                    "PLUGIN_REJECTED",
+                    f"plugin file missing: {plugin_path}",
+                    ctype,
+                )
+            expected = plugin_hashes.get(ctype) or plugin_hashes.get(plugin_rel)
+            if expected is None:
+                raise SpecRejected(
+                    "PLUGIN_REJECTED",
+                    "plugin_hashes missing entry for plugin component",
+                    ctype,
+                )
+            actual = _sha256_file(plugin_path)
+            if actual.lower() != str(expected).lower():
+                raise SpecRejected(
+                    "PLUGIN_REJECTED",
+                    "plugin SHA-256 does not match plugin_hashes",
+                    ctype,
+                )
+            continue
+        if ctype not in BUILTIN_COMPONENT_TYPES:
+            raise SpecRejected(
+                "UNKNOWN_COMPONENT",
+                f"component_type not in builtin registry: {ctype}",
+                ctype,
+            )
+
+
+def validate_role_binding(task_revision: dict[str, Any], catalog: MjcfNameCatalog) -> None:
+    binding = task_revision.get("role_binding") or {}
+    if not isinstance(binding, dict):
+        raise SpecRejected("BINDING_INCOMPLETE", "role_binding must be an object", "role_binding")
+
+    base_body = binding.get("base_body")
+    actuators = binding.get("actuators") or []
+    if not isinstance(base_body, str) or not base_body.strip():
+        raise SpecRejected("BINDING_INCOMPLETE", "base_body is required", "base_body")
+    if not isinstance(actuators, list) or len(actuators) == 0:
+        raise SpecRejected("BINDING_INCOMPLETE", "actuators must be a non-empty list", "actuators")
+
+    if base_body not in catalog.bodies:
+        raise SpecRejected("NAME_MISSING", f"base_body not in compiled model: {base_body}", base_body)
+
+    for name in binding.get("controlled_joints") or []:
+        if name not in catalog.joints:
+            raise SpecRejected("NAME_MISSING", f"controlled joint not in compiled model: {name}", name)
+    for name in actuators:
+        if name not in catalog.actuators:
+            raise SpecRejected("NAME_MISSING", f"actuator not in compiled model: {name}", name)
+    for name in binding.get("contact_bodies") or []:
+        if name not in catalog.bodies:
+            raise SpecRejected("NAME_MISSING", f"contact body not in compiled model: {name}", name)
+    for name in binding.get("pose_sensors") or []:
+        if name not in catalog.sensors:
+            raise SpecRejected("NAME_MISSING", f"pose sensor not in compiled model: {name}", name)
+    for name in binding.get("target_sites") or []:
+        if name not in catalog.sites:
+            raise SpecRejected("NAME_MISSING", f"target site not in compiled model: {name}", name)
+
+
+def load_smoke_spec(spec_path: str | Path) -> SmokeSpec:
+    path = Path(spec_path)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise SpecRejected("PATH_ESCAPE", "spec root must be a JSON object", "spec")
+
+    workspace_root = _resolve_absolute(raw.get("workspace_root"), field_name="workspace_root")
+    compiled = ensure_within_root(
+        _resolve_absolute(raw.get("compiled_mjcf_path"), field_name="compiled_mjcf_path"),
+        workspace_root,
+        field_name="compiled_mjcf_path",
+    )
+    output_dir = ensure_within_root(
+        _resolve_absolute(raw.get("output_dir"), field_name="output_dir"),
+        workspace_root,
+        field_name="output_dir",
+    )
+
+    resume_raw = raw.get("resume_checkpoint")
+    resume: Path | None
+    if resume_raw is None:
+        resume = None
+    else:
+        resume_path = _resolve_absolute(resume_raw, field_name="resume_checkpoint")
+        # Resume must stay inside output_dir (not merely workspace_root).
+        resume = ensure_within_root(resume_path, output_dir, field_name="resume_checkpoint")
+        if resume.suffix != ".pt":
+            raise SpecRejected("PATH_ESCAPE", "resume_checkpoint must be a .pt file", str(resume))
+
+    task_revision = raw.get("task_revision")
+    if not isinstance(task_revision, dict):
+        raise SpecRejected("BINDING_INCOMPLETE", "task_revision must be an object", "task_revision")
+
+    plugin_hashes_raw = raw.get("plugin_hashes") or {}
+    if not isinstance(plugin_hashes_raw, dict):
+        raise SpecRejected("PLUGIN_REJECTED", "plugin_hashes must be an object", "plugin_hashes")
+    plugin_hashes = {str(k): str(v) for k, v in plugin_hashes_raw.items()}
+
+    validate_components(task_revision, workspace_root=workspace_root, plugin_hashes=plugin_hashes)
+
+    if not compiled.is_file():
+        raise SpecRejected("PATH_ESCAPE", f"compiled_mjcf_path missing: {compiled}", str(compiled))
+
+    catalog = extract_mjcf_names(compiled)
+    validate_role_binding(task_revision, catalog)
+
+    try:
+        num_envs = int(raw["num_envs"])
+        max_iterations = int(raw["max_iterations"])
+        seed = int(raw["seed"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise SpecRejected(
+            "BINDING_INCOMPLETE",
+            "num_envs, max_iterations, and seed must be integers",
+            "num_envs",
+        ) from exc
+
+    return SmokeSpec(
+        workspace_root=workspace_root,
+        compiled_mjcf_path=compiled,
+        task_revision=task_revision,
+        num_envs=num_envs,
+        max_iterations=max_iterations,
+        seed=seed,
+        resume_checkpoint=resume,
+        output_dir=output_dir,
+        plugin_hashes=plugin_hashes,
+        raw=raw,
+    )
+
+
+def actuator_to_joint_map(compiled_mjcf_path: Path) -> dict[str, str]:
+    return dict(extract_mjcf_names(compiled_mjcf_path).actuator_targets)
