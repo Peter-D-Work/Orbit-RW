@@ -101,3 +101,63 @@ export type TreeNode = {
   name: string;
   label: string;
 };
+
+export type SimulationStatus = "paused" | "playing" | "stopped";
+
+export type SimulationJoint = {
+  name: string;
+  position: number;
+  velocity: number;
+};
+
+export type SimulationBody = {
+  name: string;
+  pos: [number, number, number];
+  quat: [number, number, number, number];
+  com: [number, number, number];
+};
+
+export type SimulationSensor = {
+  name: string;
+  value: number[];
+};
+
+export type SimulationContact = {
+  geom1: string;
+  geom2: string;
+  pos: [number, number, number];
+  force: [number, number, number];
+};
+
+export type SimulationActuator = {
+  name: string;
+  ctrl: number;
+  ctrlrange: [number, number];
+};
+
+export type SimulationState = {
+  session_id: string;
+  model_id: string;
+  revision_id: string;
+  status: SimulationStatus;
+  time: number;
+  speed: number;
+  joints: SimulationJoint[];
+  bodies: SimulationBody[];
+  sensors: SimulationSensor[];
+  contacts: SimulationContact[];
+  com: [number, number, number];
+  actuators: SimulationActuator[];
+  diagnostics: Diagnostic[];
+};
+
+export type ActuatorCommand = {
+  name: string;
+  ctrl: number;
+};
+
+export type ExternalForceCommand = {
+  body: string;
+  force: [number, number, number];
+  torque: [number, number, number];
+};

@@ -10,7 +10,7 @@ import {
   selectionHighlightTarget,
   type HighlightTarget,
 } from "./selection";
-import type { ModelScene, SceneGeom, SelectionId } from "./types";
+import type { ModelScene, SceneGeom, SelectionId, SimulationBody } from "./types";
 import { bodyWorldPoses, composePose } from "./transforms";
 import { filterGeomsForViewport, type LayerFilters } from "./visibility";
 
@@ -22,22 +22,29 @@ type ViewportProps = {
   hiddenNames: ReadonlySet<string>;
   selectedId: SelectionId | null;
   frameToken: number;
+  liveBodies: ReadonlyArray<Pick<SimulationBody, "name" | "pos" | "quat">> | null;
   onSelect: (id: SelectionId | null) => void;
 };
 
 type GeomEntry = {
   name: string;
   body: string;
+  localPos: [number, number, number];
+  localQuat: [number, number, number, number];
   object: THREE.Object3D;
   materials: THREE.MeshStandardMaterial[];
 };
+
+type LiveBodies = ViewportProps["liveBodies"];
 
 export function Viewport(props: ViewportProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const selectedIdRef = useRef(props.selectedId);
   const onSelectRef = useRef(props.onSelect);
+  const liveBodiesRef = useRef(props.liveBodies);
   selectedIdRef.current = props.selectedId;
   onSelectRef.current = props.onSelect;
+  liveBodiesRef.current = props.liveBodies;
 
   const engineRef = useRef<{
     renderer: THREE.WebGLRenderer;
@@ -173,7 +180,6 @@ export function Viewport(props: ViewportProps) {
         engine.requestRender();
         return;
       }
-      const bodyPoses = bodyWorldPoses(props.scene.bodies);
       const visible = filterGeomsForViewport(props.scene.geoms, props.filters, props.hiddenNames);
       for (const geom of visible) {
         if (cancelled) return;
@@ -182,10 +188,6 @@ export function Viewport(props: ViewportProps) {
           disposeObject(object);
           return;
         }
-        const bodyPose = bodyPoses.get(geom.body) ?? { pos: [0, 0, 0] as [number, number, number], quat: [1, 0, 0, 0] as [number, number, number, number] };
-        const world = composePose(bodyPose, geom.pos, geom.quat);
-        object.position.set(world.pos[0], world.pos[1], world.pos[2]);
-        object.quaternion.set(world.quat[1], world.quat[2], world.quat[3], world.quat[0]);
         object.userData.geomName = geom.name;
         object.userData.bodyName = geom.body;
         object.traverse((child) => {
@@ -199,8 +201,16 @@ export function Viewport(props: ViewportProps) {
           }
         });
         engine.root.add(object);
-        engine.entries.set(geom.name, { name: geom.name, body: geom.body, object, materials });
+        engine.entries.set(geom.name, {
+          name: geom.name,
+          body: geom.body,
+          localPos: geom.pos,
+          localQuat: geom.quat,
+          object,
+          materials,
+        });
       }
+      applyBodyPoses(engine.entries, props.scene, liveBodiesRef.current);
       applyHighlight(engine.entries, selectionHighlightTarget(selectedIdRef.current));
       engine.requestRender();
     };
@@ -210,6 +220,13 @@ export function Viewport(props: ViewportProps) {
       cancelled = true;
     };
   }, [props.scene, props.filters, props.hiddenNames, props.modelId, props.revisionId]);
+
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine || !props.scene) return;
+    applyBodyPoses(engine.entries, props.scene, props.liveBodies);
+    engine.requestRender();
+  }, [props.liveBodies, props.scene]);
 
   // Selection highlight only.
   useEffect(() => {
@@ -244,6 +261,29 @@ export function Viewport(props: ViewportProps) {
   }, [props.frameToken, props.selectedId]);
 
   return <div ref={containerRef} className="ms-viewport-canvas" data-testid="model-viewport" />;
+}
+
+function applyBodyPoses(entries: Map<string, GeomEntry>, scene: ModelScene, liveBodies: LiveBodies) {
+  const poses = liveBodies
+    ? new Map(
+        liveBodies.map((body) => [
+          body.name,
+          {
+            pos: body.pos,
+            quat: body.quat,
+          },
+        ]),
+      )
+    : bodyWorldPoses(scene.bodies);
+  for (const entry of entries.values()) {
+    const pose = poses.get(entry.body) ?? {
+      pos: [0, 0, 0] as [number, number, number],
+      quat: [1, 0, 0, 0] as [number, number, number, number],
+    };
+    const world = composePose(pose, entry.localPos, entry.localQuat);
+    entry.object.position.set(world.pos[0], world.pos[1], world.pos[2]);
+    entry.object.quaternion.set(world.quat[1], world.quat[2], world.quat[3], world.quat[0]);
+  }
 }
 
 function applyHighlight(entries: Map<string, GeomEntry>, target: HighlightTarget | null) {

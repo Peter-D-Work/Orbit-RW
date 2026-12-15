@@ -1,4 +1,12 @@
-import type { ModelRevision, ModelScene, RevisionDiff, RevisionSummary } from "./types";
+import type {
+  ActuatorCommand,
+  ExternalForceCommand,
+  ModelRevision,
+  ModelScene,
+  RevisionDiff,
+  RevisionSummary,
+  SimulationState,
+} from "./types";
 import type { OverrideDraft } from "./undoStack";
 
 export async function fetchRevision(modelId: string, revisionId: string): Promise<ModelRevision> {
@@ -89,4 +97,96 @@ export async function rollbackRevision(
     throw new Error(`Failed to rollback revision (${response.status})`);
   }
   return (await response.json()) as ModelRevision;
+}
+
+export class SimulationRequestError extends Error {
+  status: number;
+  code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "SimulationRequestError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function simulationPath(modelId: string, revisionId: string, action = ""): string {
+  const suffix = action ? `/${action}` : "";
+  return `/api/v1/models/${modelId}/revisions/${revisionId}/sim${suffix}`;
+}
+
+async function parseSimulation(response: Response): Promise<SimulationState> {
+  if (!response.ok) {
+    let code = "SIMULATION_ERROR";
+    let message = `Simulation request failed (${response.status})`;
+    try {
+      const body = (await response.json()) as { error?: { code?: string; message?: string } };
+      code = body.error?.code ?? code;
+      message = body.error?.message ?? message;
+    } catch {
+      // Keep the status fallback when the body is not JSON.
+    }
+    throw new SimulationRequestError(response.status, code, message);
+  }
+  return (await response.json()) as SimulationState;
+}
+
+export async function createSimulation(modelId: string, revisionId: string): Promise<SimulationState> {
+  const response = await fetch(simulationPath(modelId, revisionId), { method: "POST" });
+  return parseSimulation(response);
+}
+
+export async function fetchSimulation(modelId: string, revisionId: string): Promise<SimulationState> {
+  const response = await fetch(simulationPath(modelId, revisionId));
+  return parseSimulation(response);
+}
+
+export async function resetSimulation(modelId: string, revisionId: string): Promise<SimulationState> {
+  const response = await fetch(simulationPath(modelId, revisionId, "reset"), { method: "POST" });
+  return parseSimulation(response);
+}
+
+export async function playSimulation(
+  modelId: string,
+  revisionId: string,
+  speed = 1,
+): Promise<SimulationState> {
+  const response = await fetch(simulationPath(modelId, revisionId, "play"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ speed }),
+  });
+  return parseSimulation(response);
+}
+
+export async function pauseSimulation(modelId: string, revisionId: string): Promise<SimulationState> {
+  const response = await fetch(simulationPath(modelId, revisionId, "pause"), { method: "POST" });
+  return parseSimulation(response);
+}
+
+export async function stepSimulation(
+  modelId: string,
+  revisionId: string,
+  steps = 1,
+): Promise<SimulationState> {
+  const response = await fetch(simulationPath(modelId, revisionId, "step"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ steps }),
+  });
+  return parseSimulation(response);
+}
+
+export async function controlSimulation(
+  modelId: string,
+  revisionId: string,
+  command: { actuators?: ActuatorCommand[]; forces?: ExternalForceCommand[]; speed?: number },
+): Promise<SimulationState> {
+  const response = await fetch(simulationPath(modelId, revisionId, "control"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(command),
+  });
+  return parseSimulation(response);
 }
