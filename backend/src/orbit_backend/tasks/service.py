@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy.orm import Session
 
@@ -17,10 +17,21 @@ from orbit_backend.domain import (
     TaskRevision,
     utcnow,
 )
-from orbit_backend.mjcf.service import ModelImportService
+from orbit_backend.ids import new_id
+from orbit_backend.mjcf.service import CompileFailed, ModelImportService
 from orbit_backend.tasks.hashing import task_content_sha256
 from orbit_backend.tasks.scene import TaskScene, default_task_scene
-from orbit_backend.tasks.validate import TaskValidationResult, validate_task_against_model
+from orbit_backend.tasks.smoke import run_cpu_smoke
+from orbit_backend.tasks.validate import (
+    TaskValidationResult,
+    bind_walking_template,
+    validate_task_against_model,
+    walking_task_template,
+)
+
+TASK_TEMPLATES: dict[str, str] = {
+    "walking": "Portable locomotion MDP with velocity tracking rewards.",
+}
 
 
 @dataclass(frozen=True)
@@ -34,6 +45,15 @@ class TaskCreateResult:
 class TaskListItem:
     task: TaskDefinition
     latest_revision: TaskRevision
+
+
+@dataclass(frozen=True)
+class TaskSmokeResult:
+    status: Literal["passed", "failed"]
+    validation: TaskValidationResult
+    steps_run: int
+    sim_time: float | None
+    error: str | None = None
 
 
 class TaskService:
@@ -228,6 +248,38 @@ class TaskService:
         task.updated_at = utcnow()
         return revision
 
+    def create_from_template(
+        self,
+        *,
+        project_id: str,
+        name: str,
+        template_id: str,
+        base_body: str,
+        dry_run: bool = False,
+    ) -> TaskCreateResult:
+        if template_id not in TASK_TEMPLATES:
+            raise ValueError(f"unknown template: {template_id}")
+        if not base_body.strip():
+            raise ValueError("base_body is required")
+
+        stub = walking_task_template(task_id=new_id("tsk"), content_sha256="0" * 64)
+        bound = bind_walking_template(stub, base_body=base_body.strip())
+        return self.create_task(
+            project_id=project_id,
+            name=name,
+            control_dt=bound.control_dt,
+            decimation=bound.decimation,
+            commands=list(bound.commands),
+            observations=list(bound.observations),
+            actions=list(bound.actions),
+            rewards=list(bound.rewards),
+            terminations=list(bound.terminations),
+            events=list(bound.events),
+            randomization=list(bound.randomization),
+            curriculum=list(bound.curriculum),
+            dry_run=dry_run,
+        )
+
     def validate_revision(
         self,
         *,
@@ -249,6 +301,69 @@ class TaskService:
             revision,
             inspected.structure,
             plugins_root=self._plugins_root,
+        )
+
+    def run_smoke(
+        self,
+        *,
+        task_id: str,
+        revision_id: str,
+        model_revision_id: str,
+        artifact_store: Any,
+        steps: int = 16,
+    ) -> TaskSmokeResult:
+        revision = self.get_revision(task_id=task_id, revision_id=revision_id)
+        validation = self.validate_revision(
+            task_id=task_id,
+            revision_id=revision_id,
+            model_revision_id=model_revision_id,
+            artifact_store=artifact_store,
+        )
+        if validation.status != "valid":
+            return TaskSmokeResult(
+                status="failed",
+                validation=validation,
+                steps_run=0,
+                sim_time=None,
+                error="validation_failed",
+            )
+
+        model_revision = Repository(self._session, ModelRevision).get(model_revision_id)
+        if model_revision is None:
+            raise LookupError(model_revision_id)
+
+        importer = ModelImportService(self._session, artifact_store)
+        try:
+            model = importer.compile_for_simulation(
+                model_id=model_revision.model_id,
+                revision_id=model_revision_id,
+            )
+        except CompileFailed as exc:
+            return TaskSmokeResult(
+                status="failed",
+                validation=validation,
+                steps_run=0,
+                sim_time=None,
+                error=str(exc),
+            )
+
+        try:
+            probe = run_cpu_smoke(model=model, scene=_as_scene(revision.scene), steps=steps)
+        except Exception as exc:  # noqa: BLE001 — surface any CPU probe failure to the studio
+            return TaskSmokeResult(
+                status="failed",
+                validation=validation,
+                steps_run=0,
+                sim_time=None,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+
+        return TaskSmokeResult(
+            status="passed",
+            validation=validation,
+            steps_run=probe.steps,
+            sim_time=probe.sim_time,
+            error=None,
         )
 
 

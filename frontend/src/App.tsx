@@ -5,6 +5,10 @@ import "./modelStudio/modelStudio.css";
 import { SceneStudioPage } from "./sceneStudio/SceneStudioPage";
 import { parseSceneStudioRoute } from "./sceneStudio/route";
 import "./sceneStudio/sceneStudio.css";
+import { TaskCreatePage } from "./taskStudio/TaskCreatePage";
+import { TaskStudioPage } from "./taskStudio/TaskStudioPage";
+import { parseTaskStudioRoute } from "./taskStudio/route";
+import "./taskStudio/taskStudio.css";
 import { EnvironmentPage } from "./workspace/EnvironmentPage";
 import { ProjectListPage } from "./workspace/ProjectListPage";
 import { ProjectNotFoundPage } from "./workspace/ProjectNotFoundPage";
@@ -22,6 +26,20 @@ export default function App() {
   const modelStudioRoute = parseModelStudioRoute(pathname);
   if (modelStudioRoute) {
     return <ModelStudioPage modelId={modelStudioRoute.modelId} revisionId={modelStudioRoute.revisionId} />;
+  }
+
+  const taskStudioRoute = parseTaskStudioRoute(pathname);
+  if (taskStudioRoute?.kind === "editor") {
+    return (
+      <TaskStudioPage
+        projectId={taskStudioRoute.projectId}
+        taskId={taskStudioRoute.taskId}
+        revisionId={taskStudioRoute.revisionId}
+      />
+    );
+  }
+  if (taskStudioRoute?.kind === "create") {
+    return <TaskCreatePage projectId={taskStudioRoute.projectId} />;
   }
 
   const sceneStudioRoute = parseSceneStudioRoute(pathname);

@@ -11,7 +11,7 @@ from orbit_backend.db.engine import session_scope
 from orbit_backend.domain import TaskComponentRef
 from orbit_backend.tasks.registry import TASK_SECTIONS, TaskSection, list_components
 from orbit_backend.tasks.scene import TaskScene
-from orbit_backend.tasks.service import TaskService
+from orbit_backend.tasks.service import TASK_TEMPLATES, TaskService
 
 router = APIRouter(tags=["tasks"])
 
@@ -135,6 +135,47 @@ class ValidateTaskOut(BaseModel):
     plugin_hashes: dict[str, str] = Field(default_factory=dict)
 
 
+class TaskTemplateOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    description: str
+
+
+class TaskFromTemplateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    template: str = "walking"
+    base_body: str
+    dry_run: bool = False
+
+
+class SmokeTaskIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model_revision_id: str
+    steps: int = Field(default=16, ge=1, le=64)
+
+
+class SmokeTaskOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: str
+    validation: ValidateTaskOut
+    steps_run: int
+    sim_time: float | None = None
+    error: str | None = None
+
+
+@router.get("/api/v1/task-templates", response_model=list[TaskTemplateOut])
+def get_task_templates() -> list[TaskTemplateOut]:
+    return [
+        TaskTemplateOut(id=template_id, description=description)
+        for template_id, description in TASK_TEMPLATES.items()
+    ]
+
+
 @router.get("/api/v1/task-components", response_model=list[BuiltinComponentOut])
 def get_task_components(section: TaskSection | None = None) -> list[BuiltinComponentOut]:
     items = list_components(section=section)
@@ -188,6 +229,39 @@ def list_project_tasks(project_id: str, request: Request) -> list[TaskSummaryOut
             )
             for item in items
         ]
+
+
+@router.post(
+    "/api/v1/projects/{project_id}/tasks/from-template",
+    status_code=201,
+    response_model=TaskRevisionOut,
+)
+def create_task_from_template(
+    project_id: str,
+    body: TaskFromTemplateIn,
+    request: Request,
+) -> TaskRevisionOut:
+    settings = request.app.state.settings
+    with session_scope(request.app.state.session_factory) as session:
+        service = TaskService(session, plugins_root=settings.plugins_root)
+        try:
+            result = service.create_from_template(
+                project_id=project_id,
+                name=body.name,
+                template_id=body.template,
+                base_body=body.base_body,
+                dry_run=body.dry_run,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=f"project not found: {exc}") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return _to_task_response(
+            result.task.name,
+            result.task.project_id,
+            result.revision,
+            dry_run=result.dry_run,
+        )
 
 
 @router.post("/api/v1/projects/{project_id}/tasks", status_code=201, response_model=TaskRevisionOut)
@@ -307,6 +381,44 @@ def validate_task(
             observation_dim=result.observation_dim,
             action_dim=result.action_dim,
             plugin_hashes=result.plugin_hashes,
+        )
+
+
+@router.post(
+    "/api/v1/tasks/{task_id}/revisions/{revision_id}/smoke",
+    response_model=SmokeTaskOut,
+)
+def smoke_task(
+    task_id: str,
+    revision_id: str,
+    body: SmokeTaskIn,
+    request: Request,
+) -> SmokeTaskOut:
+    settings = request.app.state.settings
+    with session_scope(request.app.state.session_factory) as session:
+        service = TaskService(session, plugins_root=settings.plugins_root)
+        try:
+            result = service.run_smoke(
+                task_id=task_id,
+                revision_id=revision_id,
+                model_revision_id=body.model_revision_id,
+                artifact_store=request.app.state.artifact_store,
+                steps=body.steps,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=f"resource not found: {exc}") from exc
+        return SmokeTaskOut(
+            status=result.status,
+            validation=ValidateTaskOut(
+                status=result.validation.status,
+                diagnostics=[item.as_dict() for item in result.validation.diagnostics],
+                observation_dim=result.validation.observation_dim,
+                action_dim=result.validation.action_dim,
+                plugin_hashes=result.validation.plugin_hashes,
+            ),
+            steps_run=result.steps_run,
+            sim_time=result.sim_time,
+            error=result.error,
         )
 
 

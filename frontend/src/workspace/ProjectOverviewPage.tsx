@@ -4,6 +4,7 @@ import { MetricRow, Feedback } from "../design";
 import { ModelLibraryPanel } from "./ModelLibraryPanel";
 import { listProjectTasks, sceneStudioHref } from "../sceneStudio/api";
 import type { TaskSummary } from "../sceneStudio/types";
+import { taskCreateHref, taskStudioHref } from "../taskStudio/api";
 
 type Props = {
   projectId: string;
@@ -117,17 +118,22 @@ export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
 
       <section className="ws-panel" aria-label="Tasks">
         <h2>Tasks</h2>
+        <p className="ws-muted">
+          <a href={taskCreateHref(projectId)}>Create from template</a>
+        </p>
         {tasks === null ? <Feedback kind="loading">Loading tasks…</Feedback> : null}
         {tasks && tasks.length === 0 ? (
-          <Feedback kind="empty">No tasks yet. Create a task via API to configure its scene.</Feedback>
+          <Feedback kind="empty">No tasks yet. Create one from a template to open Task Studio.</Feedback>
         ) : null}
         {tasks && tasks.length > 0 ? (
           <ul className="orbit-stack">
             {tasks.map((task) => (
               <li key={task.task_id}>
-                <a href={sceneStudioHref(projectId, task.task_id, task.latest_revision_id)}>
-                  {task.name} · scene rev #{task.latest_revision_number}
+                <a href={taskStudioHref(projectId, task.task_id, task.latest_revision_id)}>
+                  {task.name} · task rev #{task.latest_revision_number}
                 </a>
+                {" · "}
+                <a href={sceneStudioHref(projectId, task.task_id, task.latest_revision_id)}>scene</a>
               </li>
             ))}
           </ul>
