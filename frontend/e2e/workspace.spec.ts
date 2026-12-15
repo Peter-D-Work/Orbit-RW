@@ -12,6 +12,9 @@ test("workspace retains projects and supports project management on narrow scree
   await page.screenshot({ path: "test-results/home.png" });
   await link.click();
   await expect(page.getByRole("heading", { name: "Model library" })).toBeVisible();
+  const overviewUrl = page.url();
+  await expect(page.getByText(/No models yet/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Import" })).toBeDisabled();
   await page.getByLabel("MJCF file").setInputFiles("../backend/tests/fixtures/mjcf/arm/robot.xml");
   await page.getByRole("button", { name: "Import" }).click();
   await expect(page.getByText("Open Model Studio")).toBeVisible();
@@ -27,8 +30,15 @@ test("workspace retains projects and supports project management on narrow scree
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
   await page.screenshot({ path: "test-results/studio-mobile.png", fullPage: true });
-  await page.goBack();
-  await expect(page.getByText("Open Model Studio")).toBeVisible();
+  const damping = page.getByRole("spinbutton", { name: "Damping" });
+  await damping.fill("0.15");
+  await damping.press("Enter");
+  await expect(page.getByTestId("revision-history").getByRole("button", { name: "r2" })).toBeVisible();
+  await tree.getByRole("button", { name: "shoulder", exact: true }).click();
+  await expect(damping).toHaveValue("0.15");
+  await page.getByRole("link", { name: "Back to project", exact: true }).click();
+  await expect(page).toHaveURL(overviewUrl);
+  await expect(page.getByRole("table").getByText("Open Model Studio")).toHaveCount(2);
   await page.setViewportSize({ width: 360, height: 800 });
   await expect(page.getByRole("heading", { name })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(360);

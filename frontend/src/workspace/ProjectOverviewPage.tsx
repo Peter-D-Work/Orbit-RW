@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { getProjectOverview, type ApiError, type ProjectOverview } from "./api";
-import { MetricRow } from "../ui/Orbit";
+import { MetricRow, Feedback } from "../design";
 import { ModelLibraryPanel } from "./ModelLibraryPanel";
 
 type Props = {
@@ -45,9 +45,9 @@ export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
           </div>
           <a href="/">Back to projects</a>
         </header>
-        <p className="ws-error" role="alert">
+        <Feedback kind="error">
           {error}
-        </p>
+        </Feedback>
         <p className="ws-muted">Check the project link or return to the project list.</p>
       </main>
     );
@@ -63,7 +63,7 @@ export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
           </div>
           <a href="/">Back to projects</a>
         </header>
-        <p className="ws-muted">Loading overview…</p>
+        <Feedback kind="loading">Loading overview…</Feedback>
       </main>
     );
   }
@@ -92,9 +92,9 @@ export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
           <MetricRow icon="experiments" label="Experiments" value={counts.experiments} tone="violet" />
         </ul>
         {models === 0 && counts.tasks === 0 && counts.experiments === 0 ? (
-          <p className="ws-empty">
+          <Feedback kind="empty">
             Import a model to get started.
-          </p>
+          </Feedback>
         ) : null}
       </section>
 

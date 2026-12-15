@@ -1,3 +1,4 @@
+import { NumericInput } from "../design";
 import { parseSelectionId } from "./selection";
 import type { ModelStructure, SelectionId } from "./types";
 import type { OverrideDraft } from "./undoStack";
@@ -158,10 +159,9 @@ function EditableNumber(props: {
         {props.value === null ? (
           <span data-testid={props.testId}>—</span>
         ) : (
-          <input
+          <NumericInput
+            label={props.label}
             data-testid={props.testId}
-            type="number"
-            step="any"
             defaultValue={props.value}
             key={`${props.testId}-${props.value}`}
             disabled={props.disabled}

@@ -1,3 +1,4 @@
+import { Button } from "../design";
 import type { SelectionId, TreeKind, TreeNode } from "./types";
 
 const KIND_LABELS: Record<TreeKind, string> = {
@@ -31,18 +32,18 @@ export function ModelTree(props: ModelTreeProps) {
               const hidden = props.hiddenNames.has(node.name);
               return (
                 <li key={node.id} className={selected ? "selected" : undefined}>
-                  <button type="button" className="ms-tree-item" onClick={() => props.onSelect(node.id)}>
+                  <Button type="button" className="ms-tree-item" onClick={() => props.onSelect(node.id)}>
                     {node.label}
-                  </button>
+                  </Button>
                   {(node.kind === "geoms" || node.kind === "bodies") && (
-                    <button
+                    <Button
                       type="button"
                       className="ms-tree-hide"
                       aria-label={hidden ? `Show ${node.name}` : `Hide ${node.name}`}
                       onClick={() => props.onToggleHidden(node.name)}
                     >
                       {hidden ? "Show" : "Hide"}
-                    </button>
+                    </Button>
                   )}
                 </li>
               );

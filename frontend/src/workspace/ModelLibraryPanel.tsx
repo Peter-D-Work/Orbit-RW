@@ -1,4 +1,4 @@
-import { CheckRow } from "../ui/Orbit";
+import { CheckRow, Button, Feedback, Form, DataTable } from "../design";
 import { useEffect, useState, type FormEvent } from "react";
 import {
   archiveProjectModel,
@@ -126,13 +126,13 @@ export function ModelLibraryPanel({ projectId, onCount }: Props) {
       <p className="ws-muted">Import an MJCF XML or ZIP, then open a revision in Model Studio.</p>
 
       {error ? (
-        <p className="ws-error" role="alert">
+        <Feedback kind="error">
           {error}
-        </p>
+        </Feedback>
       ) : null}
-      {progress ? <p className="ws-progress">{progress}</p> : null}
+      {progress ? <Feedback kind="loading">{progress}</Feedback> : null}
 
-      <form className="ws-form ws-import-form" onSubmit={onImport}>
+      <Form className="ws-import-form" onSubmit={onImport}>
         <input
           aria-label="Model name"
           value={name}
@@ -147,14 +147,14 @@ export function ModelLibraryPanel({ projectId, onCount }: Props) {
           disabled={busy}
           onChange={(event) => setFile(event.target.files?.[0] ?? null)}
         />
-        <button type="submit" disabled={busy || !file}>
+        <Button variant="primary" type="submit" disabled={busy || !file}>
           Import
-        </button>
-      </form>
+        </Button>
+      </Form>
 
-      {models === null ? <p className="ws-muted">Loading models…</p> : null}
+      {models === null ? <Feedback kind="loading">Loading models…</Feedback> : null}
       {!error && models && models.length === 0 ? (
-        <p className="ws-empty">No models yet. Choose an XML or ZIP above to import.</p>
+        <Feedback kind="empty">No models yet. Choose an XML or ZIP above to import.</Feedback>
       ) : null}
 
       {models && models.length > 0 ? (
@@ -170,12 +170,12 @@ export function ModelLibraryPanel({ projectId, onCount }: Props) {
                   </p>
                 </div>
                 <div className="ws-actions">
-                  <button type="button" disabled={busy} onClick={() => void onRename(model)}>
+                  <Button type="button" disabled={busy} onClick={() => void onRename(model)}>
                     Rename
-                  </button>
-                  <button type="button" disabled={busy} onClick={() => void onArchive(model)}>
+                  </Button>
+                  <Button type="button" disabled={busy} onClick={() => void onArchive(model)}>
                     Archive
-                  </button>
+                  </Button>
                 </div>
               </div>
 
@@ -190,22 +190,22 @@ export function ModelLibraryPanel({ projectId, onCount }: Props) {
                 ))}
               </dl>
 
-              <ul className="ws-revision-list">
-                {model.revisions.map((revision) => {
-                  const href = `/models/${model.id}/revisions/${revision.id}`;
-                  return (
-                    <li key={revision.id}>
-                      <span>
-                        Revision {revision.revision_number} · {revision.validation_status}
-                        {revision.validation_status === "invalid"
-                          ? " · no simulation entry from this import"
-                          : ""}
-                      </span>
-                      <a href={href}>Open Model Studio</a>
-                    </li>
-                  );
-                })}
-              </ul>
+              <DataTable label={`Revisions for ${model.name}`} headings={["Revision", "Validation", "Action"]}>
+                {model.revisions.map((revision) => (
+                  <tr key={revision.id}>
+                    <th scope="row">r{revision.revision_number}</th>
+                    <td>
+                      {revision.validation_status}
+                      {revision.validation_status === "invalid" && " · no simulation entry from this import"}
+                    </td>
+                    <td>
+                      <a className="orbit-button" data-variant="primary" href={`/models/${model.id}/revisions/${revision.id}`}>
+                        Open Model Studio
+                      </a>
+                    </td>
+                  </tr>
+                ))}
+              </DataTable>
             </li>
           ))}
         </ul>

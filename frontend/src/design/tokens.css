@@ -1,0 +1,43 @@
+@import "@fontsource/michroma/latin-400.css";
+@import "@fontsource/ibm-plex-mono/latin-400.css";
+@import "@fontsource/ibm-plex-mono/latin-600.css";
+
+:root {
+  --ink: #17171b;
+  --paper: #ededee;
+  --plate: #24252a;
+  --key: #34353c;
+  --line: #404148;
+  --muted: #adaeb7;
+  --lime: #c0ef00;
+  --blue: #5ab4ee;
+  --mint: #12df98;
+  --display: Michroma, "Segoe UI", sans-serif;
+  --yellow: #f4df43;
+  --violet: #b49aff;
+  --mono: "IBM Plex Mono", Consolas, monospace;
+  --danger: #ff98b6;
+  --field-line: #62636d;
+  --inverse-muted: #555660;
+  --inverse-key: #d3d3da;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --caption: 12px;
+  --control: 14px;
+  --body: 15px;
+  --section: 16px;
+  --title: clamp(23px, 2.5vw, 38px);
+  --rule: 1px solid var(--line);
+  --radius: 4px;
+  --panel-radius: 8px;
+  --layer-base: 0;
+  --layer-nav: 10;
+  --layer-dialog: 20;
+  color-scheme: dark;
+  background: var(--ink);
+  color: var(--paper);
+  font: 400 var(--body)/1.5 var(--mono);
+}
