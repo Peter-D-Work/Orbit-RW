@@ -97,3 +97,50 @@
 .ms-inspector dl > div:focus-within { border-color: var(--lime); }
 .ms-diagnostics h2 { border: 0; padding: 0; }
 .ms-history button { padding-inline: var(--space-2); }
+
+.ms-sim {
+  position: absolute;
+  z-index: var(--layer-nav);
+  top: var(--space-3);
+  right: var(--space-3);
+  width: min(300px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
+  overflow: auto;
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  background: var(--ink);
+  border: var(--rule);
+  border-radius: var(--panel-radius);
+}
+.ms-sim h3 {
+  margin-top: var(--space-2);
+  font-size: var(--caption);
+  color: var(--muted);
+  text-transform: uppercase;
+}
+.ms-sim-row,
+.ms-sim-actions,
+.ms-sim-wrench {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
+}
+.ms-sim-field,
+.ms-sim dl {
+  display: grid;
+  gap: var(--space-1);
+}
+.ms-sim dt {
+  color: var(--muted);
+  font-size: var(--caption);
+}
+.ms-sim dd { margin: 0; }
+.ms-sim .orbit-number { width: 100%; }
+.ms-sim-slider {
+  width: 100%;
+  margin: 0;
+  accent-color: var(--lime);
+}
+.ms-sim-wrench .orbit-number { width: 72px; }

@@ -469,6 +469,27 @@ class ModelImportService:
             root_mjcf_relative_path=bundle.relative_path,
         )
 
+    def compile_for_simulation(self, *, model_id: str, revision_id: str) -> Any:
+        """Compile this revision on CPU for an interactive physics session.
+
+        Reuses ``_compile_revision`` and does not write artifacts or structure.
+        """
+        _robot, revision, _bundle, original_prefix, root_mjcf = self._load_revision_context(
+            model_id=model_id, revision_id=revision_id
+        )
+        outcome = self._compile_revision(
+            original_prefix=original_prefix,
+            root_mjcf=root_mjcf,
+            overrides=list(revision.overrides),
+            unsupported_xml_paths=[],
+        )
+        if outcome.compile_error is not None or outcome.model is None:
+            raise CompileFailed(
+                outcome.compile_error or "compile failed",
+                diagnostics=outcome.diagnostics,
+            )
+        return outcome.model
+
     def _compile_revision(
         self,
         *,

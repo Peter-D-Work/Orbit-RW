@@ -26,6 +26,9 @@ from orbit_backend.domain import DOMAIN_MODELS
 from orbit_backend.mjcf.errors import MjcfImportError
 from orbit_backend.mjcf.routes import router as models_router
 from orbit_backend.models.routes import router as model_library_router
+from orbit_backend.sim.errors import SimulationError
+from orbit_backend.sim.routes import router as simulation_router
+from orbit_backend.sim.store import SimulationSessionStore
 from orbit_backend.projects.routes import router as projects_router
 from orbit_backend.security import error_response, install_security
 from orbit_backend.storage.artifacts import ArtifactStore
@@ -53,14 +56,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
     app.state.session_factory = session_factory
     app.state.artifact_store = ArtifactStore(settings.artifacts_root)
+    app.state.sim_sessions = SimulationSessionStore()
 
     install_security(app, settings)
     app.include_router(router)
     app.include_router(projects_router)
     app.include_router(model_library_router)
     app.include_router(models_router)
+    app.include_router(simulation_router)
     app.add_exception_handler(ArtifactError, _artifact_error_handler)
     app.add_exception_handler(MjcfImportError, _mjcf_import_error_handler)
+    app.add_exception_handler(SimulationError, _simulation_error_handler)
     app.add_exception_handler(RequestValidationError, _validation_error_handler)
     app.add_exception_handler(StarletteHTTPException, _http_error_handler)
 
@@ -86,6 +92,12 @@ async def _artifact_error_handler(_request: Request, exc: Exception) -> JSONResp
 async def _mjcf_import_error_handler(_request: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, MjcfImportError)
     return error_response(exc.http_status, exc.code, str(exc))
+
+
+async def _simulation_error_handler(_request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, SimulationError)
+    details = getattr(exc, "diagnostics", None)
+    return error_response(exc.http_status, exc.code, str(exc), details=details or [])
 
 
 async def _validation_error_handler(_request: Request, exc: Exception) -> JSONResponse:
