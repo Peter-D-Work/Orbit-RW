@@ -1,0 +1,551 @@
+"""Static TaskRevision ↔ ModelRevision contract validation.
+
+Checks component registration, parameter schemas, model entity references,
+observation/action dimensions, and declared units. Returns precise diagnostic
+items (level/code/message/target) without launching GPU simulation.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from orbit_backend.domain import TaskComponentRef, TaskRevision
+from orbit_backend.mjcf.structure import Diagnostic
+from orbit_backend.tasks.plugins import PluginLoadError, load_plugin_ref
+from orbit_backend.tasks.registry import (
+    BuiltinComponent,
+    ParamSpec,
+    RefKind,
+    TASK_SECTIONS,
+    TaskSection,
+    get_component,
+)
+
+ValidationLevel = Literal["ERROR", "WARNING"]
+
+
+@dataclass(frozen=True)
+class ValidationItem:
+    level: ValidationLevel
+    code: str
+    message: str
+    target: str
+
+    def as_dict(self) -> dict[str, str]:
+        return {
+            "level": self.level,
+            "code": self.code,
+            "message": self.message,
+            "target": self.target,
+        }
+
+
+@dataclass(frozen=True)
+class TaskValidationResult:
+    status: Literal["valid", "invalid"]
+    diagnostics: list[ValidationItem]
+    observation_dim: int | None
+    action_dim: int | None
+    plugin_hashes: dict[str, str]
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "diagnostics": [item.as_dict() for item in self.diagnostics],
+            "observation_dim": self.observation_dim,
+            "action_dim": self.action_dim,
+            "plugin_hashes": dict(self.plugin_hashes),
+        }
+
+
+def validate_task_against_model(
+    task: TaskRevision,
+    model_structure: dict[str, Any],
+    *,
+    plugins_root: Path | None = None,
+) -> TaskValidationResult:
+    """Validate a task revision against an extracted model structure tree."""
+    diagnostics: list[ValidationItem] = []
+    plugin_hashes: dict[str, str] = {}
+    catalog = _ModelCatalog(model_structure)
+
+    obs_dim = 0
+    action_dim = 0
+    last_action_slots: list[str] = []
+
+    for section in TASK_SECTIONS:
+        components: list[TaskComponentRef] = getattr(task, section)
+        for index, component in enumerate(components):
+            target = f"{section}[{index}].{component.name}"
+            resolved = _resolve_component(
+                component,
+                section=section,
+                target=target,
+                diagnostics=diagnostics,
+                plugins_root=plugins_root,
+                plugin_hashes=plugin_hashes,
+            )
+            if resolved is None:
+                continue
+
+            params = dict(component.params)
+            _validate_params(resolved, params, target=target, diagnostics=diagnostics)
+            resolved_refs = _resolve_and_check_refs(
+                resolved,
+                params,
+                catalog=catalog,
+                target=target,
+                diagnostics=diagnostics,
+            )
+
+            dim = _compute_dim(resolved, params, resolved_refs)
+            if section == "observations":
+                if resolved.component_type == "last_action":
+                    last_action_slots.append(target)
+                elif dim is not None:
+                    obs_dim += dim
+            elif section == "actions" and dim is not None:
+                action_dim += dim
+
+    for slot in last_action_slots:
+        if action_dim <= 0:
+            diagnostics.append(
+                ValidationItem(
+                    level="ERROR",
+                    code="last_action_requires_actions",
+                    message="last_action observation requires a resolvable action dimension",
+                    target=slot,
+                )
+            )
+        else:
+            obs_dim += action_dim
+
+    if action_dim > 0 and catalog.actuator_count > 0 and action_dim != catalog.actuator_count:
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code="action_dim_mismatch",
+                message=(
+                    f"action dimension {action_dim} does not match model actuator count "
+                    f"{catalog.actuator_count}"
+                ),
+                target="actions",
+            )
+        )
+
+    errors = [item for item in diagnostics if item.level == "ERROR"]
+    status: Literal["valid", "invalid"] = "invalid" if errors else "valid"
+    return TaskValidationResult(
+        status=status,
+        diagnostics=diagnostics,
+        observation_dim=obs_dim if status == "valid" else None,
+        action_dim=action_dim if action_dim > 0 else (0 if status == "valid" else None),
+        plugin_hashes=plugin_hashes,
+    )
+
+
+def walking_task_template(*, task_id: str, content_sha256: str) -> TaskRevision:
+    """Generic locomotion template using ``*`` refs so it binds across robots."""
+    return TaskRevision(
+        task_id=task_id,
+        revision_number=1,
+        control_dt=0.02,
+        decimation=4,
+        commands=[
+            TaskComponentRef(name="velocity", component_type="uniform_velocity", params={}),
+        ],
+        observations=[
+            TaskComponentRef(
+                name="base_lin_vel",
+                component_type="base_lin_vel",
+                params={"body_name": "__BASE_BODY__"},
+            ),
+            TaskComponentRef(
+                name="base_ang_vel",
+                component_type="base_ang_vel",
+                params={"body_name": "__BASE_BODY__"},
+            ),
+            TaskComponentRef(
+                name="projected_gravity",
+                component_type="projected_gravity",
+                params={"body_name": "__BASE_BODY__"},
+            ),
+            TaskComponentRef(
+                name="joint_pos",
+                component_type="joint_pos",
+                params={"joint_names": ["*"]},
+            ),
+            TaskComponentRef(
+                name="joint_vel",
+                component_type="joint_vel",
+                params={"joint_names": ["*"]},
+            ),
+            TaskComponentRef(name="last_action", component_type="last_action", params={}),
+        ],
+        actions=[
+            TaskComponentRef(
+                name="joint_pos",
+                component_type="joint_position",
+                params={"actuator_names": ["*"]},
+            ),
+        ],
+        rewards=[
+            TaskComponentRef(
+                name="track_lin_vel",
+                component_type="track_lin_vel_xy",
+                params={"body_name": "__BASE_BODY__", "std": 0.5},
+                weight=1.0,
+            ),
+            TaskComponentRef(
+                name="track_ang_vel",
+                component_type="track_ang_vel_z",
+                params={"body_name": "__BASE_BODY__", "std": 0.5},
+                weight=0.5,
+            ),
+            TaskComponentRef(
+                name="orientation",
+                component_type="flat_orientation_l2",
+                params={"body_name": "__BASE_BODY__"},
+                weight=-1.0,
+            ),
+            TaskComponentRef(
+                name="action_rate",
+                component_type="action_rate_l2",
+                params={},
+                weight=-0.01,
+            ),
+        ],
+        terminations=[
+            TaskComponentRef(
+                name="bad_orientation",
+                component_type="bad_orientation",
+                params={"body_name": "__BASE_BODY__", "limit_angle": 1.0},
+            ),
+            TaskComponentRef(
+                name="time_out",
+                component_type="time_out",
+                params={"max_episode_steps": 1000},
+            ),
+        ],
+        events=[
+            TaskComponentRef(
+                name="reset_root",
+                component_type="reset_root_state",
+                params={"body_name": "__BASE_BODY__"},
+            ),
+            TaskComponentRef(
+                name="reset_joints",
+                component_type="reset_joints",
+                params={"joint_names": ["*"]},
+            ),
+        ],
+        randomization=[],
+        curriculum=[],
+        content_sha256=content_sha256,
+    )
+
+
+def bind_walking_template(task: TaskRevision, *, base_body: str) -> TaskRevision:
+    """Replace ``__BASE_BODY__`` placeholders with a concrete model body name."""
+
+    def _bind_list(items: list[TaskComponentRef]) -> list[TaskComponentRef]:
+        bound: list[TaskComponentRef] = []
+        for item in items:
+            params = {
+                key: (base_body if value == "__BASE_BODY__" else value)
+                for key, value in item.params.items()
+            }
+            bound.append(
+                TaskComponentRef(
+                    name=item.name,
+                    component_type=item.component_type,
+                    params=params,
+                    weight=item.weight,
+                )
+            )
+        return bound
+
+    return TaskRevision(
+        id=task.id,
+        task_id=task.task_id,
+        revision_number=task.revision_number,
+        parent_revision_id=task.parent_revision_id,
+        control_dt=task.control_dt,
+        decimation=task.decimation,
+        commands=_bind_list(task.commands),
+        observations=_bind_list(task.observations),
+        actions=_bind_list(task.actions),
+        rewards=_bind_list(task.rewards),
+        terminations=_bind_list(task.terminations),
+        events=_bind_list(task.events),
+        randomization=_bind_list(task.randomization),
+        curriculum=_bind_list(task.curriculum),
+        content_sha256=task.content_sha256,
+        created_at=task.created_at,
+    )
+
+
+class _ModelCatalog:
+    def __init__(self, structure: dict[str, Any]) -> None:
+        self.bodies = _named_set(structure.get("bodies"))
+        self.joints = _named_set(structure.get("joints"))
+        self.hinge_joints = {
+            str(item.get("name") or "")
+            for item in structure.get("joints") or []
+            if isinstance(item, dict) and item.get("type") == "hinge" and item.get("name")
+        }
+        self.actuators = _named_set(structure.get("actuators"))
+        self.sensors = _named_set(structure.get("sensors"))
+        self.geoms = _named_set(structure.get("geoms"))
+        self.sites = _named_set(structure.get("sites"))
+        self.actuator_count = len(self.actuators)
+
+    def names_for(self, kind: RefKind) -> set[str]:
+        return {
+            "body": self.bodies,
+            "joint": self.joints,
+            "actuator": self.actuators,
+            "sensor": self.sensors,
+            "geom": self.geoms,
+            "site": self.sites,
+        }[kind]
+
+    def expand_star(self, kind: RefKind) -> list[str]:
+        if kind == "joint":
+            return sorted(self.hinge_joints)
+        return sorted(self.names_for(kind))
+
+
+def _named_set(items: Any) -> set[str]:
+    if not isinstance(items, list):
+        return set()
+    return {str(item.get("name") or "") for item in items if isinstance(item, dict) and item.get("name")}
+
+
+def _resolve_component(
+    component: TaskComponentRef,
+    *,
+    section: TaskSection,
+    target: str,
+    diagnostics: list[ValidationItem],
+    plugins_root: Path | None,
+    plugin_hashes: dict[str, str],
+) -> BuiltinComponent | None:
+    ctype = component.component_type
+    if ctype.startswith("plugin://"):
+        if plugins_root is None:
+            diagnostics.append(
+                ValidationItem(
+                    level="ERROR",
+                    code="plugin_root_required",
+                    message="plugin components require a plugins whitelist directory",
+                    target=target,
+                )
+            )
+            return None
+        try:
+            loaded = load_plugin_ref(ctype, plugins_root=plugins_root)
+        except PluginLoadError as exc:
+            diagnostics.append(
+                ValidationItem(level="ERROR", code=exc.code, message=exc.message, target=target)
+            )
+            return None
+        plugin_hashes[ctype] = loaded.sha256
+        return BuiltinComponent(
+            component_type=ctype,
+            section=section,
+            description=f"plugin {loaded.module}:{loaded.symbol}",
+            params_schema={},
+            dim_mode="none",
+        )
+
+    builtin = get_component(ctype)
+    if builtin is None:
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code="unknown_component_type",
+                message=f"component_type {ctype!r} is not in the builtin registry",
+                target=target,
+            )
+        )
+        return None
+    if builtin.section != section:
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code="component_section_mismatch",
+                message=(
+                    f"component {ctype!r} belongs to section {builtin.section!r}, "
+                    f"not {section!r}"
+                ),
+                target=target,
+            )
+        )
+        return None
+    return builtin
+
+
+def _validate_params(
+    component: BuiltinComponent,
+    params: dict[str, Any],
+    *,
+    target: str,
+    diagnostics: list[ValidationItem],
+) -> None:
+    schema = component.params_schema
+    for key in params:
+        if key not in schema:
+            diagnostics.append(
+                ValidationItem(
+                    level="ERROR",
+                    code="unknown_param",
+                    message=f"unknown parameter {key!r} for {component.component_type}",
+                    target=f"{target}.params.{key}",
+                )
+            )
+    for key, spec in schema.items():
+        if key not in params:
+            if spec.required and spec.default is None:
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code="missing_param",
+                        message=f"missing required parameter {key!r}",
+                        target=f"{target}.params.{key}",
+                    )
+                )
+            continue
+        _check_param_type(spec, params[key], target=f"{target}.params.{key}", diagnostics=diagnostics)
+
+
+def _check_param_type(
+    spec: ParamSpec,
+    value: Any,
+    *,
+    target: str,
+    diagnostics: list[ValidationItem],
+) -> None:
+    expected = spec.type
+    ok = False
+    if expected == "float":
+        ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+    elif expected == "int":
+        ok = isinstance(value, int) and not isinstance(value, bool)
+    elif expected == "bool":
+        ok = isinstance(value, bool)
+    elif expected == "string":
+        ok = isinstance(value, str) and bool(value)
+    elif expected == "float_list":
+        ok = isinstance(value, list) and all(
+            isinstance(item, (int, float)) and not isinstance(item, bool) for item in value
+        )
+    elif expected == "string_list":
+        ok = isinstance(value, list) and all(isinstance(item, str) and item for item in value)
+    if not ok:
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code="param_type_mismatch",
+                message=f"parameter type mismatch: expected {expected}",
+                target=target,
+            )
+        )
+        return
+    if expected == "string_list" and value == ["*"] and not spec.allow_star:
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code="star_not_allowed",
+                message="['*'] expansion is not allowed for this parameter",
+                target=target,
+            )
+        )
+
+
+def _resolve_and_check_refs(
+    component: BuiltinComponent,
+    params: dict[str, Any],
+    *,
+    catalog: _ModelCatalog,
+    target: str,
+    diagnostics: list[ValidationItem],
+) -> dict[str, list[str]]:
+    resolved: dict[str, list[str]] = {}
+    for param_name, kind in component.ref_params.items():
+        raw = params.get(param_name)
+        if raw is None:
+            default = component.params_schema.get(param_name)
+            if default is not None and default.default is not None:
+                raw = default.default
+            else:
+                continue
+        names: list[str]
+        if isinstance(raw, str):
+            names = [raw]
+        elif isinstance(raw, list) and raw == ["*"]:
+            names = catalog.expand_star(kind)
+            if not names:
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code="star_expansion_empty",
+                        message=f"['*'] expanded to zero {kind} entities on the model",
+                        target=f"{target}.params.{param_name}",
+                    )
+                )
+        elif isinstance(raw, list):
+            names = [str(item) for item in raw]
+        else:
+            continue
+
+        known = catalog.names_for(kind)
+        for name in names:
+            if name not in known:
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code=f"unknown_{kind}",
+                        message=f"{kind} {name!r} does not exist on the bound ModelRevision",
+                        target=f"{target}.params.{param_name}",
+                    )
+                )
+        resolved[param_name] = names
+        params[param_name] = names
+    return resolved
+
+
+def _compute_dim(
+    component: BuiltinComponent,
+    params: dict[str, Any],
+    resolved_refs: dict[str, list[str]],
+) -> int | None:
+    if component.dim_mode == "none":
+        return None
+    if component.dim_mode == "fixed":
+        return component.dim_fixed or 0
+    if component.dim_mode == "refs":
+        key = component.dim_refs_param
+        if key is None:
+            return None
+        names = resolved_refs.get(key)
+        if names is None:
+            raw = params.get(key)
+            if isinstance(raw, list):
+                names = [str(item) for item in raw]
+            elif isinstance(raw, str):
+                names = [raw]
+            else:
+                return None
+        return len(names) * component.dim_per_ref
+    return None
+
+
+def diagnostics_as_structure_items(items: list[ValidationItem]) -> list[Diagnostic]:
+    """Adapt task validation items to the MJCF Diagnostic dataclass when needed."""
+    return [
+        Diagnostic(level=item.level, code=item.code, message=item.message, target=item.target)
+        for item in items
+    ]
