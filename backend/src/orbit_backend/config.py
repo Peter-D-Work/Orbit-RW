@@ -59,6 +59,11 @@ class Settings:
         return self.workspace / "artifacts"
 
     @property
+    def plugins_root(self) -> Path:
+        """Whitelist directory for controlled Task Studio Python plugins."""
+        return self.workspace / "plugins"
+
+    @property
     def db_url(self) -> str:
         return f"sqlite:///{self.db_path}"
 
