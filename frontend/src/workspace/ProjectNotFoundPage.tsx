@@ -16,7 +16,7 @@ export function ProjectNotFoundPage({ projectId, serviceLabel }: Props) {
       <p className="ws-error" role="alert">
         Unknown project ID: {projectId}
       </p>
-      <p className="ws-muted">This is not Model Studio. Open a project from the workspace list.</p>
+      <p className="ws-muted">Check the project link or return to the project list.</p>
     </main>
   );
 }

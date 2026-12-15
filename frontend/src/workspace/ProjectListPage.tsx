@@ -1,3 +1,5 @@
+import { Badge } from "../ui/Orbit";
+import { OrbitDiagram } from "./Workspace";
 import { useEffect, useState, type FormEvent } from "react";
 import { archiveProject, createProject, listProjects, renameProject, type ApiError, type Project } from "./api";
 
@@ -88,17 +90,18 @@ export function ProjectListPage({ serviceLabel }: Props) {
   const empty = projects !== null && projects.length === 0 && error == null;
 
   return (
-    <main className="ws-shell">
+    <main className="ws-shell ws-home">
       <header className="ws-header">
         <div>
-          <h1>{serviceLabel}</h1>
-          <p>Projects in this workspace</p>
+          <h1>Workspace</h1>
+          <p>{serviceLabel}</p>
         </div>
       </header>
 
       {error ? <p className="ws-error" role="alert">{error}</p> : null}
 
       <section className="ws-panel">
+        <OrbitDiagram />
         <h2>Create project</h2>
         <form className="ws-form" onSubmit={onCreate}>
           <input
@@ -106,6 +109,7 @@ export function ProjectListPage({ serviceLabel }: Props) {
             value={name}
             onChange={(event) => setName(event.target.value)}
             placeholder="Project name"
+            id="project-name"
             disabled={busy}
           />
           <button type="submit" disabled={busy || !name.trim()}>
@@ -115,24 +119,24 @@ export function ProjectListPage({ serviceLabel }: Props) {
       </section>
 
       <section className="ws-panel">
-        <h2>Project list</h2>
+        <h2>Projects <Badge tone="lime">{projects?.length ?? "–"}</Badge></h2>
         {projects === null ? <p className="ws-muted">Loading projects…</p> : null}
         {empty ? (
           <p className="ws-empty">
-            No projects yet. Create one above to open an Overview. The workspace entry is this project
-            list, not a hand-typed model revision URL.
+            No projects yet. <a href="#project-name">Create your first project</a> to import a model.
           </p>
         ) : null}
         {projects && projects.length > 0 ? (
           <ul className="ws-list">
-            {projects.map((project) => (
+            {projects.map((project, index) => (
               <li key={project.id} className="ws-list-item">
+                <span className="ws-index">{String(index + 1).padStart(2, "0")}</span>
                 <div>
                   <a href={`/projects/${project.id}`}>{project.name}</a>
-                  <p className="ws-muted">{project.description || "No description"}</p>
+                  <p className="ws-muted">{project.description || new Date(project.updated_at).toLocaleString()}</p>
                 </div>
                 <div className="ws-actions">
-                  <a href={`/projects/${project.id}`}>Open</a>
+                  <a href={`/projects/${project.id}`}>Open ↗</a>
                   <button type="button" disabled={busy} onClick={() => void onRename(project)}>
                     Rename
                   </button>

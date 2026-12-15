@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { getProjectOverview, type ApiError, type ProjectOverview } from "./api";
+import { MetricRow } from "../ui/Orbit";
 import { ModelLibraryPanel } from "./ModelLibraryPanel";
 
 type Props = {
@@ -11,9 +12,12 @@ export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
   const [overview, setOverview] = useState<ProjectOverview | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const [modelCount, setModelCount] = useState<number>();
+
   useEffect(() => {
     let cancelled = false;
     setOverview(null);
+    setModelCount(undefined);
     setError(null);
     void getProjectOverview(projectId)
       .then((data) => {
@@ -44,7 +48,7 @@ export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
         <p className="ws-error" role="alert">
           {error}
         </p>
-        <p className="ws-muted">Unknown or archived project ID. This is not Model Studio.</p>
+        <p className="ws-muted">Check the project link or return to the project list.</p>
       </main>
     );
   }
@@ -65,6 +69,7 @@ export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
   }
 
   const { project, counts, running_experiments: running } = overview;
+  const models = modelCount ?? counts.models;
 
   return (
     <main className="ws-shell">
@@ -81,34 +86,26 @@ export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
       <section className="ws-panel">
         <h2>Summary</h2>
         <p className="ws-muted">{project.description || "No description"}</p>
-        <ul className="ws-counts">
-          <li>
-            <strong>{counts.models}</strong> models
-          </li>
-          <li>
-            <strong>{counts.tasks}</strong> tasks
-          </li>
-          <li>
-            <strong>{counts.experiments}</strong> experiments
-          </li>
+        <ul className="ws-counts orbit-stack">
+          <MetricRow icon="models" label="Models" value={models} tone="mint" />
+          <MetricRow icon="tasks" label="Tasks" value={counts.tasks} tone="blue" />
+          <MetricRow icon="experiments" label="Experiments" value={counts.experiments} tone="violet" />
         </ul>
-        {counts.models === 0 && counts.tasks === 0 && counts.experiments === 0 ? (
+        {models === 0 && counts.tasks === 0 && counts.experiments === 0 ? (
           <p className="ws-empty">
-            This project has no models, tasks, or experiments yet. Import a model below instead of typing
-            internal IDs.
+            Import a model to get started.
           </p>
         ) : null}
       </section>
 
-      <ModelLibraryPanel projectId={projectId} />
+      <ModelLibraryPanel projectId={projectId} onCount={setModelCount} />
 
       <section className="ws-panel">
         <h2>Training</h2>
-        {running > 0 ? (
-          <p>{running} experiment run(s) currently active. Switching projects does not stop them.</p>
-        ) : (
-          <p className="ws-muted">No running training in this project.</p>
-        )}
+        <ul className="orbit-stack">
+          <MetricRow icon="training" label="Active runs" value={running} tone={running ? "lime" : "neutral"} />
+        </ul>
+        <p className="ws-muted">{running ? "Training continues when you switch projects." : "No running training in this project."}</p>
       </section>
     </main>
   );

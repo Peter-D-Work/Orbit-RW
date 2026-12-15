@@ -1,0 +1,43 @@
+import { Brand } from "../ui/Orbit";
+import type { ReactNode } from "react";
+
+export function Workspace({ children, home }: { children: ReactNode; home: boolean }) {
+  return (
+    <div className="ws">
+      <header className="ws-bar">
+        <Brand />
+        <nav aria-label="Workspace">
+          <a href="/" aria-current={home ? "page" : undefined}>Projects</a>
+          {!home && <span aria-current="page">Overview</span>}
+        </nav>
+      </header>
+      {children}
+      <footer className="ws-bar">
+        <span>Orbit Studio / Robot training</span>
+        <a href="#root">↑ Top</a>
+      </footer>
+    </div>
+  );
+}
+
+export function OrbitDiagram() {
+  return (
+    <svg className="ws-diagram" viewBox="0 0 400 230" fill="none" aria-hidden="true">
+      <path stroke="#414148" strokeDasharray="3 5" d="M0 115H400M200 0V230" />
+      <path stroke="#aaaab0" d="M0 12H24M12 0V24M376 218H400M388 206V230" />
+      <g transform="translate(200 115) rotate(-21)">
+        <ellipse rx="187" ry="63" stroke="currentColor" strokeDasharray="2 4" />
+        {Array.from({ length: 48 }, (_, index) => {
+          const angle = index * Math.PI / 24;
+          return (
+            <ellipse key={index} cx={116 * Math.cos(angle)} cy={44 * Math.sin(angle)}
+              rx={13 + 27 * Math.abs(Math.cos(angle))} ry="40"
+              stroke={index < 24 ? "#b9c1bf" : "#5b6565"} />
+          );
+        })}
+        <circle cx="187" r="6" fill="currentColor" />
+        <path stroke="currentColor" strokeWidth="2" d="M-9 0H9M0 -9V9" />
+      </g>
+    </svg>
+  );
+}
