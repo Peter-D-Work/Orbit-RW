@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { getProjectOverview, type ApiError, type ProjectOverview } from "./api";
 import { MetricRow, Feedback } from "../design";
 import { ModelLibraryPanel } from "./ModelLibraryPanel";
+import { listProjectTasks, sceneStudioHref } from "../sceneStudio/api";
+import type { TaskSummary } from "../sceneStudio/types";
 
 type Props = {
   projectId: string;
@@ -11,6 +13,7 @@ type Props = {
 export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
   const [overview, setOverview] = useState<ProjectOverview | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [tasks, setTasks] = useState<TaskSummary[] | null>(null);
 
   const [modelCount, setModelCount] = useState<number>();
 
@@ -18,6 +21,7 @@ export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
     let cancelled = false;
     setOverview(null);
     setModelCount(undefined);
+    setTasks(null);
     setError(null);
     void getProjectOverview(projectId)
       .then((data) => {
@@ -28,6 +32,17 @@ export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
       .catch((err: ApiError) => {
         if (!cancelled) {
           setError(err.message || `Project not found: ${projectId}`);
+        }
+      });
+    void listProjectTasks(projectId)
+      .then((items) => {
+        if (!cancelled) {
+          setTasks(items);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setTasks([]);
         }
       });
     return () => {
@@ -99,6 +114,25 @@ export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
       </section>
 
       <ModelLibraryPanel projectId={projectId} onCount={setModelCount} />
+
+      <section className="ws-panel" aria-label="Tasks">
+        <h2>Tasks</h2>
+        {tasks === null ? <Feedback kind="loading">Loading tasks…</Feedback> : null}
+        {tasks && tasks.length === 0 ? (
+          <Feedback kind="empty">No tasks yet. Create a task via API to configure its scene.</Feedback>
+        ) : null}
+        {tasks && tasks.length > 0 ? (
+          <ul className="orbit-stack">
+            {tasks.map((task) => (
+              <li key={task.task_id}>
+                <a href={sceneStudioHref(projectId, task.task_id, task.latest_revision_id)}>
+                  {task.name} · scene rev #{task.latest_revision_number}
+                </a>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </section>
 
       <section className="ws-panel">
         <h2>Training</h2>

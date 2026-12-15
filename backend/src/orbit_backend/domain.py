@@ -132,6 +132,22 @@ class TaskComponentRef(DomainModel):
     weight: float | None = None
 
 
+def _default_task_scene() -> Any:
+    from orbit_backend.tasks.scene import default_task_scene
+
+    return default_task_scene()
+
+
+def _coerce_task_scene(value: Any) -> Any:
+    from orbit_backend.tasks.scene import TaskScene, default_task_scene
+
+    if value is None or value == {}:
+        return default_task_scene()
+    if isinstance(value, TaskScene):
+        return value
+    return TaskScene.model_validate(value)
+
+
 class TaskRevision(ImmutableDomainModel):
     id: TaskRevisionId = Field(default_factory=partial(new_id, "trev"))
     task_id: TaskId
@@ -147,8 +163,15 @@ class TaskRevision(ImmutableDomainModel):
     events: list[TaskComponentRef] = Field(default_factory=list)
     randomization: list[TaskComponentRef] = Field(default_factory=list)
     curriculum: list[TaskComponentRef] = Field(default_factory=list)
+    # Nested TaskScene (see orbit_backend.tasks.scene); Any avoids import cycle at class body.
+    scene: Any = Field(default_factory=_default_task_scene)
     content_sha256: Sha256
     created_at: datetime = Field(default_factory=utcnow)
+
+    @field_validator("scene", mode="before")
+    @classmethod
+    def _coerce_scene(cls, value: Any) -> Any:
+        return _coerce_task_scene(value)
 
 
 class SimulationBackend(DomainModel):

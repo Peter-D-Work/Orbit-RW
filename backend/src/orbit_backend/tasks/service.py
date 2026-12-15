@@ -19,6 +19,7 @@ from orbit_backend.domain import (
 )
 from orbit_backend.mjcf.service import ModelImportService
 from orbit_backend.tasks.hashing import task_content_sha256
+from orbit_backend.tasks.scene import TaskScene, default_task_scene
 from orbit_backend.tasks.validate import TaskValidationResult, validate_task_against_model
 
 
@@ -27,6 +28,12 @@ class TaskCreateResult:
     task: TaskDefinition
     revision: TaskRevision
     dry_run: bool = False
+
+
+@dataclass(frozen=True)
+class TaskListItem:
+    task: TaskDefinition
+    latest_revision: TaskRevision
 
 
 class TaskService:
@@ -49,6 +56,7 @@ class TaskService:
         events: list[TaskComponentRef] | None = None,
         randomization: list[TaskComponentRef] | None = None,
         curriculum: list[TaskComponentRef] | None = None,
+        scene: TaskScene | None = None,
         dry_run: bool = False,
     ) -> TaskCreateResult:
         project = Repository(self._session, Project).get(project_id)
@@ -63,6 +71,7 @@ class TaskService:
         events = events or []
         randomization = randomization or []
         curriculum = curriculum or []
+        scene = scene if scene is not None else default_task_scene()
         digest = task_content_sha256(
             control_dt=control_dt,
             decimation=decimation,
@@ -74,6 +83,7 @@ class TaskService:
             events=events,
             randomization=randomization,
             curriculum=curriculum,
+            scene=scene,
         )
 
         if dry_run:
@@ -91,6 +101,7 @@ class TaskService:
                 events=events,
                 randomization=randomization,
                 curriculum=curriculum,
+                scene=scene,
                 content_sha256=digest,
             )
             return TaskCreateResult(task=task, revision=revision, dry_run=True)
@@ -112,11 +123,26 @@ class TaskService:
                 events=events,
                 randomization=randomization,
                 curriculum=curriculum,
+                scene=scene,
                 content_sha256=digest,
             )
         )
         task.updated_at = utcnow()
         return TaskCreateResult(task=task, revision=revision, dry_run=False)
+
+    def list_tasks(self, *, project_id: str) -> list[TaskListItem]:
+        project = Repository(self._session, Project).get(project_id)
+        if project is None:
+            raise LookupError(project_id)
+        tasks = Repository(self._session, TaskDefinition).find(project_id=project_id, limit=10_000)
+        items: list[TaskListItem] = []
+        for task in sorted(tasks, key=lambda item: item.name.lower()):
+            revisions = Repository(self._session, TaskRevision).find(task_id=task.id, limit=10_000)
+            if not revisions:
+                continue
+            latest = max(revisions, key=lambda item: item.revision_number)
+            items.append(TaskListItem(task=task, latest_revision=latest))
+        return items
 
     def get_revision(self, *, task_id: str, revision_id: str) -> TaskRevision:
         task = Repository(self._session, TaskDefinition).get(task_id)
@@ -125,6 +151,81 @@ class TaskService:
         revision = Repository(self._session, TaskRevision).get(revision_id)
         if revision is None or revision.task_id != task_id:
             raise LookupError(revision_id)
+        return revision
+
+    def get_task(self, *, task_id: str) -> TaskDefinition:
+        task = Repository(self._session, TaskDefinition).get(task_id)
+        if task is None:
+            raise LookupError(task_id)
+        return task
+
+    def create_revision(
+        self,
+        *,
+        task_id: str,
+        parent_revision_id: str,
+        scene: TaskScene | None = None,
+        control_dt: float | None = None,
+        decimation: int | None = None,
+        commands: list[TaskComponentRef] | None = None,
+        observations: list[TaskComponentRef] | None = None,
+        actions: list[TaskComponentRef] | None = None,
+        rewards: list[TaskComponentRef] | None = None,
+        terminations: list[TaskComponentRef] | None = None,
+        events: list[TaskComponentRef] | None = None,
+        randomization: list[TaskComponentRef] | None = None,
+        curriculum: list[TaskComponentRef] | None = None,
+    ) -> TaskRevision:
+        task = self.get_task(task_id=task_id)
+        parent = self.get_revision(task_id=task_id, revision_id=parent_revision_id)
+        existing = Repository(self._session, TaskRevision).find(task_id=task_id, limit=10_000)
+        next_number = max((item.revision_number for item in existing), default=0) + 1
+
+        next_scene = scene if scene is not None else _as_scene(parent.scene)
+        next_control_dt = control_dt if control_dt is not None else parent.control_dt
+        next_decimation = decimation if decimation is not None else parent.decimation
+        next_commands = commands if commands is not None else list(parent.commands)
+        next_observations = observations if observations is not None else list(parent.observations)
+        next_actions = actions if actions is not None else list(parent.actions)
+        next_rewards = rewards if rewards is not None else list(parent.rewards)
+        next_terminations = terminations if terminations is not None else list(parent.terminations)
+        next_events = events if events is not None else list(parent.events)
+        next_randomization = randomization if randomization is not None else list(parent.randomization)
+        next_curriculum = curriculum if curriculum is not None else list(parent.curriculum)
+
+        digest = task_content_sha256(
+            control_dt=next_control_dt,
+            decimation=next_decimation,
+            commands=next_commands,
+            observations=next_observations,
+            actions=next_actions,
+            rewards=next_rewards,
+            terminations=next_terminations,
+            events=next_events,
+            randomization=next_randomization,
+            curriculum=next_curriculum,
+            scene=next_scene,
+        )
+        revision = Repository(self._session, TaskRevision).add(
+            TaskRevision(
+                task_id=task.id,
+                revision_number=next_number,
+                parent_revision_id=parent.id,
+                control_dt=next_control_dt,
+                decimation=next_decimation,
+                commands=next_commands,
+                observations=next_observations,
+                actions=next_actions,
+                rewards=next_rewards,
+                terminations=next_terminations,
+                events=next_events,
+                randomization=next_randomization,
+                curriculum=next_curriculum,
+                scene=next_scene,
+                content_sha256=digest,
+            )
+        )
+        task.updated_at = utcnow()
         return revision
 
     def validate_revision(
@@ -149,3 +250,9 @@ class TaskService:
             inspected.structure,
             plugins_root=self._plugins_root,
         )
+
+
+def _as_scene(value: Any) -> TaskScene:
+    if isinstance(value, TaskScene):
+        return value
+    return TaskScene.model_validate(value)

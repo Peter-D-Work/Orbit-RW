@@ -5,11 +5,12 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from orbit_backend.db.engine import session_scope
 from orbit_backend.domain import TaskComponentRef
 from orbit_backend.tasks.registry import TASK_SECTIONS, TaskSection, list_components
+from orbit_backend.tasks.scene import TaskScene
 from orbit_backend.tasks.service import TaskService
 
 router = APIRouter(tags=["tasks"])
@@ -62,7 +63,25 @@ class TaskCreateIn(BaseModel):
     events: list[TaskComponentIn] = Field(default_factory=list)
     randomization: list[TaskComponentIn] = Field(default_factory=list)
     curriculum: list[TaskComponentIn] = Field(default_factory=list)
+    scene: dict[str, Any] | None = None
     dry_run: bool = False
+
+
+class TaskRevisionCreateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    parent_revision_id: str
+    scene: dict[str, Any] | None = None
+    control_dt: float | None = Field(default=None, gt=0)
+    decimation: int | None = Field(default=None, ge=1)
+    commands: list[TaskComponentIn] | None = None
+    observations: list[TaskComponentIn] | None = None
+    actions: list[TaskComponentIn] | None = None
+    rewards: list[TaskComponentIn] | None = None
+    terminations: list[TaskComponentIn] | None = None
+    events: list[TaskComponentIn] | None = None
+    randomization: list[TaskComponentIn] | None = None
+    curriculum: list[TaskComponentIn] | None = None
 
 
 class TaskRevisionOut(BaseModel):
@@ -71,7 +90,9 @@ class TaskRevisionOut(BaseModel):
     task_id: str
     revision_id: str
     name: str
+    project_id: str
     revision_number: int
+    parent_revision_id: str | None = None
     control_dt: float
     decimation: int
     commands: list[dict[str, Any]]
@@ -82,8 +103,20 @@ class TaskRevisionOut(BaseModel):
     events: list[dict[str, Any]]
     randomization: list[dict[str, Any]]
     curriculum: list[dict[str, Any]]
+    scene: dict[str, Any]
     content_sha256: str
     dry_run: bool = False
+
+
+class TaskSummaryOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str
+    name: str
+    project_id: str
+    latest_revision_id: str
+    latest_revision_number: int
+    content_sha256: str
 
 
 class ValidateTaskIn(BaseModel):
@@ -135,12 +168,35 @@ def get_task_sections() -> dict[str, list[str]]:
     return {"sections": list(TASK_SECTIONS)}
 
 
+@router.get("/api/v1/projects/{project_id}/tasks", response_model=list[TaskSummaryOut])
+def list_project_tasks(project_id: str, request: Request) -> list[TaskSummaryOut]:
+    settings = request.app.state.settings
+    with session_scope(request.app.state.session_factory) as session:
+        service = TaskService(session, plugins_root=settings.plugins_root)
+        try:
+            items = service.list_tasks(project_id=project_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=f"project not found: {exc}") from exc
+        return [
+            TaskSummaryOut(
+                task_id=item.task.id,
+                name=item.task.name,
+                project_id=item.task.project_id,
+                latest_revision_id=item.latest_revision.id,
+                latest_revision_number=item.latest_revision.revision_number,
+                content_sha256=item.latest_revision.content_sha256,
+            )
+            for item in items
+        ]
+
+
 @router.post("/api/v1/projects/{project_id}/tasks", status_code=201, response_model=TaskRevisionOut)
 def create_task(project_id: str, body: TaskCreateIn, request: Request) -> TaskRevisionOut:
     settings = request.app.state.settings
     with session_scope(request.app.state.session_factory) as session:
         service = TaskService(session, plugins_root=settings.plugins_root)
         try:
+            scene = _parse_scene(body.scene)
             result = service.create_task(
                 project_id=project_id,
                 name=body.name,
@@ -154,11 +210,73 @@ def create_task(project_id: str, body: TaskCreateIn, request: Request) -> TaskRe
                 events=_to_refs(body.events),
                 randomization=_to_refs(body.randomization),
                 curriculum=_to_refs(body.curriculum),
+                scene=scene,
                 dry_run=body.dry_run,
             )
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=f"project not found: {exc}") from exc
-        return _to_task_response(result.task.name, result.revision, dry_run=result.dry_run)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=exc.errors()) from exc
+        return _to_task_response(
+            result.task.name,
+            result.task.project_id,
+            result.revision,
+            dry_run=result.dry_run,
+        )
+
+
+@router.get(
+    "/api/v1/tasks/{task_id}/revisions/{revision_id}",
+    response_model=TaskRevisionOut,
+)
+def get_task_revision(task_id: str, revision_id: str, request: Request) -> TaskRevisionOut:
+    settings = request.app.state.settings
+    with session_scope(request.app.state.session_factory) as session:
+        service = TaskService(session, plugins_root=settings.plugins_root)
+        try:
+            task = service.get_task(task_id=task_id)
+            revision = service.get_revision(task_id=task_id, revision_id=revision_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=f"resource not found: {exc}") from exc
+        return _to_task_response(task.name, task.project_id, revision, dry_run=False)
+
+
+@router.post(
+    "/api/v1/tasks/{task_id}/revisions",
+    status_code=201,
+    response_model=TaskRevisionOut,
+)
+def create_task_revision(
+    task_id: str,
+    body: TaskRevisionCreateIn,
+    request: Request,
+) -> TaskRevisionOut:
+    settings = request.app.state.settings
+    with session_scope(request.app.state.session_factory) as session:
+        service = TaskService(session, plugins_root=settings.plugins_root)
+        try:
+            task = service.get_task(task_id=task_id)
+            scene = _parse_scene(body.scene) if body.scene is not None else None
+            revision = service.create_revision(
+                task_id=task_id,
+                parent_revision_id=body.parent_revision_id,
+                scene=scene,
+                control_dt=body.control_dt,
+                decimation=body.decimation,
+                commands=_to_refs(body.commands) if body.commands is not None else None,
+                observations=_to_refs(body.observations) if body.observations is not None else None,
+                actions=_to_refs(body.actions) if body.actions is not None else None,
+                rewards=_to_refs(body.rewards) if body.rewards is not None else None,
+                terminations=_to_refs(body.terminations) if body.terminations is not None else None,
+                events=_to_refs(body.events) if body.events is not None else None,
+                randomization=_to_refs(body.randomization) if body.randomization is not None else None,
+                curriculum=_to_refs(body.curriculum) if body.curriculum is not None else None,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=f"resource not found: {exc}") from exc
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=exc.errors()) from exc
+        return _to_task_response(task.name, task.project_id, revision, dry_run=False)
 
 
 @router.post(
@@ -192,6 +310,12 @@ def validate_task(
         )
 
 
+def _parse_scene(payload: dict[str, Any] | None) -> TaskScene | None:
+    if payload is None:
+        return None
+    return TaskScene.model_validate(payload)
+
+
 def _to_refs(items: list[TaskComponentIn]) -> list[TaskComponentRef]:
     return [
         TaskComponentRef(
@@ -204,12 +328,26 @@ def _to_refs(items: list[TaskComponentIn]) -> list[TaskComponentRef]:
     ]
 
 
-def _to_task_response(name: str, revision: Any, *, dry_run: bool) -> TaskRevisionOut:
+def _scene_dict(scene: Any) -> dict[str, Any]:
+    if isinstance(scene, TaskScene):
+        return scene.model_dump(mode="json")
+    return TaskScene.model_validate(scene).model_dump(mode="json")
+
+
+def _to_task_response(
+    name: str,
+    project_id: str,
+    revision: Any,
+    *,
+    dry_run: bool,
+) -> TaskRevisionOut:
     return TaskRevisionOut(
         task_id=revision.task_id,
         revision_id=revision.id,
         name=name,
+        project_id=project_id,
         revision_number=revision.revision_number,
+        parent_revision_id=revision.parent_revision_id,
         control_dt=revision.control_dt,
         decimation=revision.decimation,
         commands=[item.model_dump() for item in revision.commands],
@@ -220,6 +358,7 @@ def _to_task_response(name: str, revision: Any, *, dry_run: bool) -> TaskRevisio
         events=[item.model_dump() for item in revision.events],
         randomization=[item.model_dump() for item in revision.randomization],
         curriculum=[item.model_dump() for item in revision.curriculum],
+        scene=_scene_dict(revision.scene),
         content_sha256=revision.content_sha256,
         dry_run=dry_run,
     )
