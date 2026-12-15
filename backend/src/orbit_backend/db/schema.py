@@ -142,6 +142,7 @@ task_revisions = Table(
     Column("decimation", Integer, nullable=False),
     *[Column(name, JSON, nullable=False) for name in _TASK_COMPONENT_COLUMNS],
     Column("scene", JSON, nullable=False),
+    Column("role_binding", JSON, nullable=False),
     Column("content_sha256", String(64), nullable=False),
     _ts("created_at"),
     UniqueConstraint("task_id", "revision_number", name="uq_task_revisions_task_revision"),

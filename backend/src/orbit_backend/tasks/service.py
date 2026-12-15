@@ -19,6 +19,14 @@ from orbit_backend.domain import (
 )
 from orbit_backend.ids import new_id
 from orbit_backend.mjcf.service import CompileFailed, ModelImportService
+from orbit_backend.tasks.binding import (
+    BindingEvaluation,
+    BindingValidationError,
+    TaskRoleBinding,
+    default_task_role_binding,
+    evaluate_role_binding,
+    is_binding_empty,
+)
 from orbit_backend.tasks.hashing import task_content_sha256
 from orbit_backend.tasks.scene import TaskScene, default_task_scene
 from orbit_backend.tasks.smoke import run_cpu_smoke
@@ -77,6 +85,7 @@ class TaskService:
         randomization: list[TaskComponentRef] | None = None,
         curriculum: list[TaskComponentRef] | None = None,
         scene: TaskScene | None = None,
+        role_binding: TaskRoleBinding | None = None,
         dry_run: bool = False,
     ) -> TaskCreateResult:
         project = Repository(self._session, Project).get(project_id)
@@ -92,6 +101,7 @@ class TaskService:
         randomization = randomization or []
         curriculum = curriculum or []
         scene = scene if scene is not None else default_task_scene()
+        role_binding = role_binding if role_binding is not None else default_task_role_binding()
         digest = task_content_sha256(
             control_dt=control_dt,
             decimation=decimation,
@@ -104,6 +114,7 @@ class TaskService:
             randomization=randomization,
             curriculum=curriculum,
             scene=scene,
+            role_binding=role_binding,
         )
 
         if dry_run:
@@ -122,6 +133,7 @@ class TaskService:
                 randomization=randomization,
                 curriculum=curriculum,
                 scene=scene,
+                role_binding=role_binding,
                 content_sha256=digest,
             )
             return TaskCreateResult(task=task, revision=revision, dry_run=True)
@@ -144,6 +156,7 @@ class TaskService:
                 randomization=randomization,
                 curriculum=curriculum,
                 scene=scene,
+                role_binding=role_binding,
                 content_sha256=digest,
             )
         )
@@ -185,6 +198,9 @@ class TaskService:
         task_id: str,
         parent_revision_id: str,
         scene: TaskScene | None = None,
+        role_binding: TaskRoleBinding | None = None,
+        validate_model_revision_id: str | None = None,
+        artifact_store: Any | None = None,
         control_dt: float | None = None,
         decimation: int | None = None,
         commands: list[TaskComponentRef] | None = None,
@@ -212,6 +228,47 @@ class TaskService:
         next_events = events if events is not None else list(parent.events)
         next_randomization = randomization if randomization is not None else list(parent.randomization)
         next_curriculum = curriculum if curriculum is not None else list(parent.curriculum)
+        next_binding = (
+            role_binding if role_binding is not None else _as_binding(parent.role_binding)
+        )
+
+        if role_binding is not None and not is_binding_empty(role_binding):
+            if not validate_model_revision_id:
+                raise ValueError("model_revision_id is required when saving a non-empty role binding")
+            if artifact_store is None:
+                raise ValueError("artifact_store is required when validating a role binding")
+            draft = TaskRevision(
+                task_id=task.id,
+                revision_number=next_number,
+                parent_revision_id=parent.id,
+                control_dt=next_control_dt,
+                decimation=next_decimation,
+                commands=next_commands,
+                observations=next_observations,
+                actions=next_actions,
+                rewards=next_rewards,
+                terminations=next_terminations,
+                events=next_events,
+                randomization=next_randomization,
+                curriculum=next_curriculum,
+                scene=next_scene,
+                role_binding=next_binding,
+                content_sha256="0" * 64,
+            )
+            evaluation = self.evaluate_role_binding(
+                revision=draft,
+                model_revision_id=validate_model_revision_id,
+                artifact_store=artifact_store,
+                binding=role_binding,
+            )
+            if evaluation.status != "valid":
+                raise BindingValidationError(evaluation)
+            next_binding = TaskRoleBinding.model_validate(
+                {
+                    **role_binding.model_dump(mode="json"),
+                    "model_revision_id": validate_model_revision_id,
+                }
+            )
 
         digest = task_content_sha256(
             control_dt=next_control_dt,
@@ -225,6 +282,7 @@ class TaskService:
             randomization=next_randomization,
             curriculum=next_curriculum,
             scene=next_scene,
+            role_binding=next_binding,
         )
         revision = Repository(self._session, TaskRevision).add(
             TaskRevision(
@@ -242,6 +300,7 @@ class TaskService:
                 randomization=next_randomization,
                 curriculum=next_curriculum,
                 scene=next_scene,
+                role_binding=next_binding,
                 content_sha256=digest,
             )
         )
@@ -302,6 +361,69 @@ class TaskService:
             inspected.structure,
             plugins_root=self._plugins_root,
         )
+
+    def evaluate_role_binding(
+        self,
+        *,
+        revision: TaskRevision,
+        model_revision_id: str,
+        artifact_store: Any,
+        binding: TaskRoleBinding | None = None,
+    ) -> BindingEvaluation:
+        model_revision = Repository(self._session, ModelRevision).get(model_revision_id)
+        if model_revision is None:
+            raise LookupError(model_revision_id)
+
+        importer = ModelImportService(self._session, artifact_store)
+        inspected = importer.get_revision(
+            model_id=model_revision.model_id, revision_id=model_revision_id
+        )
+        task_validation = validate_task_against_model(
+            revision,
+            inspected.structure,
+            plugins_root=self._plugins_root,
+        )
+        return evaluate_role_binding(
+            binding if binding is not None else _as_binding(revision.role_binding),
+            inspected.structure,
+            task=revision,
+            observation_dim=task_validation.observation_dim,
+            action_dim=task_validation.action_dim,
+        )
+
+    def role_binding_status(
+        self,
+        *,
+        task_id: str,
+        revision_id: str,
+        model_revision_id: str,
+        artifact_store: Any,
+        binding: TaskRoleBinding | None = None,
+    ) -> BindingEvaluation:
+        revision = self.get_revision(task_id=task_id, revision_id=revision_id)
+        return self.evaluate_role_binding(
+            revision=revision,
+            model_revision_id=model_revision_id,
+            artifact_store=artifact_store,
+            binding=binding,
+        )
+
+    def role_binding_suggestions(
+        self,
+        *,
+        model_revision_id: str,
+        artifact_store: Any,
+    ) -> dict[str, Any]:
+        from orbit_backend.tasks.binding import suggest_role_binding
+
+        model_revision = Repository(self._session, ModelRevision).get(model_revision_id)
+        if model_revision is None:
+            raise LookupError(model_revision_id)
+        importer = ModelImportService(self._session, artifact_store)
+        inspected = importer.get_revision(
+            model_id=model_revision.model_id, revision_id=model_revision_id
+        )
+        return suggest_role_binding(inspected.structure)
 
     def run_smoke(
         self,
@@ -371,3 +493,9 @@ def _as_scene(value: Any) -> TaskScene:
     if isinstance(value, TaskScene):
         return value
     return TaskScene.model_validate(value)
+
+
+def _as_binding(value: Any) -> TaskRoleBinding:
+    if isinstance(value, TaskRoleBinding):
+        return value
+    return TaskRoleBinding.model_validate(value)

@@ -37,6 +37,15 @@ export type TaskRevision = {
   randomization: Array<Omit<TaskComponent, "enabled">>;
   curriculum: Array<Omit<TaskComponent, "enabled">>;
   scene: Record<string, unknown>;
+  role_binding: {
+    model_revision_id: string | null;
+    base_body: string | null;
+    controlled_joints: string[];
+    actuators: string[];
+    contact_bodies: string[];
+    pose_sensors: string[];
+    target_sites: string[];
+  };
   content_sha256: string;
 };
 
