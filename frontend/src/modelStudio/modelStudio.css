@@ -6,6 +6,20 @@
   overflow-wrap: anywhere;
 }
 .ms-root:has(> .orbit-feedback) { grid-template-rows: auto auto minmax(0,1fr) auto; }
+.ms-root:has(> .ms-conflict) { grid-template-rows: auto auto minmax(0,1fr) auto; }
+.ms-root:has(> .orbit-feedback):has(> .ms-conflict) { grid-template-rows: auto auto auto minmax(0,1fr) auto; }
+.ms-conflict {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) 2vw;
+  background: color-mix(in srgb, var(--yellow) 12%, var(--plate));
+  border-bottom: var(--rule);
+}
+.ms-conflict-text { display: grid; gap: var(--space-1); min-width: 0; flex: 1 1 320px; }
+.ms-conflict-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .ms-root :is(h1,h2,h3,p,ul,dl,dd) { margin: 0; }
 .ms-root ul { list-style: none; padding: 0; }
 .ms-root :is(h1,h2) {

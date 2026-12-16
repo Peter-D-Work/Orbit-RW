@@ -9,6 +9,7 @@ import { taskDebuggerHref } from "../taskDebugger/api";
 import { trainingStudioHref } from "../trainingStudio/api";
 import { evaluationLabHref } from "../evaluationLab/api";
 import { policyLibraryHref } from "../policyLibrary/api";
+import { activityCenterHref } from "../activityCenter/route";
 import type { TaskSummary } from "../sceneStudio/types";
 import { taskCreateHref, taskStudioHref } from "../taskStudio/api";
 
@@ -126,6 +127,16 @@ export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
         <p className="ws-muted">{t("Name checkpoints, open evaluations, and download existing artifacts.")}</p>
         <a className="orbit-button" href={policyLibraryHref(projectId)}>
           <ActionLabel name="Open policy library" />
+        </a>
+      </section>
+
+      <section className="ws-panel" aria-label={t("Activity & approvals")}>
+        <h2>{t("Activity & approvals")}</h2>
+        <p className="ws-muted">
+          {t("Inspect GUI, CLI, and MCP operations from the shared AuditLog and approve or reject high-cost runs.")}
+        </p>
+        <a className="orbit-button" href={activityCenterHref(projectId)}>
+          <ActionLabel name="Open activity center" />
         </a>
       </section>
 

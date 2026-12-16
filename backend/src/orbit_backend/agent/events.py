@@ -47,11 +47,17 @@ class EventBus:
             items = items[-limit:]
         return items
 
-    def subscribe(self, *, after_seq: int = 0) -> tuple[asyncio.Queue[dict[str, Any]], list[dict[str, Any]]]:
+    def subscribe(
+        self, *, after_seq: int | None = 0
+    ) -> tuple[asyncio.Queue[dict[str, Any]], list[dict[str, Any]]]:
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
         with self._lock:
-            backlog = [item for item in self._history if item["seq"] > after_seq]
+            backlog = (
+                []
+                if after_seq is None
+                else [item for item in self._history if item["seq"] > after_seq]
+            )
             self._subscribers.append((loop, queue))
         return queue, backlog
 
