@@ -1,0 +1,71 @@
+.ws .ws-shell.experiment-layout {
+  grid-template-columns: minmax(320px, 28%) minmax(0, 1fr);
+  gap: var(--space-6) clamp(24px, 3vw, 56px);
+}
+.experiment-layout .ws-panel, .experiment-results {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+  align-content: start;
+}
+.experiment-layout .experiment-results { gap: var(--space-6); }
+.ws .experiment-layout :is(h2,h3) { margin: 0; line-height: 24px; }
+.experiment-layout .ws-header p { font-size: var(--control); }
+.experiment-layout h3 { font-size: var(--control); color: var(--muted); }
+.experiment-layout .orbit-form label {
+  display: grid;
+  gap: var(--space-1);
+  font-size: var(--control);
+  color: var(--muted);
+}
+.experiment-layout .orbit-form button[type=submit] { --button-height: var(--submit-height); }
+.experiment-setup > p { font-size: var(--control); }
+.experiment-list {
+  max-height: 25vh;
+  overflow: auto;
+  scroll-padding: 6px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.experiment-layout .experiment-choice {
+  border: 0;
+  border-radius: var(--radius);
+  cursor: pointer;
+  color: var(--paper);
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  min-height: var(--submit-height);
+  background: var(--plate);
+  text-align: left;
+  padding: var(--space-2) var(--space-3);
+  font: 400 var(--control)/1.5 var(--mono);
+  overflow-wrap: anywhere;
+}
+.experiment-layout .experiment-choice[aria-pressed=true],
+.experiment-layout .experiment-choice:hover {
+  background: var(--paper);
+  color: var(--ink);
+  box-shadow: inset 4px 0 var(--lime);
+}
+.experiment-choice:focus-visible { outline-offset: -3px; }
+.experiment-choice > span:not(.orbit-badge) { text-align: right; font-size: var(--caption); }
+.experiment-layout :is(.training-spark,.evaluation-spark) {
+  min-width: 0;
+  padding: var(--space-3);
+  border-radius: var(--panel-radius);
+  background: var(--plate);
+  font-variant-numeric: tabular-nums;
+}
+.experiment-layout :is(.training-spark,.evaluation-spark) svg {
+  display: block;
+  width: 100%;
+  color: var(--mint);
+  background: repeating-linear-gradient(0deg, var(--key) 0 1px, transparent 1px 25%);
+}
+.experiment-layout :is(.training-spark,.evaluation-spark):nth-of-type(2) svg { color: var(--blue); }
+.experiment-layout :is(.training-spark,.evaluation-spark):nth-of-type(3) svg { color: var(--violet); }
+@media (max-width: 960px) {
+  .ws .ws-shell.experiment-layout { display: flex; flex-direction: column; align-items: stretch; }
+}

@@ -18,6 +18,8 @@
   color: var(--ink);
 }
 
+.ac-filters .orbit-button { min-width: 54px; }
+
 .ac-card {
   display: grid;
   gap: var(--space-3);
@@ -102,4 +104,46 @@
 
 .ac-asset-link:hover {
   color: var(--lime);
+}
+
+.ws .ws-shell.activity-layout { grid-template-columns: minmax(400px, 36%) minmax(0, 1fr); }
+.activity-layout .ac-toolbar { margin-bottom: 0; min-height: var(--action-height); }
+.activity-layout .ac-diff { padding: 0; border: 0; }
+.ac-diff div { padding: var(--space-2); }
+.ac-diff div:nth-child(even) { background: var(--key); }
+.ac-card .ws-muted, .activity-layout .orbit-table { font-size: var(--caption); }
+.activity-layout .orbit-table table { min-width: 650px; }
+.activity-layout .orbit-table :is(td, th) { padding: var(--space-3) var(--space-2); }
+.activity-layout .orbit-table td:first-child { width: 104px; color: var(--muted); }
+.activity-layout .orbit-table td:last-child { max-width: 195px; }
+.activity-layout .ac-decision-row input { flex-basis: 100%; }
+.ac-decision-row button { flex: 1; }
+.activity-layout .ac-card { grid-template-columns: minmax(0, 1fr); }
+.ac-card[data-run-status=pending_approval] { box-shadow: inset 3px 0 var(--yellow); }
+@media (min-width: 961px) and (max-width: 1230px) {
+  .ws .ws-shell.activity-layout { grid-template-columns: minmax(0, 1fr); }
+  .activity-layout .orbit-stack { grid-template-columns: repeat(auto-fit, minmax(355px,1fr)); align-items: start; }
+}
+@media (max-width: 760px) {
+  .activity-layout .orbit-table table { display: block; min-width: 0; }
+  .activity-layout .orbit-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .activity-layout .orbit-table tbody { display: grid; gap: var(--space-2); }
+  .activity-layout .orbit-table tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: var(--space-2);
+    padding: var(--space-3);
+    border-radius: var(--radius);
+  }
+  .activity-layout .orbit-table td:nth-child(n) { width: auto; max-width: none; padding: 0; }
+  .activity-layout .orbit-table td:nth-child(2) { text-align: right; }
+  .activity-layout .orbit-table td:nth-child(4) { grid-column: 1 / -1; }
+  .activity-layout .orbit-table td:nth-child(5) { grid-area: 2 / 2; text-align: right; max-width: 125px; }
+  .activity-layout .orbit-table td:last-child { grid-column: 1 / -1; text-align: left; }
 }

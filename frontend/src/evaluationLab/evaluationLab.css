@@ -1,74 +1,50 @@
-.evaluation-lab {
-  display: grid;
-  gap: var(--orbit-space-4);
-}
-
-.evaluation-lab .evaluation-controls {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--orbit-space-2);
-  align-items: end;
-}
-
 .evaluation-lab .evaluation-grid {
   display: grid;
-  gap: var(--orbit-space-3);
-  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  gap: var(--space-6);
+  grid-template-columns: minmax(0, 1fr);
 }
-
-@media (max-width: 960px) {
-  .evaluation-lab .evaluation-grid {
-    grid-template-columns: 1fr;
-  }
-}
-
-.evaluation-lab .evaluation-viewer {
-  min-height: 280px;
-  background: var(--orbit-surface-muted);
-  border: 1px solid var(--orbit-border);
-  position: relative;
-  overflow: hidden;
-}
-
-.evaluation-lab .evaluation-viewer canvas {
-  width: 100%;
-  height: 100%;
-  display: block;
-  min-height: 280px;
-}
-
-.evaluation-lab .evaluation-charts {
+.evaluation-lab form.evaluation-controls {
   display: grid;
-  gap: var(--orbit-space-2);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: end;
 }
-
-.evaluation-lab .evaluation-spark {
-  color: var(--orbit-ink);
+.evaluation-controls button[type=submit] { grid-column: 1 / -1; }
+.evaluation-stage {
+  position: relative;
+  background: var(--stage);
+  overflow: hidden;
+  border-radius: var(--panel-radius);
 }
-
-.evaluation-lab .evaluation-spark-value {
-  font-variant-numeric: tabular-nums;
-  margin: 0;
+.evaluation-viewer { height: clamp(360px, 52vh, 720px); }
+.evaluation-viewer canvas { display: block; }
+.evaluation-hint {
+  position: absolute;
+  inset: 40% 0 auto;
+  justify-self: center;
+  background: var(--overlay);
+  padding: var(--space-2) var(--space-3);
+  pointer-events: none;
 }
-
-.evaluation-lab video {
-  width: 100%;
-  max-height: 280px;
-  background: var(--orbit-surface-muted);
+.evaluation-stage .evaluation-controls {
+  position: absolute;
+  inset: auto var(--space-2) var(--space-2);
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2);
+  background: var(--overlay);
+  border-radius: var(--radius);
+  font-size: var(--control);
+  flex-wrap: wrap;
 }
-
-.evaluation-lab .evaluation-ckpt-list {
-  max-height: 220px;
-  overflow: auto;
-}
-
-.evaluation-lab .evaluation-ckpt-link {
-  display: block;
-  width: 100%;
-  text-align: left;
-  background: transparent;
-  border: 0;
-  color: inherit;
-  padding: var(--orbit-space-1) 0;
-  cursor: pointer;
-}
+.evaluation-controls label { display: flex; align-items: center; gap: var(--space-2); flex: 1 1 125px; }
+.evaluation-controls input[type=range] { min-width: 0; flex: 1; }
+.evaluation-stage label { display: grid; grid-template-columns: 5ch minmax(0, 1fr); }
+.evaluation-stage input[type=range] { width: 100%; margin: 0; }
+.evaluation-stage output { min-width: 17ch; text-align: right; font-variant-numeric: tabular-nums; }
+.evaluation-stage button { width: 15ch; }
+.evaluation-grid .evaluation-charts { grid-template-columns: repeat(auto-fit, minmax(min(155px,100%), 1fr)); }
+.evaluation-charts h2 { grid-column: 1 / -1; }
+.evaluation-spark-value { font-size: 21px; }
+.evaluation-lab video { width: 100%; max-height: 50vh; }
+.evaluation-lab .orbit-stack > a { color: var(--lime); }

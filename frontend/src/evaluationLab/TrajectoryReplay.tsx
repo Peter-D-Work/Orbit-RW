@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { useT } from "../i18n";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 
@@ -16,6 +17,7 @@ type Props = {
 
 /** Lightweight body-pose replay for Evaluation Lab (reuses Three.js like Model Studio). */
 export function TrajectoryReplay(props: Props) {
+  const t = useT();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<{
     renderer: THREE.WebGLRenderer;
@@ -144,5 +146,5 @@ export function TrajectoryReplay(props: Props) {
     engine.requestRender();
   }, [props.frames, props.frameIndex, props.bodyNames]);
 
-  return <div className="evaluation-viewer" ref={containerRef} aria-label="Trajectory replay" />;
+  return <div className="evaluation-viewer" ref={containerRef} aria-label={t("3D trajectory replay")} />;
 }

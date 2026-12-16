@@ -1,0 +1,51 @@
+.policy-toolbar, .policy-links, .policy-cards dl div, .policy-cards label {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  justify-content: space-between;
+}
+.policy-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(320px,100%), 1fr));
+  gap: var(--space-4);
+}
+.policy-cards li {
+  display: flex;
+  flex-direction: column;
+  background: var(--plate);
+  border-radius: var(--panel-radius);
+  padding: var(--space-3);
+  gap: var(--space-3);
+  min-width: 0;
+}
+.policy-cards label {
+  background: var(--key);
+  border-radius: var(--panel-radius) var(--panel-radius) 0 0;
+  margin: -12px -12px 0;
+  padding: var(--space-3);
+  cursor: pointer;
+}
+.policy-cards input { width: 18px; height: 18px; }
+.policy-cards label:has(:checked) { background: var(--paper); color: var(--ink); }
+.policy-cards strong { flex: 1; }
+.policy-cards dl div { padding: var(--space-2); font-size: var(--caption); }
+.policy-cards dl div:nth-child(odd) { background: var(--ink); }
+.policy-cards dt { color: var(--muted); }
+.policy-cards dd { text-align: right; margin-left: auto; }
+.policy-links { margin-top: auto; }
+.policy-links a {
+  flex: 1 1 auto;
+  display: grid;
+  place-items: center;
+  padding: var(--space-2);
+  min-height: var(--action-height);
+  font-size: var(--control);
+  background: var(--key);
+  border-radius: var(--radius);
+}
+.policy-links a:hover { color: var(--ink); background: var(--paper); }
+.policy-links.policy-downloads { color: var(--mint); margin-top: 0; }
+.policy-downloads:empty { display: none; }
+.policy-archive { align-self: end; }
+.policy-library .experiment-results section section { padding: var(--space-4); background: var(--plate); }

@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import "../experimentLayout.css";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActionLabel,
   Badge,
@@ -62,6 +63,24 @@ export function EvaluationLabPage(props: Props) {
   const [seed, setSeed] = useState(42);
   const [maxSteps, setMaxSteps] = useState(250);
 
+  const selection = useRef(0);
+
+  function resetReplay() {
+    selection.current++;
+    setPlaying(false);
+    setFrameIndex(0);
+    setTrajectory(null);
+    setDetail(null);
+  }
+
+  function selectCheckpoint(id: string) {
+    if (id === selectedCkptId) return;
+    resetReplay();
+    setSelectedCkptId(id);
+    setEvaluations([]);
+    setError(null);
+  }
+
   const filtered = useMemo(
     () => rows.filter((row) => row.task_revision_id === props.revisionId),
     [rows, props.revisionId],
@@ -75,7 +94,7 @@ export function EvaluationLabPage(props: Props) {
         if (cancelled) return;
         setRows(items);
         const forTask = items.filter((row) => row.task_revision_id === props.revisionId);
-        setSelectedCkptId(forTask[0]?.checkpoint.id ?? items[0]?.checkpoint.id ?? "");
+        setSelectedCkptId(forTask[0]?.checkpoint.id ?? "");
       })
       .catch((err: unknown) => {
         if (!cancelled) setError(err instanceof Error ? err.message : "Failed to load evaluation lab");
@@ -109,13 +128,21 @@ export function EvaluationLabPage(props: Props) {
   useEffect(() => {
     const active = detail?.evaluation;
     if (!active || active.status !== "running") return;
+    const version = selection.current;
     const handle = window.setInterval(() => {
       void getEvaluation(active.id)
         .then((payload) => {
+          if (selection.current !== version) return;
           setDetail(payload);
           if (payload.evaluation.status === "completed") {
-            void loadTrajectory(payload.evaluation.id);
-            void listEvaluations(selectedCkptId).then(setEvaluations);
+            void loadTrajectory(payload.evaluation.id).catch(() => {
+              if (selection.current === version) setError("Failed to load trajectory");
+            });
+            void listEvaluations(selectedCkptId).then(items => {
+              if (selection.current === version) setEvaluations(items);
+            }).catch(() => {
+              if (selection.current === version) setError("Failed to list evaluations");
+            });
           }
         })
         .catch(() => {
@@ -149,9 +176,11 @@ export function EvaluationLabPage(props: Props) {
   }, [playing, trajectory]);
 
   async function loadTrajectory(evaluationId: string) {
+    const version = selection.current;
     const response = await fetch(`/api/v1/evaluations/${evaluationId}/trajectory`);
     if (!response.ok) throw new Error("Failed to load trajectory");
     const payload = (await response.json()) as TrajectoryPayload;
+    if (selection.current !== version) return;
     setTrajectory(payload);
     setFrameIndex(0);
   }
@@ -167,9 +196,11 @@ export function EvaluationLabPage(props: Props) {
         max_steps: maxSteps,
       });
       const payload = await getEvaluation(created.id);
+      resetReplay();
       setDetail(payload);
       setEvaluations(await listEvaluations(selectedCkptId));
       window.history.replaceState({}, "", evaluationLabHref(props.projectId, props.taskId, props.revisionId));
+      if (payload.evaluation.status === "completed") await loadTrajectory(created.id);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to start evaluation");
     } finally {
@@ -193,14 +224,18 @@ export function EvaluationLabPage(props: Props) {
 
   async function onSelectEvaluation(evaluationId: string) {
     setError(null);
+    setBusy(true);
     try {
       const payload = await getEvaluation(evaluationId);
+      resetReplay();
       setDetail(payload);
       if (payload.evaluation.status === "completed") {
         await loadTrajectory(evaluationId);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load evaluation");
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -224,7 +259,7 @@ export function EvaluationLabPage(props: Props) {
   return (
     <div className="ws evaluation-lab" data-testid="evaluation-lab">
       <StudioHeader projectId={props.projectId} />
-      <main className="ws-shell evaluation-lab">
+      <main className="ws-shell experiment-layout evaluation-lab">
         <header className="ws-header">
           <div>
             <h1>{t("Evaluation Lab")}</h1>
@@ -247,95 +282,124 @@ export function EvaluationLabPage(props: Props) {
           </Feedback>
         ) : null}
 
-        <section className="ws-panel" aria-label={t("Checkpoints")}>
-          <h2>{t("Checkpoints")}</h2>
-          {filtered.length === 0 ? <Feedback kind="empty">{t("No checkpoints yet.")}</Feedback> : null}
-          <ul className="orbit-stack evaluation-ckpt-list">
-            {filtered.map((row) => (
-              <li key={row.checkpoint.id}>
-                <button
-                  type="button"
-                  className="evaluation-ckpt-link"
-                  onClick={() => setSelectedCkptId(row.checkpoint.id)}
-                >
-                  <Badge tone={row.checkpoint.id === selectedCkptId ? "lime" : "neutral"}>
-                    {row.experiment_name}
-                  </Badge>{" "}
-                  {t("iter {0}", row.checkpoint.iteration)} · {row.checkpoint.id.slice(0, 12)}…
-                </button>
-              </li>
-            ))}
-          </ul>
-          <Form
-            className="evaluation-controls"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void onEvaluate();
-            }}
-          >
-            <NumericInput
-              label={t("Episodes")}
-              value={numEpisodes}
-              onChange={(e) => setNumEpisodes(Number(e.target.value))}
-            />
-            <NumericInput label={t("Seed")} value={seed} onChange={(e) => setSeed(Number(e.target.value))} />
-            <NumericInput
-              label={t("Max steps")}
-              value={maxSteps}
-              onChange={(e) => setMaxSteps(Number(e.target.value))}
-            />
-            <Button type="submit" variant="primary" disabled={busy || !selectedCkptId}>
-              <ActionLabel name="Run evaluation" />
-            </Button>
+        <div className="experiment-results">
+          <section className="ws-panel" aria-label={t("Checkpoints")}>
+            <h2>{t("Checkpoints")}</h2>
+            {filtered.length === 0 ? <Feedback kind="empty">{t("Train this revision to generate a checkpoint.")}</Feedback> : null}
+            <ul className="orbit-stack experiment-list">
+              {filtered.map((row) => (
+                <li key={row.checkpoint.id}>
+                  <button
+                    type="button"
+                    className="experiment-choice"
+                    aria-pressed={selectedCkptId === row.checkpoint.id}
+                    disabled={busy}
+                    onClick={() => selectCheckpoint(row.checkpoint.id)}
+                  >
+                    <strong>{row.experiment_name}</strong>
+                    <span>{t("iter {0}", row.checkpoint.iteration)} · …{row.checkpoint.id.slice(-6)}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+            <Form
+              className="evaluation-controls"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void onEvaluate();
+              }}
+            >
+              <label>{t("Episodes")}<NumericInput
+                label={t("Episodes")}
+                value={numEpisodes}
+                onChange={(e) => setNumEpisodes(Number(e.target.value))}
+              /></label>
+              <label>{t("Seed")}<NumericInput label={t("Seed")} value={seed} onChange={(e) => setSeed(Number(e.target.value))} /></label>
+              <label>{t("Max steps")}<NumericInput
+                label={t("Max steps")}
+                value={maxSteps}
+                onChange={(e) => setMaxSteps(Number(e.target.value))}
+              /></label>
+              <Button type="submit" variant="primary" disabled={busy || !selectedCkptId}>
+                <ActionLabel name="Run evaluation" />
+              </Button>
+            </Form>
+          </section>
+
+          <section className="ws-panel" aria-label={t("Evaluations")}>
+            <h2>{t("Evaluations")}</h2>
+            {evaluations.length === 0 ? <Feedback kind="empty">{t("No evaluations yet.")}</Feedback> : null}
+            <ul className="orbit-stack experiment-list">
+              {evaluations.map((item) => (
+                <li key={item.id}>
+                  <Button className="experiment-choice" aria-pressed={detail?.evaluation.id === item.id} disabled={busy} onClick={() => void onSelectEvaluation(item.id)}>
+                    …{item.id.slice(-10)} <Badge tone="violet">{item.status}</Badge>
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          </section>
+
+          <section className="ws-panel" aria-label={t("Export")}>
+            <h2>{t("Export")}</h2>
             <Button type="button" disabled={busy || !selectedCkptId} onClick={() => void onExport()}>
               <ActionLabel name="Export ONNX bundle" />
             </Button>
-          </Form>
-        </section>
-
-        <section className="ws-panel" aria-label={t("Evaluations")}>
-          <h2>{t("Evaluations")}</h2>
-          {evaluations.length === 0 ? <Feedback kind="empty">{t("No evaluations yet.")}</Feedback> : null}
-          <ul className="orbit-stack">
-            {evaluations.map((item) => (
-              <li key={item.id}>
-                <Button type="button" onClick={() => void onSelectEvaluation(item.id)}>
-                  {item.id.slice(0, 12)}… <Badge tone="violet">{item.status}</Badge>
-                </Button>
-              </li>
-            ))}
-          </ul>
-        </section>
-
+            {exportJob ? (
+              <div className="orbit-stack">
+                <p>
+                  <Badge tone={exportJob.status === "completed" ? "lime" : "yellow"}>{exportJob.status}</Badge>{" "}
+                  {t("Checkpoint")} · …{exportJob.checkpoint_id.slice(-6)}
+                </p>
+                {exportJob.max_abs_error != null ? (
+                  <p className="ws-muted">
+                    {t("PT/ONNX max abs error {0}", exportJob.max_abs_error.toExponential(2))}
+                  </p>
+                ) : null}
+                {exportJob.bundle_artifact_id ? (
+                  <a href={artifactContentHref(exportJob.bundle_artifact_id)}>
+                    <ActionLabel name="Download export bundle" />
+                  </a>
+                ) : null}
+                {exportJob.error ? <Feedback kind="error">{exportJob.error}</Feedback> : null}
+              </div>
+            ) : null}
+          </section>
+        </div>
         <div className="evaluation-grid">
           <section className="ws-panel" aria-label={t("3D trajectory replay")}>
             <h2>{t("3D trajectory replay")}</h2>
-            <TrajectoryReplay
-              frames={trajectory?.frames ?? []}
-              bodyNames={trajectory?.body_names ?? []}
-              frameIndex={frameIndex}
-            />
-            <div className="evaluation-controls">
-              <Button type="button" disabled={!trajectory} onClick={() => setPlaying((value) => !value)}>
-                <ActionLabel name={playing ? "Pause replay" : "Play replay"} />
-              </Button>
-              <label>
-                {t("Frame")}
-                <input
-                  type="range"
-                  min={0}
-                  max={Math.max((trajectory?.frames.length ?? 1) - 1, 0)}
-                  value={frameIndex}
-                  onChange={(e) => {
-                    setPlaying(false);
-                    setFrameIndex(Number(e.target.value));
-                  }}
-                />
-              </label>
+            <div className="evaluation-stage">
+              <TrajectoryReplay
+                frames={trajectory?.frames ?? []}
+                bodyNames={trajectory?.body_names ?? []}
+                frameIndex={frameIndex}
+              />
+              {!trajectory ? <p className="evaluation-hint">{t("Select a completed evaluation to replay.")}</p> : null}
+              <div className="evaluation-controls">
+                <Button type="button" disabled={!trajectory} onClick={() => setPlaying((value) => !value)}>
+                  <ActionLabel name={playing ? "Pause replay" : "Play replay"} />
+                </Button>
+                <label>
+                  {t("Frame")}
+                  <input
+                    disabled={!trajectory}
+                    type="range"
+                    min={0}
+                    max={Math.max((trajectory?.frames.length ?? 1) - 1, 0)}
+                    value={frameIndex}
+                    onChange={(e) => {
+                      setPlaying(false);
+                      setFrameIndex(Number(e.target.value));
+                    }}
+                  />
+                </label>
+                {frame && <output>{t("Frame {0} / {1}", frameIndex + 1, trajectory?.frames.length ?? 0)}</output>}
+              </div>
             </div>
           </section>
 
-          <section className="ws-panel evaluation-charts" aria-label={t("Signals")}>
+          {trajectory && <section className="ws-panel evaluation-charts" aria-label={t("Signals")}>
             <h2>{t("Signals")}</h2>
             <MetricSpark title={t("Joint position")} values={jointSeries} />
             <MetricSpark title={t("IMU")} values={imuSeries} />
@@ -344,47 +408,18 @@ export function EvaluationLabPage(props: Props) {
             {rewardTermSeries.map((values, index) => (
               <MetricSpark key={`reward-term-${index}`} title={t("Reward term {0}", index + 1)} values={values} />
             ))}
-            {frame ? (
-              <p className="ws-muted">
-                {t("Frame {0} / {1}", frameIndex + 1, trajectory?.frames.length ?? 0)}
-              </p>
+          </section>}
+
+          <section className="ws-panel" aria-label={t("Video")}>
+            <h2>{t("Video")}</h2>
+            {detail?.video_url ? (
+              <video controls src={detail.video_url} data-testid="evaluation-video" />
             ) : (
-              <Feedback kind="empty">{t("Select a completed evaluation to replay.")}</Feedback>
+              <Feedback kind="empty">{t("No video yet.")}</Feedback>
             )}
           </section>
+
         </div>
-
-        <section className="ws-panel" aria-label={t("Video")}>
-          <h2>{t("Video")}</h2>
-          {detail?.video_url ? (
-            <video controls src={detail.video_url} data-testid="evaluation-video" />
-          ) : (
-            <Feedback kind="empty">{t("No video yet.")}</Feedback>
-          )}
-        </section>
-
-        <section className="ws-panel" aria-label={t("Export")}>
-          <h2>{t("Export")}</h2>
-          {!exportJob ? <Feedback kind="empty">{t("No export yet.")}</Feedback> : null}
-          {exportJob ? (
-            <div className="orbit-stack">
-              <p>
-                <Badge tone="lime">{exportJob.status}</Badge> {exportJob.id.slice(0, 14)}…
-              </p>
-              {exportJob.max_abs_error != null ? (
-                <p className="ws-muted">
-                  {t("PT/ONNX max abs error {0}", exportJob.max_abs_error.toExponential(2))}
-                </p>
-              ) : null}
-              {exportJob.bundle_artifact_id ? (
-                <a href={artifactContentHref(exportJob.bundle_artifact_id)}>
-                  <ActionLabel name="Download export bundle" />
-                </a>
-              ) : null}
-              {exportJob.error ? <Feedback kind="error">{exportJob.error}</Feedback> : null}
-            </div>
-          ) : null}
-        </section>
       </main>
     </div>
   );
