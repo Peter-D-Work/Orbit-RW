@@ -33,8 +33,17 @@ const sampleRevision = {
   randomization: [],
   curriculum: [],
   scene: {},
+  role_binding: {
+    model_revision_id: null,
+    base_body: null,
+    controlled_joints: [],
+    actuators: [],
+    contact_bodies: [],
+    pose_sensors: [],
+    target_sites: [],
+  },
   content_sha256: "a".repeat(64),
-} as TaskRevision;
+} satisfies TaskRevision;
 
 describe("task form contracts", () => {
   it("exposes eight MDP sections", () => {

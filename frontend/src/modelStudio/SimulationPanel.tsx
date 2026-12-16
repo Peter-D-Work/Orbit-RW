@@ -1,3 +1,4 @@
+import { useT } from "../i18n";
 import { useEffect, useState } from "react";
 import { Badge, Button, Feedback, NumericInput } from "../design";
 import {
@@ -6,7 +7,6 @@ import {
   actuatorCommandAllowed,
   clampSpeed,
   externalWrenchAllowed,
-  studioModeLabel,
   type StudioMode,
 } from "./simMode";
 import type { SimulationState } from "./types";
@@ -28,9 +28,10 @@ type SimulationPanelProps = {
 };
 
 export function SimulationPanel(props: SimulationPanelProps) {
+  const t = useT();
   const playing = props.session?.status === "playing";
   const stopped = props.session?.status === "stopped";
-  const [commandError, setCommandError] = useState<string | null>(null);
+  const [commandError, setCommandError] = useState<null | "force" | { name: string; range: [number, number] }>(null);
   const [bodyName, setBodyName] = useState("");
   const [force, setForce] = useState<[number, number, number]>([0, 0, 0]);
   const [torque, setTorque] = useState<[number, number, number]>([0, 0, 0]);
@@ -43,7 +44,7 @@ export function SimulationPanel(props: SimulationPanelProps) {
 
   function commitActuator(name: string, ctrl: number, ctrlrange: [number, number]) {
     if (!actuatorCommandAllowed(ctrl, ctrlrange)) {
-      setCommandError(`${name} is outside [${ctrlrange[0]}, ${ctrlrange[1]}]`);
+      setCommandError({ name, range: ctrlrange });
       return;
     }
     setCommandError(null);
@@ -53,72 +54,58 @@ export function SimulationPanel(props: SimulationPanelProps) {
   function applyForce() {
     if (!bodyName) return;
     if (!externalWrenchAllowed(force, torque)) {
-      setCommandError(
-        `Force must stay within ${MAX_EXTERNAL_FORCE} and torque within ${MAX_EXTERNAL_TORQUE}`,
-      );
+      setCommandError("force");
       return;
     }
     setCommandError(null);
     props.onForce(bodyName, force, torque);
   }
 
-  const message = commandError ?? props.error;
+  const message = commandError === "force"
+    ? t("Force must stay within {0} and torque within {1}", MAX_EXTERNAL_FORCE, MAX_EXTERNAL_TORQUE)
+    : commandError
+      ? t("{0} is outside [{1}, {2}]", commandError.name, ...commandError.range)
+      : props.error;
 
   return (
     <aside className="ms-sim" data-testid="simulation-panel" data-mode={props.mode}>
-      <div className="ms-sim-row">
-        <h2>Physics</h2>
-        <Badge tone={props.mode === "simulation" ? "lime" : "neutral"}>{studioModeLabel(props.mode)}</Badge>
-        {stopped ? <Badge tone="yellow">Stopped</Badge> : null}
-      </div>
-      <div className="ms-sim-actions">
-        <Button
-          type="button"
-          aria-pressed={props.mode === "static"}
-          onClick={() => props.onMode("static")}
-        >
-          Static preview
-        </Button>
-        <Button
-          type="button"
-          variant="primary"
-          aria-pressed={props.mode === "simulation"}
-          onClick={() => props.onMode("simulation")}
-        >
-          Physics simulation
-        </Button>
-      </div>
-
-      {props.mode === "static" ? (
-        <p className="ms-muted">Static preview. Simulation does not change the scene file.</p>
-      ) : null}
-
+      <Button
+        variant={props.mode === "static" ? "primary" : "default"}
+        disabled={props.busy}
+        onClick={() => {
+          setCommandError(null);
+          props.onMode(props.mode === "static" ? "simulation" : "static");
+        }}
+      >
+        {props.mode === "static" ? t("Physics simulation") : t("Static preview")}
+      </Button>
+      {stopped ? <Badge tone="yellow">{t("Stopped")}</Badge> : null}
       {props.mode === "simulation" && !props.session && !message ? (
-        <Feedback kind="loading">Starting simulation…</Feedback>
+        <Feedback kind="loading">{t("Starting simulation…")}</Feedback>
       ) : null}
 
-      {message ? <Feedback kind="error">{message}</Feedback> : null}
+      {message ? <Feedback kind="error" request={!commandError}>{message}</Feedback> : null}
 
       {props.mode === "simulation" && props.session ? (
         <>
           <div className="ms-sim-actions">
             <Button type="button" variant="primary" disabled={props.busy || playing || stopped} onClick={props.onPlay}>
-              Play
+              {t("Play")}
             </Button>
             <Button type="button" disabled={props.busy || !playing} onClick={props.onPause}>
-              Pause
+              {t("Pause")}
             </Button>
             <Button type="button" disabled={props.busy || playing} onClick={props.onReset}>
-              Reset
+              {t("Reset")}
             </Button>
             <Button type="button" disabled={props.busy || playing || stopped} onClick={props.onStep}>
-              Step
+              {t("Step")}
             </Button>
           </div>
           <label className="ms-sim-field">
-            Speed
+            {t("Speed")}
             <NumericInput
-              label="Speed multiplier"
+              label={t("Speed multiplier")}
               min={0.25}
               max={16}
               step={0.25}
@@ -129,9 +116,9 @@ export function SimulationPanel(props: SimulationPanelProps) {
           </label>
           <p className="ms-muted">t = {formatNum(props.session.time)}</p>
 
-          <h3>Actuators</h3>
+          <h3>{t("Actuators")}</h3>
           {props.session.actuators.length === 0 ? (
-            <Feedback kind="empty">This revision has no actuators.</Feedback>
+            <Feedback kind="empty">{t("This revision has no actuators.")}</Feedback>
           ) : (
             props.session.actuators.map((actuator) => (
               <label key={actuator.name} className="ms-sim-field">
@@ -143,14 +130,14 @@ export function SimulationPanel(props: SimulationPanelProps) {
                   max={actuator.ctrlrange[1]}
                   step={0.01}
                   value={actuator.ctrl}
-                  aria-label={`${actuator.name} slider`}
+                  aria-label={t("{0} slider", actuator.name)}
                   disabled={props.busy || stopped}
                   onChange={(event) =>
                     commitActuator(actuator.name, Number(event.target.value), actuator.ctrlrange)
                   }
                 />
                 <NumericInput
-                  label={`${actuator.name} command`}
+                  label={t("{0} command", actuator.name)}
                   min={actuator.ctrlrange[0]}
                   max={actuator.ctrlrange[1]}
                   step={0.01}
@@ -164,9 +151,9 @@ export function SimulationPanel(props: SimulationPanelProps) {
             ))
           )}
 
-          <h3>External force</h3>
+          <h3>{t("External force")}</h3>
           <label className="ms-sim-field">
-            Body
+            {t("Body")}
             <select
               value={bodyName}
               disabled={props.busy || stopped}
@@ -182,22 +169,22 @@ export function SimulationPanel(props: SimulationPanelProps) {
             </select>
           </label>
           <WrenchFields
-            label="Force"
+            label={t("Force")}
             values={force}
             disabled={props.busy || stopped}
             onChange={setForce}
           />
           <WrenchFields
-            label="Torque"
+            label={t("Torque")}
             values={torque}
             disabled={props.busy || stopped}
             onChange={setTorque}
           />
           <Button type="button" disabled={props.busy || stopped || !bodyName} onClick={applyForce}>
-            Apply force
+            {t("Apply force")}
           </Button>
 
-          <h3>Joints</h3>
+          <h3>{t("Joints")}</h3>
           <dl>
             {props.session.joints.map((joint) => (
               <div key={joint.name}>
@@ -209,9 +196,9 @@ export function SimulationPanel(props: SimulationPanelProps) {
             ))}
           </dl>
 
-          <h3>Sensors</h3>
+          <h3>{t("Sensors")}</h3>
           {props.session.sensors.length === 0 ? (
-            <Feedback kind="empty">No sensors.</Feedback>
+            <Feedback kind="empty">{t("No sensors.")}</Feedback>
           ) : (
             <dl>
               {props.session.sensors.map((sensor) => (
@@ -223,9 +210,9 @@ export function SimulationPanel(props: SimulationPanelProps) {
             </dl>
           )}
 
-          <h3>Contacts</h3>
+          <h3>{t("Contacts")}</h3>
           {props.session.contacts.length === 0 ? (
-            <Feedback kind="empty">No contacts.</Feedback>
+            <Feedback kind="empty">{t("No contacts.")}</Feedback>
           ) : (
             <ul>
               {props.session.contacts.map((contact, index) => (
@@ -236,7 +223,7 @@ export function SimulationPanel(props: SimulationPanelProps) {
             </ul>
           )}
 
-          <h3>Center of mass</h3>
+          <h3>{t("Center of mass")}</h3>
           <p>{props.session.com.map((item) => formatNum(item)).join(", ")}</p>
 
           {props.session.diagnostics.length > 0 ? (

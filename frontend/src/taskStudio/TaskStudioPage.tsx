@@ -1,8 +1,6 @@
+import { useT } from "../i18n";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { Brand, Button, Feedback, Form, NumericInput, ProjectNav } from "../design";
-import { bindingStudioHref } from "../bindingStudio/api";
-import { sceneStudioHref } from "../sceneStudio/api";
-import { taskDebuggerHref } from "../taskDebugger/api";
+import { TaskNav, StudioHeader, Button, Feedback, Form, NumericInput } from "../design";
 import { listProjectModels } from "../workspace/api";
 import {
   fetchModelRevisionStructure,
@@ -49,7 +47,63 @@ function emptySections(): SectionState {
   };
 }
 
+const indexPaths = {
+  timing: "M12 6v6l4 2M9 2h6M12 3v2M12 4a9 9 0 1 0 .01 0",
+  commands: "m4 5 7 7-7 7m8 0h9",
+  observations: "M2 12Q12 -3 22 12Q12 27 2 12ZM12 9a3 3 0 1 0 .01 0",
+  actions: "m14 2-10 12h7l-1 8 10-12h-7z",
+  rewards: "M5 3h14v7l-7 4-7-4zM12 14v7m-5 0h10",
+  terminations: "M8 2h8l6 6v8l-6 6H8l-6-6V8zM8 12h8",
+  events: "M2 12h5l3-8 4 16 3-8h5",
+  randomization: "M2 6h4c5 0 7 12 12 12h4m-4-4 4 4-4 4M2 18h4c5 0 7-12 12-12h4m-4-4 4 4-4 4",
+  curriculum: "M2 20h6v-6h6V8h6V2",
+  validation: "M3 12l6 6L21 5",
+};
+
+function TaskIndex({ sections }: { sections: SectionState }) {
+  const t = useT();
+  const [active, setActive] = useState("timing");
+  useEffect(() => {
+    const panels = document.querySelectorAll<HTMLElement>("#task-edit section[id]");
+    // At the bottom of short sections the requested anchor cannot reach the top.
+    const anchor = () => {
+      const id = location.hash.slice(1);
+      if (Object.hasOwn(indexPaths, id)) setActive(id);
+    };
+    const sync = () => {
+      let current = "timing";
+      for (const panel of panels) {
+        if (panel.getBoundingClientRect().top > 40) break;
+        current = panel.id;
+      }
+      setActive(current);
+      if (window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 1) anchor();
+    };
+    sync();
+    window.addEventListener("scroll", sync, { passive: true });
+    window.addEventListener("hashchange", anchor);
+    return () => {
+      window.removeEventListener("scroll", sync);
+      window.removeEventListener("hashchange", anchor);
+    };
+  }, []);
+  return (
+    <nav className="task-index" aria-label={t("Task sections")}>
+      {(["timing", ...TASK_SECTIONS, "validation"] as const).map(id => (
+        <a key={id} href={`#${id}`} aria-current={active === id ? "location" : undefined}>
+          <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
+            <path d={indexPaths[id]} />
+          </svg>
+          {t(id === "timing" ? "Timing" : id === "validation" ? "Validate & Smoke" : id)}
+          {id !== "timing" && id !== "validation" && <span>{sections[id].length}</span>}
+        </a>
+      ))}
+    </nav>
+  );
+}
+
 export function TaskStudioPage(props: Props) {
+  const t = useT();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -142,7 +196,13 @@ export function TaskStudioPage(props: Props) {
     [sections.rewards],
   );
 
+  function clearReport() {
+    setValidation(null);
+    setSmoke(null);
+  }
+
   function setSection(section: TaskSection, items: TaskComponent[]) {
+    clearReport();
     setSections((current) => ({ ...current, [section]: items }));
   }
 
@@ -177,9 +237,9 @@ export function TaskStudioPage(props: Props) {
   }
 
   async function onValidate() {
+    clearReport();
     setChecking(true);
     setError(null);
-    setSmoke(null);
     try {
       const saved = await persistDraft();
       const report = await validateTaskRevision(saved.task_id, saved.revision_id, modelRevisionId);
@@ -192,6 +252,7 @@ export function TaskStudioPage(props: Props) {
   }
 
   async function onSmoke() {
+    clearReport();
     setChecking(true);
     setError(null);
     try {
@@ -208,85 +269,82 @@ export function TaskStudioPage(props: Props) {
 
   return (
     <div className="ws task-studio" data-testid="task-studio">
-      <header className="ws-bar">
-        <Brand />
-        <ProjectNav projectId={props.projectId} />
-      </header>
+      <StudioHeader projectId={props.projectId} />
 
       <main className="ws-shell task-studio-layout">
         <header className="ws-header">
           <div>
-            <h1>Task Studio</h1>
+            <h1>{t("Task Studio")}</h1>
             <p>
-              {taskName || "Task"} · revision #{revisionNumber} · {rewardCount} active rewards ·{" "}
+              {taskName || t("Task")} {t("· revision #")}{revisionNumber} · {rewardCount} {t("active rewards ·")}{" "}
               <code>{currentRevisionId}</code>
             </p>
           </div>
-          <div className="task-header-links">
-            <a href={sceneStudioHref(props.projectId, props.taskId, currentRevisionId)}>Open Scene</a>
-            <a href={bindingStudioHref(props.projectId, props.taskId, currentRevisionId)}>Open Binding</a>
-            <a href={taskDebuggerHref(props.projectId, props.taskId, currentRevisionId)}>Open Debugger</a>
-            <a href={`/projects/${props.projectId}`}>Back to project</a>
-          </div>
+          <TaskNav {...props} revisionId={currentRevisionId} current="Task" />
         </header>
 
-        {loading ? <Feedback kind="loading">Loading task…</Feedback> : null}
-        {error ? <Feedback kind="error">{error}</Feedback> : null}
+        {loading ? <Feedback kind="loading">{t("Loading task…")}</Feedback> : null}
+        {error ? <Feedback kind="error" request>{error}</Feedback> : null}
 
-        {!loading && !error ? (
+        {!loading && contentHash ? (
           <div className="task-studio-grid">
-            <Form className="orbit-stack task-form" onSubmit={onSave} data-testid="task-form">
-              <section className="ws-panel" aria-label="Timing">
-                <h2>Timing</h2>
-                <label className="task-field">
-                  <span>Control dt</span>
-                  <NumericInput
-                    label="Control dt"
-                    name="control_dt"
-                    value={controlDt}
-                    onChange={(event) => setControlDt(Number(event.target.value))}
-                  />
-                </label>
-                <label className="task-field">
-                  <span>Decimation</span>
-                  <NumericInput
-                    label="Decimation"
-                    name="decimation"
-                    value={decimation}
-                    onChange={(event) => setDecimation(Number(event.target.value))}
-                  />
-                </label>
-                <p className="ws-muted">
-                  Content hash: <code>{contentHash.slice(0, 12)}…</code>
-                </p>
-              </section>
+            <TaskIndex sections={sections} />
+            <Form id="task-edit" className="orbit-stack task-form" onSubmit={onSave} data-testid="task-form">
+              <fieldset disabled={checking || saving}>
+                <section id="timing" className="ws-panel" aria-label={t("Timing")}>
+                  <h2>{t("Timing")}</h2>
+                  <label className="task-field">
+                    <span>{t("Control dt")}</span>
+                    <NumericInput
+                      label={t("Control dt")}
+                      name="control_dt"
+                      value={controlDt}
+                      onChange={(event) => { clearReport(); setControlDt(Number(event.target.value)); }}
+                    />
+                  </label>
+                  <label className="task-field">
+                    <span>{t("Decimation")}</span>
+                    <NumericInput
+                      label={t("Decimation")}
+                      name="decimation"
+                      value={decimation}
+                      onChange={(event) => { clearReport(); setDecimation(Number(event.target.value)); }}
+                    />
+                  </label>
+                  <p className="ws-muted">
+                    {t("Content hash:")} <code>{contentHash.slice(0, 12)}…</code>
+                  </p>
+                </section>
 
-              {TASK_SECTIONS.map((section) => (
-                <SectionEditor
-                  key={section}
-                  section={section}
-                  items={sections[section]}
-                  catalog={catalog}
-                  modelCatalog={modelCatalog}
-                  onChange={(items) => setSection(section, items)}
-                />
-              ))}
-
-              <Button type="submit" variant="primary" disabled={saving}>
-                {saving ? "Saving…" : "Save TaskRevision"}
-              </Button>
+                {TASK_SECTIONS.map((section) => (
+                  <SectionEditor
+                    key={section}
+                    section={section}
+                    items={sections[section]}
+                    catalog={catalog}
+                    modelCatalog={modelCatalog}
+                    onChange={(items) => setSection(section, items)}
+                  />
+                ))}
+              </fieldset>
             </Form>
 
-            <ValidationPanel
-              models={models}
-              modelRevisionId={modelRevisionId}
-              onModelChange={setModelRevisionId}
-              validation={validation}
-              smoke={smoke}
-              busy={checking}
-              onValidate={() => void onValidate()}
-              onSmoke={() => void onSmoke()}
-            />
+            <aside className="task-review" id="validation">
+              <Button form="task-edit" className="task-save" type="submit" variant="primary" disabled={saving || checking}>
+                {saving ? t("Saving…") : t("Save TaskRevision")}
+              </Button>
+              <ValidationPanel
+                models={models}
+                modelRevisionId={modelRevisionId}
+                onModelChange={id => { clearReport(); setModelRevisionId(id); }}
+                validation={validation}
+                smoke={smoke}
+                busy={checking}
+                saving={saving}
+                onValidate={() => void onValidate()}
+                onSmoke={() => void onSmoke()}
+              />
+            </aside>
           </div>
         ) : null}
       </main>

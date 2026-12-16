@@ -1,23 +1,25 @@
-import { Feedback } from "../design";
+import { useT } from "../i18n";
+import { ActionLabel, Feedback } from "../design";
 type Props = {
   projectId: string;
   serviceLabel: string;
 };
 
 export function ProjectNotFoundPage({ projectId, serviceLabel }: Props) {
+  const t = useT();
   return (
     <main className="ws-shell">
       <header className="ws-header">
         <div>
           <h1>{serviceLabel}</h1>
-          <p>Project overview</p>
+          <p>{t("Project overview")}</p>
         </div>
-        <a href="/">Back to projects</a>
+        <a href="/"><ActionLabel name="Back to projects" /></a>
       </header>
       <Feedback kind="error">
-        Unknown project ID: {projectId}
+        {t("Unknown project ID:")} {projectId}
       </Feedback>
-      <p className="ws-muted">Check the project link or return to the project list.</p>
+      <p className="ws-muted">{t("Check the project link or return to the project list.")}</p>
     </main>
   );
 }

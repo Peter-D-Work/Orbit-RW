@@ -1,17 +1,17 @@
 .binding-studio-layout {
   display: grid;
-  gap: 1.5rem;
+  gap: var(--space-6);
 }
 
 .binding-studio-grid {
   display: grid;
-  gap: 1.25rem;
+  gap: var(--space-6);
   grid-template-columns: minmax(0, 1.4fr) minmax(16rem, 0.8fr);
 }
 
 @media (max-width: 960px) {
   .binding-studio-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0,1fr);
   }
 }
 
@@ -33,15 +33,15 @@
 }
 
 .binding-status[data-status="valid"] {
-  color: var(--orbit-ok, #2f6b4f);
+  color: var(--lime);
 }
 
 .binding-status[data-status="invalid"] {
-  color: var(--orbit-danger, #8a3b32);
+  color: var(--danger);
 }
 
 .binding-status[data-status="unbound"] {
-  color: var(--orbit-muted, #6b6b73);
+  color: var(--muted);
 }
 
 .binding-diagnostics {
@@ -55,4 +55,42 @@
 .binding-diagnostics li {
   border-left: 2px solid currentColor;
   padding-left: 0.6rem;
+}
+
+.binding-studio-grid, .task-debugger-grid { align-items: start; }
+.binding-studio-grid > aside, .task-debugger-grid > aside { min-width: 0; gap: var(--space-3); }
+.binding-studio-grid .ws-panel, .task-debugger-grid form { background: var(--plate); padding: var(--space-4); border-radius: var(--panel-radius); }
+.binding-studio-grid form .ws-panel {
+  display: grid;
+  grid-template-columns: repeat(2,minmax(0,1fr));
+  gap: var(--space-3);
+  align-items: end;
+}
+.binding-studio-grid form :is(h2,p) { grid-column: 1 / -1; margin: 0; }
+.binding-studio-grid form section:first-child button { grid-column: 2; grid-row: 2; }
+.binding-field, .binding-studio-grid .ws-muted { color: var(--muted); font-size: var(--control); }
+@media (max-width: 600px) {
+  .binding-studio-grid form .ws-panel { grid-template-columns: minmax(0,1fr); }
+  .binding-studio-grid form section:first-child button { grid-column: auto; grid-row: auto; }
+}
+
+.binding-studio-grid > aside {
+  position: sticky;
+  top: var(--space-4);
+  align-self: start;
+}
+.binding-studio-grid > aside h2 { margin: 8px 0 0; }
+.binding-studio-grid > aside [type="submit"] { --button-height: var(--submit-height); }
+.binding-studio-grid .binding-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--ink);
+  padding: 10px 12px;
+}
+.binding-status[data-status="valid"] { background: var(--lime); color: var(--ink); }
+.binding-studio-grid form section + section { align-items: start; }
+.binding-studio-grid form section + section .binding-field:first-of-type { grid-column: 1 / -1; }
+@media (max-width: 960px) {
+  .binding-studio-grid > aside { position: static; }
 }

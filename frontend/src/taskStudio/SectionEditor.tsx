@@ -1,3 +1,4 @@
+import { useT } from "../i18n";
 import { Button, NumericInput } from "../design";
 import type { BuiltinComponent, ModelCatalog, TaskComponent, TaskSection } from "./types";
 
@@ -32,6 +33,7 @@ function suggestionsFor(
 }
 
 export function SectionEditor({ section, items, catalog, modelCatalog, onChange }: Props) {
+  const t = useT();
   const addable = catalog.filter((item) => item.section === section);
 
   function updateAt(index: number, next: TaskComponent) {
@@ -69,13 +71,13 @@ export function SectionEditor({ section, items, catalog, modelCatalog, onChange 
   }
 
   return (
-    <section className="ws-panel task-section" aria-label={`${section} section`} data-section={section}>
+    <section id={section} className="ws-panel task-section" aria-label={t("{0} section", t(section))} data-section={section}>
       <header className="task-section-head">
-        <h2>{section}</h2>
+        <h2>{t(section)}</h2>
         <label className="task-add">
-          <span className="ws-muted">Add</span>
+          <span className="ws-muted">{t("Add")}</span>
           <select
-            aria-label={`Add ${section} component`}
+            aria-label={t("Add {0} component", t(section))}
             defaultValue=""
             onChange={(event) => {
               if (event.target.value) {
@@ -85,7 +87,7 @@ export function SectionEditor({ section, items, catalog, modelCatalog, onChange 
             }}
           >
             <option value="" disabled>
-              component…
+              {t("component…")}
             </option>
             {addable.map((item) => (
               <option key={item.component_type} value={item.component_type}>
@@ -96,54 +98,54 @@ export function SectionEditor({ section, items, catalog, modelCatalog, onChange 
         </label>
       </header>
 
-      {items.length === 0 ? <p className="ws-muted">No components in this section.</p> : null}
+      {items.length === 0 ? <p className="ws-muted">{t("No components in this section.")}</p> : null}
 
       <ul className="orbit-stack task-component-list">
         {items.map((item, index) => {
           const meta = addable.find((entry) => entry.component_type === item.component_type);
           return (
-            <li key={`${item.name}-${index}`} className="task-component" data-enabled={item.enabled}>
+            <li key={index} className="task-component" data-enabled={item.enabled}>
               <div className="task-component-bar">
                 <label className="task-check">
                   <input
                     type="checkbox"
                     name="component.enabled"
                     checked={item.enabled}
-                    aria-label={`Enable ${item.name}`}
+                    aria-label={t("Enable {0}", item.name)}
                     onChange={(event) => updateAt(index, { ...item, enabled: event.target.checked })}
                   />
-                  <span>On</span>
+                  <span>{t("On")}</span>
                 </label>
                 <input
                   className="orbit-number"
                   name="component.name"
-                  aria-label={`${section} component name`}
+                  aria-label={t("{0} component name", t(section))}
                   value={item.name}
                   onChange={(event) => updateAt(index, { ...item, name: event.target.value })}
                 />
                 <code>{item.component_type}</code>
                 <div className="task-order">
-                  <Button type="button" aria-label={`Move ${item.name} up`} onClick={() => move(index, -1)}>
+                  <Button type="button" aria-label={t("Move {0} up", item.name)} disabled={index === 0} onClick={() => move(index, -1)}>
                     ↑
                   </Button>
-                  <Button type="button" aria-label={`Move ${item.name} down`} onClick={() => move(index, 1)}>
+                  <Button type="button" aria-label={t("Move {0} down", item.name)} disabled={index === items.length - 1} onClick={() => move(index, 1)}>
                     ↓
                   </Button>
                   <Button
                     type="button"
-                    aria-label={`Remove ${item.name}`}
+                    aria-label={t("Remove {0}", item.name)}
                     onClick={() => onChange(items.filter((_, i) => i !== index))}
                   >
-                    Remove
+                    {t("Remove")}
                   </Button>
                 </div>
               </div>
 
               {section === "rewards" ? (
                 <label className="task-field">
-                  <span>Weight</span>
+                  <span>{t("Weight")}</span>
                   <NumericInput
-                    label={`${item.name} weight`}
+                    label={t("{0} weight", item.name)}
                     name="rewards.weight"
                     value={item.weight ?? 0}
                     onChange={(event) =>

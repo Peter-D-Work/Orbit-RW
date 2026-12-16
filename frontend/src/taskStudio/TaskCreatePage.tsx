@@ -1,5 +1,6 @@
+import { useT } from "../i18n";
 import { useEffect, useState, type FormEvent } from "react";
-import { Brand, Button, Feedback, Form, ProjectNav } from "../design";
+import { StudioHeader, Button, Feedback, Form } from "../design";
 import { listProjectModels } from "../workspace/api";
 import {
   createTaskFromTemplate,
@@ -14,6 +15,7 @@ type Props = {
 };
 
 export function TaskCreatePage({ projectId }: Props) {
+  const t = useT();
   const [templates, setTemplates] = useState<TaskTemplate[]>([]);
   const [models, setModels] = useState<ModelOption[]>([]);
   const [bodies, setBodies] = useState<string[]>([]);
@@ -102,29 +104,27 @@ export function TaskCreatePage({ projectId }: Props) {
     }
   }
 
+  const selected = templates.find(item => item.id === template);
   return (
     <div className="ws task-studio">
-      <header className="ws-bar">
-        <Brand />
-        <ProjectNav projectId={projectId} />
-      </header>
-      <main className="ws-shell">
+      <StudioHeader projectId={projectId} />
+      <main className="ws-shell task-create">
         <header className="ws-header">
           <div>
-            <h1>New Task</h1>
-            <p>Create a TaskRevision from a built-in template.</p>
+            <h1>{t("New Task")}</h1>
+            <p>{t("Create a TaskRevision from a built-in template.")}</p>
           </div>
-          <a href={`/projects/${projectId}`}>Back to project</a>
         </header>
 
-        {loading ? <Feedback kind="loading">Loading templates…</Feedback> : null}
-        {error ? <Feedback kind="error">{error}</Feedback> : null}
+        {loading ? <Feedback kind="loading">{t("Loading templates…")}</Feedback> : null}
+        {error ? <Feedback kind="error" request>{error}</Feedback> : null}
 
         {!loading ? (
-          <section className="ws-panel" aria-label="Create task from template">
+          <section className="ws-panel" aria-label={t("Create task from template")}>
+            {!models.length && <Feedback kind="empty"><a href={`/projects/${projectId}#models`}>{t("Import a model for name suggestions")}</a></Feedback>}
             <Form className="orbit-stack" onSubmit={onSubmit} data-testid="task-create-form">
               <label className="task-field">
-                <span>Name</span>
+                <span>{t("Name")}</span>
                 <input
                   className="orbit-number"
                   name="name"
@@ -134,41 +134,45 @@ export function TaskCreatePage({ projectId }: Props) {
                 />
               </label>
               <label className="task-field">
-                <span>Template</span>
+                <span>{t("Template")}</span>
                 <select
                   name="template"
-                  aria-label="Task template"
+                  aria-describedby="template-details"
+                  aria-label={t("Task template")}
                   value={template}
                   onChange={(event) => setTemplate(event.target.value)}
                 >
                   {templates.map((item) => (
                     <option key={item.id} value={item.id}>
-                      {item.id} — {item.description}
+                      {item.id}
                     </option>
                   ))}
                 </select>
               </label>
+              <p className="template-details" id="template-details">
+                {selected?.description}
+              </p>
               <label className="task-field">
-                <span>Reference model (for body names)</span>
+                <span>{t("Reference model (for body names)")}</span>
                 <select
                   name="model_revision_id"
-                  aria-label="Reference model revision"
+                  aria-label={t("Reference model revision")}
                   value={modelRevisionId}
                   onChange={(event) => {
                     setModelRevisionId(event.target.value);
                     setBaseBody("");
                   }}
                 >
-                  <option value="">Select model…</option>
+                  <option value="">{t("Select model…")}</option>
                   {models.map((model) => (
                     <option key={model.revisionId} value={model.revisionId}>
-                      {model.modelName} · rev #{model.revisionNumber}
+                      {model.modelName} {t("· rev #")}{model.revisionNumber}
                     </option>
                   ))}
                 </select>
               </label>
               <label className="task-field">
-                <span>Base body</span>
+                <span>{t("Base body")}</span>
                 <input
                   className="orbit-number"
                   name="base_body"
@@ -184,7 +188,7 @@ export function TaskCreatePage({ projectId }: Props) {
                 </datalist>
               </label>
               <Button type="submit" variant="primary" disabled={saving || !baseBody}>
-                {saving ? "Creating…" : "Create TaskRevision"}
+                {saving ? t("Creating…") : t("Create TaskRevision")}
               </Button>
             </Form>
           </section>

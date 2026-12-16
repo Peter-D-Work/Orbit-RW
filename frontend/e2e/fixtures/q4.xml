@@ -1,0 +1,80 @@
+<mujoco model="Q4">
+  <compiler angle="radian"/>
+  <default>
+    <geom rgba="0.06 0.07 0.09 1"/>
+    <joint type="hinge" axis="0 1 0" damping="0.8" range="-1.2 1.2"/>
+    <motor ctrlrange="-1 1"/>
+  </default>
+  <worldbody>
+    <body name="trunk" pos="0 0 0.32">
+      <freejoint name="root"/>
+      <inertial pos="0 0 0" mass="5" diaginertia="0.04 0.09 0.1"/>
+      <geom name="chassis" type="box" size=".22 .092 .05"/>
+      <geom name="cover" type="box" size=".204 .096 .032" pos="0 0 .026" rgba=".78 .84 .85 1"/>
+      <geom name="lid" type="box" size=".11 .075 .008" pos="0 0 .064" rgba=".23 .28 .32 1"/>
+      <geom name="visor" type="box" size=".026 .076 .036" pos=".21 0 .02"/>
+      <geom name="indicator" type="box" size=".003 .056 .007" pos=".237 0 .02" rgba=".63 .98 .02 1" contype="0" conaffinity="0"/>
+      <body name="fl_hip" pos=".16 .13 0">
+        <joint name="fl_hip_joint"/>
+        <geom name="fl_drive" type="cylinder" size=".053 .044" quat=".7071 .7071 0 0"/>
+        <geom name="fl_hub" type="cylinder" size=".034 .046" quat=".7071 .7071 0 0" rgba=".56 .72 .01 1"/>
+        <geom name="fl_link" type="box" size=".032 .024 .088" pos=".04 0 -.07" quat=".966 0 -.259 0" rgba=".76 .82 .84 1"/>
+        <body name="fl_knee" pos=".08 0 -.14">
+          <joint name="fl_knee_joint"/>
+          <geom name="fl_motor" type="cylinder" size=".038 .032" quat=".7071 .7071 0 0"/>
+          <geom name="fl_shin" type="capsule" size=".018 .092" pos="-.04 0 -.08" quat=".973 0 .23 0" rgba=".17 .21 .23 1"/>
+          <geom name="fl_foot" type="sphere" size=".028" pos="-.08 0 -.16"/>
+        </body>
+      </body>
+      <body name="fr_hip" pos=".16 -.13 0">
+        <joint name="fr_hip_joint"/>
+        <geom name="fr_drive" type="cylinder" size=".053 .044" quat=".7071 .7071 0 0"/>
+        <geom name="fr_hub" type="cylinder" size=".034 .046" quat=".7071 .7071 0 0" rgba=".56 .72 .01 1"/>
+        <geom name="fr_link" type="box" size=".032 .024 .088" pos=".04 0 -.07" quat=".966 0 -.259 0" rgba=".76 .82 .84 1"/>
+        <body name="fr_knee" pos=".08 0 -.14">
+          <joint name="fr_knee_joint"/>
+          <geom name="fr_motor" type="cylinder" size=".038 .032" quat=".7071 .7071 0 0"/>
+          <geom name="fr_shin" type="capsule" size=".018 .092" pos="-.04 0 -.08" quat=".973 0 .23 0" rgba=".17 .21 .23 1"/>
+          <geom name="fr_foot" type="sphere" size=".028" pos="-.08 0 -.16"/>
+        </body>
+      </body>
+      <body name="rl_hip" pos="-.16 .13 0">
+        <joint name="rl_hip_joint"/>
+        <geom name="rl_drive" type="cylinder" size=".053 .044" quat=".7071 .7071 0 0"/>
+        <geom name="rl_hub" type="cylinder" size=".034 .046" quat=".7071 .7071 0 0" rgba=".56 .72 .01 1"/>
+        <geom name="rl_link" type="box" size=".032 .024 .088" pos=".04 0 -.07" quat=".966 0 -.259 0" rgba=".76 .82 .84 1"/>
+        <body name="rl_knee" pos=".08 0 -.14">
+          <joint name="rl_knee_joint"/>
+          <geom name="rl_motor" type="cylinder" size=".038 .032" quat=".7071 .7071 0 0"/>
+          <geom name="rl_shin" type="capsule" size=".018 .092" pos="-.04 0 -.08" quat=".973 0 .23 0" rgba=".17 .21 .23 1"/>
+          <geom name="rl_foot" type="sphere" size=".028" pos="-.08 0 -.16"/>
+        </body>
+      </body>
+      <body name="rr_hip" pos="-.16 -.13 0">
+        <joint name="rr_hip_joint"/>
+        <geom name="rr_drive" type="cylinder" size=".053 .044" quat=".7071 .7071 0 0"/>
+        <geom name="rr_hub" type="cylinder" size=".034 .046" quat=".7071 .7071 0 0" rgba=".56 .72 .01 1"/>
+        <geom name="rr_link" type="box" size=".032 .024 .088" pos=".04 0 -.07" quat=".966 0 -.259 0" rgba=".76 .82 .84 1"/>
+        <body name="rr_knee" pos=".08 0 -.14">
+          <joint name="rr_knee_joint"/>
+          <geom name="rr_motor" type="cylinder" size=".038 .032" quat=".7071 .7071 0 0"/>
+          <geom name="rr_shin" type="capsule" size=".018 .092" pos="-.04 0 -.08" quat=".973 0 .23 0" rgba=".17 .21 .23 1"/>
+          <geom name="rr_foot" type="sphere" size=".028" pos="-.08 0 -.16"/>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor name="fl_hip_motor" joint="fl_hip_joint"/>
+    <motor name="fl_knee_motor" joint="fl_knee_joint"/>
+    <motor name="fr_hip_motor" joint="fr_hip_joint"/>
+    <motor name="fr_knee_motor" joint="fr_knee_joint"/>
+    <motor name="rl_hip_motor" joint="rl_hip_joint"/>
+    <motor name="rl_knee_motor" joint="rl_knee_joint"/>
+    <motor name="rr_hip_motor" joint="rr_hip_joint"/>
+    <motor name="rr_knee_motor" joint="rr_knee_joint"/>
+  </actuator>
+  <sensor>
+    <framequat name="trunk_quat" objtype="body" objname="trunk"/>
+  </sensor>
+</mujoco>

@@ -1,5 +1,6 @@
+import { useT } from "../i18n";
 import { useEffect, useState, type FormEvent } from "react";
-import { Brand, Button, Feedback, Form, NumericInput, ProjectNav } from "../design";
+import { TaskNav, StudioHeader, Button, Feedback, Form, NumericInput } from "../design";
 import { fetchTaskRevision, saveTaskScene, sceneStudioHref } from "./api";
 import { ScenePreview } from "./ScenePreview";
 import { defaultScene, type TaskScene } from "./types";
@@ -64,6 +65,7 @@ function sceneFromDraft(
 }
 
 export function SceneStudioPage(props: Props) {
+  const t = useT();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -156,74 +158,70 @@ export function SceneStudioPage(props: Props) {
 
   return (
     <div className="ws scene-studio">
-      <header className="ws-bar">
-        <Brand />
-        <ProjectNav projectId={props.projectId} />
-      </header>
+      <StudioHeader projectId={props.projectId} />
 
       <main className="ws-shell scene-studio-layout">
         <header className="ws-header">
           <div>
-            <h1>Scene</h1>
+            <h1>{t("Scene")}</h1>
             <p>
-              {taskName || "Task"} · revision #{revisionNumber} · <code>{props.revisionId}</code>
+              {taskName || t("Task")} {t("· revision #")}{revisionNumber} · <code>{props.revisionId}</code>
             </p>
           </div>
-          <a href={`/projects/${props.projectId}`}>Back to project</a>
+          <TaskNav {...props} current="Scene" />
         </header>
 
-        {loading ? <Feedback kind="loading">Loading scene…</Feedback> : null}
-        {error ? <Feedback kind="error">{error}</Feedback> : null}
+        {loading ? <Feedback kind="loading">{t("Loading scene…")}</Feedback> : null}
+        {error ? <Feedback kind="error" request>{error}</Feedback> : null}
 
-        {!loading && !error ? (
+        {!loading && contentHash ? (
           <div className="scene-studio-grid">
-            <section className="ws-panel scene-form-panel" aria-label="Scene form">
-              <h2>Environment</h2>
+            <section className="ws-panel scene-form-panel" aria-label={t("Scene form")}>
+              <h2>{t("Scene parameters")}</h2>
               <p className="ws-muted">
-                Ground, robot start pose, box obstacles, gravity. Robot mass and joint damping stay on
-                Model Studio.
+                {t("Edit mass and damping in Model Studio.")}
               </p>
-              <Form className="orbit-stack" onSubmit={onSave} data-testid="scene-form">
+              <Form id="scene-edit" className="orbit-stack" onSubmit={onSave} data-testid="scene-form">
                 <label className="scene-field">
-                  <span>Ground friction</span>
+                  <span>{t("Ground friction")}</span>
                   <NumericInput
-                    label="Ground friction"
+                    label={t("Ground friction")}
                     name="ground.friction"
                     value={friction}
                     onChange={(event) => setFriction(Number(event.target.value))}
                   />
                 </label>
                 <label className="scene-field">
-                  <span>Ground half-extent</span>
+                  <span>{t("Ground half-extent")}</span>
                   <NumericInput
-                    label="Ground half-extent"
+                    label={t("Ground half-extent")}
                     name="ground.size_x"
                     value={groundSize}
                     onChange={(event) => setGroundSize(Number(event.target.value))}
                   />
                 </label>
                 <label className="scene-field">
-                  <span>Robot initial height (z)</span>
+                  <span>{t("Initial height (z)")}</span>
                   <NumericInput
-                    label="Robot initial height"
+                    label={t("Robot initial height")}
                     name="robot_init.position.z"
                     value={height}
                     onChange={(event) => setHeight(Number(event.target.value))}
                   />
                 </label>
                 <label className="scene-field">
-                  <span>Gravity z</span>
+                  <span>{t("Gravity z")}</span>
                   <NumericInput
-                    label="Gravity z"
+                    label={t("Gravity z")}
                     name="physics.gravity.z"
                     value={gravityZ}
                     onChange={(event) => setGravityZ(Number(event.target.value))}
                   />
                 </label>
                 <label className="scene-field">
-                  <span>Physics timestep</span>
+                  <span>{t("Physics timestep")}</span>
                   <NumericInput
-                    label="Physics timestep"
+                    label={t("Physics timestep")}
                     name="physics.timestep"
                     value={timestep}
                     onChange={(event) => setTimestep(Number(event.target.value))}
@@ -236,14 +234,14 @@ export function SceneStudioPage(props: Props) {
                     checked={includeObstacle}
                     onChange={(event) => setIncludeObstacle(event.target.checked)}
                   />
-                  <span>Include one box obstacle</span>
+                  <span>{t("Include one box obstacle")}</span>
                 </label>
 
                 {includeObstacle ? (
-                  <fieldset className="scene-obstacle orbit-stack">
-                    <legend>Obstacle</legend>
+                  <fieldset className="scene-obstacle scene-box orbit-stack">
+                    <legend>{t("Obstacle")}</legend>
                     <label className="scene-field">
-                      <span>Name</span>
+                      <span>{t("Name")}</span>
                       <input
                         className="orbit-number"
                         name="obstacle.name"
@@ -253,11 +251,12 @@ export function SceneStudioPage(props: Props) {
                         }
                       />
                     </label>
+                    <span className="scene-axis-label">{t("Position")}</span>
                     {(["x", "y", "z"] as const).map((axis) => (
                       <label key={`pos-${axis}`} className="scene-field">
-                        <span>Position {axis}</span>
+                        <span>{axis}</span>
                         <NumericInput
-                          label={`Obstacle position ${axis}`}
+                          label={t("Obstacle position {0}", axis)}
                           name={`obstacle.position.${axis}`}
                           value={obstacle.position[axis]}
                           onChange={(event) =>
@@ -272,11 +271,12 @@ export function SceneStudioPage(props: Props) {
                         />
                       </label>
                     ))}
+                    <span className="scene-axis-label">{t("Half-extent")}</span>
                     {(["x", "y", "z"] as const).map((axis) => (
                       <label key={`ext-${axis}`} className="scene-field">
-                        <span>Half-extent {axis}</span>
+                        <span>{axis}</span>
                         <NumericInput
-                          label={`Obstacle half-extent ${axis}`}
+                          label={t("Obstacle half-extent {0}", axis)}
                           name={`obstacle.half_extents.${axis}`}
                           value={obstacle.half_extents[axis]}
                           onChange={(event) =>
@@ -295,20 +295,20 @@ export function SceneStudioPage(props: Props) {
                 ) : null}
 
                 <fieldset className="scene-obstacle orbit-stack">
-                  <legend>Domain randomization (ranges only)</legend>
+                  <legend>{t("Domain randomization (ranges only)")}</legend>
                   <label className="scene-field">
-                    <span>Friction low</span>
+                    <span>{t("Friction low")}</span>
                     <NumericInput
-                      label="Friction range low"
+                      label={t("Friction range low")}
                       name="randomization.friction_range.low"
                       value={frictionLow}
                       onChange={(event) => setFrictionLow(event.target.value)}
                     />
                   </label>
                   <label className="scene-field">
-                    <span>Friction high</span>
+                    <span>{t("Friction high")}</span>
                     <NumericInput
-                      label="Friction range high"
+                      label={t("Friction range high")}
                       name="randomization.friction_range.high"
                       value={frictionHigh}
                       onChange={(event) => setFrictionHigh(event.target.value)}
@@ -317,17 +317,23 @@ export function SceneStudioPage(props: Props) {
                 </fieldset>
 
                 <p className="ws-muted">
-                  Content hash: <code>{contentHash.slice(0, 12)}…</code>
+                  {t("Content hash:")} <code>{contentHash.slice(0, 12)}…</code>
                 </p>
-                <Button type="submit" variant="primary" disabled={saving}>
-                  {saving ? "Saving…" : "Save scene revision"}
-                </Button>
               </Form>
             </section>
 
-            <section className="ws-panel scene-preview-panel" aria-label="Scene preview">
-              <h2>Preview</h2>
+            <section className="ws-panel scene-preview-panel" aria-label={t("Scene preview")}>
+              <h2>{t("Preview")}</h2>
               <ScenePreview scene={draftScene} />
+              <div className="scene-legend">
+                <span>{t("Initial pose")}</span>
+                {includeObstacle && <span>{t("Obstacle")}</span>}
+              </div>
+              <div className="scene-save">
+                <Button form="scene-edit" type="submit" variant="primary" disabled={saving}>
+                  {saving ? t("Saving…") : t("Save scene revision")}
+                </Button>
+              </div>
             </section>
           </div>
         ) : null}

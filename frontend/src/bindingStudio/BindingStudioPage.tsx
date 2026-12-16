@@ -1,5 +1,6 @@
+import { useT } from "../i18n";
 import { useEffect, useState, type FormEvent } from "react";
-import { Brand, Button, Feedback, Form, ProjectNav } from "../design";
+import { TaskNav, StudioHeader, Button, Feedback, Form } from "../design";
 import { listProjectModels } from "../workspace/api";
 import {
   bindingStudioHref,
@@ -29,19 +30,27 @@ function linesToList(value: string): string[] {
     .filter(Boolean);
 }
 
-function listToLines(values: string[]): string {
-  return values.join("\n");
-}
+const roleFields = [
+  ["controlled_joints", "Controlled joints"],
+  ["actuators", "Actuators"],
+  ["contact_bodies", "Contact bodies"],
+  ["pose_sensors", "Pose sensors"],
+  ["target_sites", "Target sites"],
+] as const;
 
 export function BindingStudioPage(props: Props) {
+  const t = useT();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [suggesting, setSuggesting] = useState(false);
   const [checking, setChecking] = useState(false);
   const [taskName, setTaskName] = useState("");
   const [revisionNumber, setRevisionNumber] = useState(1);
   const [currentRevisionId, setCurrentRevisionId] = useState(props.revisionId);
   const [contentHash, setContentHash] = useState("");
+  // Preserve delimiters and the caret until the user submits the draft.
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [binding, setBinding] = useState<TaskRoleBinding>(emptyBinding);
   const [models, setModels] = useState<ModelOption[]>([]);
   const [modelRevisionId, setModelRevisionId] = useState("");
@@ -98,8 +107,11 @@ export function BindingStudioPage(props: Props) {
       return;
     }
     setError(null);
+    setStatus(null);
+    setSuggesting(true);
     try {
       const suggestions = await fetchBindingSuggestions(modelRevisionId);
+      setDrafts({});
       setBinding((current) => ({
         ...current,
         base_body: (suggestions.base_body as string | null | undefined) ?? current.base_body,
@@ -111,6 +123,8 @@ export function BindingStudioPage(props: Props) {
       }));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to apply suggestions");
+    } finally {
+      setSuggesting(false);
     }
   }
 
@@ -145,16 +159,21 @@ export function BindingStudioPage(props: Props) {
     setSaving(true);
     setError(null);
     try {
+      const next = { ...binding };
+      for (const [field] of roleFields) {
+        if (drafts[field] !== undefined) next[field] = linesToList(drafts[field]);
+      }
       const saved = await saveTaskRoleBinding(
         props.taskId,
         currentRevisionId,
-        binding,
+        next,
         modelRevisionId,
       );
       setCurrentRevisionId(saved.revision_id);
       setRevisionNumber(saved.revision_number);
       setContentHash(saved.content_sha256);
       setBinding(bindingFromApi(saved.role_binding));
+      setDrafts({});
       window.history.replaceState(
         {},
         "",
@@ -171,62 +190,61 @@ export function BindingStudioPage(props: Props) {
 
   return (
     <div className="ws binding-studio" data-testid="binding-studio">
-      <header className="ws-bar">
-        <Brand />
-        <ProjectNav projectId={props.projectId} />
-      </header>
+      <StudioHeader projectId={props.projectId} />
 
       <main className="ws-shell binding-studio-layout">
         <header className="ws-header">
           <div>
-            <h1>Role Binding</h1>
+            <h1>{t("Role Binding")}</h1>
             <p>
-              {taskName || "Task"} · revision #{revisionNumber} · map roles onto model names ·{" "}
+              {taskName || t("Task")} {t("· revision #")}{revisionNumber} ·{" "}
               <code>{currentRevisionId}</code>
             </p>
           </div>
-          <div className="task-header-links">
-            <a href={`/projects/${props.projectId}`}>Back to project</a>
-          </div>
+          <TaskNav {...props} revisionId={currentRevisionId} current="Role Binding" />
         </header>
 
-        {loading ? <Feedback kind="loading">Loading binding…</Feedback> : null}
-        {error ? <Feedback kind="error">{error}</Feedback> : null}
+        {loading ? <Feedback kind="loading">{t("Loading binding…")}</Feedback> : null}
+        {error ? <Feedback kind="error" request>{error}</Feedback> : null}
 
-        {!loading ? (
+        {!loading && contentHash ? (
           <div className="binding-studio-grid">
-            <Form className="orbit-stack" onSubmit={onSave} data-testid="binding-form">
-              <section className="ws-panel" aria-label="Model revision">
-                <h2>Model revision</h2>
+            <Form id="binding-edit" className="orbit-stack" onChange={() => setStatus(null)} onSubmit={onSave} data-testid="binding-form">
+              <section className="ws-panel" aria-label={t("Model revision")}>
+                <h2>{t("Model revision")}</h2>
                 <label className="binding-field">
-                  <span>Validate against</span>
+                  <span>{t("Validate against")}</span>
                   <select
                     name="model_revision_id"
+                    disabled={suggesting || saving || checking}
                     value={modelRevisionId}
                     onChange={(event) => setModelRevisionId(event.target.value)}
                   >
-                    <option value="">Select model revision</option>
+                    <option value="">{t("Select model revision")}</option>
                     {models.map((model) => (
                       <option key={model.revisionId} value={model.revisionId}>
-                        {model.modelName} · rev #{model.revisionNumber}
+                        {model.modelName} {t("· rev #")}{model.revisionNumber}
                       </option>
                     ))}
                   </select>
                 </label>
+                {!models.length && <Feedback kind="empty"><a href={`/projects/${props.projectId}#models`}>{t("Import a model first")}</a></Feedback>}
                 <p className="ws-muted">
-                  Content hash: <code>{contentHash.slice(0, 12)}…</code>
+                  {t("Content hash:")} <code>{contentHash.slice(0, 12)}…</code>
                 </p>
-                <Button type="button" onClick={() => void applySuggestions()} disabled={!modelRevisionId}>
-                  Apply suggestions
+                <Button type="button" onClick={() => void applySuggestions()} disabled={suggesting || saving || checking || !modelRevisionId}>
+                  {suggesting ? t("Loading…") : t("Apply suggestions")}
                 </Button>
               </section>
 
-              <section className="ws-panel" aria-label="Role slots">
-                <h2>Role slots</h2>
+              <section className="ws-panel" aria-label={t("Role slots")}>
+                <h2>{t("Role slots")}</h2>
+                <p className="ws-muted">{t("Enter one model name per line.")}</p>
                 <label className="binding-field">
-                  <span>Base body</span>
+                  <span>{t("Base body")}</span>
                   <input
                     name="base_body"
+                    disabled={suggesting || saving}
                     value={binding.base_body ?? ""}
                     onChange={(event) =>
                       setBinding((current) => ({
@@ -236,90 +254,35 @@ export function BindingStudioPage(props: Props) {
                     }
                   />
                 </label>
-                <label className="binding-field">
-                  <span>Controlled joints</span>
-                  <textarea
-                    name="controlled_joints"
-                    value={listToLines(binding.controlled_joints)}
-                    onChange={(event) =>
-                      setBinding((current) => ({
-                        ...current,
-                        controlled_joints: linesToList(event.target.value),
-                      }))
-                    }
-                  />
-                </label>
-                <label className="binding-field">
-                  <span>Actuators</span>
-                  <textarea
-                    name="actuators"
-                    value={listToLines(binding.actuators)}
-                    onChange={(event) =>
-                      setBinding((current) => ({
-                        ...current,
-                        actuators: linesToList(event.target.value),
-                      }))
-                    }
-                  />
-                </label>
-                <label className="binding-field">
-                  <span>Contact bodies</span>
-                  <textarea
-                    name="contact_bodies"
-                    value={listToLines(binding.contact_bodies)}
-                    onChange={(event) =>
-                      setBinding((current) => ({
-                        ...current,
-                        contact_bodies: linesToList(event.target.value),
-                      }))
-                    }
-                  />
-                </label>
-                <label className="binding-field">
-                  <span>Pose sensors</span>
-                  <textarea
-                    name="pose_sensors"
-                    value={listToLines(binding.pose_sensors)}
-                    onChange={(event) =>
-                      setBinding((current) => ({
-                        ...current,
-                        pose_sensors: linesToList(event.target.value),
-                      }))
-                    }
-                  />
-                </label>
-                <label className="binding-field">
-                  <span>Target sites</span>
-                  <textarea
-                    name="target_sites"
-                    value={listToLines(binding.target_sites)}
-                    onChange={(event) =>
-                      setBinding((current) => ({
-                        ...current,
-                        target_sites: linesToList(event.target.value),
-                      }))
-                    }
-                  />
-                </label>
+                {roleFields.map(([field, label]) => (
+                  <label key={field} className="binding-field">
+                    <span>{t(label)}</span>
+                    <textarea
+                      name={field}
+                      disabled={suggesting || saving}
+                      value={drafts[field] ?? binding[field].join("\n")}
+                      onChange={event => setDrafts({ ...drafts, [field]: event.target.value })}
+                    />
+                  </label>
+                ))}
               </section>
-
-              <Button type="submit" variant="primary" disabled={saving}>
-                {saving ? "Saving…" : "Save Role Binding"}
-              </Button>
             </Form>
 
-            <aside className="ws-panel orbit-stack" aria-label="Binding status">
-              <h2>Binding status</h2>
+            <aside className="ws-panel orbit-stack" aria-label={t("Binding status")}>
+              <Button form="binding-edit" type="submit" variant="primary" disabled={suggesting || saving || checking || !modelRevisionId}>
+                {saving ? t("Saving…") : t("Save Role Binding")}
+              </Button>
+              <h2>{t("Binding status")}</h2>
               <p className="ws-muted">
-                Re-check after the model structure changes. Invalid bindings cannot be used silently.
+                {t("Check the saved revision after changing model structure.")}
               </p>
-              <Button type="button" onClick={() => void onCheckStatus()} disabled={checking || !modelRevisionId}>
-                {checking ? "Checking…" : "Check status"}
+              <Button type="button" onClick={() => void onCheckStatus()} disabled={suggesting || checking || saving || !modelRevisionId}>
+                {checking ? t("Checking…") : t("Check status")}
               </Button>
               {status ? (
                 <>
                   <p className="binding-status" data-status={status.status} data-testid="binding-status">
-                    Status: {status.status}
+                    <span>{t("Status:")}</span><strong>{status.status}</strong>
                   </p>
                   {status.diagnostics.length > 0 ? (
                     <ul className="binding-diagnostics">
@@ -330,11 +293,11 @@ export function BindingStudioPage(props: Props) {
                       ))}
                     </ul>
                   ) : (
-                    <p className="ws-muted">No diagnostics.</p>
+                    <p className="ws-muted">{t("No diagnostics.")}</p>
                   )}
                 </>
               ) : (
-                <Feedback kind="empty">Run a status check against the selected model revision.</Feedback>
+                <Feedback kind="empty">{t("Run a status check against the selected model revision.")}</Feedback>
               )}
             </aside>
           </div>
