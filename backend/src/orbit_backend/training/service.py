@@ -35,6 +35,7 @@ from orbit_backend.envdiag.service import resolve_engine_root
 from orbit_backend.storage.artifacts import ArtifactStore
 from orbit_backend.tasks.binding import TaskRoleBinding, binding_to_hash_dict
 from orbit_backend.tasks.scene import TaskScene, scene_to_hash_dict
+from orbit_backend.training.capabilities import CapabilityRejection, check_task_capabilities
 from orbit_backend.training.errors import (
     ApprovalForbidden,
     CheckpointNotFound,
@@ -182,20 +183,8 @@ class ExperimentService:
         argv_override: list[str] | None = None,
     ) -> ExperimentRun:
         spec = self.get_experiment(experiment_id)
-        if kind == "train":
-            self._assert_smoke_gate(experiment_id)
-
         num_envs = SMOKE_NUM_ENVS if kind == "smoke" else spec.num_envs
         max_iterations = SMOKE_MAX_ITERATIONS if kind == "smoke" else spec.max_iterations
-
-        is_high_cost = kind == "train" and (
-            num_envs > AGENT_ENV_THRESHOLD or max_iterations > AGENT_ITER_THRESHOLD
-        )
-        # MCP agents can never bypass high-cost approval via request payload.
-        if created_by == "mcp" and is_high_cost:
-            needs_approval = True
-        else:
-            needs_approval = created_by == "cli" and is_high_cost and not approve
 
         model_rev = Repository(self._session, ModelRevision).get(spec.model_revision_id)
         task_rev = Repository(self._session, TaskRevision).get(spec.task_revision_id)
@@ -208,16 +197,6 @@ class ExperimentService:
         compiled = Repository(self._session, Artifact).get(model_rev.compiled_mjcf_artifact_id)
         if compiled is None:
             raise TrainingConfigError("compiled MJCF artifact missing")
-
-        resume_path: Path | None = None
-        if resume_checkpoint_id is not None:
-            ckpt = Repository(self._session, Checkpoint).get(resume_checkpoint_id)
-            if ckpt is None:
-                raise CheckpointNotFound(f"checkpoint not found: {resume_checkpoint_id}")
-            art = Repository(self._session, Artifact).get(ckpt.artifact_id)
-            if art is None:
-                raise CheckpointNotFound("checkpoint artifact missing")
-            resume_path = self._store.resolve(art.relative_path)
 
         task_snap = task_revision_snapshot(task_rev)
         snapshot: dict[str, Any] = {
@@ -238,6 +217,43 @@ class ExperimentService:
             "scene": task_snap["scene"],
             "compiled_mjcf_relative_path": compiled.relative_path,
         }
+
+        rejection = check_task_capabilities(
+            task_snap,
+            engine_root=self._settings.engine_root,
+        )
+        if rejection is not None:
+            return self._create_rejected_run(
+                spec=spec,
+                kind=kind,
+                created_by=created_by,
+                parent_run_id=parent_run_id,
+                resume_checkpoint_id=resume_checkpoint_id,
+                snapshot=snapshot,
+                rejection=rejection,
+            )
+
+        if kind == "train":
+            self._assert_smoke_gate(experiment_id)
+
+        is_high_cost = kind == "train" and (
+            num_envs > AGENT_ENV_THRESHOLD or max_iterations > AGENT_ITER_THRESHOLD
+        )
+        # MCP agents can never bypass high-cost approval via request payload.
+        if created_by == "mcp" and is_high_cost:
+            needs_approval = True
+        else:
+            needs_approval = created_by == "cli" and is_high_cost and not approve
+
+        resume_path: Path | None = None
+        if resume_checkpoint_id is not None:
+            ckpt = Repository(self._session, Checkpoint).get(resume_checkpoint_id)
+            if ckpt is None:
+                raise CheckpointNotFound(f"checkpoint not found: {resume_checkpoint_id}")
+            art = Repository(self._session, Artifact).get(ckpt.artifact_id)
+            if art is None:
+                raise CheckpointNotFound("checkpoint artifact missing")
+            resume_path = self._store.resolve(art.relative_path)
 
         if needs_approval:
             approval_token = secrets.token_urlsafe(24)
@@ -391,6 +407,24 @@ class ExperimentService:
         output_dir.mkdir(parents=True, exist_ok=True)
         snapshot["output_dir"] = str(output_dir)
 
+        task_snap = snapshot["task_revision"]
+        rejection = check_task_capabilities(
+            task_snap,
+            engine_root=self._settings.engine_root,
+        )
+        if rejection is not None:
+            self._apply_rejection_payload(snapshot=snapshot, output_dir=output_dir, rejection=rejection)
+            Repository(self._session, ExperimentRun).update(
+                run.id,
+                status="failed",
+                spec_snapshot=snapshot,
+                updated_at=utcnow(),
+            )
+            self._session.commit()
+            refreshed = Repository(self._session, ExperimentRun).get(run.id)
+            assert refreshed is not None
+            return refreshed
+
         resume_raw = snapshot.get("resume_checkpoint_path")
         if resume_raw is None and run.resume_checkpoint_id is not None:
             ckpt = Repository(self._session, Checkpoint).get(run.resume_checkpoint_id)
@@ -412,7 +446,6 @@ class ExperimentService:
             updated_at=utcnow(),
         )
 
-        task_snap = snapshot["task_revision"]
         compiled_rel = snapshot["compiled_mjcf_relative_path"]
         compiled_abs = self._store.resolve(compiled_rel)
         smoke_spec = {
@@ -607,6 +640,75 @@ class ExperimentService:
     def list_checkpoints(self, run_id: str) -> list[Checkpoint]:
         self.get_run(run_id)
         return Repository(self._session, Checkpoint).find(run_id=run_id, limit=10_000)
+
+    def _create_rejected_run(
+        self,
+        *,
+        spec: ExperimentSpec,
+        kind: RunKind,
+        created_by: CreatedBy,
+        parent_run_id: str | None,
+        resume_checkpoint_id: str | None,
+        snapshot: dict[str, Any],
+        rejection: CapabilityRejection,
+    ) -> ExperimentRun:
+        run = ExperimentRun(
+            experiment_spec_id=spec.id,
+            kind=kind,
+            status="failed",
+            parent_run_id=parent_run_id,
+            resume_checkpoint_id=resume_checkpoint_id,
+            spec_snapshot=snapshot,
+            dependency_versions=_dependency_versions(),
+            created_by=created_by,
+        )
+        Repository(self._session, ExperimentRun).add(run)
+        self._session.flush()
+
+        output_dir = self._run_output_dir(spec.project_id, spec.id, run.id)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        snapshot["output_dir"] = str(output_dir)
+        self._apply_rejection_payload(snapshot=snapshot, output_dir=output_dir, rejection=rejection)
+        Repository(self._session, ExperimentRun).update(
+            run.id,
+            status="failed",
+            spec_snapshot=snapshot,
+            updated_at=utcnow(),
+        )
+        self._session.commit()
+        refreshed = Repository(self._session, ExperimentRun).get(run.id)
+        assert refreshed is not None
+        return refreshed
+
+    @staticmethod
+    def _apply_rejection_payload(
+        *,
+        snapshot: dict[str, Any],
+        output_dir: Path,
+        rejection: CapabilityRejection,
+    ) -> None:
+        error_payload = rejection.as_error()
+        result_payload = {
+            "status": "failed",
+            "checkpoint_path": None,
+            "checkpoint_sha256": None,
+            "finite": False,
+            "iterations": 0,
+            "metrics_path": None,
+            "error": error_payload,
+        }
+        result_path = output_dir / "result.json"
+        result_path.write_text(
+            json.dumps(result_payload, indent=2, ensure_ascii=True) + "\n",
+            encoding="utf-8",
+        )
+        snapshot["error"] = error_payload
+        snapshot["_runtime"] = {
+            "error": f"{rejection.code}: {rejection.message}",
+            "error_code": rejection.code,
+            "error_target": rejection.target,
+            "result": result_payload,
+        }
 
     def _assert_smoke_gate(self, experiment_id: str) -> None:
         runs = Repository(self._session, ExperimentRun).find(

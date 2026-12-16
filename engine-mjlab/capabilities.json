@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "engine": "mjlab_warp",
+  "components": [
+    "joint_pos",
+    "joint_position",
+    "constant_reward",
+    "time_out"
+  ],
+  "plugins": false,
+  "scene": {
+    "supported": [
+      "physics.timestep",
+      "physics.gravity",
+      "robot_init",
+      "obstacles"
+    ],
+    "max_box_obstacles": 8,
+    "unsupported": [
+      "ground.friction",
+      "scene.randomization",
+      "target",
+      "reset.fall_height"
+    ]
+  },
+  "decimation": 4
+}

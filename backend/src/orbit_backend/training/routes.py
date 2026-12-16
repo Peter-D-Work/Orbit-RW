@@ -160,26 +160,35 @@ def create_run(experiment_id: str, body: RunCreateIn, request: Request) -> Exper
             approve=body.approve,
         )
         snap = run.spec_snapshot or {}
+        diff_summary: dict[str, Any] = {
+            "project_id": snap.get("project_id"),
+            "experiment_id": experiment_id,
+            "run_id": run.id,
+            "kind": run.kind,
+            "status": run.status,
+            "num_envs": snap.get("num_envs"),
+            "max_iterations": snap.get("max_iterations"),
+        }
+        runtime_error = (snap.get("_runtime") or {}).get("error") if isinstance(snap.get("_runtime"), dict) else None
+        if run.status == "failed" and isinstance(runtime_error, str):
+            diff_summary["error"] = runtime_error
         record_audit(
             session,
             actor=actor,
             tool=tool_name,
             request_payload={"experiment_id": experiment_id, **body.model_dump(mode="json")},
-            diff_summary={
-                "project_id": snap.get("project_id"),
-                "experiment_id": experiment_id,
-                "run_id": run.id,
-                "kind": run.kind,
-                "status": run.status,
-                "num_envs": snap.get("num_envs"),
-                "max_iterations": snap.get("max_iterations"),
-            },
+            diff_summary=diff_summary,
             status=run.status,
             event_bus=bus,
             request=request,
         )
         if bus is not None:
-            event_type = "approval.requested" if run.status == "pending_approval" else "run.started"
+            if run.status == "pending_approval":
+                event_type = "approval.requested"
+            elif run.status == "failed":
+                event_type = "run.failed"
+            else:
+                event_type = "run.started"
             bus.publish(
                 event_type,
                 {

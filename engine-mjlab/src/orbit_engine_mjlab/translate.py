@@ -23,22 +23,17 @@ from mjlab.sim import MujocoCfg, SimulationCfg
 from mjlab.terrains import TerrainEntityCfg
 from mjlab.viewer import ViewerConfig
 
+from orbit_engine_mjlab.capabilities import (
+    load_engine_capabilities,
+    require_supported_component,
+)
 from orbit_engine_mjlab.smoke_spec import (
-    BUILTIN_COMPONENT_TYPES,
     SpecRejected,
     SmokeSpec,
     actuator_to_joint_map,
 )
 
-# First-wave translator: smoke components + empty optional sections.
-_SUPPORTED_TYPES: frozenset[str] = frozenset(
-    {
-        "joint_pos",
-        "joint_position",
-        "constant_reward",
-        "time_out",
-    }
-)
+_SUPPORTED_TYPES: frozenset[str] = load_engine_capabilities().components
 
 _ROBOT_ENTITY = "robot"
 
@@ -87,25 +82,7 @@ def _component_items(task_revision: dict[str, Any], section: str) -> list[dict[s
 
 
 def _require_supported(component_type: str) -> None:
-    if component_type.startswith("plugin://"):
-        # Validated earlier; smoke translator does not execute plugins.
-        raise SpecRejected(
-            "UNKNOWN_COMPONENT",
-            "plugin components are not executed by the smoke translator",
-            component_type,
-        )
-    if component_type not in BUILTIN_COMPONENT_TYPES:
-        raise SpecRejected(
-            "UNKNOWN_COMPONENT",
-            f"component_type not in builtin registry: {component_type}",
-            component_type,
-        )
-    if component_type not in _SUPPORTED_TYPES:
-        raise SpecRejected(
-            "UNKNOWN_COMPONENT",
-            f"mjlab translator does not support component_type: {component_type}",
-            component_type,
-        )
+    require_supported_component(component_type)
 
 
 def _robot_entity_cfg(spec: SmokeSpec) -> EntityCfg:
@@ -223,7 +200,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                 scale=scale,
             )
         else:
-            raise SpecRejected("UNKNOWN_COMPONENT", f"unsupported observation: {ctype}", ctype)
+            raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported observation: {ctype}", ctype)
 
     if not obs_terms:
         raise SpecRejected("UNKNOWN_COMPONENT", "observations must not be empty", "observations")
@@ -264,7 +241,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                 use_default_offset=use_default_offset,
             )
         else:
-            raise SpecRejected("UNKNOWN_COMPONENT", f"unsupported action: {ctype}", ctype)
+            raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported action: {ctype}", ctype)
 
     if not actions:
         raise SpecRejected("UNKNOWN_COMPONENT", "actions must not be empty", "actions")
@@ -285,7 +262,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                 params={"value": value},
             )
         else:
-            raise SpecRejected("UNKNOWN_COMPONENT", f"unsupported reward: {ctype}", ctype)
+            raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported reward: {ctype}", ctype)
 
     if not rewards:
         # Keep training numerically alive even if caller omitted rewards.
@@ -304,7 +281,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                 max_episode_steps = int(params["max_episode_steps"])
             terminations[name] = TerminationTermCfg(func=time_out, time_out=True)
         else:
-            raise SpecRejected("UNKNOWN_COMPONENT", f"unsupported termination: {ctype}", ctype)
+            raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported termination: {ctype}", ctype)
 
     if not terminations:
         terminations["time_out"] = TerminationTermCfg(func=time_out, time_out=True)
