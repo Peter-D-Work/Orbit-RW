@@ -1,65 +1,29 @@
-.training-studio-layout {
-  display: grid;
-  gap: var(--space-6);
-}
-
-.training-param-row {
+.training-param-row, .training-metrics-grid {
   display: grid;
   gap: var(--space-3);
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
-
-.training-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-  margin-top: var(--space-4);
-}
-
-.training-run-link {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  background: transparent;
-  border: 0;
-  color: inherit;
-  cursor: pointer;
-  padding: 0;
-  font: inherit;
-}
-
-.training-metrics-grid {
-  display: grid;
-  gap: var(--space-4);
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-}
-
-.training-spark {
-  color: var(--ink);
-}
-
-.training-spark-value {
-  margin: 0 0 var(--space-2);
-  font-size: var(--title);
-}
-
-.training-log {
-  grid-column: 1 / -1;
-}
-
+.training-actions { display: flex; gap: var(--space-2); flex-wrap: wrap; }
+.training-actions .training-stop:not(:disabled,:hover) { color: var(--danger); }
+.training-actions .training-stop + button { margin-left: auto; }
+.training-metrics-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.training-metrics-grid > div:nth-child(4) { grid-column: span 2; }
+.training-metrics-grid > div:nth-child(n+4) { font-size: var(--control); }
+.training-spark-value { font-size: clamp(21px, 2vw, 32px); }
+.training-log { grid-column: 1 / -1; min-width: 0; }
 .training-log pre {
   margin: 0;
   max-height: 240px;
   overflow: auto;
   padding: var(--space-3);
-  background: color-mix(in oklab, var(--ink) 6%, transparent);
+  background: var(--plate);
   border-radius: var(--radius);
   font-size: var(--caption);
 }
-
-@media (max-width: 960px) {
-  .training-metrics-grid,
-  .training-param-row {
-    grid-template-columns: minmax(0, 1fr);
-  }
+@media (max-width: 600px) {
+  .training-actions button { flex: 1 1 auto; }
+  .training-metrics-grid { grid-template-columns: minmax(0, 1fr); }
+  .training-metrics-grid > div:nth-child(4) { grid-column: auto; }
+  .training-spark { display: grid; grid-template-columns: 1fr 1fr; }
+  .training-spark svg { grid-column: 2; grid-row: 1 / 3; align-self: center; }
 }

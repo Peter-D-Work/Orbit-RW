@@ -1,3 +1,4 @@
+import "../experimentLayout.css";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ActionLabel, AppFrame, Badge, Button, DataTable, Feedback } from "../design";
 import { useT } from "../i18n";
@@ -143,7 +144,7 @@ export function ActivityCenterPage({ projectId }: Props) {
 
   return (
     <AppFrame home={false} activity={true} projectId={projectId}>
-      <main className="ws-shell" data-testid="activity-center">
+      <main className="ws-shell experiment-layout activity-layout" data-testid="activity-center">
         <header className="ws-header">
           <div>
             <h1>{t("Activity & approvals")}</h1>
@@ -164,7 +165,7 @@ export function ActivityCenterPage({ projectId }: Props) {
 
         <section className="ws-panel" aria-label={t("Approval queue")} data-testid="approval-queue">
           <div className="ac-toolbar">
-            <h2>{t("Approval queue")}</h2>
+            <h2>{t("Approval queue")} <Badge tone="neutral">{approvals.length}</Badge></h2>
             <div className="ac-filters" role="group" aria-label={t("Approval filter")}>
               <Button
                 type="button"
@@ -187,7 +188,7 @@ export function ActivityCenterPage({ projectId }: Props) {
             <Feedback kind="loading">{t("Loading approvals…")}</Feedback>
           ) : null}
           {!loading && approvals.length === 0 ? (
-            <Feedback kind="empty">{t("No approval requests.")}</Feedback>
+            <Feedback kind="empty">{t(approvalFilter === "pending" ? "No pending requests. Choose All to review past decisions." : "No approval requests.")}</Feedback>
           ) : null}
 
           {approvals.length > 0 ? (
@@ -211,8 +212,8 @@ export function ActivityCenterPage({ projectId }: Props) {
                         <Badge tone={actorBadgeTone(item.created_by)}>
                           {actorDisplayLabel(item.created_by)}
                         </Badge>
-                        <Badge tone={statusBadgeTone(item.run_status)}>{item.run_status}</Badge>
-                        {item.approval_status !== item.run_status ? (
+                        <Badge tone={statusBadgeTone(item.run_status)}>{pending ? t("Pending") : item.run_status}</Badge>
+                        {!pending && item.approval_status !== item.run_status ? (
                           <Badge tone={statusBadgeTone(item.approval_status)}>
                             {item.approval_status}
                           </Badge>
@@ -301,14 +302,14 @@ export function ActivityCenterPage({ projectId }: Props) {
                         <Button
                           type="button"
                           variant="primary"
-                          disabled={isBusy}
+                          disabled={busyRunId !== null}
                           onClick={() => void handleApprove(item)}
                         >
                           <ActionLabel name="Approve" />
                         </Button>
                         <Button
                           type="button"
-                          disabled={isBusy}
+                          disabled={busyRunId !== null}
                           onClick={() => void handleReject(item)}
                         >
                           <ActionLabel name="Reject" />
@@ -324,7 +325,7 @@ export function ActivityCenterPage({ projectId }: Props) {
 
         <section className="ws-panel" aria-label={t("Activity log")} data-testid="activity-log">
           <div className="ac-toolbar">
-            <h2>{t("Activity log")}</h2>
+            <h2>{t("Activity log")} <Badge tone="neutral">{activities.length}</Badge></h2>
             <div className="ac-filters" role="group" aria-label={t("Filter by actor")}>
               {(["all", "gui", "cli", "mcp"] as const).map((actor) => (
                 <Button

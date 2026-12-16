@@ -1,3 +1,4 @@
+import "../experimentLayout.css";
 import { useEffect, useState } from "react";
 import {
   ActionLabel,
@@ -44,12 +45,26 @@ export function TrainingStudioPage(props: Props) {
   const [pauseWarning, setPauseWarning] = useState<string | null>(null);
   const [compare, setCompare] = useState<CompareResult | null>(null);
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [revisionOptions, setRevisionOptions] = useState<Array<{ id: string; name: string }>>([]);
   const [modelRevisionId, setModelRevisionId] = useState("");
   const [name, setName] = useState("experiment");
   const [numEnvs, setNumEnvs] = useState(512);
   const [maxIterations, setMaxIterations] = useState(1000);
   const [saveInterval, setSaveInterval] = useState(50);
   const [seed, setSeed] = useState(42);
+
+  function selectRun(id: string) {
+    setSelectedRunId(id);
+    setMetrics(null);
+    setPauseWarning(null);
+  }
+
+  function selectExperiment(id: string) {
+    setSelectedExpId(id);
+    setRuns([]);
+    selectRun("");
+    setCompare(null);
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -63,8 +78,9 @@ export function TrainingStudioPage(props: Props) {
         setSelectedExpId(initial?.id ?? "");
         const options = models
           .filter((model) => !model.archived_at && model.revisions[0])
-          .map((model) => model.revisions[0]!.id);
-        setModelRevisionId(options[0] ?? "");
+          .map((model) => ({ id: model.revisions[0]!.id, name: model.name }));
+        setRevisionOptions(options);
+        setModelRevisionId(options[0]?.id ?? "");
       })
       .catch((err: unknown) => {
         if (!cancelled) setError(err instanceof Error ? err.message : "Failed to load training studio");
@@ -87,7 +103,7 @@ export function TrainingStudioPage(props: Props) {
       .then((items) => {
         if (cancelled) return;
         setRuns(items);
-        if (!selectedRunId && items[0]) setSelectedRunId(items[0].id);
+        selectRun(items[0]?.id ?? "");
       })
       .catch((err: unknown) => {
         if (!cancelled) setError(err instanceof Error ? err.message : "Failed to list runs");
@@ -144,7 +160,7 @@ export function TrainingStudioPage(props: Props) {
       });
       const next = await listExperiments(props.projectId);
       setExperiments(next);
-      setSelectedExpId(created.id);
+      selectExperiment(created.id);
       window.history.replaceState({}, "", trainingStudioHref(props.projectId, props.taskId, props.revisionId));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to create experiment");
@@ -162,7 +178,7 @@ export function TrainingStudioPage(props: Props) {
       const run = await startRun(selectedExpId, kind);
       const next = await listRuns(selectedExpId);
       setRuns(next);
-      setSelectedRunId(run.id);
+      selectRun(run.id);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to start run");
     } finally {
@@ -246,7 +262,7 @@ export function TrainingStudioPage(props: Props) {
   return (
     <div className="ws training-studio" data-testid="training-studio">
       <StudioHeader projectId={props.projectId} />
-      <main className="ws-shell training-studio-layout">
+      <main className="ws-shell experiment-layout training-studio-layout">
         <header className="ws-header">
           <div>
             <h1>{t("Training Studio")}</h1>
@@ -263,7 +279,7 @@ export function TrainingStudioPage(props: Props) {
           </p>
         ) : null}
 
-        <section className="ws-panel" aria-label={t("Create experiment")}>
+        <section className="ws-panel experiment-setup" aria-label={t("Create experiment")}>
           <h2>{t("Create experiment")}</h2>
           <p className="ws-muted">{t("Copies the task revision scene into the run snapshot. No separate environment config.")}</p>
           <Form
@@ -282,28 +298,32 @@ export function TrainingStudioPage(props: Props) {
               <input
                 value={modelRevisionId}
                 onChange={(event) => setModelRevisionId(event.target.value)}
+                list="model-revisions"
                 placeholder={t("Select model revision…")}
               />
             </label>
+            <datalist id="model-revisions">
+              {revisionOptions.map(option => <option key={option.id} value={option.id} label={option.name} />)}
+            </datalist>
             <div className="training-param-row">
-              <NumericInput label={t("Num envs")} value={numEnvs} onChange={(e) => setNumEnvs(Number(e.target.value))} />
-              <NumericInput
+              <label>{t("Num envs")}<NumericInput label={t("Num envs")} value={numEnvs} onChange={(e) => setNumEnvs(Number(e.target.value))} /></label>
+              <label>{t("Max iterations")}<NumericInput
                 label={t("Max iterations")}
                 value={maxIterations}
                 onChange={(e) => setMaxIterations(Number(e.target.value))}
-              />
+              /></label>
             </div>
-            <Button type="button" onClick={() => setShowAdvanced((value) => !value)}>
+            <Button type="button" aria-expanded={showAdvanced} onClick={() => setShowAdvanced((value) => !value)}>
               <ActionLabel name={showAdvanced ? "Hide advanced parameters" : "Show advanced parameters"} />
             </Button>
             {showAdvanced ? (
               <div className="training-param-row">
-                <NumericInput
+                <label>{t("Save interval")}<NumericInput
                   label={t("Save interval")}
                   value={saveInterval}
                   onChange={(e) => setSaveInterval(Number(e.target.value))}
-                />
-                <NumericInput label={t("Seed")} value={seed} onChange={(e) => setSeed(Number(e.target.value))} />
+                /></label>
+                <label>{t("Seed")}<NumericInput label={t("Seed")} value={seed} onChange={(e) => setSeed(Number(e.target.value))} /></label>
               </div>
             ) : null}
             <Button type="submit" variant="primary" disabled={busy || loading || !modelRevisionId}>
@@ -312,123 +332,128 @@ export function TrainingStudioPage(props: Props) {
           </Form>
         </section>
 
-        <section className="ws-panel" aria-label={t("Experiments")}>
-          <h2>{t("Experiments")}</h2>
-          {experiments.length === 0 ? <Feedback kind="empty">{t("No experiments yet.")}</Feedback> : null}
-          <ul className="orbit-stack">
-            {experiments.map((exp) => (
-              <li key={exp.id}>
-                <Button
-                  type="button"
-                  variant={exp.id === selectedExpId ? "primary" : "default"}
-                  onClick={() => setSelectedExpId(exp.id)}
-                >
-                  {exp.name} · {exp.num_envs} envs · {exp.max_iterations} iters
-                </Button>
-              </li>
-            ))}
-          </ul>
-          <div className="training-actions">
-            <Button type="button" variant="primary" disabled={busy || !selectedExpId} onClick={() => void onStart("smoke")}>
-              <ActionLabel name="Smoke Run" />
-            </Button>
-            <Button type="button" disabled={busy || !selectedExpId} onClick={() => void onStart("train")}>
-              <ActionLabel name="Start training" />
-            </Button>
-            <Button type="button" disabled={busy || !selectedRunId} onClick={() => void onPause()}>
-              <ActionLabel name="Pause" />
-            </Button>
-            <Button type="button" disabled={busy || !selectedRunId} onClick={() => void onResume()}>
-              <ActionLabel name="Resume" />
-            </Button>
-            <Button type="button" disabled={busy || !selectedRunId} onClick={() => void onStop()}>
-              <ActionLabel name="Stop" />
-            </Button>
-            <Button type="button" disabled={busy || runs.length < 2} onClick={() => void onCompare()}>
-              <ActionLabel name="Compare experiments" />
-            </Button>
-          </div>
-        </section>
+        <div className="experiment-results">
+          <section className="ws-panel" aria-label={t("Experiments")}>
+            <h2>{t("Experiments")} <Badge tone="violet">{experiments.length}</Badge></h2>
+            {experiments.length === 0 ? <Feedback kind="empty">{t("Create an experiment to start a smoke run.")}</Feedback> : null}
+            <ul className="orbit-stack experiment-list">
+              {experiments.map((exp) => (
+                <li key={exp.id}>
+                  <Button
+                    type="button"
+                    className="experiment-choice"
+                    aria-pressed={exp.id === selectedExpId}
+                    disabled={busy}
+                    onClick={() => exp.id !== selectedExpId && selectExperiment(exp.id)}
+                  >
+                    <strong>{exp.name}</strong> <span>{t("{0} envs · {1} iters", exp.num_envs, exp.max_iterations)}</span>
+                  </Button>
+                </li>
+              ))}
+            </ul>
+            <div className="training-actions">
+              <Button type="button" variant="primary" disabled={busy || !selectedExpId} onClick={() => void onStart("smoke")}>
+                <ActionLabel name="Smoke Run" />
+              </Button>
+              <Button type="button" disabled={busy || !selectedExpId} onClick={() => void onStart("train")}>
+                <ActionLabel name="Start training" />
+              </Button>
+            </div>
+          </section>
 
-        <section className="ws-panel" aria-label={t("Runs")}>
-          <h2>{t("Runs")}</h2>
-          {runs.length === 0 ? <Feedback kind="empty">{t("No runs yet.")}</Feedback> : null}
-          <ul className="orbit-stack">
-            {runs.map((run) => (
-              <li key={run.id}>
-                <button type="button" className="training-run-link" onClick={() => setSelectedRunId(run.id)}>
-                  <Badge tone="violet">{run.kind}</Badge> {run.id.slice(0, 12)}…{" "}
-                  <Badge tone="lime">{run.status}</Badge>
-                </button>
-              </li>
-            ))}
-          </ul>
-        </section>
+          <section className="ws-panel" aria-label={t("Runs")}>
+            <h2>{t("Runs")} <Badge tone="violet">{runs.length}</Badge></h2>
+            {runs.length === 0 ? <Feedback kind="empty">{t("Start a run to collect metrics.")}</Feedback> : null}
+            <ul className="orbit-stack experiment-list">
+              {runs.map((run) => (
+                <li key={run.id}>
+                  <button type="button" className="experiment-choice" aria-pressed={run.id === selectedRunId} disabled={busy} onClick={() => run.id !== selectedRunId && selectRun(run.id)}>
+                    <Badge tone="violet">{run.kind}</Badge> {run.id.slice(-10)}{" "}
+                    <Badge tone={run.status === "failed" ? "yellow" : "neutral"}>{run.status}</Badge>
+                  </button>
+                </li>
+              ))}
+            </ul>
+            <div className="training-actions">
+              <Button type="button" disabled={busy || !selectedRunId} onClick={() => void onPause()}>
+                <ActionLabel name="Pause" />
+              </Button>
+              <Button type="button" disabled={busy || !selectedRunId} onClick={() => void onResume()}>
+                <ActionLabel name="Resume" />
+              </Button>
+              <Button type="button" disabled={busy || !selectedRunId} className="training-stop" onClick={() => void onStop()}>
+                <ActionLabel name="Stop" />
+              </Button>
+              <Button type="button" disabled={busy || runs.length < 2} onClick={() => void onCompare()}>
+                <ActionLabel name="Compare experiments" />
+              </Button>
+            </div>
+          </section>
 
-        <section className="ws-panel" aria-label={t("Live metrics")}>
-          <h2>{t("Live metrics")}</h2>
-          {!metrics ? <Feedback kind="empty">{t("Select a run to view curves and logs.")}</Feedback> : null}
-          {metrics ? (
+          <section className="ws-panel" aria-label={t("Live metrics")}>
+            <h2>{t("Live metrics")}</h2>
             <div className="training-metrics-grid">
               <MetricSpark title={t("Reward")} values={rewardSeries} />
               <MetricSpark title={t("Episode length")} values={lengthSeries} />
               <MetricSpark title={t("FPS")} values={fpsSeries} />
-              <div>
-                <h3>{t("Resources")}</h3>
-                <p className="ws-muted">
-                  {t(
-                    "CPU load {0} / {1} cores",
-                    metrics.resources.cpu?.load1 ?? "—",
-                    metrics.resources.cpu?.cores ?? "—",
-                  )}
-                </p>
-                <p className="ws-muted">
-                  {t("Mem avail {0} KiB", metrics.resources.memory?.available_kib ?? "—")}
-                </p>
-                <p className="ws-muted">
-                  {t(
-                    "GPU {0}% · {1} / {2} MiB",
-                    metrics.resources.gpu?.devices?.[0]?.utilization_pct ?? "—",
-                    metrics.resources.gpu?.devices?.[0]?.memory_used_mib ?? "—",
-                    metrics.resources.gpu?.devices?.[0]?.memory_total_mib ?? "—",
-                  )}
-                </p>
-                {metrics.resources.gpu?.error ? (
-                  <p className="ws-muted">{metrics.resources.gpu.error}</p>
-                ) : null}
-              </div>
-              <div>
-                <h3>{t("Checkpoints")}</h3>
-                {metrics.checkpoints.length === 0 ? <p className="ws-muted">{t("No checkpoints yet.")}</p> : null}
-                <ul>
-                  {metrics.checkpoints.map((ckpt) => (
-                    <li key={ckpt.id}>
-                      {t("iter {0}", ckpt.iteration)}
-                      {ckpt.verified_finite ? ` ${t("· finite")}` : ""}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-              <div className="training-log">
-                <h3>{t("Logs")}</h3>
-                <pre>{(metrics.log_tail ?? []).slice(-40).join("\n") || t("No logs yet.")}</pre>
-              </div>
+              {metrics && <>
+                <div>
+                  <h3>{t("Resources")}</h3>
+                  <p className="ws-muted">
+                    {t(
+                      "CPU load {0} / {1} cores",
+                      metrics.resources.cpu?.load1 ?? "—",
+                      metrics.resources.cpu?.cores ?? "—",
+                    )}
+                  </p>
+                  <p className="ws-muted">
+                    {t("Mem avail {0} KiB", metrics.resources.memory?.available_kib ?? "—")}
+                  </p>
+                  <p className="ws-muted">
+                    {t(
+                      "GPU {0}% · {1} / {2} MiB",
+                      metrics.resources.gpu?.devices?.[0]?.utilization_pct ?? "—",
+                      metrics.resources.gpu?.devices?.[0]?.memory_used_mib ?? "—",
+                      metrics.resources.gpu?.devices?.[0]?.memory_total_mib ?? "—",
+                    )}
+                  </p>
+                  {metrics.resources.gpu?.error ? (
+                    <p className="ws-muted">{metrics.resources.gpu.error}</p>
+                  ) : null}
+                </div>
+                <div>
+                  <h3>{t("Checkpoints")}</h3>
+                  {metrics.checkpoints.length === 0 ? <p className="ws-muted">{t("No checkpoints yet.")}</p> : null}
+                  <ul>
+                    {metrics.checkpoints.map((ckpt) => (
+                      <li key={ckpt.id}>
+                        {t("iter {0}", ckpt.iteration)}
+                        {ckpt.verified_finite ? ` ${t("· finite")}` : ""}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+                <div className="training-log">
+                  <h3>{t("Logs")}</h3>
+                  <pre>{(metrics.log_tail ?? []).slice(-40).join("\n") || t("No logs yet.")}</pre>
+                </div>
+              </>}
             </div>
-          ) : null}
-        </section>
-
-        {compare ? (
-          <section className="ws-panel" aria-label={t("Compare")}>
-            <h2>{t("Compare")}</h2>
-            <ul className="orbit-stack">
-              {compare.runs.map((item) => (
-                <li key={String(item.run_id)}>
-                  {String(item.run_id)} · {String(item.status)} · envs {String(item.num_envs)}
-                </li>
-              ))}
-            </ul>
           </section>
-        ) : null}
+
+          {compare ? (
+            <section className="ws-panel" aria-label={t("Compare")}>
+              <h2>{t("Compare")}</h2>
+              <ul className="orbit-stack">
+                {compare.runs.map((item) => (
+                  <li key={String(item.run_id)}>
+                    {String(item.run_id)} · {String(item.status)} · {t("Num envs")} {String(item.num_envs)}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
+        </div>
       </main>
     </div>
   );

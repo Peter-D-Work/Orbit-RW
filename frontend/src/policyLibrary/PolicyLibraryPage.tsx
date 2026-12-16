@@ -1,9 +1,10 @@
+import "../experimentLayout.css";
+import "./policyLibrary.css";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   ActionLabel,
   Badge,
   Button,
-  DataTable,
   Feedback,
   Form,
   StudioHeader,
@@ -145,7 +146,7 @@ export function PolicyLibraryPage(props: Props) {
   return (
     <div className="ws policy-library" data-testid="policy-library">
       <StudioHeader projectId={props.projectId} />
-      <main className="ws-shell">
+      <main className="ws-shell experiment-layout">
         <header className="ws-header">
           <div>
             <h1>{t("Policy library")}</h1>
@@ -162,7 +163,7 @@ export function PolicyLibraryPage(props: Props) {
           </Feedback>
         ) : null}
 
-        <section className="ws-panel" aria-label={t("Name a policy")}>
+        <section className="ws-panel experiment-setup" aria-label={t("Name a policy")}>
           <h2>{t("Name a policy")}</h2>
           <Form className="orbit-stack" onSubmit={(event) => void onCreate(event)}>
             <label>
@@ -185,7 +186,7 @@ export function PolicyLibraryPage(props: Props) {
                 {checkpoints.length === 0 ? <option value="">{t("No checkpoints yet.")}</option> : null}
                 {checkpoints.map((row) => (
                   <option key={row.checkpoint.id} value={row.checkpoint.id}>
-                    {row.experiment_name} · iter {row.checkpoint.iteration} · {row.checkpoint.id.slice(0, 12)}…
+                    {row.experiment_name} · {t("iter {0}", row.checkpoint.iteration)} · …{row.checkpoint.id.slice(-8)}
                   </option>
                 ))}
               </select>
@@ -196,46 +197,68 @@ export function PolicyLibraryPage(props: Props) {
           </Form>
         </section>
 
-        <section className="ws-panel" aria-label={t("Policies")}>
-          <div className="evaluation-controls">
-            <h2>{t("Policies")}</h2>
-            <Button type="button" disabled={busy || selected.length !== 2} onClick={() => void onCompare()}>
-              <ActionLabel name="Compare selected" />
-            </Button>
-          </div>
-          {rows.length === 0 && !loading ? <Feedback kind="empty">{t("No named policies yet.")}</Feedback> : null}
-          {rows.length > 0 ? (
-            <DataTable
-              label={t("Policies")}
-              headings={[
-                t("Select policy"),
-                t("Name"),
-                t("Experiment"),
-                t("Model revision"),
-                t("Policy status"),
-                t("Policy actions"),
-              ]}
-            >
-              {rows.map((row) => (
-                <tr key={row.policy.id}>
-                  <td>
-                    <input
-                      type="checkbox"
-                      checked={selected.includes(row.policy.id)}
-                      onChange={() => toggleSelect(row.policy.id)}
-                      aria-label={t("Select {0}", row.policy.name)}
-                    />
-                  </td>
-                  <td>{row.policy.name}</td>
-                  <td>{row.experiment_name}</td>
-                  <td>
-                    <code>{row.model_revision_id.slice(0, 14)}…</code>
-                  </td>
-                  <td>
-                    <Badge tone={STATUS_TONE[row.status]}>{t(STATUS_MESSAGE[row.status])}</Badge>
-                  </td>
-                  <td>
-                    <div className="orbit-stack">
+        <div className="experiment-results">
+          <section className="ws-panel" aria-label={t("Policies")}>
+            <div className="policy-toolbar">
+              <h2>{t("Policies")} <Badge tone="neutral">{rows.length}</Badge></h2>
+              <Button type="button" disabled={busy || selected.length !== 2} onClick={() => void onCompare()}>
+                <ActionLabel name="Compare selected" /> <Badge tone={selected.length === 2 ? "lime" : "neutral"}>{selected.length}/2</Badge>
+              </Button>
+            </div>
+            {compare ? (
+              <section className="ws-panel" aria-label={t("Policy comparison")}>
+                <h2>{t("Policy comparison")}</h2>
+                <p className="ws-muted">
+                  {compare.left.policy.name} ↔ {compare.right.policy.name}
+                </p>
+                <h3>{t("Source revision differences")}</h3>
+                {Object.keys(compare.source_diff).length === 0 ? (
+                  <Feedback kind="empty">{t("No source revision differences.")}</Feedback>
+                ) : (
+                  <ul className="orbit-stack">
+                    {Object.entries(compare.source_diff).map(([key, value]) => (
+                      <li key={key}>
+                        <strong>{key}</strong>: {String(value.left)} → {String(value.right)}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                <h3>{t("Evaluation summary differences")}</h3>
+                {Object.keys(compare.evaluation_diff).length === 0 ? (
+                  <Feedback kind="empty">{t("No evaluation summary differences.")}</Feedback>
+                ) : (
+                  <ul className="orbit-stack">
+                    {Object.entries(compare.evaluation_diff).map(([key, value]) => (
+                      <li key={key}>
+                        <strong>{key}</strong>: {String(value.left)} → {String(value.right)}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+            ) : null}
+
+            {rows.length > 1 && !compare ? (
+              <Feedback kind="empty">{t(selectedRows.length === 2 ? "Select Compare selected to view differences." : "Select two policies to compare.")}</Feedback>
+            ) : null}
+            {rows.length === 0 && !loading ? <Feedback kind="empty">{t("Save a checkpoint as a policy to compare results and download artifacts.")}</Feedback> : null}
+            {rows.length > 0 ? (
+              <ul className="policy-cards">
+                {rows.map(row => (
+                  <li key={row.policy.id}>
+                    <label>
+                      <input type="checkbox" checked={selected.includes(row.policy.id)}
+                        disabled={busy} onChange={() => toggleSelect(row.policy.id)}
+                        aria-label={t("Select {0}", row.policy.name)} />
+                      <strong>{row.policy.name}</strong>
+                      <Badge tone={STATUS_TONE[row.status]}>{t(STATUS_MESSAGE[row.status])}</Badge>
+                    </label>
+                    <dl>
+                      <div><dt>{t("Experiment")}</dt><dd>{row.experiment_name}</dd></div>
+                      <div><dt>{t("Model revision")}</dt><dd><code>{row.model_revision_id}</code></dd></div>
+                      <div><dt>{t("Resume checkpoint")}</dt><dd><code>{row.resume_checkpoint_id}</code></dd></div>
+                    </dl>
+                    <div className="policy-links">
                       {row.latest_evaluation_id ? (
                         <a href={evaluationLabHref(props.projectId, row.task_id, row.task_revision_id)}>
                           <ActionLabel name="Open evaluation" />
@@ -245,6 +268,11 @@ export function PolicyLibraryPage(props: Props) {
                           <ActionLabel name="Open Evaluation Lab" />
                         </a>
                       )}
+                      <a href={trainingStudioHref(props.projectId, row.task_id, row.task_revision_id)}>
+                        <ActionLabel name="Continue training" />
+                      </a>
+                    </div>
+                    <div className="policy-links policy-downloads">
                       {row.downloads.checkpoint_pt ? (
                         <a href={row.downloads.checkpoint_pt}><ActionLabel name="Download PT" /></a>
                       ) : null}
@@ -257,59 +285,17 @@ export function PolicyLibraryPage(props: Props) {
                       {row.downloads.export_bundle ? (
                         <a href={row.downloads.export_bundle}><ActionLabel name="Download export bundle" /></a>
                       ) : null}
-                      <a href={trainingStudioHref(props.projectId, row.task_id, row.task_revision_id)}>
-                        <ActionLabel name="Continue training" />
-                      </a>
-                      <span className="ws-muted">
-                        {t("Resume checkpoint")}: <code>{row.resume_checkpoint_id}</code>
-                      </span>
-                      <Button type="button" disabled={busy} onClick={() => void onArchive(row.policy.id)}>
-                        <ActionLabel name="Archive" />
-                      </Button>
                     </div>
-                  </td>
-                </tr>
-              ))}
-            </DataTable>
-          ) : null}
-        </section>
-
-        {compare ? (
-          <section className="ws-panel" aria-label={t("Policy comparison")}>
-            <h2>{t("Policy comparison")}</h2>
-            <p className="ws-muted">
-              {compare.left.policy.name} ↔ {compare.right.policy.name}
-            </p>
-            <h3>{t("Source revision differences")}</h3>
-            {Object.keys(compare.source_diff).length === 0 ? (
-              <Feedback kind="empty">{t("No source revision differences.")}</Feedback>
-            ) : (
-              <ul className="orbit-stack">
-                {Object.entries(compare.source_diff).map(([key, value]) => (
-                  <li key={key}>
-                    <strong>{key}</strong>: {String(value.left)} → {String(value.right)}
+                    <Button className="policy-archive" disabled={busy} onClick={() => void onArchive(row.policy.id)}>
+                      <ActionLabel name="Archive" />
+                    </Button>
                   </li>
                 ))}
               </ul>
-            )}
-            <h3>{t("Evaluation summary differences")}</h3>
-            {Object.keys(compare.evaluation_diff).length === 0 ? (
-              <Feedback kind="empty">{t("No evaluation summary differences.")}</Feedback>
-            ) : (
-              <ul className="orbit-stack">
-                {Object.entries(compare.evaluation_diff).map(([key, value]) => (
-                  <li key={key}>
-                    <strong>{key}</strong>: {String(value.left)} → {String(value.right)}
-                  </li>
-                ))}
-              </ul>
-            )}
+            ) : null}
           </section>
-        ) : null}
 
-        {selectedRows.length === 2 && !compare ? (
-          <Feedback kind="empty">{t("Select Compare selected to view differences.")}</Feedback>
-        ) : null}
+        </div>
       </main>
     </div>
   );
