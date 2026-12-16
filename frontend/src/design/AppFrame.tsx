@@ -8,18 +8,21 @@ export function ProjectNav({
   home,
   projectId,
   environment,
+  activity,
 }: {
   home?: boolean;
   projectId?: string;
   environment?: boolean;
+  activity?: boolean;
 }) {
   const t = useT();
   return (
     <nav className="orbit-nav" aria-label={t("Workspace")}>
       <a href="/" aria-current={home ? "page" : undefined}><ActionLabel name="Projects" /></a>
       <a href="/environment" aria-current={environment ? "page" : undefined}><ActionLabel name="Environment" /></a>
+      <a href={projectId ? `/projects/${projectId}/activity` : "/activity"} aria-current={activity ? "page" : undefined}><ActionLabel name="Activity" /></a>
       {projectId ? <a href={`/projects/${projectId}`}><ActionLabel name="Back to project" /></a> : null}
-      {!projectId && home === false && !environment ? <span aria-current="page"><ActionLabel name="Overview" /></span> : null}
+      {!projectId && home === false && !environment && !activity ? <span aria-current="page"><ActionLabel name="Overview" /></span> : null}
       <Settings />
     </nav>
   );

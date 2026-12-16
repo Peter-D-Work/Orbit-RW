@@ -1,0 +1,105 @@
+.ac-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: var(--space-4);
+}
+
+.ac-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.ac-filters .orbit-button[aria-pressed="true"] {
+  background: var(--paper);
+  color: var(--ink);
+}
+
+.ac-card {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  background: var(--plate);
+  border-radius: var(--panel-radius);
+}
+
+.ac-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.ac-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.ac-diff {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-3);
+  background: var(--ink);
+  border: var(--rule);
+  border-radius: var(--radius);
+  font-size: var(--caption);
+}
+
+.ac-diff dt {
+  color: var(--muted);
+}
+
+.ac-diff div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.ac-decision-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.ac-decision-row input {
+  flex: 1 1 220px;
+}
+
+.ac-details summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: var(--caption);
+}
+
+.ac-details pre {
+  margin: var(--space-2) 0 0;
+  padding: var(--space-2);
+  background: var(--ink);
+  border: var(--rule);
+  border-radius: var(--radius);
+  font-size: var(--caption);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ac-failure {
+  color: var(--danger);
+  font-size: var(--caption);
+}
+
+.ac-asset-link {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.ac-asset-link:hover {
+  color: var(--lime);
+}

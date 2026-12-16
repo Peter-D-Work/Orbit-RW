@@ -24,6 +24,9 @@ import { parseEvaluationLabRoute } from "./evaluationLab/route";
 import "./evaluationLab/evaluationLab.css";
 import { PolicyLibraryPage } from "./policyLibrary/PolicyLibraryPage";
 import { parsePolicyLibraryRoute } from "./policyLibrary/route";
+import { ActivityCenterPage } from "./activityCenter/ActivityCenterPage";
+import { parseActivityCenterRoute } from "./activityCenter/route";
+import "./activityCenter/activityCenter.css";
 import { EnvironmentPage } from "./workspace/EnvironmentPage";
 import { ProjectListPage } from "./workspace/ProjectListPage";
 import { ProjectNotFoundPage } from "./workspace/ProjectNotFoundPage";
@@ -116,6 +119,15 @@ export default function App() {
   const policyLibraryRoute = parsePolicyLibraryRoute(pathname);
   if (policyLibraryRoute) {
     return <PolicyLibraryPage projectId={policyLibraryRoute.projectId} />;
+  }
+
+  const activityCenterRoute = parseActivityCenterRoute(pathname);
+  if (activityCenterRoute) {
+    return (
+      <ActivityCenterPage
+        projectId={activityCenterRoute.kind === "project" ? activityCenterRoute.projectId : undefined}
+      />
+    );
   }
 
   const workspaceRoute = parseWorkspaceRoute(pathname);
