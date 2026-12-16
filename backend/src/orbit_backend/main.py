@@ -37,6 +37,10 @@ from orbit_backend.storage.errors import ArtifactError
 from orbit_backend.tasks.binding import BindingValidationError
 from orbit_backend.tasks.debug import TaskDebugError, TaskDebugStore
 from orbit_backend.tasks.routes import router as tasks_router
+from orbit_backend.evaluation.errors import EvaluationError
+from orbit_backend.evaluation.orchestrator import EvaluationOrchestrator
+from orbit_backend.evaluation.routes import evaluation_error_handler
+from orbit_backend.evaluation.routes import router as evaluation_router
 from orbit_backend.training.errors import TrainingError
 from orbit_backend.training.orchestrator import TrainingOrchestrator
 from orbit_backend.training.routes import router as training_router
@@ -52,6 +56,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     orchestrator = TrainingOrchestrator(
         session_factory=session_factory,
         artifact_store=artifact_store,
+    )
+    evaluation_orchestrator = EvaluationOrchestrator(
+        session_factory=session_factory,
+        artifact_store=artifact_store,
+        gpu_lock=orchestrator.gpu_lock,
     )
 
     @asynccontextmanager
@@ -72,6 +81,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.session_factory = session_factory
     app.state.artifact_store = artifact_store
     app.state.training_orchestrator = orchestrator
+    app.state.evaluation_orchestrator = evaluation_orchestrator
     app.state.sim_sessions = SimulationSessionStore()
     app.state.task_debug_sessions = TaskDebugStore()
 
@@ -84,12 +94,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(simulation_router)
     app.include_router(environment_router)
     app.include_router(training_router)
+    app.include_router(evaluation_router)
     app.add_exception_handler(ArtifactError, _artifact_error_handler)
     app.add_exception_handler(MjcfImportError, _mjcf_import_error_handler)
     app.add_exception_handler(SimulationError, _simulation_error_handler)
     app.add_exception_handler(BindingValidationError, _binding_error_handler)
     app.add_exception_handler(TaskDebugError, _task_debug_error_handler)
     app.add_exception_handler(TrainingError, training_error_handler)
+    app.add_exception_handler(EvaluationError, evaluation_error_handler)
     app.add_exception_handler(RequestValidationError, _validation_error_handler)
     app.add_exception_handler(StarletteHTTPException, _http_error_handler)
 

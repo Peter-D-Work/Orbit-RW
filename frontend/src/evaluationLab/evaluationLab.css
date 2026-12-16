@@ -1,0 +1,74 @@
+.evaluation-lab {
+  display: grid;
+  gap: var(--orbit-space-4);
+}
+
+.evaluation-lab .evaluation-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--orbit-space-2);
+  align-items: end;
+}
+
+.evaluation-lab .evaluation-grid {
+  display: grid;
+  gap: var(--orbit-space-3);
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+}
+
+@media (max-width: 960px) {
+  .evaluation-lab .evaluation-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.evaluation-lab .evaluation-viewer {
+  min-height: 280px;
+  background: var(--orbit-surface-muted);
+  border: 1px solid var(--orbit-border);
+  position: relative;
+  overflow: hidden;
+}
+
+.evaluation-lab .evaluation-viewer canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+  min-height: 280px;
+}
+
+.evaluation-lab .evaluation-charts {
+  display: grid;
+  gap: var(--orbit-space-2);
+}
+
+.evaluation-lab .evaluation-spark {
+  color: var(--orbit-ink);
+}
+
+.evaluation-lab .evaluation-spark-value {
+  font-variant-numeric: tabular-nums;
+  margin: 0;
+}
+
+.evaluation-lab video {
+  width: 100%;
+  max-height: 280px;
+  background: var(--orbit-surface-muted);
+}
+
+.evaluation-lab .evaluation-ckpt-list {
+  max-height: 220px;
+  overflow: auto;
+}
+
+.evaluation-lab .evaluation-ckpt-link {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  padding: var(--orbit-space-1) 0;
+  cursor: pointer;
+}

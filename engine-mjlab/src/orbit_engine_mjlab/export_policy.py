@@ -1,0 +1,286 @@
+"""Policy export entry: policy.onnx + policy.pt + manifest.json + PT/ONNX check.
+
+``python -m orbit_engine_mjlab.export_policy --spec SPEC --output-dir OUT``
+
+Manifest is built exclusively from the TaskRevision contract — no HD1910 /
+balance_config branches.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import sys
+import traceback
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from orbit_engine_mjlab.smoke_spec import SmokeSpec, SpecRejected, ensure_within_root, load_smoke_spec
+
+EXIT_OK = 0
+EXIT_INTERNAL = 1
+EXIT_SPEC = 4
+EXIT_CONSISTENCY = 5
+
+ONNX_MAX_ABS_ERROR_THRESHOLD = 1e-5
+MANIFEST_SCHEMA_VERSION = 1
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _file_entry(path: Path) -> dict[str, Any]:
+    return {"sha256": _sha256_file(path), "size_bytes": path.stat().st_size, "name": path.name}
+
+
+def _task_contract(task_revision: dict[str, Any]) -> dict[str, Any]:
+    if "balance_config" in task_revision or "BALANCE_TASK_ID" in task_revision:
+        raise SpecRejected(
+            "BINDING_INCOMPLETE",
+            "HD1910 / balance_config fields are not allowed",
+            "task_revision",
+        )
+    sections = (
+        "commands",
+        "observations",
+        "actions",
+        "rewards",
+        "terminations",
+        "events",
+        "randomization",
+        "curriculum",
+    )
+    contract: dict[str, Any] = {
+        "id": task_revision.get("id"),
+        "task_id": task_revision.get("task_id"),
+        "revision_number": task_revision.get("revision_number"),
+        "control_dt": task_revision.get("control_dt"),
+        "decimation": task_revision.get("decimation"),
+        "content_sha256": task_revision.get("content_sha256"),
+        "scene": task_revision.get("scene") or {},
+        "role_binding": task_revision.get("role_binding") or {},
+    }
+    for section in sections:
+        contract[section] = task_revision.get(section) or []
+    return contract
+
+
+def _load_export_as_smoke(spec_path: Path) -> tuple[SmokeSpec, dict[str, Any]]:
+    raw = json.loads(spec_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise SpecRejected("PATH_ESCAPE", "spec root must be a JSON object", "spec")
+    adapted = dict(raw)
+    adapted["num_envs"] = 1
+    adapted.setdefault("max_iterations", 1)
+    adapted.setdefault("seed", 0)
+    tmp = spec_path.with_name("._export_as_smoke.json")
+    tmp.write_text(json.dumps(adapted, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+    try:
+        smoke = load_smoke_spec(tmp)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return smoke, raw
+
+
+def _compare_pt_onnx(
+    *,
+    runner: Any,
+    onnx_path: Path,
+    num_samples: int = 8,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Compare the exported ONNX graph against the same ``as_onnx()`` PT module."""
+    import onnxruntime as ort
+    import torch
+
+    onnx_model = runner.alg.get_policy().as_onnx(verbose=False)
+    onnx_model.to("cpu")
+    onnx_model.eval()
+    session = ort.InferenceSession(
+        str(onnx_path),
+        providers=["CPUExecutionProvider"],
+    )
+    input_meta = session.get_inputs()[0]
+    feed_name = input_meta.name
+    dummy = onnx_model.get_dummy_inputs()
+    if isinstance(dummy, (tuple, list)):
+        dummy = dummy[0]
+    shape = tuple(int(x) for x in dummy.shape)
+    rng = np.random.default_rng(seed)
+    errors: list[float] = []
+    with torch.inference_mode():
+        for _ in range(num_samples):
+            sample = rng.standard_normal(shape, dtype=np.float32)
+            tensor = torch.from_numpy(sample)
+            pt_out = onnx_model(tensor)
+            if isinstance(pt_out, (tuple, list)):
+                pt_out = pt_out[0]
+            pt_np = pt_out.detach().cpu().numpy()
+            onnx_out = session.run(None, {feed_name: sample})[0]
+            errors.append(
+                float(
+                    np.max(
+                        np.abs(
+                            np.asarray(pt_np, dtype=np.float64)
+                            - np.asarray(onnx_out, dtype=np.float64)
+                        )
+                    )
+                )
+            )
+    peak = max(errors) if errors else float("inf")
+    return {
+        "max_abs_error": float(peak),
+        "threshold": ONNX_MAX_ABS_ERROR_THRESHOLD,
+        "passed": peak < ONNX_MAX_ABS_ERROR_THRESHOLD,
+        "num_samples": num_samples,
+        "backend": "onnxruntime",
+    }
+
+
+def run_export(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -> dict[str, Any]:
+    import torch
+    from mjlab.envs import ManagerBasedRlEnv
+    from mjlab.rl import MjlabOnPolicyRunner, RslRlVecEnvWrapper
+    from mjlab.utils.torch import configure_torch_backends
+
+    from orbit_engine_mjlab.ppo import build_ppo_runner_cfg, _agent_cfg_dict
+    from orbit_engine_mjlab.translate import build_env_cfg
+
+    configure_torch_backends()
+    device = str(raw.get("device") or "cpu")
+    if device.startswith("cuda") and not torch.cuda.is_available():
+        device = "cpu"
+    os.environ.setdefault("MUJOCO_GL", "osmesa")
+
+    checkpoint = Path(str(raw["checkpoint_path"])).resolve()
+    checkpoint = ensure_within_root(checkpoint, smoke.output_dir, field_name="checkpoint_path")
+
+    env_cfg = build_env_cfg(smoke)
+    env_cfg.scene.num_envs = 1
+    env = ManagerBasedRlEnv(cfg=env_cfg, device=device)
+    try:
+        agent_cfg = build_ppo_runner_cfg(max_iterations=1, seed=int(raw.get("seed") or 0))
+        env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
+        runner = MjlabOnPolicyRunner(env, _agent_cfg_dict(agent_cfg), str(output_dir / "rsl_rl"), device)
+        runner.load(str(checkpoint), map_location=device)
+
+        onnx_path = output_dir / "policy.onnx"
+        runner.export_policy_to_onnx(str(output_dir), "policy.onnx")
+        if not onnx_path.is_file():
+            raise RuntimeError("export_policy_to_onnx did not write policy.onnx")
+
+        pt_path = output_dir / "policy.pt"
+        shutil.copy2(checkpoint, pt_path)
+
+        # Move actor to CPU for consistency check.
+        consistency = _compare_pt_onnx(runner=runner, onnx_path=onnx_path, seed=int(raw.get("seed") or 0))
+        if not consistency["passed"]:
+            raise RuntimeError(
+                f"PT/ONNX max_abs_error {consistency['max_abs_error']} >= {ONNX_MAX_ABS_ERROR_THRESHOLD}"
+            )
+
+        obs = env.get_observations()
+        if isinstance(obs, dict):
+            sample = next(iter(obs.values()))
+        else:
+            sample = obs
+        if hasattr(sample, "shape"):
+            observation_dim = int(np.prod(sample.shape[1:])) if len(sample.shape) > 1 else int(sample.shape[0])
+        else:
+            observation_dim = 0
+        action_dim = int(env.num_actions) if hasattr(env, "num_actions") else 0
+
+        manifest = {
+            "schema_version": MANIFEST_SCHEMA_VERSION,
+            "created_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            "export_id": raw.get("export_id"),
+            "checkpoint_id": raw.get("checkpoint_id"),
+            "checkpoint_sha256": raw.get("checkpoint_sha256") or _sha256_file(checkpoint),
+            "model_revision_id": raw.get("model_revision_id"),
+            "task_revision_id": smoke.task_revision.get("id"),
+            "task_revision": _task_contract(smoke.task_revision),
+            "observation_dim": observation_dim,
+            "action_dim": action_dim,
+            "files": {
+                "policy.onnx": _file_entry(onnx_path),
+                "policy.pt": _file_entry(pt_path),
+            },
+            "consistency": consistency,
+        }
+        manifest_path = output_dir / "manifest.json"
+        _atomic_write_json(manifest_path, manifest)
+        return {
+            "ok": True,
+            "max_abs_error": consistency["max_abs_error"],
+            "passed": True,
+            "onnx_path": str(onnx_path),
+            "pt_path": str(pt_path),
+            "manifest_path": str(manifest_path),
+        }
+    finally:
+        env.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="ORBIT policy ONNX/PT export")
+    parser.add_argument("--spec", required=True)
+    parser.add_argument("--output-dir", required=True)
+    args = parser.parse_args(argv)
+
+    output_dir = Path(args.output_dir).expanduser().resolve()
+    try:
+        smoke, raw = _load_export_as_smoke(Path(args.spec))
+        if output_dir != smoke.output_dir.resolve():
+            raise SpecRejected("PATH_ESCAPE", "CLI --output-dir must equal spec.output_dir", str(output_dir))
+        output_dir.mkdir(parents=True, exist_ok=True)
+        result = run_export(smoke=smoke, raw=raw, output_dir=output_dir)
+        _atomic_write_json(output_dir / "result.json", result)
+        print(json.dumps(result, ensure_ascii=True), flush=True)
+        return EXIT_OK
+    except SpecRejected as exc:
+        payload = {"ok": False, "error": exc.as_error()}
+        _atomic_write_json(output_dir / "result.json", payload)
+        print(json.dumps(payload, ensure_ascii=True), flush=True)
+        return EXIT_SPEC
+    except RuntimeError as exc:
+        payload = {"ok": False, "error": {"code": "ONNX_CONSISTENCY", "message": str(exc)}}
+        try:
+            _atomic_write_json(output_dir / "result.json", payload)
+        except OSError:
+            pass
+        print(json.dumps(payload, ensure_ascii=True), flush=True)
+        return EXIT_CONSISTENCY
+    except Exception as exc:
+        payload = {
+            "ok": False,
+            "error": {"code": "INTERNAL", "message": f"{type(exc).__name__}: {exc}"},
+            "traceback": traceback.format_exc(),
+        }
+        try:
+            _atomic_write_json(output_dir / "result.json", payload)
+        except OSError:
+            pass
+        print(json.dumps(payload, ensure_ascii=True), flush=True)
+        return EXIT_INTERNAL
+
+
+if __name__ == "__main__":
+    sys.exit(main())

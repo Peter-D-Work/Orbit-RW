@@ -1,0 +1,434 @@
+"""Evaluation Lab service: checkpoint eval + policy export."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+
+from sqlalchemy.orm import Session
+
+from orbit_backend.config import Settings
+from orbit_backend.db.repository import Repository
+from orbit_backend.domain import (
+    Artifact,
+    Checkpoint,
+    Evaluation,
+    ExperimentRun,
+    ExperimentSpec,
+    ModelRevision,
+    TaskRevision,
+)
+from orbit_backend.envdiag.service import resolve_engine_root
+from orbit_backend.evaluation.errors import (
+    CheckpointNotFound,
+    EvaluationConfigError,
+    EvaluationConflict,
+    EvaluationNotFound,
+    ExportNotFound,
+    PathContainmentError,
+)
+from orbit_backend.evaluation.orchestrator import EvaluationOrchestrator
+from orbit_backend.ids import new_id
+from orbit_backend.storage.artifacts import ArtifactStore
+from orbit_backend.training.service import task_revision_snapshot
+
+
+def _utcnow_iso() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+class EvaluationService:
+    def __init__(
+        self,
+        session: Session,
+        *,
+        settings: Settings,
+        artifact_store: ArtifactStore,
+        orchestrator: EvaluationOrchestrator,
+        training_gpu_lock: Any | None = None,
+    ) -> None:
+        self._session = session
+        self._settings = settings
+        self._store = artifact_store
+        self._orchestrator = orchestrator
+        self._training_gpu_lock = training_gpu_lock
+
+    def list_evaluations(self, checkpoint_id: str) -> list[Evaluation]:
+        self._require_checkpoint(checkpoint_id)
+        return Repository(self._session, Evaluation).find(
+            checkpoint_id=checkpoint_id,
+            limit=10_000,
+        )
+
+    def get_evaluation(self, evaluation_id: str) -> Evaluation:
+        evl = Repository(self._session, Evaluation).get(evaluation_id)
+        if evl is None:
+            raise EvaluationNotFound(f"evaluation not found: {evaluation_id}")
+        return evl
+
+    def start_evaluation(
+        self,
+        *,
+        checkpoint_id: str,
+        num_episodes: int = 1,
+        seed: int = 42,
+        max_steps: int = 250,
+        prefer_gpu: bool = True,
+        argv_override: list[str] | None = None,
+    ) -> Evaluation:
+        if num_episodes < 1:
+            raise EvaluationConfigError("num_episodes must be >= 1")
+        if max_steps < 1 or max_steps > 10_000:
+            raise EvaluationConfigError("max_steps must be in 1..10000")
+
+        ctx = self._checkpoint_context(checkpoint_id)
+        evaluation = Evaluation(
+            checkpoint_id=checkpoint_id,
+            num_episodes=num_episodes,
+            seed=seed,
+            status="running",
+            summary_metrics={},
+        )
+        Repository(self._session, Evaluation).add(evaluation)
+        self._session.flush()
+
+        output_dir = (
+            self._settings.artifacts_root
+            / ctx["project_id"]
+            / "evaluations"
+            / evaluation.id
+            / "work"
+        )
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        # Copy checkpoint into the work dir for path containment.
+        ckpt_local = output_dir / "checkpoint.pt"
+        shutil.copy2(ctx["checkpoint_path"], ckpt_local)
+
+        use_gpu = prefer_gpu and self._gpu_available_for_eval()
+        gl = "egl" if use_gpu else "osmesa"
+        device = "cuda:0" if use_gpu else "cpu"
+
+        spec = {
+            "workspace_root": str(self._settings.workspace),
+            "compiled_mjcf_path": str(ctx["compiled_mjcf_path"]),
+            "task_revision": ctx["task_revision"],
+            "checkpoint_path": str(ckpt_local),
+            "output_dir": str(output_dir),
+            "num_episodes": num_episodes,
+            "seed": seed,
+            "max_steps": max_steps,
+            "device": device,
+            "mujoco_gl": gl,
+        }
+        spec_path = output_dir / "eval_spec.json"
+        spec_path.write_text(json.dumps(spec, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+
+        argv = argv_override if argv_override is not None else self._build_engine_argv(
+            module="orbit_engine_mjlab.evaluate",
+            spec_path=spec_path,
+            output_dir=output_dir,
+        )
+        env = os.environ.copy()
+        env["MUJOCO_GL"] = gl
+        env["ORBIT_WORKSPACE"] = str(self._settings.workspace)
+
+        self._session.commit()
+        try:
+            self._orchestrator.start_job(
+                job_id=evaluation.id,
+                kind="evaluation",
+                argv=argv,
+                output_dir=output_dir,
+                env=env,
+                use_gpu=use_gpu,
+                meta={
+                    "project_id": ctx["project_id"],
+                    "num_episodes": num_episodes,
+                    "checkpoint_id": checkpoint_id,
+                },
+            )
+        except Exception as exc:
+            Repository(self._session, Evaluation).update(
+                evaluation.id,
+                status="failed",
+                summary_metrics={"error": f"{type(exc).__name__}: {exc}"},
+            )
+            self._session.commit()
+            if "GPU locked" in str(exc):
+                raise EvaluationConflict(str(exc)) from exc
+            raise
+
+        refreshed = Repository(self._session, Evaluation).get(evaluation.id)
+        assert refreshed is not None
+        return refreshed
+
+    def start_export(
+        self,
+        *,
+        checkpoint_id: str,
+        prefer_gpu: bool = False,
+        argv_override: list[str] | None = None,
+    ) -> dict[str, Any]:
+        ctx = self._checkpoint_context(checkpoint_id)
+        export_id = new_id("xprt")
+        created_at = _utcnow_iso()
+
+        output_dir = (
+            self._settings.artifacts_root / ctx["project_id"] / "exports" / export_id / "work"
+        )
+        output_dir.mkdir(parents=True, exist_ok=True)
+        ckpt_local = output_dir / "checkpoint.pt"
+        shutil.copy2(ctx["checkpoint_path"], ckpt_local)
+
+        use_gpu = prefer_gpu and self._gpu_available_for_eval()
+        device = "cuda:0" if use_gpu else "cpu"
+
+        spec = {
+            "workspace_root": str(self._settings.workspace),
+            "compiled_mjcf_path": str(ctx["compiled_mjcf_path"]),
+            "task_revision": ctx["task_revision"],
+            "checkpoint_path": str(ckpt_local),
+            "checkpoint_id": checkpoint_id,
+            "checkpoint_sha256": ctx["checkpoint_sha256"],
+            "model_revision_id": ctx["model_revision_id"],
+            "export_id": export_id,
+            "output_dir": str(output_dir),
+            "device": device,
+            "seed": 0,
+        }
+        spec_path = output_dir / "export_spec.json"
+        spec_path.write_text(json.dumps(spec, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+
+        argv = argv_override if argv_override is not None else self._build_engine_argv(
+            module="orbit_engine_mjlab.export_policy",
+            spec_path=spec_path,
+            output_dir=output_dir,
+        )
+        env = os.environ.copy()
+        env["MUJOCO_GL"] = "osmesa"
+        env["ORBIT_WORKSPACE"] = str(self._settings.workspace)
+
+        pending = {
+            "id": export_id,
+            "checkpoint_id": checkpoint_id,
+            "status": "running",
+            "error": None,
+            "max_abs_error": None,
+            "bundle_artifact_id": None,
+            "onnx_artifact_id": None,
+            "created_at": created_at,
+        }
+        self._orchestrator._export_results[export_id] = pending  # noqa: SLF001
+
+        try:
+            self._orchestrator.start_job(
+                job_id=export_id,
+                kind="export",
+                argv=argv,
+                output_dir=output_dir,
+                env=env,
+                use_gpu=False,
+                meta={
+                    "project_id": ctx["project_id"],
+                    "checkpoint_id": checkpoint_id,
+                    "created_at": created_at,
+                },
+            )
+        except Exception as exc:
+            self._orchestrator._export_results[export_id] = {  # noqa: SLF001
+                **pending,
+                "status": "failed",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+            raise
+        return pending
+
+    def get_export(self, export_id: str) -> dict[str, Any]:
+        result = self._orchestrator.get_export_result(export_id)
+        if result is None:
+            raise ExportNotFound(f"export not found: {export_id}")
+        return result
+
+    def evaluation_detail(self, evaluation_id: str) -> dict[str, Any]:
+        evl = self.get_evaluation(evaluation_id)
+        live = self._orchestrator.get_job(evaluation_id)
+        trajectory_url = None
+        video_url = None
+        if evl.trajectory_artifact_id:
+            trajectory_url = f"/api/v1/artifacts/{evl.trajectory_artifact_id}/content"
+        if evl.video_artifact_id:
+            video_url = f"/api/v1/artifacts/{evl.video_artifact_id}/content"
+        return {
+            "evaluation": evl,
+            "live_status": None if live is None else live.status,
+            "trajectory_url": trajectory_url,
+            "video_url": video_url,
+            "trajectory_json_url": f"/api/v1/evaluations/{evaluation_id}/trajectory",
+        }
+
+    def evaluation_trajectory_json(self, evaluation_id: str) -> dict[str, Any]:
+        """Decode trajectory.npz into JSON for 3D replay + charts."""
+        import numpy as np
+
+        evl = self.get_evaluation(evaluation_id)
+        if evl.trajectory_artifact_id is None:
+            raise EvaluationNotFound("evaluation has no trajectory yet")
+        _art, path = self.resolve_artifact_content(evl.trajectory_artifact_id)
+        data = np.load(path, allow_pickle=False)
+        joint_pos = np.asarray(data["joint_pos"]).tolist()
+        joint_vel = np.asarray(data["joint_vel"]).tolist()
+        imu = np.asarray(data["imu"]).tolist()
+        contact = np.asarray(data["contact"]).tolist() if "contact" in data.files else []
+        reward_terms = np.asarray(data["reward_terms"]).tolist() if "reward_terms" in data.files else []
+        body_pos = np.asarray(data["body_pos"]).tolist() if "body_pos" in data.files else []
+        body_quat = np.asarray(data["body_quat"]).tolist() if "body_quat" in data.files else []
+        body_names = [str(x) for x in np.asarray(data["body_names"]).tolist()] if "body_names" in data.files else []
+        dt = float(np.asarray(data["dt"]).reshape(-1)[0]) if "dt" in data.files else 0.02
+        frames = []
+        for index, jp in enumerate(joint_pos):
+            terms = reward_terms[index] if index < len(reward_terms) else []
+            if not isinstance(terms, list):
+                terms = [float(terms)]
+            else:
+                terms = [float(x) for x in terms]
+            reward = float(sum(terms)) if terms else 0.0
+            frames.append(
+                {
+                    "joint_pos": jp,
+                    "joint_vel": joint_vel[index] if index < len(joint_vel) else [],
+                    "imu": imu[index] if index < len(imu) else [],
+                    "contact": contact[index] if index < len(contact) else [],
+                    "reward": reward,
+                    "reward_terms": terms,
+                    "body_pos": body_pos[index] if index < len(body_pos) else [],
+                    "body_quat": body_quat[index] if index < len(body_quat) else [],
+                }
+            )
+        return {"dt": dt, "body_names": body_names, "frames": frames, "num_frames": len(frames)}
+
+    def resolve_artifact_content(self, artifact_id: str) -> tuple[Artifact, Path]:
+        art = Repository(self._session, Artifact).get(artifact_id)
+        if art is None:
+            raise EvaluationNotFound(f"artifact not found: {artifact_id}")
+        try:
+            path = self._store.resolve(art.relative_path)
+        except Exception as exc:
+            raise PathContainmentError(str(exc)) from exc
+        if not path.is_file():
+            raise EvaluationNotFound(f"artifact file missing: {artifact_id}")
+        # Containment already enforced by ArtifactStore.resolve
+        if not path.resolve().is_relative_to(self._store.root.resolve()):
+            raise PathContainmentError("resolved artifact escapes store root")
+        return art, path
+
+    def list_project_checkpoints(self, project_id: str) -> list[dict[str, Any]]:
+        specs = Repository(self._session, ExperimentSpec).find(project_id=project_id, limit=10_000)
+        rows: list[dict[str, Any]] = []
+        for spec in specs:
+            runs = Repository(self._session, ExperimentRun).find(
+                experiment_spec_id=spec.id, limit=10_000
+            )
+            for run in runs:
+                ckpts = Repository(self._session, Checkpoint).find(run_id=run.id, limit=10_000)
+                for ckpt in ckpts:
+                    rows.append(
+                        {
+                            "checkpoint": ckpt,
+                            "run_id": run.id,
+                            "experiment_id": spec.id,
+                            "experiment_name": spec.name,
+                            "task_revision_id": spec.task_revision_id,
+                            "model_revision_id": spec.model_revision_id,
+                        }
+                    )
+        rows.sort(key=lambda item: item["checkpoint"].created_at, reverse=True)
+        return rows
+
+    def _require_checkpoint(self, checkpoint_id: str) -> Checkpoint:
+        ckpt = Repository(self._session, Checkpoint).get(checkpoint_id)
+        if ckpt is None:
+            raise CheckpointNotFound(f"checkpoint not found: {checkpoint_id}")
+        return ckpt
+
+    def _checkpoint_context(self, checkpoint_id: str) -> dict[str, Any]:
+        ckpt = self._require_checkpoint(checkpoint_id)
+        art = Repository(self._session, Artifact).get(ckpt.artifact_id)
+        if art is None:
+            raise CheckpointNotFound("checkpoint artifact missing")
+        run = Repository(self._session, ExperimentRun).get(ckpt.run_id)
+        if run is None:
+            raise EvaluationConfigError("checkpoint run missing")
+        spec = Repository(self._session, ExperimentSpec).get(run.experiment_spec_id)
+        if spec is None:
+            raise EvaluationConfigError("experiment missing")
+        model_rev = Repository(self._session, ModelRevision).get(spec.model_revision_id)
+        task_rev = Repository(self._session, TaskRevision).get(spec.task_revision_id)
+        if model_rev is None or task_rev is None:
+            raise EvaluationConfigError("model/task revision missing")
+        if model_rev.compiled_mjcf_artifact_id is None:
+            raise EvaluationConfigError("model revision has no compiled MJCF")
+        compiled = Repository(self._session, Artifact).get(model_rev.compiled_mjcf_artifact_id)
+        if compiled is None:
+            raise EvaluationConfigError("compiled MJCF artifact missing")
+
+        checkpoint_path = self._store.resolve(art.relative_path)
+        compiled_path = self._store.resolve(compiled.relative_path)
+        return {
+            "checkpoint": ckpt,
+            "checkpoint_path": checkpoint_path,
+            "checkpoint_sha256": art.sha256,
+            "project_id": spec.project_id,
+            "model_revision_id": model_rev.id,
+            "task_revision": task_revision_snapshot(task_rev),
+            "compiled_mjcf_path": compiled_path,
+        }
+
+    def _gpu_available_for_eval(self) -> bool:
+        if self._training_gpu_lock is None:
+            return True
+        holder = self._training_gpu_lock.holder
+        return holder is None
+
+    def _build_engine_argv(
+        self,
+        *,
+        module: str,
+        spec_path: Path,
+        output_dir: Path,
+    ) -> list[str]:
+        if self._settings.engine_python is not None:
+            return [
+                str(self._settings.engine_python),
+                "-m",
+                module,
+                "--spec",
+                str(spec_path),
+                "--output-dir",
+                str(output_dir),
+            ]
+        root = resolve_engine_root(configured=self._settings.engine_root)
+        if root is None:
+            raise EvaluationConfigError(
+                "engine-mjlab root not found; set ORBIT_ENGINE_PYTHON or ORBIT_ENGINE_ROOT"
+            )
+        return [
+            "uv",
+            "run",
+            "--frozen",
+            "--no-sync",
+            "--offline",
+            "--project",
+            str(root),
+            "python",
+            "-m",
+            module,
+            "--spec",
+            str(spec_path),
+            "--output-dir",
+            str(output_dir),
+        ]

@@ -1,0 +1,133 @@
+"""REST routes for Evaluation Lab and policy export."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Request
+from fastapi.responses import FileResponse, Response
+from pydantic import BaseModel, ConfigDict, Field
+
+from orbit_backend.db.engine import session_scope
+from orbit_backend.domain import Evaluation
+from orbit_backend.evaluation.errors import EvaluationError
+from orbit_backend.evaluation.service import EvaluationService
+
+router = APIRouter(prefix="/api/v1", tags=["evaluation"])
+
+
+class EvaluationCreateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    num_episodes: int = Field(default=1, ge=1, le=16)
+    seed: int = 42
+    max_steps: int = Field(default=250, ge=1, le=10_000)
+    prefer_gpu: bool = True
+
+
+class ExportCreateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prefer_gpu: bool = False
+
+
+def _service(request: Request, session: Any) -> EvaluationService:
+    return EvaluationService(
+        session,
+        settings=request.app.state.settings,
+        artifact_store=request.app.state.artifact_store,
+        orchestrator=request.app.state.evaluation_orchestrator,
+        training_gpu_lock=request.app.state.training_orchestrator.gpu_lock,
+    )
+
+
+@router.get("/projects/{project_id}/checkpoints")
+def list_project_checkpoints(project_id: str, request: Request) -> list[dict[str, Any]]:
+    with session_scope(request.app.state.session_factory) as session:
+        return _service(request, session).list_project_checkpoints(project_id)
+
+
+@router.get("/checkpoints/{checkpoint_id}/evaluations", response_model=list[Evaluation])
+def list_evaluations(checkpoint_id: str, request: Request) -> list[Evaluation]:
+    with session_scope(request.app.state.session_factory) as session:
+        return _service(request, session).list_evaluations(checkpoint_id)
+
+
+@router.post(
+    "/checkpoints/{checkpoint_id}/evaluations",
+    status_code=201,
+    response_model=Evaluation,
+)
+def create_evaluation(
+    checkpoint_id: str,
+    body: EvaluationCreateIn,
+    request: Request,
+) -> Evaluation:
+    with session_scope(request.app.state.session_factory) as session:
+        return _service(request, session).start_evaluation(
+            checkpoint_id=checkpoint_id,
+            num_episodes=body.num_episodes,
+            seed=body.seed,
+            max_steps=body.max_steps,
+            prefer_gpu=body.prefer_gpu,
+        )
+
+
+@router.get("/evaluations/{evaluation_id}")
+def get_evaluation(evaluation_id: str, request: Request) -> dict[str, Any]:
+    with session_scope(request.app.state.session_factory) as session:
+        return _service(request, session).evaluation_detail(evaluation_id)
+
+
+@router.get("/evaluations/{evaluation_id}/trajectory")
+def get_evaluation_trajectory(evaluation_id: str, request: Request) -> dict[str, Any]:
+    with session_scope(request.app.state.session_factory) as session:
+        return _service(request, session).evaluation_trajectory_json(evaluation_id)
+
+
+@router.post("/checkpoints/{checkpoint_id}/exports", status_code=201)
+def create_export(
+    checkpoint_id: str,
+    body: ExportCreateIn,
+    request: Request,
+) -> dict[str, Any]:
+    with session_scope(request.app.state.session_factory) as session:
+        return _service(request, session).start_export(
+            checkpoint_id=checkpoint_id,
+            prefer_gpu=body.prefer_gpu,
+        )
+
+
+@router.get("/exports/{export_id}")
+def get_export(export_id: str, request: Request) -> dict[str, Any]:
+    with session_scope(request.app.state.session_factory) as session:
+        return _service(request, session).get_export(export_id)
+
+
+@router.get("/artifacts/{artifact_id}/content")
+def get_artifact_content(artifact_id: str, request: Request) -> Response:
+    with session_scope(request.app.state.session_factory) as session:
+        art, path = _service(request, session).resolve_artifact_content(artifact_id)
+    media = _media_type(art.kind, path.suffix)
+    return FileResponse(path, media_type=media, filename=path.name)
+
+
+def _media_type(kind: str, suffix: str) -> str:
+    if kind == "eval_video" or suffix == ".mp4":
+        return "video/mp4"
+    if kind == "trajectory" or suffix == ".npz":
+        return "application/octet-stream"
+    if kind == "export_bundle" or suffix == ".zip":
+        return "application/zip"
+    if kind == "policy_onnx" or suffix == ".onnx":
+        return "application/octet-stream"
+    if suffix == ".json":
+        return "application/json"
+    return "application/octet-stream"
+
+
+def evaluation_error_handler(_request: Request, exc: Exception):
+    from orbit_backend.security import error_response
+
+    assert isinstance(exc, EvaluationError)
+    return error_response(exc.http_status, exc.code, str(exc))

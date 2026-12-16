@@ -1,0 +1,160 @@
+"""Build standardized policy export manifests from TaskRevision contracts.
+
+No HD1910 / balance_config branches — every field comes from the TaskRevision
+snapshot and checkpoint metadata.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+
+MANIFEST_SCHEMA_VERSION = 1
+ONNX_MAX_ABS_ERROR_THRESHOLD = 1e-5
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def file_entry(path: Path) -> dict[str, Any]:
+    return {
+        "sha256": sha256_file(path),
+        "size_bytes": path.stat().st_size,
+        "name": path.name,
+    }
+
+
+def task_revision_contract(task_revision: dict[str, Any]) -> dict[str, Any]:
+    """Project TaskRevision fields that define the observation/action contract."""
+    sections = (
+        "commands",
+        "observations",
+        "actions",
+        "rewards",
+        "terminations",
+        "events",
+        "randomization",
+        "curriculum",
+    )
+    contract: dict[str, Any] = {
+        "id": task_revision.get("id"),
+        "task_id": task_revision.get("task_id"),
+        "revision_number": task_revision.get("revision_number"),
+        "control_dt": task_revision.get("control_dt"),
+        "decimation": task_revision.get("decimation"),
+        "content_sha256": task_revision.get("content_sha256"),
+        "scene": task_revision.get("scene") or {},
+        "role_binding": task_revision.get("role_binding") or {},
+    }
+    for section in sections:
+        contract[section] = task_revision.get(section) or []
+    return contract
+
+
+def build_manifest(
+    *,
+    checkpoint_id: str,
+    checkpoint_sha256: str,
+    model_revision_id: str,
+    task_revision: dict[str, Any],
+    observation_dim: int,
+    action_dim: int,
+    files: dict[str, dict[str, Any]],
+    consistency: dict[str, Any],
+    export_id: str,
+) -> dict[str, Any]:
+    """Return a Manifest dict suitable for ``manifest.json``."""
+    if "balance_config" in task_revision or "BALANCE_TASK_ID" in task_revision:
+        raise ValueError("HD1910 / balance_config fields are not allowed in TaskRevision manifests")
+    threshold = float(consistency.get("threshold", ONNX_MAX_ABS_ERROR_THRESHOLD))
+    max_err = float(consistency["max_abs_error"])
+    passed = bool(consistency.get("passed", max_err < threshold))
+    return {
+        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "created_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "export_id": export_id,
+        "checkpoint_id": checkpoint_id,
+        "checkpoint_sha256": checkpoint_sha256,
+        "model_revision_id": model_revision_id,
+        "task_revision_id": task_revision.get("id"),
+        "task_revision": task_revision_contract(task_revision),
+        "observation_dim": int(observation_dim),
+        "action_dim": int(action_dim),
+        "files": files,
+        "consistency": {
+            "max_abs_error": max_err,
+            "threshold": threshold,
+            "passed": passed,
+            "num_samples": int(consistency.get("num_samples", 0)),
+            "backend": consistency.get("backend", "onnxruntime"),
+        },
+    }
+
+
+def write_manifest(path: Path, manifest: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(manifest, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def validate_manifest(manifest: dict[str, Any]) -> list[str]:
+    """Return a list of validation problems (empty means OK)."""
+    problems: list[str] = []
+    if manifest.get("schema_version") != MANIFEST_SCHEMA_VERSION:
+        problems.append("schema_version mismatch")
+    for key in (
+        "export_id",
+        "checkpoint_id",
+        "checkpoint_sha256",
+        "model_revision_id",
+        "task_revision_id",
+        "task_revision",
+        "observation_dim",
+        "action_dim",
+        "files",
+        "consistency",
+    ):
+        if key not in manifest:
+            problems.append(f"missing field: {key}")
+    task = manifest.get("task_revision")
+    if isinstance(task, dict):
+        if "balance_config" in task or "BALANCE_TASK_ID" in task:
+            problems.append("HD1910 / balance_config must not appear in task_revision")
+    else:
+        problems.append("task_revision must be an object")
+    files = manifest.get("files")
+    if isinstance(files, dict):
+        for name in ("policy.onnx", "policy.pt"):
+            entry = files.get(name)
+            if not isinstance(entry, dict) or "sha256" not in entry:
+                problems.append(f"files.{name} incomplete")
+    else:
+        problems.append("files must be an object")
+    consistency = manifest.get("consistency")
+    if isinstance(consistency, dict):
+        try:
+            max_err = float(consistency["max_abs_error"])
+            threshold = float(consistency.get("threshold", ONNX_MAX_ABS_ERROR_THRESHOLD))
+        except (KeyError, TypeError, ValueError):
+            problems.append("consistency.max_abs_error invalid")
+        else:
+            if max_err >= threshold or not consistency.get("passed", False):
+                problems.append(
+                    f"PT/ONNX max_abs_error {max_err} does not pass threshold {threshold}"
+                )
+    else:
+        problems.append("consistency must be an object")
+    return problems
