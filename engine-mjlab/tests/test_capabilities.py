@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -110,6 +111,10 @@ def test_capabilities_module_does_not_import_gpu_stack() -> None:
         elif isinstance(node, ast.ImportFrom) and node.module:
             assert node.module.split(".")[0] not in banned
 
+    src_dir = Path(__file__).resolve().parents[1] / "src"
+    env = os.environ.copy()
+    existing_pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else str(src_dir)
     completed = subprocess.run(
         [
             sys.executable,
@@ -121,6 +126,7 @@ def test_capabilities_module_does_not_import_gpu_stack() -> None:
         ],
         capture_output=True,
         text=True,
+        env=env,
         check=False,
     )
     assert completed.returncode == 0, completed.stderr
