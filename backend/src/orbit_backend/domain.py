@@ -34,6 +34,7 @@ RunId = _id_type("run")
 CheckpointId = _id_type("ckpt")
 EvaluationId = _id_type("evl")
 ArtifactId = _id_type("art")
+PolicyId = _id_type("pol")
 AuditId = _id_type("aud")
 
 Sha256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
@@ -55,6 +56,8 @@ RunStatus = Literal[
     "interrupted",
 ]
 EvaluationStatus = Literal["running", "completed", "failed"]
+# Derived display states for named policies. Never includes hardware verification.
+PolicyLifecycleStatus = Literal["unevaluated", "evaluated", "sim_accepted", "exported"]
 ArtifactKind = Literal[
     "mjcf_bundle",
     "compiled_mjcf",
@@ -277,6 +280,26 @@ class Artifact(ImmutableDomainModel):
         return validate_relative_path(value).as_posix()
 
 
+class Policy(DomainModel):
+    """Named pointer to a Checkpoint within a project (ORW-23).
+
+    Stores references only — does not copy experiment training config.
+    Archiving sets ``archived_at`` and never deletes Checkpoint files.
+    """
+
+    id: PolicyId = Field(default_factory=partial(new_id, "pol"))
+    project_id: ProjectId
+    name: Name
+    checkpoint_id: CheckpointId
+    experiment_spec_id: ExperimentId
+    model_revision_id: ModelRevisionId
+    task_revision_id: TaskRevisionId
+    notes: str = ""
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
+    archived_at: datetime | None = None
+
+
 class AuditLog(DomainModel):
     id: AuditId = Field(default_factory=partial(new_id, "aud"))
     actor: CreatedBy
@@ -302,5 +325,6 @@ DOMAIN_MODELS: tuple[type[BaseModel], ...] = (
     Checkpoint,
     Evaluation,
     Artifact,
+    Policy,
     AuditLog,
 )

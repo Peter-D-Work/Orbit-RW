@@ -22,6 +22,8 @@ import "./trainingStudio/trainingStudio.css";
 import { EvaluationLabPage } from "./evaluationLab/EvaluationLabPage";
 import { parseEvaluationLabRoute } from "./evaluationLab/route";
 import "./evaluationLab/evaluationLab.css";
+import { PolicyLibraryPage } from "./policyLibrary/PolicyLibraryPage";
+import { parsePolicyLibraryRoute } from "./policyLibrary/route";
 import { EnvironmentPage } from "./workspace/EnvironmentPage";
 import { ProjectListPage } from "./workspace/ProjectListPage";
 import { ProjectNotFoundPage } from "./workspace/ProjectNotFoundPage";
@@ -109,6 +111,11 @@ export default function App() {
         revisionId={evaluationLabRoute.revisionId}
       />
     );
+  }
+
+  const policyLibraryRoute = parsePolicyLibraryRoute(pathname);
+  if (policyLibraryRoute) {
+    return <PolicyLibraryPage projectId={policyLibraryRoute.projectId} />;
   }
 
   const workspaceRoute = parseWorkspaceRoute(pathname);

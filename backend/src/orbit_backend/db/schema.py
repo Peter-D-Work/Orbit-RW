@@ -225,6 +225,29 @@ evaluations = Table(
     _ts("created_at"),
 )
 
+policies = Table(
+    "policies",
+    metadata,
+    _id(),
+    Column("project_id", ID, ForeignKey("projects.id"), nullable=False),
+    Column("name", String(200), nullable=False),
+    Column("checkpoint_id", ID, ForeignKey("checkpoints.id"), nullable=False),
+    Column("experiment_spec_id", ID, ForeignKey("experiment_specs.id"), nullable=False),
+    Column("model_revision_id", ID, ForeignKey("model_revisions.id"), nullable=False),
+    Column("task_revision_id", ID, ForeignKey("task_revisions.id"), nullable=False),
+    Column("notes", Text, nullable=False),
+    _ts("created_at"),
+    _ts("updated_at"),
+    Column("archived_at", DateTime, nullable=True),
+    Index(
+        "uq_policies_project_name_active",
+        "project_id",
+        "name",
+        unique=True,
+        sqlite_where=text("archived_at IS NULL"),
+    ),
+)
+
 audit_logs = Table(
     "audit_logs",
     metadata,
