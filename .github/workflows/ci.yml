@@ -1,7 +1,7 @@
 name: CI
 
 # CPU-only checks for the ORBIT repository. No GPU runner, no CUDA wheels.
-# Required status checks on `main`: backend, engine-mjlab, frontend, playwright.
+# Required status checks on `main`: backend, engine-mjlab, frontend, playwright, onnx-cpu.
 
 on:
   push:
@@ -54,7 +54,32 @@ jobs:
           uv sync --frozen --only-group ci --python 3.12
 
       - name: Run engine-mjlab CPU unit tests
-        run: uv run --no-sync pytest
+        run: uv run --no-sync pytest --ignore=tests/test_onnx_consistency.py
+
+  onnx-cpu:
+    name: onnx-cpu
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: engine-mjlab
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Install Python 3.12, CPU torch, and onnxruntime
+        run: |
+          uv python install 3.12
+          uv venv --python 3.12 .venv-onnx
+          uv pip install --python .venv-onnx "pytest>=8.3.0,<9.0.0" "numpy>=2.0" "onnx>=1.16"
+          # CPU wheels only — do not use the default CUDA torch index.
+          uv pip install --python .venv-onnx torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu
+          uv pip install --python .venv-onnx "onnxruntime>=1.24.4"
+          .venv-onnx/bin/python -c "import torch; assert not torch.cuda.is_available(); print(torch.__version__)"
+
+      - name: Run ONNX PT consistency checks
+        run: .venv-onnx/bin/python -m pytest tests/test_onnx_consistency.py -v
 
   frontend:
     name: frontend
