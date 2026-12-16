@@ -3,6 +3,7 @@ import { taskStudioHref } from "../taskStudio/api";
 import { sceneStudioHref } from "../sceneStudio/api";
 import { bindingStudioHref } from "../bindingStudio/api";
 import { taskDebuggerHref } from "../taskDebugger/api";
+import { trainingStudioHref } from "../trainingStudio/api";
 import { useT } from "../i18n";
 
 const destinations = [
@@ -10,6 +11,7 @@ const destinations = [
   ["Scene", sceneStudioHref],
   ["Role Binding", bindingStudioHref],
   ["Debugger", taskDebuggerHref],
+  ["Training", trainingStudioHref],
 ] as const;
 
 export function TaskNav({ projectId, taskId, revisionId, current }: {

@@ -7,6 +7,7 @@ import json
 import math
 import os
 import statistics
+import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -149,9 +150,15 @@ def run_ppo(
     finite = True
     recorded_iters = 0
     original_log = runner.logger.log
+    last_log_at = time.monotonic()
+    steps_per_env = int(getattr(agent_cfg, "num_steps_per_env", 24) or 24)
+    try:
+        envs = int(env.num_envs)
+    except Exception:
+        envs = 1
 
     def _log_hook(**kwargs: Any) -> None:
-        nonlocal finite, recorded_iters
+        nonlocal finite, recorded_iters, last_log_at
         original_log(**kwargs)
         it = int(kwargs["it"])
         reward = 0.0
@@ -162,12 +169,20 @@ def run_ppo(
             episode_length = float(statistics.mean(runner.logger.lenbuffer))
         if not math.isfinite(reward) or not math.isfinite(episode_length):
             finite = False
+        now = time.monotonic()
+        elapsed = max(now - last_log_at, 1e-6)
+        last_log_at = now
+        fps = float(steps_per_env * max(envs, 1)) / elapsed
+        if not math.isfinite(fps):
+            finite = False
+            fps = 0.0
         _append_metrics(
             metrics_path,
             {
                 "iteration": it,
                 "reward": reward,
                 "episode_length": episode_length,
+                "fps": fps,
             },
         )
         recorded_iters = it + 1

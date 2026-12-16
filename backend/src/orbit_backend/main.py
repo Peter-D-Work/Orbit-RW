@@ -21,7 +21,7 @@ from orbit_backend.api import router
 from orbit_backend.config import Settings
 from orbit_backend.db.engine import make_engine, make_session_factory, session_scope
 from orbit_backend.db.migrate import upgrade_to_head
-from orbit_backend.db.seed import seed_simulation_backends
+from orbit_backend.db.seed import seed_reference_data
 from orbit_backend.domain import DOMAIN_MODELS
 from orbit_backend.mjcf.errors import MjcfImportError
 from orbit_backend.mjcf.routes import router as models_router
@@ -37,6 +37,10 @@ from orbit_backend.storage.errors import ArtifactError
 from orbit_backend.tasks.binding import BindingValidationError
 from orbit_backend.tasks.debug import TaskDebugError, TaskDebugStore
 from orbit_backend.tasks.routes import router as tasks_router
+from orbit_backend.training.errors import TrainingError
+from orbit_backend.training.orchestrator import TrainingOrchestrator
+from orbit_backend.training.routes import router as training_router
+from orbit_backend.training.routes import training_error_handler
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -44,6 +48,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings if settings is not None else Settings.from_env()
     engine = make_engine(settings.db_url)
     session_factory = make_session_factory(engine)
+    artifact_store = ArtifactStore(settings.artifacts_root)
+    orchestrator = TrainingOrchestrator(
+        session_factory=session_factory,
+        artifact_store=artifact_store,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -51,7 +60,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         settings.plugins_root.mkdir(parents=True, exist_ok=True)
         upgrade_to_head(settings.db_url)
         with session_scope(session_factory) as session:
-            seed_simulation_backends(session)
+            seed_reference_data(session)
+        orchestrator.mark_interrupted_on_startup()
         try:
             yield
         finally:
@@ -60,7 +70,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="ORBIT Backend", version=__version__, lifespan=lifespan)
     app.state.settings = settings
     app.state.session_factory = session_factory
-    app.state.artifact_store = ArtifactStore(settings.artifacts_root)
+    app.state.artifact_store = artifact_store
+    app.state.training_orchestrator = orchestrator
     app.state.sim_sessions = SimulationSessionStore()
     app.state.task_debug_sessions = TaskDebugStore()
 
@@ -72,11 +83,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(tasks_router)
     app.include_router(simulation_router)
     app.include_router(environment_router)
+    app.include_router(training_router)
     app.add_exception_handler(ArtifactError, _artifact_error_handler)
     app.add_exception_handler(MjcfImportError, _mjcf_import_error_handler)
     app.add_exception_handler(SimulationError, _simulation_error_handler)
     app.add_exception_handler(BindingValidationError, _binding_error_handler)
     app.add_exception_handler(TaskDebugError, _task_debug_error_handler)
+    app.add_exception_handler(TrainingError, training_error_handler)
     app.add_exception_handler(RequestValidationError, _validation_error_handler)
     app.add_exception_handler(StarletteHTTPException, _http_error_handler)
 

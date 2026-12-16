@@ -16,6 +16,9 @@ import "./taskStudio/taskStudio.css";
 import { TaskDebuggerPage } from "./taskDebugger/TaskDebuggerPage";
 import { parseTaskDebuggerRoute } from "./taskDebugger/route";
 import "./taskDebugger/taskDebugger.css";
+import { TrainingStudioPage } from "./trainingStudio/TrainingStudioPage";
+import { parseTrainingStudioRoute } from "./trainingStudio/route";
+import "./trainingStudio/trainingStudio.css";
 import { EnvironmentPage } from "./workspace/EnvironmentPage";
 import { ProjectListPage } from "./workspace/ProjectListPage";
 import { ProjectNotFoundPage } from "./workspace/ProjectNotFoundPage";
@@ -79,6 +82,17 @@ export default function App() {
         projectId={taskDebuggerRoute.projectId}
         taskId={taskDebuggerRoute.taskId}
         revisionId={taskDebuggerRoute.revisionId}
+      />
+    );
+  }
+
+  const trainingStudioRoute = parseTrainingStudioRoute(pathname);
+  if (trainingStudioRoute) {
+    return (
+      <TrainingStudioPage
+        projectId={trainingStudioRoute.projectId}
+        taskId={trainingStudioRoute.taskId}
+        revisionId={trainingStudioRoute.revisionId}
       />
     );
   }
