@@ -1,3 +1,4 @@
+import { useT } from "../i18n";
 import type { Diagnostic } from "./types";
 
 type DiagnosticsBarProps = {
@@ -5,11 +6,12 @@ type DiagnosticsBarProps = {
 };
 
 export function DiagnosticsBar(props: DiagnosticsBarProps) {
+  const t = useT();
   return (
-    <footer className="ms-diagnostics" data-testid="model-diagnostics">
-      <h2>Diagnostics</h2>
+    <section className="ms-diagnostics" data-testid="model-diagnostics">
+      <h2>{t("Diagnostics")}</h2>
       {props.diagnostics.length === 0 ? (
-        <p className="ms-muted">No diagnostics.</p>
+        <p className="ms-muted">{t("No diagnostics.")}</p>
       ) : (
         <ul>
           {props.diagnostics.map((item, index) => (
@@ -20,6 +22,6 @@ export function DiagnosticsBar(props: DiagnosticsBarProps) {
           ))}
         </ul>
       )}
-    </footer>
+    </section>
   );
 }

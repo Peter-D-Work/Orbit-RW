@@ -1,4 +1,5 @@
-import { Badge, OrbitDiagram, Button, Feedback, Form } from "../design";
+import { useT, useLanguage } from "../i18n";
+import { ActionLabel, Badge, OrbitDiagram, Button, Feedback, Form } from "../design";
 
 import { useEffect, useState, type FormEvent } from "react";
 import { archiveProject, createProject, listProjects, renameProject, type ApiError, type Project } from "./api";
@@ -8,6 +9,8 @@ type Props = {
 };
 
 export function ProjectListPage({ serviceLabel }: Props) {
+  const t = useT();
+  const { language } = useLanguage();
   const [projects, setProjects] = useState<Project[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [name, setName] = useState("");
@@ -49,7 +52,7 @@ export function ProjectListPage({ serviceLabel }: Props) {
   }
 
   async function onRename(project: Project) {
-    const next = window.prompt("Rename project", project.name);
+    const next = window.prompt(t("Rename project"), project.name);
     if (next == null) {
       return;
     }
@@ -71,7 +74,7 @@ export function ProjectListPage({ serviceLabel }: Props) {
   }
 
   async function onArchive(project: Project) {
-    if (!window.confirm(`Archive project "${project.name}"?`)) {
+    if (!window.confirm(t("Archive project \"{0}\"?", project.name))) {
       return;
     }
     setBusy(true);
@@ -93,37 +96,37 @@ export function ProjectListPage({ serviceLabel }: Props) {
     <main className="ws-shell ws-home">
       <header className="ws-header">
         <div>
-          <h1>Workspace</h1>
+          <h1>{t("Workspace")}</h1>
           <p>{serviceLabel}</p>
         </div>
       </header>
 
-      {error ? <Feedback kind="error">{error}</Feedback> : null}
+      {error ? <Feedback kind="error" request>{error}</Feedback> : null}
 
       <section className="ws-panel">
         <OrbitDiagram />
-        <h2>Create project</h2>
+        <h2>{t("Create project")}</h2>
         <Form onSubmit={onCreate}>
           <input
-            aria-label="Project name"
+            aria-label={t("Project name")}
             value={name}
             onChange={(event) => setName(event.target.value)}
-            placeholder="Project name"
+            placeholder={t("Project name")}
             id="project-name"
             disabled={busy}
           />
           <Button variant="primary" type="submit" disabled={busy || !name.trim()}>
-            Create
+            {t("Create")}
           </Button>
         </Form>
       </section>
 
       <section className="ws-panel">
-        <h2>Projects <Badge tone="lime">{projects?.length ?? "–"}</Badge></h2>
-        {projects === null ? <Feedback kind="loading">Loading projects…</Feedback> : null}
+        <h2>{t("Projects")} <Badge tone="lime">{projects?.length ?? "–"}</Badge></h2>
+        {projects === null ? <Feedback kind="loading">{t("Loading projects…")}</Feedback> : null}
         {empty ? (
           <Feedback kind="empty">
-            No projects yet. <a href="#project-name">Create your first project</a> to import a model.
+            {t("No projects yet.")} <a href="#project-name">{t("Create your first project")}</a> {t("to import a model.")}
           </Feedback>
         ) : null}
         {projects && projects.length > 0 ? (
@@ -133,15 +136,15 @@ export function ProjectListPage({ serviceLabel }: Props) {
                 <span className="ws-index">{String(index + 1).padStart(2, "0")}</span>
                 <div>
                   <a href={`/projects/${project.id}`}>{project.name}</a>
-                  <p className="ws-muted">{project.description || new Date(project.updated_at).toLocaleString()}</p>
+                  <p className="ws-muted">{project.description || new Date(project.updated_at).toLocaleString(language)}</p>
                 </div>
                 <div className="ws-actions">
-                  <a href={`/projects/${project.id}`}>Open ↗</a>
+                  <a href={`/projects/${project.id}`}><ActionLabel name="Open ↗" /></a>
                   <Button type="button" disabled={busy} onClick={() => void onRename(project)}>
-                    Rename
+                    <ActionLabel name="Rename" />
                   </Button>
                   <Button type="button" disabled={busy} onClick={() => void onArchive(project)}>
-                    Archive
+                    <ActionLabel name="Archive" />
                   </Button>
                 </div>
               </li>

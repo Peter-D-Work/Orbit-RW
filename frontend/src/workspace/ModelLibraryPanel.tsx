@@ -1,4 +1,5 @@
-import { CheckRow, Button, Feedback, Form, DataTable } from "../design";
+import { useT, type Message } from "../i18n";
+import { ActionLabel, CheckRow, Button, Feedback, Form, DataTable } from "../design";
 import { useEffect, useState, type FormEvent } from "react";
 import {
   archiveProjectModel,
@@ -15,7 +16,7 @@ type Props = {
   onCount: (count: number) => void;
 };
 
-const READINESS_LABELS: Array<{ key: keyof ModelReadiness; label: string }> = [
+const READINESS_LABELS: Array<{ key: keyof ModelReadiness; label: Message }> = [
   { key: "files_archived", label: "Files archived" },
   { key: "mujoco_compile_ok", label: "MuJoCo compile" },
   { key: "cpu_simulation_ready", label: "CPU simulation" },
@@ -23,14 +24,15 @@ const READINESS_LABELS: Array<{ key: keyof ModelReadiness; label: string }> = [
   { key: "task_configured", label: "Task configured" },
 ];
 
-function readinessValue(value: boolean, key: keyof ModelReadiness): string {
+function readinessValue(t: ReturnType<typeof useT>, value: boolean, key: keyof ModelReadiness): string {
   if (key === "task_configured") {
-    return value ? "Configured" : "Not configured";
+    return value ? t("Configured") : t("Not configured");
   }
-  return value ? "Yes" : "No";
+  return value ? t("Yes") : t("No");
 }
 
 export function ModelLibraryPanel({ projectId, onCount }: Props) {
+  const t = useT();
   const [models, setModels] = useState<ModelLibraryItem[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [file, setFile] = useState<File | null>(null);
@@ -63,9 +65,9 @@ export function ModelLibraryPanel({ projectId, onCount }: Props) {
     const form = event.currentTarget;
     setBusy(true);
     setError(null);
-    setProgress(`Uploading ${file.name}…`);
+
     try {
-      setProgress(`Importing ${file.name}…`);
+      setProgress(file.name);
       await importProjectModel(projectId, file, name);
       form.reset();
       setFile(null);
@@ -82,7 +84,7 @@ export function ModelLibraryPanel({ projectId, onCount }: Props) {
   }
 
   async function onRename(model: ModelLibraryItem) {
-    const next = window.prompt("Rename model", model.name);
+    const next = window.prompt(t("Rename model"), model.name);
     if (next == null) {
       return;
     }
@@ -104,7 +106,7 @@ export function ModelLibraryPanel({ projectId, onCount }: Props) {
   }
 
   async function onArchive(model: ModelLibraryItem) {
-    if (!window.confirm(`Archive model "${model.name}"?`)) {
+    if (!window.confirm(t("Archive model \"{0}\"?", model.name))) {
       return;
     }
     setBusy(true);
@@ -121,40 +123,43 @@ export function ModelLibraryPanel({ projectId, onCount }: Props) {
   }
 
   return (
-    <section className="ws-panel">
-      <h2>Model library</h2>
-      <p className="ws-muted">Import an MJCF XML or ZIP, then open a revision in Model Studio.</p>
+    <section id="models" className="ws-panel">
+      <h2>{t("Model library")}</h2>
+
 
       {error ? (
-        <Feedback kind="error">
+        <Feedback kind="error" request>
           {error}
         </Feedback>
       ) : null}
-      {progress ? <Feedback kind="loading">{progress}</Feedback> : null}
+      {progress ? <Feedback kind="loading">{t("Importing {0}…", progress)}</Feedback> : null}
 
       <Form className="ws-import-form" onSubmit={onImport}>
         <input
-          aria-label="Model name"
+          aria-label={t("Model name")}
           value={name}
           onChange={(event) => setName(event.target.value)}
-          placeholder="Optional model name"
+          placeholder={t("Optional model name")}
           disabled={busy}
         />
-        <input
-          aria-label="MJCF file"
-          type="file"
-          accept=".xml,.zip,application/zip,text/xml,application/xml"
-          disabled={busy}
-          onChange={(event) => setFile(event.target.files?.[0] ?? null)}
-        />
+        <label className="ws-file">
+          <span>{file?.name ?? t("Choose XML or ZIP")}</span>
+          <input
+            aria-label={t("MJCF file")}
+            type="file"
+            accept=".xml,.zip,application/zip,text/xml,application/xml"
+            disabled={busy}
+            onChange={(event) => setFile(event.target.files?.[0] ?? null)}
+          />
+        </label>
         <Button variant="primary" type="submit" disabled={busy || !file}>
-          Import
+          <ActionLabel name="Import" />
         </Button>
       </Form>
 
-      {models === null ? <Feedback kind="loading">Loading models…</Feedback> : null}
+      {models === null ? <Feedback kind="loading">{t("Loading models…")}</Feedback> : null}
       {!error && models && models.length === 0 ? (
-        <Feedback kind="empty">No models yet. Choose an XML or ZIP above to import.</Feedback>
+        <Feedback kind="empty">{t("No models yet. Choose an XML or ZIP above to import.")}</Feedback>
       ) : null}
 
       {models && models.length > 0 ? (
@@ -171,41 +176,44 @@ export function ModelLibraryPanel({ projectId, onCount }: Props) {
                 </div>
                 <div className="ws-actions">
                   <Button type="button" disabled={busy} onClick={() => void onRename(model)}>
-                    Rename
+                    <ActionLabel name="Rename" />
                   </Button>
                   <Button type="button" disabled={busy} onClick={() => void onArchive(model)}>
-                    Archive
+                    <ActionLabel name="Archive" />
                   </Button>
                 </div>
               </div>
 
-              <dl className="ws-status-grid orbit-stack">
-                {READINESS_LABELS.map(({ key, label }) => (
-                  <CheckRow
-                    key={key}
-                    label={label}
-                    ok={model.readiness[key]}
-                    result={readinessValue(model.readiness[key], key)}
-                  />
-                ))}
-              </dl>
-
-              <DataTable label={`Revisions for ${model.name}`} headings={["Revision", "Validation", "Action"]}>
-                {model.revisions.map((revision) => (
+              <DataTable label={t("Revisions for {0}", model.name)} headings={[t("Revision"), t("Validation"), t("Action")]}>
+                {model.revisions.map((revision, index) => (
                   <tr key={revision.id}>
                     <th scope="row">r{revision.revision_number}</th>
                     <td>
                       {revision.validation_status}
-                      {revision.validation_status === "invalid" && " · no simulation entry from this import"}
+                      {revision.validation_status === "invalid" && t(" · no simulation entry from this import")}
                     </td>
                     <td>
-                      <a className="orbit-button" data-variant="primary" href={`/models/${model.id}/revisions/${revision.id}`}>
-                        Open Model Studio
+                      <a className="orbit-button" data-variant={index === 0 ? "primary" : "default"} href={`/models/${model.id}/revisions/${revision.id}`}>
+                        <ActionLabel name="Open Model Studio" />
                       </a>
                     </td>
                   </tr>
                 ))}
               </DataTable>
+
+              <details open>
+                <summary>{t("Readiness")}</summary>
+                <dl className="ws-status-grid orbit-stack">
+                  {READINESS_LABELS.map(({ key, label }) => (
+                    <CheckRow
+                      key={key}
+                      label={t(label)}
+                      ok={model.readiness[key]}
+                      result={readinessValue(t, model.readiness[key], key)}
+                    />
+                  ))}
+                </dl>
+              </details>
             </li>
           ))}
         </ul>

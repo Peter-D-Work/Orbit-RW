@@ -1,3 +1,4 @@
+import { useT } from "../i18n";
 import { NumericInput } from "../design";
 import { parseSelectionId } from "./selection";
 import type { ModelStructure, SelectionId } from "./types";
@@ -11,29 +12,30 @@ type InspectorProps = {
 };
 
 export function Inspector(props: InspectorProps) {
+  const t = useT();
   const parsed = parseSelectionId(props.selectedId);
   const details = parsed && props.structure ? resolveDetails(props.structure, parsed.kind, parsed.name) : null;
 
   return (
     <aside className="ms-inspector" data-testid="model-inspector">
-      <h2>Inspector</h2>
+      <h2>{t("Inspector")}</h2>
       {!details ? (
-        <p className="ms-muted">Select a tree or viewport node.</p>
+        <p className="ms-muted">{t("Select a tree or viewport node.")}</p>
       ) : (
         <dl>
           <div>
-            <dt>Name</dt>
+            <dt>{t("Name")}</dt>
             <dd data-testid="inspector-name">{details.name}</dd>
           </div>
           {details.type !== undefined && (
             <div>
-              <dt>Type</dt>
+              <dt>{t("Type")}</dt>
               <dd>{details.type}</dd>
             </div>
           )}
           {details.mass !== undefined && (
             <EditableNumber
-              label="Mass"
+              label={t("Mass")}
               testId="inspector-mass"
               value={details.mass}
               disabled={props.disabled || details.mass === null}
@@ -49,7 +51,7 @@ export function Inspector(props: InspectorProps) {
           )}
           {details.damping !== undefined && (
             <EditableNumber
-              label="Damping"
+              label={t("Damping")}
               testId="inspector-damping"
               value={details.damping}
               disabled={props.disabled}
@@ -65,7 +67,7 @@ export function Inspector(props: InspectorProps) {
           )}
           {details.gear !== undefined && (
             <EditableNumber
-              label="Gear"
+              label={t("Gear")}
               testId="inspector-gear"
               value={details.gear}
               disabled={props.disabled}
@@ -81,19 +83,19 @@ export function Inspector(props: InspectorProps) {
           )}
           {details.range !== undefined && (
             <div>
-              <dt>Range</dt>
+              <dt>{t("Range")}</dt>
               <dd>{details.range.join(", ")}</dd>
             </div>
           )}
           {details.ctrlrange !== undefined && (
             <div>
-              <dt>Ctrl range</dt>
+              <dt>{t("Ctrl range")}</dt>
               <dd>{details.ctrlrange.join(", ")}</dd>
             </div>
           )}
           {details.visual !== undefined && (
             <div>
-              <dt>Visual</dt>
+              <dt>{t("Visual")}</dt>
               <dd>{details.visual ? "true" : "false"}</dd>
             </div>
           )}

@@ -1,28 +1,97 @@
-.task-studio-layout {
-  gap: var(--space-6);
-}
-
+/* Keep the section index and validation beside the editable draft. */
 .task-studio-grid {
   display: grid;
-  grid-template-columns: minmax(280px, 1fr) minmax(260px, 340px);
+  grid-template-columns: minmax(190px, .58fr) minmax(0, 2fr) minmax(285px, 1fr);
   gap: var(--space-6);
   align-items: start;
 }
-
-/* orbit-form defaults to flex-wrap; Task Studio needs a vertical module stack. */
-.task-form.orbit-form {
+.task-index, .task-review {
+  position: sticky;
+  top: var(--space-4);
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
   display: grid;
-  gap: var(--space-4);
-  align-content: start;
-}
-
-.task-header-links {
-  display: flex;
-  flex-wrap: wrap;
   gap: var(--space-3);
-  justify-content: flex-end;
 }
-
+.task-index { gap: 5px; padding: 5px; }
+.task-index a {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding-left: 10px;
+  min-height: 41px;
+  background: var(--plate);
+  color: var(--inverse-key);
+  font-size: var(--control);
+  font-weight: 600;
+}
+.task-index a:first-child { border-radius: var(--panel-radius) var(--panel-radius) 0 0; }
+.task-index a:last-child { border-radius: 0 0 var(--panel-radius) var(--panel-radius); }
+.task-index svg { flex: none; opacity: .8; }
+.task-index span {
+  margin-left: auto;
+  align-self: stretch;
+  display: grid;
+  place-items: center;
+  min-width: 30px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.task-index a:hover { background: var(--key); color: var(--paper); }
+.task-index a[aria-current] { background: var(--paper); color: var(--ink); }
+.task-index a[aria-current] span { background: var(--lime); color: var(--ink); }
+.task-validation { display: grid; gap: var(--space-3); padding: var(--space-4); background: var(--plate); border-radius: var(--panel-radius); }
+.task-validation .orbit-check { background: var(--ink); }
+.task-validation .ws-muted, .task-form .ws-muted { font-size: var(--control); }
+.ws .task-validation h2, .ws .task-section-head h2 { margin: 0; }
+.task-save { --button-height: var(--submit-height); }
+.task-form fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+.task-form fieldset:disabled { opacity: .8; }
+.task-add select { flex: 1; min-width: 0; }
+.task-add > span { width: 32px; }
+.task-add { width: 220px; max-width: 100%; }
+.task-review { padding: 5px; }
+.task-review > * { min-width: 0; }
+.task-form .ws-panel { scroll-margin-top: var(--space-4); }
+.task-review:target .task-validation { box-shadow: inset 3px 0 var(--lime); }
+.task-section-head select { background: var(--key); border: 0; }
+.task-component .orbit-number:not(:focus) { border-color: transparent; }
+.task-component .orbit-number:hover { border-color: var(--field-line); }
+.task-component-bar .task-check { font-size: var(--control); }
+.task-component-bar .task-order { gap: 3px; }
+.task-component-bar .task-order button { min-width: 31px; }
+.task-create .orbit-form { padding: var(--space-6); background: var(--plate); border-radius: var(--panel-radius); }
+.ws .task-create { max-width: 960px; }
+.task-studio .task-field > span:lang(zh) { font-size: 13px; line-height: 17px; }
+#timing, .task-component, .task-create form.orbit-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0,1fr));
+  gap: var(--space-3);
+}
+#timing :is(h2,p), .task-component-bar, .task-create form > button { grid-column: 1 / -1; }
+.task-create .task-field { min-width: 0; align-self: end; }
+.template-details {
+  grid-column: 1 / -1;
+  padding: 12px 16px;
+  background: var(--stage);
+  color: var(--inverse-key);
+  border-inline-start: 4px solid var(--blue);
+  font-size: var(--control);
+}
+.task-create form > button { justify-self: end; width: min(100%, 294px); --button-height: var(--submit-height); }
+.task-component-bar .orbit-number { flex: 1 1 145px; }
+.task-component-bar .task-order { margin-left: auto; }
+.task-order { --button-height: 31px; }
+.task-component-bar .task-order button { padding: 5px 8px; }
+.task-order button:last-child { width: 68px; }
+.task-check { width: 56px; }
+.task-validation .task-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.task-actions .orbit-button { padding-inline: 5px; font-size: 13px; }
+.task-validation .ws-muted { min-height: 3em; text-wrap: pretty; }
+.task-add select { max-width: 100%; }
+.task-component-bar code { overflow-wrap: anywhere; }
+.task-component-list { gap: var(--space-2); }
+.task-section { margin-top: var(--space-6); }
 .task-field {
   display: grid;
   gap: var(--space-1);
@@ -48,16 +117,15 @@
 }
 
 .task-component {
-  border: var(--rule);
   border-radius: var(--panel-radius);
-  padding: var(--space-3);
+  padding: 14px;
   background: var(--plate);
   display: grid;
-  gap: var(--space-2);
+  gap: var(--space-3);
 }
 
 .task-component[data-enabled="false"] {
-  opacity: 0.55;
+  opacity: 0.76;
 }
 
 .task-component-bar code {
@@ -81,8 +149,19 @@
   padding: 0;
 }
 
-@media (max-width: 960px) {
-  .task-studio-grid {
-    grid-template-columns: 1fr;
-  }
+
+@media (max-width: 1100px) {
+  .task-studio-grid { grid-template-columns: minmax(0,1fr) 290px; }
+  .task-index { position: static; grid-column: 1 / -1; grid-template-columns: repeat(5,minmax(0,1fr)); max-height: none; }
+  .task-index a { font-size: 13px; }
+  .task-index svg { display: none; }
+}
+@media (max-width: 850px) {
+  .task-studio-grid, .task-create form.orbit-form { grid-template-columns: minmax(0,1fr); }
+  .task-index { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .task-review { position: static; max-height: none; }
+}
+@media (max-width: 520px) {
+  .task-index a { padding-left: 5px; gap: 3px; }
+  .task-component { grid-template-columns: minmax(0,1fr); }
 }

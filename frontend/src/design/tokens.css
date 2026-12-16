@@ -2,7 +2,13 @@
 @import "@fontsource/ibm-plex-mono/latin-400.css";
 @import "@fontsource/ibm-plex-mono/latin-600.css";
 
+@import "@fontsource-variable/noto-sans-sc/wght.css";
+
 :root {
+  --stage: #202229;
+  --overlay: color-mix(in srgb, var(--ink) 90%, transparent);
+  --scrim: rgb(0 0 0 / 60%);
+  --cjk: "Noto Sans SC Variable", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", "WenQuanYi Zen Hei", sans-serif;
   --ink: #17171b;
   --paper: #ededee;
   --plate: #24252a;
@@ -12,10 +18,10 @@
   --lime: #c0ef00;
   --blue: #5ab4ee;
   --mint: #12df98;
-  --display: Michroma, "Segoe UI", sans-serif;
+  --display: Michroma, var(--cjk);
   --yellow: #f4df43;
   --violet: #b49aff;
-  --mono: "IBM Plex Mono", Consolas, monospace;
+  --mono: "IBM Plex Mono", Consolas, var(--cjk);
   --danger: #ff98b6;
   --field-line: #62636d;
   --inverse-muted: #555660;
@@ -25,6 +31,11 @@
   --space-3: 12px;
   --space-4: 16px;
   --space-6: 24px;
+  --tab-height: 34px;
+  --action-height: 37px;
+  --submit-height: 46px;
+  --nav-type: 12px;
+  --nav-line: 18px;
   --caption: 12px;
   --control: 14px;
   --body: 15px;
@@ -36,6 +47,8 @@
   --layer-base: 0;
   --layer-nav: 10;
   --layer-dialog: 20;
+  accent-color: var(--lime);
+  scrollbar-color: var(--field-line) transparent;
   color-scheme: dark;
   background: var(--ink);
   color: var(--paper);

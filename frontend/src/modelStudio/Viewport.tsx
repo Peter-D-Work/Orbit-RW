@@ -38,6 +38,7 @@ type GeomEntry = {
 type LiveBodies = ViewportProps["liveBodies"];
 
 export function Viewport(props: ViewportProps) {
+  const framedRevision = useRef<string | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const selectedIdRef = useRef(props.selectedId);
   const onSelectRef = useRef(props.onSelect);
@@ -64,10 +65,9 @@ export function Viewport(props: ViewportProps) {
     const container = containerRef.current;
     if (!container) return;
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(container.clientWidth, container.clientHeight);
-    renderer.setClearColor(0x1a1d23, 1);
     container.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
@@ -77,18 +77,27 @@ export function Viewport(props: ViewportProps) {
       0.01,
       1000,
     );
-    camera.position.set(0.6, 0.5, 0.8);
+    camera.up.set(0, 0, 1);
+    camera.position.set(0.7, -1, 0.55);
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = false;
-    controls.target.set(0, 0.15, 0);
+    controls.target.set(0, 0, 0.15);
+    controls.update();
 
-    const hemi = new THREE.HemisphereLight(0xffffff, 0x444444, 1.1);
+    const hemi = new THREE.HemisphereLight(0xffffff, 0x949eb8, 1.5);
+    hemi.position.set(0, 0, 1);
     scene.add(hemi);
-    const dir = new THREE.DirectionalLight(0xffffff, 0.85);
-    dir.position.set(2, 4, 3);
+    const dir = new THREE.DirectionalLight(0xffffff, 1.75);
+    dir.position.set(3, -4, 5);
     scene.add(dir);
-    scene.add(new THREE.GridHelper(2, 20, 0x3a3f4b, 0x2a2e38));
+    const rim = new THREE.DirectionalLight(0xc4dbff, 1.1);
+    rim.position.set(-2, 4, 2);
+    scene.add(rim);
+    const grid = new THREE.GridHelper(4, 40, 0x62636d, 0x34353c);
+    grid.material.transparent = true;
+    grid.material.opacity = 0.56;
+    scene.add(grid.rotateX(Math.PI / 2));
     scene.add(new THREE.AxesHelper(0.2));
 
     const root = new THREE.Group();
@@ -154,6 +163,7 @@ export function Viewport(props: ViewportProps) {
         resizeObserver.disconnect();
         renderer.domElement.removeEventListener("pointerdown", onPointerDown);
         controls.dispose();
+        grid.dispose();
         renderer.dispose();
         if (renderer.domElement.parentElement === container) {
           container.removeChild(renderer.domElement);
@@ -212,6 +222,10 @@ export function Viewport(props: ViewportProps) {
       }
       applyBodyPoses(engine.entries, props.scene, liveBodiesRef.current);
       applyHighlight(engine.entries, selectionHighlightTarget(selectedIdRef.current));
+      if (framedRevision.current !== props.revisionId && engine.entries.size) {
+        fitCamera(engine.camera, engine.controls, modelObjects(engine.entries, props.scene));
+        framedRevision.current = props.revisionId;
+      }
       engine.requestRender();
     };
 
@@ -241,26 +255,47 @@ export function Viewport(props: ViewportProps) {
     if (props.frameToken === 0) return;
     const engine = engineRef.current;
     if (!engine) return;
-    const target = selectionHighlightTarget(props.selectedId);
-    if (!target) return;
-    const objects = [...engine.entries.values()]
-      .filter((entry) => entryMatchesHighlight(entry, target))
-      .map((entry) => entry.object);
-    if (objects.length === 0) return;
-    const box = new THREE.Box3();
-    for (const object of objects) box.expandByObject(object);
-    if (box.isEmpty()) return;
-    const center = box.getCenter(new THREE.Vector3());
-    const size = box.getSize(new THREE.Vector3());
-    const radius = Math.max(size.length() * 0.75, 0.15);
-    const direction = engine.camera.position.clone().sub(engine.controls.target).normalize();
-    engine.controls.target.copy(center);
-    engine.camera.position.copy(center.clone().add(direction.multiplyScalar(radius * 2.2)));
-    engine.controls.update();
-    engine.requestRender();
-  }, [props.frameToken, props.selectedId]);
+    const target = selectionHighlightTarget(selectedIdRef.current);
+    const objects = target ? [...engine.entries.values()]
+      .filter(entry => entryMatchesHighlight(entry, target))
+      .map(entry => entry.object) : [];
+    if (props.scene) {
+      fitCamera(engine.camera, engine.controls, objects.length ? objects : modelObjects(engine.entries, props.scene));
+      engine.requestRender();
+    }
+  }, [props.frameToken]);
 
   return <div ref={containerRef} className="ms-viewport-canvas" data-testid="model-viewport" />;
+}
+
+function modelObjects(entries: Map<string, GeomEntry>, scene: ModelScene) {
+  const planes = new Set(scene.geoms.filter(geom => geom.type === "plane").map(geom => geom.name));
+  return [...entries.values()].filter(entry => !planes.has(entry.name)).map(entry => entry.object);
+}
+
+// Fit each visible box into the central area between the two floating tools.
+function fitCamera(camera: THREE.PerspectiveCamera, controls: OrbitControls, objects: THREE.Object3D[]) {
+  const bounds = new THREE.Box3();
+  const boxes = objects.map(object => new THREE.Box3().setFromObject(object)).filter(box => !box.isEmpty());
+  for (const box of boxes) bounds.union(box);
+  if (bounds.isEmpty()) return;
+
+  const center = bounds.getCenter(new THREE.Vector3());
+  const width = Math.max(1, controls.domElement!.clientWidth);
+  const inset = width > 760 && !controls.domElement!.closest('[data-focused="true"]') ? Math.min(320, width * 0.29) : 0;
+  const tanY = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * 0.88;
+  const tanX = tanY * camera.aspect * (1 - 2 * inset / width);
+  const inverse = camera.quaternion.clone().invert();
+  let distance = 0.05;
+  for (const { min, max } of boxes) {
+    for (const x of [min.x, max.x]) for (const y of [min.y, max.y]) for (const z of [min.z, max.z]) {
+      const point = new THREE.Vector3(x, y, z).sub(center).applyQuaternion(inverse);
+      distance = Math.max(distance, point.z + Math.max(Math.abs(point.x) / tanX, Math.abs(point.y) / tanY));
+    }
+  }
+  controls.target.copy(center);
+  camera.position.set(0, 0, distance).applyQuaternion(camera.quaternion).add(center);
+  controls.update();
 }
 
 function applyBodyPoses(entries: Map<string, GeomEntry>, scene: ModelScene, liveBodies: LiveBodies) {
@@ -329,11 +364,11 @@ function createPrimitiveGeometry(geom: SceneGeom): THREE.BufferGeometry {
     case "box":
       return new THREE.BoxGeometry(Math.max(sx * 2, 1e-4), Math.max(sy * 2, 1e-4), Math.max(sz * 2, 1e-4));
     case "cylinder":
-      return new THREE.CylinderGeometry(Math.max(sx, 1e-4), Math.max(sx, 1e-4), Math.max(sy * 2, 1e-4), 24);
+      return new THREE.CylinderGeometry(Math.max(sx, 1e-4), Math.max(sx, 1e-4), Math.max(sy * 2, 1e-4), 24).rotateX(Math.PI / 2);
     case "capsule": {
       const radius = Math.max(sx, 1e-4);
       const half = Math.max(sy, 0);
-      return new THREE.CapsuleGeometry(radius, half * 2, 6, 12);
+      return new THREE.CapsuleGeometry(radius, half * 2, 6, 12).rotateX(Math.PI / 2);
     }
     case "ellipsoid":
       {

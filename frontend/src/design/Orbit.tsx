@@ -1,8 +1,10 @@
+import { useT } from "../i18n";
 import type { ReactNode } from "react";
 
 export function Brand() {
+  const t = useT();
   return (
-    <a href="/" className="orbit-brand" aria-label="Orbit Studio home">
+    <a href="/" className="orbit-brand" aria-label={t("Orbit Studio home")}>
       <span><i />Orbit</span> Studio
     </a>
   );

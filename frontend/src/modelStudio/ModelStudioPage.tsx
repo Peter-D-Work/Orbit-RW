@@ -1,4 +1,5 @@
-import { Badge, Brand, Button, Feedback, ProjectNav } from "../design";
+import { useT } from "../i18n";
+import { ActionLabel, Badge, Brand, Button, Feedback, ProjectNav } from "../design";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   SimulationRequestError,
@@ -20,7 +21,7 @@ import { Inspector } from "./Inspector";
 import { ModelTree } from "./ModelTree";
 import { SimulationPanel } from "./SimulationPanel";
 import { buildTreeNodes } from "./selection";
-import { studioModeLabel, type StudioMode, playTickPlan } from "./simMode";
+import { type StudioMode, playTickPlan } from "./simMode";
 import type { ModelRevision, ModelScene, RevisionDiff, RevisionSummary, SelectionId, SimulationState } from "./types";
 import type { OverrideDraft } from "./undoStack";
 import { Viewport } from "./Viewport";
@@ -32,6 +33,8 @@ type ModelStudioPageProps = {
 };
 
 export function ModelStudioPage(props: ModelStudioPageProps) {
+  const t = useT();
+  const [focused, setFocused] = useState(false);
   const [revision, setRevision] = useState<ModelRevision | null>(null);
   const [scene, setScene] = useState<ModelScene | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -233,68 +236,25 @@ export function ModelStudioPage(props: ModelStudioPageProps) {
   }
 
   return (
-    <div className="ms-root" data-testid="model-studio">
+    <div className="ms-root" data-focused={focused} data-testid="model-studio">
       <header className="ms-header">
-        <div className="ms-identity">
-          <Brand />
-          <ProjectNav projectId={scene?.project_id} />
-        </div>
+        <Brand />
         <div className="ms-title">
-          <h1>Model Studio</h1>
+          <h1><ActionLabel name="Model Studio" /></h1>
           {revision && <Badge tone="neutral">r{revision.revision_number}</Badge>}
           <span data-testid="studio-mode" data-mode={mode}>
-            <Badge tone={mode === "simulation" ? "lime" : "neutral"}>{studioModeLabel(mode)}</Badge>
+            <Badge tone={mode === "simulation" ? "lime" : "neutral"}><ActionLabel name={mode === "simulation" ? "Physics simulation" : "Static preview"} /></Badge>
           </span>
-          {revision ? <p>
-            {revision.name} · {props.modelId} / {props.revisionId}
-          </p> : !error && <Feedback kind="loading">Loading…</Feedback>}
+          {revision ? <p title={`${props.modelId} / ${props.revisionId}`}>
+            {revision.name}
+          </p> : !error && <Feedback kind="loading">{t("Loading…")}</Feedback>}
         </div>
-        <div className="ms-toolbar">
-          <label>
-            <input
-              type="checkbox"
-              checked={filters.showVisual}
-              onChange={(event) =>
-                setFilters((prev) => ({ ...prev, showVisual: event.target.checked }))
-              }
-            />
-            Visual
-          </label>
-          <label>
-            <input
-              type="checkbox"
-              checked={filters.showCollision}
-              onChange={(event) =>
-                setFilters((prev) => ({ ...prev, showCollision: event.target.checked }))
-              }
-            />
-            Collision
-          </label>
-          <Button variant="primary" type="button" onClick={() => setFrameToken((value) => value + 1)}>
-            Frame selection
-          </Button>
-          <Button
-            type="button"
-            data-testid="undo-button"
-            disabled={busy || !revision?.parent_revision_id}
-            onClick={() => void onUndo()}
-          >
-            Undo
-          </Button>
-          <Button
-            type="button"
-            data-testid="redo-button"
-            disabled={busy || !redoRevisionId}
-            onClick={onRedo}
-          >
-            Redo
-          </Button>
-        </div>
+        <ProjectNav projectId={scene?.project_id} />
       </header>
 
-      {error ? <Feedback kind="error">{error}</Feedback> : null}
+      {error ? <Feedback kind="error" request>{error}</Feedback> : null}
 
-      <div className="ms-main ms-main-with-history">
+      <main className="ms-main">
         <ModelTree
           nodes={nodes}
           selectedId={selectedId}
@@ -314,6 +274,8 @@ export function ModelStudioPage(props: ModelStudioPageProps) {
             liveBodies={mode === "simulation" ? (sim?.bodies ?? null) : null}
             onSelect={setSelectedId}
           />
+        </div>
+        <div className="ms-tools">
           <SimulationPanel
             mode={mode}
             session={sim}
@@ -341,94 +303,145 @@ export function ModelStudioPage(props: ModelStudioPageProps) {
               )
             }
           />
-        </div>
-        <Inspector
-          structure={revision?.structure ?? null}
-          selectedId={selectedId}
-          disabled={busy}
-          onOverride={(draft) => void onOverride(draft)}
-        />
-        <aside className="ms-history" data-testid="revision-history">
-          <h2>Revisions</h2>
-          <ul>
-            {history.map((item) => (
-              <li key={item.revision_id}>
-                <Button
-                  type="button"
-                  aria-current={item.revision_id === props.revisionId ? "page" : undefined}
-                  disabled={busy || item.revision_id === props.revisionId}
-                  onClick={() => navigateToRevision(item.revision_id)}
-                >
-                  r{item.revision_number}
+          <Inspector
+            structure={revision?.structure ?? null}
+            selectedId={selectedId}
+            disabled={busy}
+            onOverride={(draft) => void onOverride(draft)}
+          />
+          <aside className="ms-history" data-testid="revision-history">
+            <h2>{t("Revisions")}</h2>
+            <ul>
+              {history.map((item) => (
+                <li key={item.revision_id}>
+                  <Button
+                    type="button"
+                    aria-current={item.revision_id === props.revisionId ? "page" : undefined}
+                    disabled={busy || item.revision_id === props.revisionId}
+                    onClick={() => navigateToRevision(item.revision_id)}
+                  >
+                    r{item.revision_number}
+                  </Button>
+                  {item.revision_id !== props.revisionId && (
+                    <Button disabled={busy} onClick={() => void onRollback(item.revision_id)}>
+                      {t("Rollback")}
+                    </Button>
+                  )}
+                </li>
+              ))}
+            </ul>
+            {history.length > 1 && (
+              <div className="ms-diff-controls">
+                <label>
+                  {t("Diff against")}
+                  <select
+                    value={diffTarget}
+                    onChange={(event) => { setDiff(null); setDiffTarget(event.target.value); }}
+                    disabled={busy}
+                  >
+                    <option value="">{t("Select…")}</option>
+                    {history
+                      .filter((item) => item.revision_id !== props.revisionId)
+                      .map((item) => (
+                        <option key={item.revision_id} value={item.revision_id}>
+                          r{item.revision_number}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+                <Button type="button" disabled={busy || !diffTarget} onClick={() => void onShowDiff()}>
+                  {t("Show Diff")}
                 </Button>
-                <Button
-                  type="button"
-                  disabled={busy || item.revision_id === props.revisionId}
-                  onClick={() => void onRollback(item.revision_id)}
-                >
-                  Rollback
-                </Button>
-              </li>
-            ))}
-          </ul>
-          <div className="ms-diff-controls">
-            <label>
-              Diff against
-              <select
-                value={diffTarget}
-                onChange={(event) => setDiffTarget(event.target.value)}
-                disabled={busy}
-              >
-                <option value="">Select…</option>
-                {history
-                  .filter((item) => item.revision_id !== props.revisionId)
-                  .map((item) => (
-                    <option key={item.revision_id} value={item.revision_id}>
-                      r{item.revision_number}
-                    </option>
+              </div>
+            )}
+            {diff ? (
+              <div className="ms-diff" data-testid="revision-diff">
+                <p>
+                  {t("Diff")} {diff.from_revision_id.slice(-6)} → {diff.to_revision_id.slice(-6)}
+                </p>
+                <p>{t("Added:")} {diff.added.length}</p>
+                <ul>
+                  {diff.added.map((item) => (
+                    <li key={`a-${item.target_type}-${item.target_name}-${item.attribute}`}>
+                      + {item.target_type}.{item.target_name}.{item.attribute} = {String(item.value)}
+                    </li>
                   ))}
-              </select>
-            </label>
-            <Button type="button" disabled={busy || !diffTarget} onClick={() => void onShowDiff()}>
-              Show Diff
-            </Button>
-          </div>
-          {diff ? (
-            <div className="ms-diff" data-testid="revision-diff">
-              <p>
-                Diff {diff.from_revision_id.slice(-6)} → {diff.to_revision_id.slice(-6)}
-              </p>
-              <p>Added: {diff.added.length}</p>
-              <ul>
-                {diff.added.map((item) => (
-                  <li key={`a-${item.target_type}-${item.target_name}-${item.attribute}`}>
-                    + {item.target_type}.{item.target_name}.{item.attribute} = {String(item.value)}
-                  </li>
-                ))}
-              </ul>
-              <p>Changed: {diff.changed.length}</p>
-              <ul>
-                {diff.changed.map((item) => (
-                  <li key={`c-${item.target_type}-${item.target_name}-${item.attribute}`}>
-                    ~ {item.target_type}.{item.target_name}.{item.attribute}: {String(item.from_value)} →{" "}
-                    {String(item.to_value)}
-                  </li>
-                ))}
-              </ul>
-              <p>Removed: {diff.removed.length}</p>
-              <ul>
-                {diff.removed.map((item) => (
-                  <li key={`r-${item.target_type}-${item.target_name}-${item.attribute}`}>
-                    - {item.target_type}.{item.target_name}.{item.attribute}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          ) : null}
-        </aside>
-      </div>
+                </ul>
+                <p>{t("Changed:")} {diff.changed.length}</p>
+                <ul>
+                  {diff.changed.map((item) => (
+                    <li key={`c-${item.target_type}-${item.target_name}-${item.attribute}`}>
+                      ~ {item.target_type}.{item.target_name}.{item.attribute}: {String(item.from_value)} →{" "}
+                      {String(item.to_value)}
+                    </li>
+                  ))}
+                </ul>
+                <p>{t("Removed:")} {diff.removed.length}</p>
+                <ul>
+                  {diff.removed.map((item) => (
+                    <li key={`r-${item.target_type}-${item.target_name}-${item.attribute}`}>
+                      - {item.target_type}.{item.target_name}.{item.attribute}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+            <details className="ms-ids">
+              <summary>{t("Identifiers")}</summary>
+              <code>{props.modelId}</code>
+              <code>{props.revisionId}</code>
+            </details>
+          </aside>
+        </div>
+      </main>
 
-      <DiagnosticsBar diagnostics={revision?.diagnostics ?? []} />
+      <footer className="ms-dock">
+        <div className="ms-toolbar">
+          <label>
+            <input
+              type="checkbox"
+              checked={filters.showVisual}
+              onChange={(event) =>
+                setFilters((prev) => ({ ...prev, showVisual: event.target.checked }))
+              }
+            />
+            <ActionLabel name="Visual" />
+          </label>
+          <label>
+            <input
+              type="checkbox"
+              checked={filters.showCollision}
+              onChange={(event) =>
+                setFilters((prev) => ({ ...prev, showCollision: event.target.checked }))
+              }
+            />
+            <ActionLabel name="Collision" />
+          </label>
+          <Button type="button" onClick={() => setFrameToken((value) => value + 1)}>
+            <ActionLabel name={selectedId?.startsWith("geoms:") || selectedId?.startsWith("bodies:") ? "Frame selection" : "Fit model"} />
+          </Button>
+          <Button
+            type="button"
+            data-testid="undo-button"
+            disabled={busy || !revision?.parent_revision_id}
+            onClick={() => void onUndo()}
+          >
+            <ActionLabel name="Undo" />
+          </Button>
+          <Button
+            type="button"
+            data-testid="redo-button"
+            disabled={busy || !redoRevisionId}
+            onClick={onRedo}
+          >
+            <ActionLabel name="Redo" />
+          </Button>
+          <Button aria-pressed={focused} onClick={() => setFocused(!focused)}>
+            <ActionLabel name={focused ? "Show panels" : "Hide panels"} />
+          </Button>
+        </div>
+        <DiagnosticsBar diagnostics={revision?.diagnostics ?? []} />
+      </footer>
     </div>
   );
 }

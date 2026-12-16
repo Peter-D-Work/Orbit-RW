@@ -1,6 +1,7 @@
+import { useT } from "../i18n";
 import { useEffect, useState } from "react";
 import { getProjectOverview, type ApiError, type ProjectOverview } from "./api";
-import { MetricRow, Feedback } from "../design";
+import { ActionLabel, MetricRow, Feedback } from "../design";
 import { ModelLibraryPanel } from "./ModelLibraryPanel";
 import { bindingStudioHref } from "../bindingStudio/api";
 import { listProjectTasks, sceneStudioHref } from "../sceneStudio/api";
@@ -14,8 +15,10 @@ type Props = {
 };
 
 export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
+  const t = useT();
   const [overview, setOverview] = useState<ProjectOverview | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [taskError, setTaskError] = useState(false);
   const [tasks, setTasks] = useState<TaskSummary[] | null>(null);
 
   const [modelCount, setModelCount] = useState<number>();
@@ -25,6 +28,7 @@ export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
     setOverview(null);
     setModelCount(undefined);
     setTasks(null);
+    setTaskError(false);
     setError(null);
     void getProjectOverview(projectId)
       .then((data) => {
@@ -34,7 +38,7 @@ export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
       })
       .catch((err: ApiError) => {
         if (!cancelled) {
-          setError(err.message || `Project not found: ${projectId}`);
+          setError(err.message || "Project not found");
         }
       });
     void listProjectTasks(projectId)
@@ -45,7 +49,7 @@ export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
       })
       .catch(() => {
         if (!cancelled) {
-          setTasks([]);
+          setTaskError(true);
         }
       });
     return () => {
@@ -59,14 +63,14 @@ export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
         <header className="ws-header">
           <div>
             <h1>{serviceLabel}</h1>
-            <p>Project overview</p>
+            <p>{t("Project overview")}</p>
           </div>
-          <a href="/">Back to projects</a>
+          <a href="/"><ActionLabel name="Back to projects" /></a>
         </header>
-        <Feedback kind="error">
+        <Feedback kind="error" request>
           {error}
         </Feedback>
-        <p className="ws-muted">Check the project link or return to the project list.</p>
+        <p className="ws-muted">{t("Check the project link or return to the project list.")}</p>
       </main>
     );
   }
@@ -77,11 +81,11 @@ export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
         <header className="ws-header">
           <div>
             <h1>{serviceLabel}</h1>
-            <p>Project overview</p>
+            <p>{t("Project overview")}</p>
           </div>
-          <a href="/">Back to projects</a>
+          <a href="/"><ActionLabel name="Back to projects" /></a>
         </header>
-        <Feedback kind="loading">Loading overview…</Feedback>
+        <Feedback kind="loading">{t("Loading overview…")}</Feedback>
       </main>
     );
   }
@@ -90,69 +94,54 @@ export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
   const models = modelCount ?? counts.models;
 
   return (
-    <main className="ws-shell">
+    <main className="ws-shell ws-overview">
       <header className="ws-header">
         <div>
           <h1>{project.name}</h1>
           <p>
-            {serviceLabel} · Overview · <code>{project.id}</code>
+            <code>{project.id}</code>
           </p>
         </div>
-        <a href="/">Back to projects</a>
+        <a href="/"><ActionLabel name="Back to projects" /></a>
       </header>
 
-      <section className="ws-panel">
-        <h2>Summary</h2>
-        <p className="ws-muted">{project.description || "No description"}</p>
+      <section className="ws-panel ws-summary" aria-label={t("Summary")}>
+        {project.description && <p className="ws-muted">{project.description}</p>}
         <ul className="ws-counts orbit-stack">
-          <MetricRow icon="models" label="Models" value={models} tone="mint" />
-          <MetricRow icon="tasks" label="Tasks" value={counts.tasks} tone="blue" />
-          <MetricRow icon="experiments" label="Experiments" value={counts.experiments} tone="violet" />
+          <MetricRow icon="models" label={t("Models")} value={models} tone="mint" />
+          <MetricRow icon="tasks" label={t("Tasks")} value={counts.tasks} tone="blue" />
+          <MetricRow icon="experiments" label={t("Experiments")} value={counts.experiments} tone="violet" />
+          <MetricRow icon="training" label={t("Active runs")} value={running} tone={running ? "lime" : "neutral"} />
         </ul>
-        {models === 0 && counts.tasks === 0 && counts.experiments === 0 ? (
-          <Feedback kind="empty">
-            Import a model to get started.
-          </Feedback>
-        ) : null}
+        {running > 0 && <p className="ws-muted">{t("Training continues when you switch projects.")}</p>}
       </section>
 
       <ModelLibraryPanel projectId={projectId} onCount={setModelCount} />
 
-      <section className="ws-panel" aria-label="Tasks">
-        <h2>Tasks</h2>
-        <p className="ws-muted">
-          <a href={taskCreateHref(projectId)}>Create from template</a>
-        </p>
-        {tasks === null ? <Feedback kind="loading">Loading tasks…</Feedback> : null}
+      <section className="ws-panel ws-tasks" aria-label={t("Tasks")}>
+        <h2>{t("Tasks")}</h2>
+        <a className="orbit-button" href={taskCreateHref(projectId)}><ActionLabel name="Create from template" /></a>
+        {taskError && <Feedback kind="error">{t("Could not load tasks. Reload to retry.")}</Feedback>}
+        {!taskError && tasks === null ? <Feedback kind="loading">{t("Loading tasks…")}</Feedback> : null}
         {tasks && tasks.length === 0 ? (
-          <Feedback kind="empty">No tasks yet. Create one from a template to open Task Studio.</Feedback>
+          <Feedback kind="empty">{t("No tasks yet. Start with a template.")}</Feedback>
         ) : null}
         {tasks && tasks.length > 0 ? (
           <ul className="orbit-stack">
             {tasks.map((task) => (
-              <li key={task.task_id}>
+              <li className="ws-task" key={task.task_id}>
                 <a href={taskStudioHref(projectId, task.task_id, task.latest_revision_id)}>
-                  {task.name} · task rev #{task.latest_revision_number}
+                  {task.name} · r{task.latest_revision_number}
                 </a>
-                {" · "}
-                <a href={sceneStudioHref(projectId, task.task_id, task.latest_revision_id)}>scene</a>
-                {" · "}
-                <a href={bindingStudioHref(projectId, task.task_id, task.latest_revision_id)}>binding</a>
-                {" · "}
-                <a href={taskDebuggerHref(projectId, task.task_id, task.latest_revision_id)}>debug</a>
+                <a href={sceneStudioHref(projectId, task.task_id, task.latest_revision_id)}><ActionLabel name="Scene" /></a>
+                <a href={bindingStudioHref(projectId, task.task_id, task.latest_revision_id)}><ActionLabel name="Role Binding" /></a>
+                <a href={taskDebuggerHref(projectId, task.task_id, task.latest_revision_id)}><ActionLabel name="Debugger" /></a>
               </li>
             ))}
           </ul>
         ) : null}
       </section>
 
-      <section className="ws-panel">
-        <h2>Training</h2>
-        <ul className="orbit-stack">
-          <MetricRow icon="training" label="Active runs" value={running} tone={running ? "lime" : "neutral"} />
-        </ul>
-        <p className="ws-muted">{running ? "Training continues when you switch projects." : "No running training in this project."}</p>
-      </section>
     </main>
   );
 }

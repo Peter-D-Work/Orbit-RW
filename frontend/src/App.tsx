@@ -1,9 +1,10 @@
+import "./design/orbit.css";
+import { useT } from "./i18n";
 import { BindingStudioPage } from "./bindingStudio/BindingStudioPage";
 import { parseBindingStudioRoute } from "./bindingStudio/route";
 import "./bindingStudio/bindingStudio.css";
 import { ModelStudioPage } from "./modelStudio/ModelStudioPage";
 import { parseModelStudioRoute } from "./modelStudio/route";
-import "./design/orbit.css";
 import "./modelStudio/modelStudio.css";
 import { SceneStudioPage } from "./sceneStudio/SceneStudioPage";
 import { parseSceneStudioRoute } from "./sceneStudio/route";
@@ -20,7 +21,7 @@ import { ProjectListPage } from "./workspace/ProjectListPage";
 import { ProjectNotFoundPage } from "./workspace/ProjectNotFoundPage";
 import { ProjectOverviewPage } from "./workspace/ProjectOverviewPage";
 import { parseWorkspaceRoute } from "./workspace/route";
-import { AppFrame, Feedback } from "./design";
+import { ActionLabel, AppFrame, Feedback } from "./design";
 import "./workspace/workspace.css";
 
 export function getServiceLabel(): string {
@@ -28,6 +29,7 @@ export function getServiceLabel(): string {
 }
 
 export default function App() {
+  const t = useT();
   const pathname = window.location.pathname;
   const modelStudioRoute = parseModelStudioRoute(pathname);
   if (modelStudioRoute) {
@@ -85,28 +87,28 @@ export default function App() {
   if (workspaceRoute?.kind === "list") {
     return (
       <AppFrame home={true}>
-        <ProjectListPage serviceLabel={getServiceLabel()} />
+        <ProjectListPage serviceLabel={t("ORBIT Robot Training Workbench")} />
       </AppFrame>
     );
   }
   if (workspaceRoute?.kind === "environment") {
     return (
       <AppFrame home={false} environment={true}>
-        <EnvironmentPage serviceLabel={getServiceLabel()} />
+        <EnvironmentPage serviceLabel={t("ORBIT Robot Training Workbench")} />
       </AppFrame>
     );
   }
   if (workspaceRoute?.kind === "overview") {
     return (
-      <AppFrame home={false} projectId={workspaceRoute.projectId}>
-        <ProjectOverviewPage projectId={workspaceRoute.projectId} serviceLabel={getServiceLabel()} />
+      <AppFrame home={false}>
+        <ProjectOverviewPage projectId={workspaceRoute.projectId} serviceLabel={t("ORBIT Robot Training Workbench")} />
       </AppFrame>
     );
   }
   if (workspaceRoute?.kind === "unknown-project") {
     return (
       <AppFrame home={false}>
-        <ProjectNotFoundPage projectId={workspaceRoute.projectId} serviceLabel={getServiceLabel()} />
+        <ProjectNotFoundPage projectId={workspaceRoute.projectId} serviceLabel={t("ORBIT Robot Training Workbench")} />
       </AppFrame>
     );
   }
@@ -115,10 +117,10 @@ export default function App() {
     <AppFrame home={false}>
       <main className="ws-shell">
         <header className="ws-header">
-          <h1>Page not found</h1>
-          <a href="/">Back to projects</a>
+          <h1>{t("Page not found")}</h1>
+          <a href="/"><ActionLabel name="Back to projects" /></a>
         </header>
-        <Feedback kind="error">Unknown page: {pathname}</Feedback>
+        <Feedback kind="error">{t("Unknown page:")} {pathname}</Feedback>
       </main>
     </AppFrame>
   );

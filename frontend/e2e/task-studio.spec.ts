@@ -4,6 +4,10 @@ import { fileURLToPath } from "node:url";
 
 import { expect, test } from "@playwright/test";
 
+test.beforeEach(async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("orbit.language", "en"));
+});
+
 const fixturePath = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "../../backend/tests/fixtures/mjcf/quadruped/robot.xml",

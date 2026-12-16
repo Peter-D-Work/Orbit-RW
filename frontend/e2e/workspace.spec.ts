@@ -1,5 +1,9 @@
 import { expect, test } from "@playwright/test";
 
+test.beforeEach(async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("orbit.language", "en"));
+});
+
 test("workspace retains projects and supports project management on narrow screens", async ({ page }) => {
   const name = "Orbital Arm " + String(Date.now()).slice(-4);
   await page.goto("/");

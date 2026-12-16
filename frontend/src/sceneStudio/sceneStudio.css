@@ -1,19 +1,42 @@
-.scene-studio-layout {
-  gap: var(--space-6);
-}
-
+/* The preview spans the stage behind the scrollable editor. */
 .scene-studio-grid {
-  display: grid;
-  grid-template-columns: minmax(280px, 380px) minmax(0, 1fr);
-  gap: var(--space-6);
-  align-items: start;
+  position: relative;
+  background: var(--stage);
+  border-radius: var(--panel-radius);
+  height: max(490px, calc(100dvh - 224px));
 }
-
+.scene-form-panel {
+  position: absolute;
+  inset: 12px auto 12px 12px;
+  width: min(360px, 36%);
+  overflow: auto;
+  padding: var(--space-4);
+  border-radius: var(--panel-radius);
+  background: var(--overlay);
+  z-index: 1;
+}
+.scene-form-panel p { font-size: var(--caption); margin-bottom: var(--space-3); }
+.scene-form-panel form.orbit-stack, .scene-obstacle {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: end;
+  gap: var(--space-2);
+}
+.scene-form-panel :is(.scene-check, fieldset, form p, button) { grid-column: 1 / -1; }
+.scene-save, .scene-legend { position: absolute; right: 18px; bottom: 18px; }
+.scene-save button { --button-height: var(--submit-height); width: min(272px, 75vw); }
+.scene-legend { display: flex; gap: 12px; top: 55px; bottom: auto; font-size: var(--caption); pointer-events: none; }
+.scene-legend span::before { content: ""; display: inline-block; width: 10px; height: 10px; margin-right: 6px; background: var(--blue); }
+.scene-legend span + span::before { background: var(--lime); }
+.scene-preview-panel { position: relative; }
+.ws .scene-form-panel > p { margin-block: 8px 14px; }
+.scene-preview-panel, .scene-preview { height: 100%; }
+.scene-preview-panel h2 { position: absolute; top: 20px; right: 22px; pointer-events: none; }
+.scene-preview canvas { display: block; width: 100% !important; height: 100% !important; }
 .scene-form-panel .scene-field {
   display: grid;
   gap: var(--space-1);
   color: var(--inverse-key);
-  font: 500 var(--caption) / 1.4 var(--mono);
+  font: 500 13px / 18px var(--mono);
 }
 
 .scene-form-panel .scene-check {
@@ -23,28 +46,35 @@
 }
 
 .scene-obstacle {
-  border: var(--rule);
+  border: 0; background: var(--plate); min-width: 0;
   border-radius: var(--panel-radius);
   padding: var(--space-3);
   margin: 0;
 }
 
+.scene-box { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.scene-box .scene-field:first-of-type, .scene-axis-label { grid-column: 1 / -1; }
+.scene-axis-label { font-size: 13px; color: var(--inverse-key); }
+.scene-box .scene-field:not(:first-of-type) { position: relative; }
+.scene-box .scene-field:not(:first-of-type) span {
+  position: absolute;
+  left: 7px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--muted);
+  text-transform: uppercase;
+  pointer-events: none;
+}
+.scene-box .scene-field:not(:first-of-type) input { padding: 6px 4px 6px 22px; }
 .scene-obstacle legend {
   padding: 0 var(--space-2);
   color: var(--muted);
   font: 600 var(--caption) / 1.2 var(--mono);
 }
 
-.scene-preview-panel .scene-preview {
-  width: 100%;
-  height: min(62vh, 560px);
-  border: var(--rule);
-  border-radius: var(--panel-radius);
-  background: var(--plate);
-}
 
-@media (max-width: 960px) {
-  .scene-studio-grid {
-    grid-template-columns: 1fr;
-  }
+@media (max-width: 900px) {
+  .scene-studio-grid { height: auto; display: flex; flex-direction: column-reverse; }
+  .scene-preview-panel { height: 46dvh; }
+  .scene-form-panel { position: static; width: 100%; }
 }

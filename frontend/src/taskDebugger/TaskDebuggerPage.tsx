@@ -1,5 +1,6 @@
+import { useT } from "../i18n";
 import { useEffect, useState } from "react";
-import { Brand, Button, Feedback, Form, NumericInput, ProjectNav } from "../design";
+import { Badge, TaskNav, StudioHeader, Button, Feedback, Form, NumericInput } from "../design";
 import { validateTaskRevision } from "../taskStudio/api";
 import type { ValidationReport } from "../taskStudio/types";
 import { listProjectModels } from "../workspace/api";
@@ -13,6 +14,7 @@ type Props = {
 };
 
 export function TaskDebuggerPage(props: Props) {
+  const t = useT();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -22,7 +24,7 @@ export function TaskDebuggerPage(props: Props) {
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<DebugSnapshot | null>(null);
   const [validation, setValidation] = useState<ValidationReport | null>(null);
-  const [actionText, setActionText] = useState("0,0");
+  const [actionText, setActionText] = useState("");
 
   useEffect(() => {
     let cancelled = false;
@@ -92,6 +94,7 @@ export function TaskDebuggerPage(props: Props) {
       const next = await openDebugSession(props.taskId, props.revisionId, modelRevisionId, maxSteps);
       setSessionId(next.session_id);
       setSnapshot(next);
+      setActionText((next.actions[0]?.values ?? []).join(", "));
       window.history.replaceState(
         {},
         "",
@@ -132,56 +135,57 @@ export function TaskDebuggerPage(props: Props) {
 
   return (
     <div className="ws task-debugger" data-testid="task-debugger">
-      <header className="ws-bar">
-        <Brand />
-        <ProjectNav projectId={props.projectId} />
-      </header>
+      <StudioHeader projectId={props.projectId} />
 
       <main className="ws-shell task-debugger-layout">
         <header className="ws-header">
           <div>
-            <h1>Task Debugger</h1>
+            <h1>{t("Task Debugger")}</h1>
             <p>
-              Single-environment CPU rollout for commands, observations, actions, rewards, and
-              terminations · <code>{props.revisionId}</code>
+              {t("Single-environment CPU session ·")} <code>{props.revisionId}</code>
             </p>
           </div>
-          <a href={`/projects/${props.projectId}`}>Back to project</a>
+          <TaskNav {...props} current="Debugger" />
         </header>
 
-        {loading ? <Feedback kind="loading">Loading debugger…</Feedback> : null}
-        {error ? <Feedback kind="error">{error}</Feedback> : null}
+        {loading ? <Feedback kind="loading">{t("Loading debugger…")}</Feedback> : null}
+        {error ? <Feedback kind="error" request>{error}</Feedback> : null}
 
         {!loading ? (
           <div className="task-debugger-grid">
             <Form className="orbit-stack ws-panel" onSubmit={(event) => event.preventDefault()}>
-              <h2>Actions</h2>
+              <h2>{t("Session")}</h2>
               <p className="ws-muted">
-                Static validation, single-env debug, GPU smoke, and formal training stay separate.
-                GPU smoke and formal training belong to Experiment Manager (PET-43) and cannot start
-                here.
+                {t("Select a model to validate the task or step through a CPU session.")}
               </p>
 
               <label className="binding-field">
-                <span>Model revision</span>
+                <span>{t("Model revision")}</span>
                 <select
                   name="model_revision_id"
                   value={modelRevisionId}
-                  onChange={(event) => setModelRevisionId(event.target.value)}
+                  disabled={busy}
+                  onChange={(event) => {
+                    setModelRevisionId(event.target.value);
+                    setSessionId(null);
+                    setSnapshot(null);
+                    setValidation(null);
+                  }}
                 >
-                  <option value="">Select model revision</option>
+                  <option value="">{t("Select model revision")}</option>
                   {models.map((model) => (
                     <option key={model.revisionId} value={model.revisionId}>
-                      {model.modelName} · rev #{model.revisionNumber}
+                      {model.modelName} {t("· rev #")}{model.revisionNumber}
                     </option>
                   ))}
                 </select>
               </label>
+                {!models.length && <Feedback kind="empty"><a href={`/projects/${props.projectId}#models`}>{t("Import a model first")}</a></Feedback>}
 
               <label className="binding-field">
-                <span>Max steps</span>
+                <span>{t("Max steps")}</span>
                 <NumericInput
-                  label="Max steps"
+                  label={t("Max steps")}
                   name="max_steps"
                   value={maxSteps}
                   min={1}
@@ -192,27 +196,21 @@ export function TaskDebuggerPage(props: Props) {
 
               <div className="task-debugger-actions">
                 <Button type="button" onClick={() => void onValidate()} disabled={busy || !modelRevisionId}>
-                  Static validation
+                  {t("Static validation")}
                 </Button>
                 <Button
                   type="button"
-                  variant="primary"
+                  variant={sessionId ? "default" : "primary"}
                   onClick={() => void onOpenSession()}
                   disabled={busy || !modelRevisionId}
                 >
-                  Open single-env debug
-                </Button>
-                <Button type="button" disabled title="Owned by Experiment Manager (PET-43)">
-                  GPU smoke (unavailable)
-                </Button>
-                <Button type="button" disabled title="Owned by Experiment Manager (PET-43)">
-                  Formal training (unavailable)
+                  {sessionId ? t("Restart session") : t("Open single-env debug")}
                 </Button>
               </div>
 
               {validation ? (
                 <p className="ws-muted" data-testid="debug-validation">
-                  Validation: {validation.status} · obs {validation.observation_dim ?? "—"} · act{" "}
+                  {t("Validation:")} {validation.status} {t("· obs")} {validation.observation_dim ?? "—"} {t("· act")}{" "}
                   {validation.action_dim ?? "—"}
                 </p>
               ) : null}
@@ -220,30 +218,29 @@ export function TaskDebuggerPage(props: Props) {
               {sessionId ? (
                 <>
                   <label className="binding-field">
-                    <span>Manual / test actions</span>
+                    <span>{t("Manual / test actions")}</span>
                     <input
                       name="actions"
                       value={actionText}
                       onChange={(event) => setActionText(event.target.value)}
-                      placeholder="0,0"
                     />
                   </label>
                   <div className="task-debugger-actions">
                     <Button type="button" onClick={() => void onReset()} disabled={busy}>
-                      Reset
+                      {t("Reset")}
                     </Button>
                     <Button type="button" variant="primary" onClick={() => void onStep()} disabled={busy}>
-                      Step
+                      {t("Step")}
                     </Button>
                   </div>
                 </>
               ) : null}
             </Form>
 
-            <aside className="ws-panel orbit-stack" aria-label="Debug readout">
-              <h2>Step readout</h2>
+            <aside className="ws-panel orbit-stack" aria-label={t("Debug readout")}>
+              <h2>{t("Step readout")}</h2>
               {!snapshot ? (
-                <Feedback kind="empty">Open a single-env debug session to inspect task quantities.</Feedback>
+                <Feedback kind="empty">{t("Open a single-env debug session to inspect task quantities.")}</Feedback>
               ) : (
                 <>
                   <p
@@ -251,68 +248,78 @@ export function TaskDebuggerPage(props: Props) {
                     data-status={snapshot.status}
                     data-testid="debug-status"
                   >
-                    Status: {snapshot.status} · step {snapshot.step}/{snapshot.max_steps} · t=
-                    {snapshot.sim_time.toFixed(3)}s
+                    <strong>{t("Status:")} {snapshot.status}</strong>
+                    <span>{t("· step")} {snapshot.step}/{snapshot.max_steps}</span>
+                    <code>t=
+                    {snapshot.sim_time.toFixed(3)}s</code>
                   </p>
                   <p>
-                    Observation dim: <strong>{snapshot.observation_dim}</strong>
+                    {t("Observation dim:")} <strong>{snapshot.observation_dim}</strong>
                   </p>
-                  {snapshot.stop_reason ? <p>Stop reason: {snapshot.stop_reason}</p> : null}
+                  {snapshot.stop_reason ? <p>{t("Stop reason:")} {snapshot.stop_reason}</p> : null}
                   {snapshot.non_finite_field ? (
-                    <Feedback kind="error">Non-finite field: {snapshot.non_finite_field}</Feedback>
+                    <Feedback kind="error">{t("Non-finite field:")} {snapshot.non_finite_field}</Feedback>
                   ) : null}
 
                   <section>
-                    <h3>Commands</h3>
+                    <h3>{t("Commands")} <Badge tone="neutral">{snapshot.commands.length}</Badge></h3>
                     <ul className="task-debugger-list">
                       {snapshot.commands.map((item) => (
                         <li key={`cmd-${item.name}`}>
-                          {item.name} ({item.component_type}) dim={item.dim ?? 0} [{(item.values ?? []).join(", ")}]
+                          <span>{item.name} <small>({item.component_type})</small></span>
+                          <small>dim={item.dim ?? 0}</small>
+                          <code>[{(item.values ?? []).join(", ")}]</code>
                         </li>
                       ))}
                     </ul>
                   </section>
 
                   <section>
-                    <h3>Observations</h3>
+                    <h3>{t("Observations")} <Badge tone="neutral">{snapshot.observations.length}</Badge></h3>
                     <ul className="task-debugger-list">
                       {snapshot.observations.map((item) => (
                         <li key={`obs-${item.name}`}>
-                          {item.name} dim={item.dim ?? 0} [{(item.values ?? []).map((v) => v.toFixed(3)).join(", ")}]
+                          <span>{item.name}</span>
+                          <small>dim={item.dim ?? 0}</small>
+                          <code>[{(item.values ?? []).map((v) => v.toFixed(3)).join(", ")}]</code>
                         </li>
                       ))}
                     </ul>
                   </section>
 
                   <section>
-                    <h3>Actions</h3>
+                    <h3>{t("Actions")} <Badge tone="neutral">{snapshot.actions.length}</Badge></h3>
                     <ul className="task-debugger-list">
                       {snapshot.actions.map((item) => (
                         <li key={`act-${item.name}`}>
-                          {item.name} → {(item.actuator_names ?? []).join(", ") || "—"} [
-                          {(item.values ?? []).join(", ")}]
+                          <span>{item.name}</span>
+                          <small>→ {(item.actuator_names ?? []).join(", ") || "—"}</small>
+                          <code>[{(item.values ?? []).join(", ")}]</code>
                         </li>
                       ))}
                     </ul>
                   </section>
 
                   <section>
-                    <h3>Rewards</h3>
+                    <h3>{t("Rewards")} <Badge tone="neutral">{snapshot.rewards.length}</Badge></h3>
                     <ul className="task-debugger-list">
                       {snapshot.rewards.map((item) => (
                         <li key={`rew-${item.name}`}>
-                          {item.name} value={item.value} × weight={item.weight} = {item.weighted}
+                          <span>{item.name}</span>
+                          <small>{t("value=")}{item.value} {t("× weight=")}{item.weight}</small>
+                          <code>= {item.weighted}</code>
                         </li>
                       ))}
                     </ul>
                   </section>
 
                   <section>
-                    <h3>Terminations</h3>
+                    <h3>{t("Terminations")} <Badge tone="neutral">{snapshot.terminations.length}</Badge></h3>
                     <ul className="task-debugger-list">
                       {snapshot.terminations.map((item) => (
                         <li key={`term-${item.name}`}>
-                          {item.name}: {item.triggered ? `triggered — ${item.reason}` : "inactive"}
+                          <span>{item.name}</span>
+                          <code>{item.triggered ? t("triggered — {0}", item.reason) : t("inactive")}</code>
                         </li>
                       ))}
                     </ul>

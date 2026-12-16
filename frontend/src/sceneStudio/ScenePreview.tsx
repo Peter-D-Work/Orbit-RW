@@ -1,3 +1,4 @@
+import { useT } from "../i18n";
 import { useEffect, useRef } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
@@ -9,6 +10,7 @@ type Props = {
 };
 
 export function ScenePreview({ scene }: Props) {
+  const t = useT();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<{
     renderer: THREE.WebGLRenderer;
@@ -27,7 +29,7 @@ export function ScenePreview({ scene }: Props) {
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(container.clientWidth, container.clientHeight);
-    renderer.setClearColor(0x1a1d23, 1);
+    renderer.setClearColor(getComputedStyle(container).getPropertyValue("--stage").trim(), 1);
     container.appendChild(renderer.domElement);
 
     const threeScene = new THREE.Scene();
@@ -37,17 +39,20 @@ export function ScenePreview({ scene }: Props) {
       0.01,
       500,
     );
-    camera.position.set(4, 3, 5);
+    camera.position.set(2.6, 2, 3.2);
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = false;
     controls.target.set(0, 0.2, 0);
 
-    threeScene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 1.1));
-    const dir = new THREE.DirectionalLight(0xffffff, 0.85);
+    threeScene.add(new THREE.HemisphereLight(0xffffff, 0x949eb8, 1.5));
+    const dir = new THREE.DirectionalLight(0xffffff, 1.45);
     dir.position.set(3, 6, 2);
     threeScene.add(dir);
     threeScene.add(new THREE.AxesHelper(0.4));
+    const grid = new THREE.GridHelper(10, 40, 0x62636d, 0x404148);
+    grid.position.y = 0.001;
+    threeScene.add(grid);
 
     const root = new THREE.Group();
     threeScene.add(root);
@@ -66,7 +71,8 @@ export function ScenePreview({ scene }: Props) {
     const onResize = () => {
       const width = container.clientWidth;
       const height = Math.max(container.clientHeight, 1);
-      camera.aspect = width / height;
+      const inset = window.innerWidth > 900 ? Math.min(360, width * 0.36) : 0;
+      camera.setViewOffset(width, height, -inset / 2, 0, width, height);
       camera.updateProjectionMatrix();
       renderer.setSize(width, height);
       requestRender();
@@ -86,6 +92,7 @@ export function ScenePreview({ scene }: Props) {
         resizeObserver.disconnect();
         controls.removeEventListener("change", requestRender);
         controls.dispose();
+        grid.dispose();
         renderer.dispose();
         container.removeChild(renderer.domElement);
       },
@@ -138,7 +145,7 @@ export function ScenePreview({ scene }: Props) {
       className="scene-preview"
       ref={containerRef}
       role="img"
-      aria-label="Scene preview with ground and obstacles"
+      aria-label={t("Scene preview with ground and obstacles")}
       data-testid="scene-preview"
     />
   );

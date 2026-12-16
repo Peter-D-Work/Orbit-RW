@@ -1,5 +1,8 @@
+import { ActionLabel } from "./Controls";
+import { useT } from "../i18n";
+import { Settings } from "./Settings";
 import { Brand } from "./Orbit";
-import type { ReactNode } from "react";
+import type { ComponentProps, ReactNode } from "react";
 
 export function ProjectNav({
   home,
@@ -10,37 +13,38 @@ export function ProjectNav({
   projectId?: string;
   environment?: boolean;
 }) {
+  const t = useT();
   return (
-    <nav className="orbit-nav" aria-label="Workspace">
-      <a href="/" aria-current={home ? "page" : undefined}>Projects</a>
-      <a href="/environment" aria-current={environment ? "page" : undefined}>Environment</a>
-      {projectId ? <a href={`/projects/${projectId}`}>Back to project</a> : null}
-      {!projectId && home === false && !environment ? <span aria-current="page">Overview</span> : null}
+    <nav className="orbit-nav" aria-label={t("Workspace")}>
+      <a href="/" aria-current={home ? "page" : undefined}><ActionLabel name="Projects" /></a>
+      <a href="/environment" aria-current={environment ? "page" : undefined}><ActionLabel name="Environment" /></a>
+      {projectId ? <a href={`/projects/${projectId}`}><ActionLabel name="Back to project" /></a> : null}
+      {!projectId && home === false && !environment ? <span aria-current="page"><ActionLabel name="Overview" /></span> : null}
+      <Settings />
     </nav>
   );
 }
 
-export function AppFrame({
-  children,
-  home,
-  projectId,
-  environment = false,
-}: {
-  children: ReactNode;
-  home: boolean;
-  projectId?: string;
-  environment?: boolean;
-}) {
+type Navigation = ComponentProps<typeof ProjectNav>;
+
+export function StudioHeader(props: Navigation) {
+  return (
+    <header className="ws-bar">
+      <Brand />
+      <ProjectNav {...props} />
+    </header>
+  );
+}
+
+export function AppFrame({ children, ...navigation }: Navigation & { children: ReactNode }) {
+  const t = useT();
   return (
     <div className="ws">
-      <header className="ws-bar">
-        <Brand />
-        <ProjectNav home={home} projectId={projectId} environment={environment} />
-      </header>
+      <StudioHeader {...navigation} />
       {children}
       <footer className="ws-bar">
-        <span>Orbit Studio / Robot training</span>
-        <a href="#root">↑ Top</a>
+        <span>{t("Orbit Studio / Robot training")}</span>
+        <a href="#root">{t("↑ Top")}</a>
       </footer>
     </div>
   );

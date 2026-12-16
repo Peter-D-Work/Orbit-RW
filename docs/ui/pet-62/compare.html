@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Orbit Studio · PET-62 双语对照</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 20px 3%; background: #101014; color: #ededee; font: 15px/1.5 system-ui, sans-serif; }
+  header, nav, footer { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  header { justify-content: space-between; }
+  h1 { font-size: 18px; margin: 0; }
+  b { color: #c0ef00; margin-right: 16px; font: 700 16px monospace; }
+  button { font: 600 14px system-ui, sans-serif; padding: 8px 15px; background: #24252a; color: #c6c7ce; border: 0; border-radius: 4px; cursor: pointer; }
+  button:hover, button[aria-pressed=true] { background: #ededee; color: #17171b; }
+  button:focus-visible, input:focus-visible { outline: 2px solid #c0ef00; outline-offset: 3px; }
+  nav { margin: 16px 0; }
+  figure { --split: 50%; position: relative; width: min(100%, calc(160dvh - 275px)); margin: 0 auto; }
+  figure.mobile { width: min(390px, 100%); }
+  img { display: block; width: 100%; }
+  #zh, input { position: absolute; inset: 0; }
+  #zh { clip-path: inset(0 calc(100% - var(--split)) 0 0); }
+  input { margin: 0; width: 100%; height: 100%; cursor: ew-resize; appearance: none; background: transparent; }
+  input::-webkit-slider-thumb { appearance: none; width: 1px; height: 1px; background: none; }
+  input::-moz-range-thumb { width: 1px; height: 1px; border: 0; background: none; }
+  i { position: absolute; top: 0; bottom: 0; left: var(--split); width: 2px; background: #c0ef00; pointer-events: none; }
+  i::after { content: '↔'; position: absolute; top: 50%; transform: translate(-50%,-50%); background: #c0ef00; color: #17171b; font: 700 20px/30px system-ui; width: 30px; text-align: center; border-radius: 50%; }
+  footer { justify-content: center; font-size: 13px; margin-top: 10px; color: #adaeb7; }
+  @media(max-width: 800px), (max-height: 540px) { figure { width: 100%; } }
+</style>
+<header>
+  <h1><b>ORBIT / PET-62</b>双语界面对照</h1>
+  <div>
+    <button data-pos="100">简体中文</button>
+    <button data-pos="50">左右对照</button>
+    <button data-pos="0">English</button>
+  </div>
+</header>
+<nav aria-label="页面"></nav>
+<figure>
+  <img id="en" alt="英文界面">
+  <img id="zh" alt="中文界面">
+  <i aria-hidden="true"></i>
+  <input aria-label="中文画面占比" type="range" min="0" max="100" value="50">
+</figure>
+<footer>左侧为中文，右侧为英文。拖动分隔线或用方向键检查对齐。</footer>
+<script>
+  const labels = {"task":"任务编辑","projects":"项目列表","library":"概览与模型库","model":"模型与检查器","physics":"物理仿真","scene":"场景编辑","create":"创建任务","binding":"角色绑定","debug":"单步调试","missing":"无效项目","model-mobile":"窄屏模型页"};
+  const range = document.querySelector("input");
+  const stage = document.querySelector("figure");
+  const actions = document.querySelectorAll("[data-pos]");
+  function split(position) {
+    range.value = position;
+    stage.style.setProperty("--split", position + "%");
+    stage.querySelector("i").hidden = position === "0" || position === "100";
+    actions.forEach(button => button.setAttribute("aria-pressed", button.dataset.pos === position));
+  }
+  range.oninput = () => split(range.value);
+  actions.forEach(button => button.onclick = () => split(button.dataset.pos));
+  const nav = document.querySelector("nav");
+  for (const [name, title] of Object.entries(labels)) {
+    const button = document.createElement("button");
+    button.textContent = title;
+    nav.append(button);
+    button.onclick = () => {
+      const narrow = name === "model-mobile";
+      stage.classList.toggle("mobile", narrow);
+      document.querySelector("#zh").src = name + (narrow ? "-zh-CN.png" : ".png");
+      document.querySelector("#en").src = name + "-en.png";
+      for (const tab of nav.children) tab.setAttribute("aria-pressed", tab === button);
+    };
+  }
+  nav.firstChild.click();
+  split(range.value);
+</script>
+</html>
