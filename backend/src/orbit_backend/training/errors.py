@@ -53,6 +53,16 @@ class ApprovalRequired(TrainingError):
     http_status = 409
 
 
+class ApprovalForbidden(TrainingError):
+    code = "APPROVAL_FORBIDDEN"
+    http_status = 403
+
+
+class InvalidApprovalToken(TrainingError):
+    code = "INVALID_APPROVAL_TOKEN"
+    http_status = 403
+
+
 class TrainingConfigError(TrainingError):
     code = "TRAINING_CONFIG"
     http_status = 400

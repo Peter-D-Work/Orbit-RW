@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import os
 import platform
+import secrets
 import shutil
 import sys
+from hmac import compare_digest
 from pathlib import Path
 from typing import Any, Literal
 
@@ -34,11 +36,13 @@ from orbit_backend.storage.artifacts import ArtifactStore
 from orbit_backend.tasks.binding import TaskRoleBinding, binding_to_hash_dict
 from orbit_backend.tasks.scene import TaskScene, scene_to_hash_dict
 from orbit_backend.training.errors import (
+    ApprovalForbidden,
     CheckpointNotFound,
     ExperimentNotFound,
-    SmokeGateError,
+    InvalidApprovalToken,
     InvalidRunTransition,
     RunNotFound,
+    SmokeGateError,
     TrainingConfigError,
 )
 from orbit_backend.training.orchestrator import PAUSE_VRAM_WARNING_KEY, TrainingOrchestrator
@@ -184,12 +188,14 @@ class ExperimentService:
         num_envs = SMOKE_NUM_ENVS if kind == "smoke" else spec.num_envs
         max_iterations = SMOKE_MAX_ITERATIONS if kind == "smoke" else spec.max_iterations
 
-        needs_approval = (
-            created_by in {"cli", "mcp"}
-            and kind == "train"
-            and (num_envs > AGENT_ENV_THRESHOLD or max_iterations > AGENT_ITER_THRESHOLD)
-            and not approve
+        is_high_cost = kind == "train" and (
+            num_envs > AGENT_ENV_THRESHOLD or max_iterations > AGENT_ITER_THRESHOLD
         )
+        # MCP agents can never bypass high-cost approval via request payload.
+        if created_by == "mcp" and is_high_cost:
+            needs_approval = True
+        else:
+            needs_approval = created_by == "cli" and is_high_cost and not approve
 
         model_rev = Repository(self._session, ModelRevision).get(spec.model_revision_id)
         task_rev = Repository(self._session, TaskRevision).get(spec.task_revision_id)
@@ -232,6 +238,31 @@ class ExperimentService:
             "scene": task_snap["scene"],
             "compiled_mjcf_relative_path": compiled.relative_path,
         }
+
+        if needs_approval:
+            approval_token = secrets.token_urlsafe(24)
+            snapshot["_approval"] = {
+                "status": "pending",
+                "token": approval_token,
+                "requested_by": created_by,
+                "reason": (
+                    f"high-cost training exceeds agent threshold "
+                    f"(num_envs={num_envs}, max_iterations={max_iterations})"
+                ),
+                "diff_summary": {
+                    "project_id": spec.project_id,
+                    "experiment_id": spec.id,
+                    "experiment_name": spec.name,
+                    "model_revision_id": spec.model_revision_id,
+                    "task_revision_id": spec.task_revision_id,
+                    "backend_id": spec.backend_id,
+                    "num_envs": num_envs,
+                    "max_iterations": max_iterations,
+                },
+                "decided_by": None,
+                "decided_at": None,
+                "rejection_reason": None,
+            }
 
         run = ExperimentRun(
             experiment_spec_id=spec.id,
@@ -322,16 +353,58 @@ class ExperimentService:
         assert refreshed is not None
         return refreshed
 
-    def approve_run(self, run_id: str, *, argv_override: list[str] | None = None) -> ExperimentRun:
+    def approve_run(
+        self,
+        run_id: str,
+        *,
+        actor: CreatedBy = "gui",
+        approval_token: str | None = None,
+        comment: str = "",
+        argv_override: list[str] | None = None,
+    ) -> ExperimentRun:
+        if actor == "mcp":
+            raise ApprovalForbidden("MCP agents cannot approve pending_approval runs")
         run = self.get_run(run_id)
         if run.status != "pending_approval":
             raise InvalidRunTransition(f"run is not pending_approval: {run.status}")
-        # Re-enter start path by deleting pending and recreating is messy; launch from snapshot.
         spec = self.get_experiment(run.experiment_spec_id)
+        snapshot = dict(run.spec_snapshot)
+        approval = dict(snapshot.get("_approval") or {})
+        expected_token = approval.get("token")
+        if approval_token is not None:
+            if not expected_token or not compare_digest(
+                approval_token.encode("utf-8"), str(expected_token).encode("utf-8")
+            ):
+                raise InvalidApprovalToken("approval token is invalid")
+
+        approval.update(
+            {
+                "status": "approved",
+                "decided_by": actor,
+                "decided_at": utcnow().isoformat(),
+                "comment": comment,
+            }
+        )
+        snapshot["_approval"] = approval
+
         output_dir = self._run_output_dir(spec.project_id, spec.id, run.id)
         output_dir.mkdir(parents=True, exist_ok=True)
-        snapshot = dict(run.spec_snapshot)
         snapshot["output_dir"] = str(output_dir)
+
+        resume_raw = snapshot.get("resume_checkpoint_path")
+        if resume_raw is None and run.resume_checkpoint_id is not None:
+            ckpt = Repository(self._session, Checkpoint).get(run.resume_checkpoint_id)
+            if ckpt is None:
+                raise CheckpointNotFound(f"checkpoint not found: {run.resume_checkpoint_id}")
+            art = Repository(self._session, Artifact).get(ckpt.artifact_id)
+            if art is None:
+                raise CheckpointNotFound("checkpoint artifact missing")
+            resume_src = self._store.resolve(art.relative_path)
+            resume_in_output = output_dir / "resume_checkpoint.pt"
+            shutil.copy2(resume_src, resume_in_output)
+            resume_raw = str(resume_in_output)
+            snapshot["resume_checkpoint_path"] = resume_raw
+
         Repository(self._session, ExperimentRun).update(
             run.id,
             status="starting",
@@ -342,7 +415,6 @@ class ExperimentService:
         task_snap = snapshot["task_revision"]
         compiled_rel = snapshot["compiled_mjcf_relative_path"]
         compiled_abs = self._store.resolve(compiled_rel)
-        resume_raw = snapshot.get("resume_checkpoint_path")
         smoke_spec = {
             "workspace_root": str(self._settings.workspace),
             "compiled_mjcf_path": str(compiled_abs),
@@ -361,6 +433,7 @@ class ExperimentService:
         )
         env = os.environ.copy()
         env["MUJOCO_GL"] = "egl"
+        env["ORBIT_WORKSPACE"] = str(self._settings.workspace)
         self._session.commit()
         try:
             self._orchestrator.start_process(
@@ -386,6 +459,37 @@ class ExperimentService:
         assert refreshed is not None
         return refreshed
 
+    def reject_run(
+        self,
+        run_id: str,
+        *,
+        actor: CreatedBy = "gui",
+        reason: str = "",
+    ) -> ExperimentRun:
+        if actor == "mcp":
+            raise ApprovalForbidden("MCP agents cannot reject pending_approval runs")
+        run = self.get_run(run_id)
+        if run.status != "pending_approval":
+            raise InvalidRunTransition(f"run is not pending_approval: {run.status}")
+        snapshot = dict(run.spec_snapshot)
+        approval = dict(snapshot.get("_approval") or {})
+        approval.update(
+            {
+                "status": "rejected",
+                "decided_by": actor,
+                "decided_at": utcnow().isoformat(),
+                "rejection_reason": reason,
+            }
+        )
+        snapshot["_approval"] = approval
+        updated = Repository(self._session, ExperimentRun).update(
+            run.id,
+            status="stopped",
+            spec_snapshot=snapshot,
+            updated_at=utcnow(),
+        )
+        return updated
+
     def pause_run(self, run_id: str) -> dict[str, Any]:
         run = self.get_run(run_id)
         live = self._orchestrator.pause(run_id)
@@ -396,8 +500,34 @@ class ExperimentService:
             "previous_status": run.status,
         }
 
-    def resume_run(self, run_id: str) -> ExperimentRun:
-        self.get_run(run_id)
+    def resume_run(
+        self,
+        run_id: str,
+        *,
+        checkpoint_id: str | None = None,
+        created_by: CreatedBy = "gui",
+        argv_override: list[str] | None = None,
+    ) -> ExperimentRun:
+        run = self.get_run(run_id)
+        if run.status == "paused":
+            self._orchestrator.resume(run_id)
+            return self.get_run(run_id)
+        if run.status in {"stopped", "interrupted", "failed"}:
+            target_ckpt = checkpoint_id
+            if target_ckpt is None:
+                ckpts = Repository(self._session, Checkpoint).find(run_id=run.id, limit=10_000)
+                if not ckpts:
+                    raise CheckpointNotFound(f"no checkpoints available to resume run: {run_id}")
+                ckpts.sort(key=lambda item: (item.iteration, item.created_at), reverse=True)
+                target_ckpt = ckpts[0].id
+            return self.start_run(
+                experiment_id=run.experiment_spec_id,
+                kind=run.kind,
+                created_by=created_by,
+                resume_checkpoint_id=target_ckpt,
+                parent_run_id=run.id,
+                argv_override=argv_override,
+            )
         self._orchestrator.resume(run_id)
         return self.get_run(run_id)
 

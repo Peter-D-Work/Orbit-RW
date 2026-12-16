@@ -17,6 +17,9 @@ from pydantic.json_schema import models_json_schema
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from orbit_backend import __version__
+from orbit_backend.agent.audit import install_audit_middleware
+from orbit_backend.agent.events import EventBus
+from orbit_backend.agent.routes import router as agent_router
 from orbit_backend.api import router
 from orbit_backend.config import Settings
 from orbit_backend.db.engine import make_engine, make_session_factory, session_scope
@@ -87,7 +90,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.evaluation_orchestrator = evaluation_orchestrator
     app.state.sim_sessions = SimulationSessionStore()
     app.state.task_debug_sessions = TaskDebugStore()
+    app.state.event_bus = EventBus()
 
+    install_audit_middleware(app)
     install_security(app, settings)
     app.include_router(router)
     app.include_router(projects_router)
@@ -99,6 +104,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(training_router)
     app.include_router(evaluation_router)
     app.include_router(policy_router)
+    app.include_router(agent_router)
     app.add_exception_handler(ArtifactError, _artifact_error_handler)
     app.add_exception_handler(MjcfImportError, _mjcf_import_error_handler)
     app.add_exception_handler(SimulationError, _simulation_error_handler)
