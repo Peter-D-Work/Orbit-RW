@@ -7,6 +7,7 @@ import { bindingStudioHref } from "../bindingStudio/api";
 import { listProjectTasks, sceneStudioHref } from "../sceneStudio/api";
 import { taskDebuggerHref } from "../taskDebugger/api";
 import { trainingStudioHref } from "../trainingStudio/api";
+import { evaluationLabHref } from "../evaluationLab/api";
 import type { TaskSummary } from "../sceneStudio/types";
 import { taskCreateHref, taskStudioHref } from "../taskStudio/api";
 
@@ -138,6 +139,7 @@ export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
                 <a href={bindingStudioHref(projectId, task.task_id, task.latest_revision_id)}><ActionLabel name="Role Binding" /></a>
                 <a href={taskDebuggerHref(projectId, task.task_id, task.latest_revision_id)}><ActionLabel name="Debugger" /></a>
                 <a href={trainingStudioHref(projectId, task.task_id, task.latest_revision_id)}><ActionLabel name="Training" /></a>
+                <a href={evaluationLabHref(projectId, task.task_id, task.latest_revision_id)}><ActionLabel name="Evaluation" /></a>
               </li>
             ))}
           </ul>
