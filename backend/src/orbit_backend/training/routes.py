@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Body, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from orbit_backend.agent.audit import record_audit, resolve_actor
 from orbit_backend.db.engine import session_scope
 from orbit_backend.domain import Checkpoint, CreatedBy, ExperimentRun, ExperimentSpec, RunKind
 from orbit_backend.training.errors import TrainingError
@@ -39,6 +40,28 @@ class RunCreateIn(BaseModel):
     approve: bool = False
 
 
+class ApproveRunIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    actor: CreatedBy = "gui"
+    approval_token: str | None = None
+    comment: str = ""
+
+
+class RejectRunIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    actor: CreatedBy = "gui"
+    reason: str = ""
+
+
+class ResumeRunIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    checkpoint_id: str | None = None
+    created_by: CreatedBy = "gui"
+
+
 class CompareIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -69,8 +92,10 @@ def list_experiments(project_id: str, request: Request) -> list[ExperimentSpec]:
 
 @router.post("/projects/{project_id}/experiments", status_code=201, response_model=ExperimentSpec)
 def create_experiment(project_id: str, body: ExperimentCreateIn, request: Request) -> ExperimentSpec:
+    actor = resolve_actor(request, fallback="gui")
+    bus = getattr(request.app.state, "event_bus", None)
     with session_scope(request.app.state.session_factory) as session:
-        return _service(request, session).create_experiment(
+        spec = _service(request, session).create_experiment(
             project_id=project_id,
             name=body.name,
             model_revision_id=body.model_revision_id,
@@ -82,6 +107,30 @@ def create_experiment(project_id: str, body: ExperimentCreateIn, request: Reques
             save_interval=body.save_interval,
             seed=body.seed,
         )
+        record_audit(
+            session,
+            actor=actor,
+            tool="create_experiment",
+            request_payload={"project_id": project_id, **body.model_dump(mode="json")},
+            diff_summary={
+                "project_id": project_id,
+                "experiment_id": spec.id,
+                "name": spec.name,
+                "model_revision_id": spec.model_revision_id,
+                "task_revision_id": spec.task_revision_id,
+                "num_envs": spec.num_envs,
+                "max_iterations": spec.max_iterations,
+            },
+            status="ok",
+            event_bus=bus,
+            request=request,
+        )
+        if bus is not None:
+            bus.publish(
+                "experiment.created",
+                {"project_id": project_id, "experiment_id": spec.id, "actor": actor},
+            )
+        return spec
 
 
 @router.get("/experiments/{experiment_id}", response_model=ExperimentSpec)
@@ -98,40 +147,228 @@ def list_runs(experiment_id: str, request: Request) -> list[ExperimentRun]:
 
 @router.post("/experiments/{experiment_id}/runs", status_code=201, response_model=ExperimentRun)
 def create_run(experiment_id: str, body: RunCreateIn, request: Request) -> ExperimentRun:
+    actor = resolve_actor(request, fallback=body.created_by)
+    bus = getattr(request.app.state, "event_bus", None)
+    tool_name = "run_smoke_test" if body.kind == "smoke" else "start_training"
     with session_scope(request.app.state.session_factory) as session:
-        return _service(request, session).start_run(
+        run = _service(request, session).start_run(
             experiment_id=experiment_id,
             kind=body.kind,
-            created_by=body.created_by,
+            created_by=actor,
             resume_checkpoint_id=body.resume_checkpoint_id,
             parent_run_id=body.parent_run_id,
             approve=body.approve,
         )
+        snap = run.spec_snapshot or {}
+        record_audit(
+            session,
+            actor=actor,
+            tool=tool_name,
+            request_payload={"experiment_id": experiment_id, **body.model_dump(mode="json")},
+            diff_summary={
+                "project_id": snap.get("project_id"),
+                "experiment_id": experiment_id,
+                "run_id": run.id,
+                "kind": run.kind,
+                "status": run.status,
+                "num_envs": snap.get("num_envs"),
+                "max_iterations": snap.get("max_iterations"),
+            },
+            status=run.status,
+            event_bus=bus,
+            request=request,
+        )
+        if bus is not None:
+            event_type = "approval.requested" if run.status == "pending_approval" else "run.started"
+            bus.publish(
+                event_type,
+                {
+                    "project_id": snap.get("project_id"),
+                    "experiment_id": experiment_id,
+                    "run_id": run.id,
+                    "status": run.status,
+                    "actor": actor,
+                    "kind": run.kind,
+                },
+            )
+        return run
 
 
 @router.post("/runs/{run_id}/approve", response_model=ExperimentRun)
-def approve_run(run_id: str, request: Request) -> ExperimentRun:
+def approve_run(
+    run_id: str,
+    request: Request,
+    body: ApproveRunIn | None = Body(default=None),
+) -> ExperimentRun:
+    fallback_actor: CreatedBy = body.actor if body is not None else "gui"
+    actor = resolve_actor(request, fallback=fallback_actor)
+    token = body.approval_token if body is not None else None
+    comment = body.comment if body is not None else ""
+    bus = getattr(request.app.state, "event_bus", None)
     with session_scope(request.app.state.session_factory) as session:
-        return _service(request, session).approve_run(run_id)
+        run = _service(request, session).approve_run(
+            run_id,
+            actor=actor,
+            approval_token=token,
+            comment=comment,
+        )
+        snap = run.spec_snapshot or {}
+        record_audit(
+            session,
+            actor=actor,
+            tool="approve_run",
+            request_payload={"run_id": run_id, "comment": comment},
+            diff_summary={
+                "project_id": snap.get("project_id"),
+                "experiment_id": run.experiment_spec_id,
+                "run_id": run.id,
+                "status": run.status,
+                "decision": "approved",
+            },
+            status="approved",
+            event_bus=bus,
+            request=request,
+        )
+        if bus is not None:
+            bus.publish(
+                "approval.approved",
+                {
+                    "project_id": snap.get("project_id"),
+                    "experiment_id": run.experiment_spec_id,
+                    "run_id": run.id,
+                    "status": run.status,
+                    "actor": actor,
+                },
+            )
+        return run
+
+
+@router.post("/runs/{run_id}/reject", response_model=ExperimentRun)
+def reject_run(
+    run_id: str,
+    request: Request,
+    body: RejectRunIn | None = Body(default=None),
+) -> ExperimentRun:
+    fallback_actor: CreatedBy = body.actor if body is not None else "gui"
+    actor = resolve_actor(request, fallback=fallback_actor)
+    reason = body.reason if body is not None else ""
+    bus = getattr(request.app.state, "event_bus", None)
+    with session_scope(request.app.state.session_factory) as session:
+        run = _service(request, session).reject_run(
+            run_id,
+            actor=actor,
+            reason=reason,
+        )
+        snap = run.spec_snapshot or {}
+        record_audit(
+            session,
+            actor=actor,
+            tool="reject_run",
+            request_payload={"run_id": run_id, "reason": reason},
+            diff_summary={
+                "project_id": snap.get("project_id"),
+                "experiment_id": run.experiment_spec_id,
+                "run_id": run.id,
+                "status": run.status,
+                "decision": "rejected",
+                "reason": reason,
+            },
+            status="rejected",
+            event_bus=bus,
+            request=request,
+        )
+        if bus is not None:
+            bus.publish(
+                "approval.rejected",
+                {
+                    "project_id": snap.get("project_id"),
+                    "experiment_id": run.experiment_spec_id,
+                    "run_id": run.id,
+                    "status": run.status,
+                    "actor": actor,
+                    "reason": reason,
+                },
+            )
+        return run
 
 
 @router.post("/runs/{run_id}/pause", response_model=PauseOut)
 def pause_run(run_id: str, request: Request) -> PauseOut:
+    actor = resolve_actor(request, fallback="gui")
+    bus = getattr(request.app.state, "event_bus", None)
     with session_scope(request.app.state.session_factory) as session:
         result = _service(request, session).pause_run(run_id)
-        return PauseOut(run=result["run"], warning=result["warning"])
+        run = result["run"]
+        record_audit(
+            session,
+            actor=actor,
+            tool="pause_training",
+            request_payload={"run_id": run_id},
+            diff_summary={"run_id": run.id, "status": run.status},
+            status="ok",
+            event_bus=bus,
+            request=request,
+        )
+        if bus is not None:
+            bus.publish("run.status", {"run_id": run.id, "status": run.status, "actor": actor})
+        return PauseOut(run=run, warning=result["warning"])
 
 
 @router.post("/runs/{run_id}/resume", response_model=ExperimentRun)
-def resume_run(run_id: str, request: Request) -> ExperimentRun:
+def resume_run(
+    run_id: str,
+    request: Request,
+    body: ResumeRunIn | None = Body(default=None),
+) -> ExperimentRun:
+    fallback_actor: CreatedBy = body.created_by if body is not None else "gui"
+    actor = resolve_actor(request, fallback=fallback_actor)
+    checkpoint_id = body.checkpoint_id if body is not None else None
+    bus = getattr(request.app.state, "event_bus", None)
     with session_scope(request.app.state.session_factory) as session:
-        return _service(request, session).resume_run(run_id)
+        run = _service(request, session).resume_run(
+            run_id,
+            checkpoint_id=checkpoint_id,
+            created_by=actor,
+        )
+        record_audit(
+            session,
+            actor=actor,
+            tool="resume_training",
+            request_payload={"run_id": run_id, "checkpoint_id": checkpoint_id},
+            diff_summary={
+                "source_run_id": run_id,
+                "run_id": run.id,
+                "status": run.status,
+                "resume_checkpoint_id": run.resume_checkpoint_id,
+            },
+            status=run.status,
+            event_bus=bus,
+            request=request,
+        )
+        if bus is not None:
+            bus.publish("run.status", {"run_id": run.id, "status": run.status, "actor": actor})
+        return run
 
 
 @router.post("/runs/{run_id}/stop", response_model=ExperimentRun)
 def stop_run(run_id: str, request: Request) -> ExperimentRun:
+    actor = resolve_actor(request, fallback="gui")
+    bus = getattr(request.app.state, "event_bus", None)
     with session_scope(request.app.state.session_factory) as session:
-        return _service(request, session).stop_run(run_id)
+        run = _service(request, session).stop_run(run_id)
+        record_audit(
+            session,
+            actor=actor,
+            tool="stop_training",
+            request_payload={"run_id": run_id},
+            diff_summary={"run_id": run.id, "status": run.status},
+            status="ok",
+            event_bus=bus,
+            request=request,
+        )
+        if bus is not None:
+            bus.publish("run.status", {"run_id": run.id, "status": run.status, "actor": actor})
+        return run
 
 
 @router.get("/runs/{run_id}")

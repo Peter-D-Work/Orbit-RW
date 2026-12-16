@@ -44,6 +44,7 @@ class ImportResult:
     structure: dict[str, Any]
     files: list[StoredFile]
     root_mjcf_relative_path: str
+    diff: dict[str, list[dict[str, Any]]] | None = None
 
 
 @dataclass(frozen=True)
@@ -295,6 +296,8 @@ class ModelImportService:
                     diagnostics=outcome.diagnostics,
                 )
 
+        override_diff = diff_overrides(list(parent.overrides), cumulative)
+
         if dry_run:
             preview = ModelRevision(
                 id=parent.id,
@@ -320,6 +323,7 @@ class ModelImportService:
                     )
                 ],
                 root_mjcf_relative_path=bundle.relative_path,
+                diff=override_diff,
             )
 
         revision_id = new_id("mrev")
@@ -369,6 +373,7 @@ class ModelImportService:
                 compiled_stored,
             ],
             root_mjcf_relative_path=bundle.relative_path,
+            diff=override_diff,
         )
 
     def rollback_revision(
@@ -398,6 +403,36 @@ class ModelImportService:
         _r1, left, *_rest1 = self._load_revision_context(model_id=model_id, revision_id=from_revision_id)
         _r2, right, *_rest2 = self._load_revision_context(model_id=model_id, revision_id=to_revision_id)
         return diff_overrides(list(left.overrides), list(right.overrides))
+
+    def validate_revision(
+        self,
+        *,
+        model_id: str,
+        revision_id: str,
+        backend_id: str = "mujoco_cpu",
+    ) -> dict[str, Any]:
+        """Compile and diagnose a model revision against the requested simulation backend."""
+        _robot, revision, _bundle, original_prefix, root_mjcf = self._load_revision_context(
+            model_id=model_id, revision_id=revision_id
+        )
+        outcome = self._compile_revision(
+            original_prefix=original_prefix,
+            root_mjcf=root_mjcf,
+            overrides=list(revision.overrides),
+            unsupported_xml_paths=[],
+        )
+        diagnostics = list(outcome.diagnostics)
+        status = outcome.validation_status
+        if outcome.compile_error is not None:
+            status = "invalid"
+        return {
+            "model_id": model_id,
+            "revision_id": revision_id,
+            "backend_id": backend_id,
+            "validation_status": status,
+            "diagnostics": diagnostics,
+            "structure": outcome.structure,
+        }
 
     def _create_absolute_override_revision(
         self,

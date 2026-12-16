@@ -217,6 +217,7 @@ class TaskService:
         events: list[TaskComponentRef] | None = None,
         randomization: list[TaskComponentRef] | None = None,
         curriculum: list[TaskComponentRef] | None = None,
+        dry_run: bool = False,
     ) -> TaskRevision:
         task = self.get_task(task_id=task_id)
         parent = self.get_revision(task_id=task_id, revision_id=parent_revision_id)
@@ -290,26 +291,27 @@ class TaskService:
             scene=next_scene,
             role_binding=next_binding,
         )
-        revision = Repository(self._session, TaskRevision).add(
-            TaskRevision(
-                task_id=task.id,
-                revision_number=next_number,
-                parent_revision_id=parent.id,
-                control_dt=next_control_dt,
-                decimation=next_decimation,
-                commands=next_commands,
-                observations=next_observations,
-                actions=next_actions,
-                rewards=next_rewards,
-                terminations=next_terminations,
-                events=next_events,
-                randomization=next_randomization,
-                curriculum=next_curriculum,
-                scene=next_scene,
-                role_binding=next_binding,
-                content_sha256=digest,
-            )
+        candidate = TaskRevision(
+            task_id=task.id,
+            revision_number=next_number,
+            parent_revision_id=parent.id,
+            control_dt=next_control_dt,
+            decimation=next_decimation,
+            commands=next_commands,
+            observations=next_observations,
+            actions=next_actions,
+            rewards=next_rewards,
+            terminations=next_terminations,
+            events=next_events,
+            randomization=next_randomization,
+            curriculum=next_curriculum,
+            scene=next_scene,
+            role_binding=next_binding,
+            content_sha256=digest,
         )
+        if dry_run:
+            return candidate
+        revision = Repository(self._session, TaskRevision).add(candidate)
         task.updated_at = utcnow()
         return revision
 

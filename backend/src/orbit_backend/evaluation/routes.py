@@ -8,6 +8,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from orbit_backend.agent.audit import record_audit, resolve_actor
 from orbit_backend.db.engine import session_scope
 from orbit_backend.domain import Evaluation
 from orbit_backend.evaluation.errors import EvaluationError
@@ -63,14 +64,31 @@ def create_evaluation(
     body: EvaluationCreateIn,
     request: Request,
 ) -> Evaluation:
+    actor = resolve_actor(request, fallback="gui")
+    bus = getattr(request.app.state, "event_bus", None)
     with session_scope(request.app.state.session_factory) as session:
-        return _service(request, session).start_evaluation(
+        evl = _service(request, session).start_evaluation(
             checkpoint_id=checkpoint_id,
             num_episodes=body.num_episodes,
             seed=body.seed,
             max_steps=body.max_steps,
             prefer_gpu=body.prefer_gpu,
         )
+        record_audit(
+            session,
+            actor=actor,
+            tool="evaluate_checkpoint",
+            request_payload={"checkpoint_id": checkpoint_id, **body.model_dump(mode="json")},
+            diff_summary={
+                "checkpoint_id": checkpoint_id,
+                "evaluation_id": evl.id,
+                "status": evl.status,
+            },
+            status=evl.status,
+            event_bus=bus,
+            request=request,
+        )
+        return evl
 
 
 @router.get("/evaluations/{evaluation_id}")
@@ -91,11 +109,28 @@ def create_export(
     body: ExportCreateIn,
     request: Request,
 ) -> dict[str, Any]:
+    actor = resolve_actor(request, fallback="gui")
+    bus = getattr(request.app.state, "event_bus", None)
     with session_scope(request.app.state.session_factory) as session:
-        return _service(request, session).start_export(
+        result = _service(request, session).start_export(
             checkpoint_id=checkpoint_id,
             prefer_gpu=body.prefer_gpu,
         )
+        record_audit(
+            session,
+            actor=actor,
+            tool="export_policy",
+            request_payload={"checkpoint_id": checkpoint_id, **body.model_dump(mode="json")},
+            diff_summary={
+                "checkpoint_id": checkpoint_id,
+                "export_id": result.get("id"),
+                "status": result.get("status"),
+            },
+            status=str(result.get("status") or "ok"),
+            event_bus=bus,
+            request=request,
+        )
+        return result
 
 
 @router.get("/exports/{export_id}")

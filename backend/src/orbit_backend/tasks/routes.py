@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from orbit_backend.agent.audit import record_audit, resolve_actor
 from orbit_backend.db.engine import session_scope
 from orbit_backend.domain import TaskComponentRef
 from orbit_backend.tasks.binding import BindingValidationError, TaskRoleBinding
@@ -87,6 +88,7 @@ class TaskRevisionCreateIn(BaseModel):
     events: list[TaskComponentIn] | None = None
     randomization: list[TaskComponentIn] | None = None
     curriculum: list[TaskComponentIn] | None = None
+    dry_run: bool = False
 
 
 class TaskRevisionOut(BaseModel):
@@ -112,6 +114,7 @@ class TaskRevisionOut(BaseModel):
     role_binding: dict[str, Any]
     content_sha256: str
     dry_run: bool = False
+    diff: dict[str, Any] | None = None
 
 
 class TaskSummaryOut(BaseModel):
@@ -334,6 +337,8 @@ def create_task_from_template(
 @router.post("/api/v1/projects/{project_id}/tasks", status_code=201, response_model=TaskRevisionOut)
 def create_task(project_id: str, body: TaskCreateIn, request: Request) -> TaskRevisionOut:
     settings = request.app.state.settings
+    actor = resolve_actor(request, fallback="gui")
+    bus = getattr(request.app.state, "event_bus", None)
     with session_scope(request.app.state.session_factory) as session:
         service = TaskService(session, plugins_root=settings.plugins_root)
         try:
@@ -360,11 +365,44 @@ def create_task(project_id: str, body: TaskCreateIn, request: Request) -> TaskRe
             raise HTTPException(status_code=404, detail=f"project not found: {exc}") from exc
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=exc.errors()) from exc
+        task_diff = {
+            "name": {"from": None, "to": body.name},
+            "control_dt": {"from": None, "to": body.control_dt},
+            "decimation": {"from": None, "to": body.decimation},
+        }
+        record_audit(
+            session,
+            actor=actor,
+            tool="create_task",
+            request_payload={"project_id": project_id, **body.model_dump(mode="json")},
+            diff_summary={
+                "project_id": project_id,
+                "task_id": result.task.id,
+                "revision_id": result.revision.id,
+                "dry_run": result.dry_run,
+                "diff": task_diff,
+            },
+            status="dry_run" if result.dry_run else "ok",
+            event_bus=bus,
+            request=request,
+        )
+        if not result.dry_run and bus is not None:
+            bus.publish(
+                "task.updated",
+                {
+                    "project_id": project_id,
+                    "task_id": result.task.id,
+                    "revision_id": result.revision.id,
+                    "actor": actor,
+                    "action": "create_task",
+                },
+            )
         return _to_task_response(
             result.task.name,
             result.task.project_id,
             result.revision,
             dry_run=result.dry_run,
+            diff=task_diff,
         )
 
 
@@ -395,10 +433,13 @@ def create_task_revision(
     request: Request,
 ) -> TaskRevisionOut:
     settings = request.app.state.settings
+    actor = resolve_actor(request, fallback="gui")
+    bus = getattr(request.app.state, "event_bus", None)
     with session_scope(request.app.state.session_factory) as session:
         service = TaskService(session, plugins_root=settings.plugins_root)
         try:
             task = service.get_task(task_id=task_id)
+            parent = service.get_revision(task_id=task_id, revision_id=body.parent_revision_id)
             scene = _parse_scene(body.scene) if body.scene is not None else None
             role_binding = _parse_binding(body.role_binding) if body.role_binding is not None else None
             revision = service.create_revision(
@@ -418,6 +459,7 @@ def create_task_revision(
                 events=_to_refs(body.events) if body.events is not None else None,
                 randomization=_to_refs(body.randomization) if body.randomization is not None else None,
                 curriculum=_to_refs(body.curriculum) if body.curriculum is not None else None,
+                dry_run=body.dry_run,
             )
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=f"resource not found: {exc}") from exc
@@ -427,7 +469,43 @@ def create_task_revision(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=exc.errors()) from exc
-        return _to_task_response(task.name, task.project_id, revision, dry_run=False)
+        rev_diff = _task_revision_diff(parent, revision)
+        record_audit(
+            session,
+            actor=actor,
+            tool="update_task_revision",
+            request_payload={"task_id": task_id, **body.model_dump(mode="json")},
+            diff_summary={
+                "project_id": task.project_id,
+                "task_id": task.id,
+                "parent_revision_id": body.parent_revision_id,
+                "revision_id": revision.id,
+                "dry_run": body.dry_run,
+                "diff": rev_diff,
+            },
+            status="dry_run" if body.dry_run else "ok",
+            event_bus=bus,
+            request=request,
+        )
+        if not body.dry_run and bus is not None:
+            bus.publish(
+                "task.updated",
+                {
+                    "project_id": task.project_id,
+                    "task_id": task.id,
+                    "revision_id": revision.id,
+                    "actor": actor,
+                    "action": "update_task_revision",
+                    "diff": rev_diff,
+                },
+            )
+        return _to_task_response(
+            task.name,
+            task.project_id,
+            revision,
+            dry_run=body.dry_run,
+            diff=rev_diff,
+        )
 
 
 @router.post(
@@ -660,12 +738,44 @@ def _binding_dict(binding: Any) -> dict[str, Any]:
     return TaskRoleBinding.model_validate(binding).model_dump(mode="json")
 
 
+def _task_revision_diff(parent: Any, revision: Any) -> dict[str, Any]:
+    diff: dict[str, Any] = {}
+    for field in (
+        "control_dt",
+        "decimation",
+        "commands",
+        "observations",
+        "actions",
+        "rewards",
+        "terminations",
+        "events",
+        "randomization",
+        "curriculum",
+    ):
+        before = getattr(parent, field)
+        after = getattr(revision, field)
+        if isinstance(before, list):
+            before = [item.model_dump() for item in before]
+            after = [item.model_dump() for item in after]
+        if before != after:
+            diff[field] = {"from": before, "to": after}
+    if _scene_dict(parent.scene) != _scene_dict(revision.scene):
+        diff["scene"] = {"from": _scene_dict(parent.scene), "to": _scene_dict(revision.scene)}
+    if _binding_dict(parent.role_binding) != _binding_dict(revision.role_binding):
+        diff["role_binding"] = {
+            "from": _binding_dict(parent.role_binding),
+            "to": _binding_dict(revision.role_binding),
+        }
+    return diff
+
+
 def _to_task_response(
     name: str,
     project_id: str,
     revision: Any,
     *,
     dry_run: bool,
+    diff: dict[str, Any] | None = None,
 ) -> TaskRevisionOut:
     return TaskRevisionOut(
         task_id=revision.task_id,
@@ -688,4 +798,5 @@ def _to_task_response(
         role_binding=_binding_dict(revision.role_binding),
         content_sha256=revision.content_sha256,
         dry_run=dry_run,
+        diff=diff,
     )

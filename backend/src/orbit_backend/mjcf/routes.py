@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Body, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import IntegrityError
 
+from orbit_backend.agent.audit import record_audit, resolve_actor
 from orbit_backend.db.engine import session_scope
-from orbit_backend.domain import CreatedBy, ParameterOverride, ParameterTargetType
+from orbit_backend.domain import BackendId, CreatedBy, ParameterOverride, ParameterTargetType
 from orbit_backend.mjcf.service import CompileFailed, ImportResult, ModelImportService, SceneResult
 from orbit_backend.storage.artifacts import ArtifactStore
 
@@ -50,6 +51,24 @@ class ModelRevisionOut(BaseModel):
     files: list[FileMetaOut]
     content_sha256: str
     dry_run: bool = False
+    diff: dict[str, list[dict[str, Any]]] | None = None
+
+
+class ModelValidateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    backend_id: BackendId = "mujoco_cpu"
+
+
+class ModelValidateOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model_id: str
+    revision_id: str
+    backend_id: BackendId
+    validation_status: Literal["pending", "valid", "invalid"]
+    diagnostics: list[dict[str, Any]]
+    structure: dict[str, Any]
 
 
 class OverrideRevisionCreate(BaseModel):
@@ -134,7 +153,9 @@ async def import_model(
 ) -> ModelRevisionOut:
     raw = await file.read()
     filename = file.filename or "robot.xml"
+    actor = resolve_actor(request, fallback=created_by)
     store: ArtifactStore = request.app.state.artifact_store
+    bus = getattr(request.app.state, "event_bus", None)
     with session_scope(request.app.state.session_factory) as session:
         service = ModelImportService(session, store)
         try:
@@ -143,12 +164,38 @@ async def import_model(
                 filename=filename,
                 data=raw,
                 name=name,
-                created_by=created_by,
+                created_by=actor,
             )
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=f"project not found: {project_id}") from exc
         except IntegrityError as exc:
             raise HTTPException(status_code=409, detail="model name already exists") from exc
+        record_audit(
+            session,
+            actor=actor,
+            tool="import_model",
+            request_payload={"project_id": project_id, "filename": filename, "name": name},
+            diff_summary={
+                "project_id": project_id,
+                "model_id": result.model.id,
+                "revision_id": result.revision.id,
+                "name": result.model.name,
+            },
+            status="ok",
+            event_bus=bus,
+            request=request,
+        )
+        if bus is not None:
+            bus.publish(
+                "model.updated",
+                {
+                    "project_id": project_id,
+                    "model_id": result.model.id,
+                    "revision_id": result.revision.id,
+                    "actor": actor,
+                    "action": "import_model",
+                },
+            )
         return _to_response(result)
 
 
@@ -182,6 +229,8 @@ def create_override_revision(
     request: Request,
 ) -> ModelRevisionOut:
     store: ArtifactStore = request.app.state.artifact_store
+    actor = resolve_actor(request, fallback=body.created_by)
+    bus = getattr(request.app.state, "event_bus", None)
     overrides = [
         ParameterOverride(
             target_type=item.target_type,
@@ -199,7 +248,7 @@ def create_override_revision(
                 model_id=model_id,
                 parent_revision_id=body.parent_revision_id,
                 overrides=overrides,
-                created_by=body.created_by,
+                created_by=actor,
                 dry_run=body.dry_run,
             )
         except LookupError as exc:
@@ -209,7 +258,80 @@ def create_override_revision(
             ) from exc
         except CompileFailed as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        record_audit(
+            session,
+            actor=actor,
+            tool="update_model_parameters",
+            request_payload={"model_id": model_id, **body.model_dump(mode="json")},
+            diff_summary={
+                "model_id": model_id,
+                "parent_revision_id": body.parent_revision_id,
+                "revision_id": result.revision.id,
+                "dry_run": body.dry_run,
+                "diff": result.diff or {"added": [], "changed": [], "removed": []},
+            },
+            status="dry_run" if body.dry_run else "ok",
+            event_bus=bus,
+            request=request,
+        )
+        if not body.dry_run and bus is not None:
+            bus.publish(
+                "model.updated",
+                {
+                    "project_id": result.model.project_id,
+                    "model_id": model_id,
+                    "revision_id": result.revision.id,
+                    "parent_revision_id": body.parent_revision_id,
+                    "actor": actor,
+                    "action": "update_model_parameters",
+                    "diff": result.diff,
+                },
+            )
         return _to_response(result, dry_run=body.dry_run)
+
+
+@router.get("/api/v1/models/{model_id}/diff", response_model=DiffOut)
+def diff_model_revisions_query(
+    model_id: str,
+    request: Request,
+    from_revision_id: str = Query(alias="from"),
+    to_revision_id: str = Query(alias="to"),
+) -> DiffOut:
+    """Query-parameter alias matching docs/architecture/agent-api-design.md."""
+    return diff_model_revisions(
+        model_id=model_id,
+        from_revision_id=from_revision_id,
+        to_revision_id=to_revision_id,
+        request=request,
+    )
+
+
+@router.post(
+    "/api/v1/models/{model_id}/revisions/{revision_id}/validate",
+    response_model=ModelValidateOut,
+)
+def validate_model_revision(
+    model_id: str,
+    revision_id: str,
+    request: Request,
+    body: ModelValidateIn | None = Body(default=None),
+) -> ModelValidateOut:
+    backend_id = body.backend_id if body is not None else "mujoco_cpu"
+    store: ArtifactStore = request.app.state.artifact_store
+    with session_scope(request.app.state.session_factory) as session:
+        service = ModelImportService(session, store)
+        try:
+            outcome = service.validate_revision(
+                model_id=model_id,
+                revision_id=revision_id,
+                backend_id=backend_id,
+            )
+        except LookupError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail=f"model revision not found: {model_id}/{revision_id}",
+            ) from exc
+        return ModelValidateOut.model_validate(outcome)
 
 
 @router.get(
@@ -253,6 +375,8 @@ def rollback_model_revision(
     request: Request,
 ) -> ModelRevisionOut:
     store: ArtifactStore = request.app.state.artifact_store
+    actor = resolve_actor(request, fallback=body.created_by)
+    bus = getattr(request.app.state, "event_bus", None)
     with session_scope(request.app.state.session_factory) as session:
         service = ModelImportService(session, store)
         try:
@@ -260,12 +384,38 @@ def rollback_model_revision(
                 model_id=model_id,
                 current_revision_id=revision_id,
                 target_revision_id=body.target_revision_id,
-                created_by=body.created_by,
+                created_by=actor,
             )
         except LookupError as exc:
             raise HTTPException(status_code=404, detail="model revision not found") from exc
         except CompileFailed as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        record_audit(
+            session,
+            actor=actor,
+            tool="rollback_model_revision",
+            request_payload={"model_id": model_id, "revision_id": revision_id, **body.model_dump(mode="json")},
+            diff_summary={
+                "model_id": model_id,
+                "from_revision_id": revision_id,
+                "target_revision_id": body.target_revision_id,
+                "revision_id": result.revision.id,
+            },
+            status="ok",
+            event_bus=bus,
+            request=request,
+        )
+        if bus is not None:
+            bus.publish(
+                "model.updated",
+                {
+                    "project_id": result.model.project_id,
+                    "model_id": model_id,
+                    "revision_id": result.revision.id,
+                    "actor": actor,
+                    "action": "rollback_model_revision",
+                },
+            )
         return _to_response(result)
 
 
@@ -355,6 +505,7 @@ def _to_response(result: ImportResult, *, dry_run: bool = False) -> ModelRevisio
         ],
         content_sha256=result.revision.content_sha256,
         dry_run=dry_run,
+        diff=result.diff,
     )
 
 

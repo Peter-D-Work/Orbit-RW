@@ -321,6 +321,7 @@ dependencies = [
     { name = "alembic" },
     { name = "defusedxml" },
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "mujoco" },
     { name = "pydantic" },
     { name = "python-multipart" },
@@ -330,7 +331,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "httpx" },
     { name = "pytest" },
 ]
 
@@ -339,6 +339,7 @@ requires-dist = [
     { name = "alembic", specifier = ">=1.13,<2.0" },
     { name = "defusedxml", specifier = ">=0.7.1,<0.8" },
     { name = "fastapi", specifier = ">=0.115.0,<1.0.0" },
+    { name = "httpx", specifier = ">=0.27.0,<1.0.0" },
     { name = "mujoco", specifier = ">=3.2.0,<4.0.0" },
     { name = "pydantic", specifier = ">=2.9.0,<3.0.0" },
     { name = "python-multipart", specifier = ">=0.0.9,<1.0" },
@@ -347,10 +348,7 @@ requires-dist = [
 ]
 
 [package.metadata.requires-dev]
-dev = [
-    { name = "httpx", specifier = ">=0.27.0,<1.0.0" },
-    { name = "pytest", specifier = ">=8.3.0,<9.0.0" },
-]
+dev = [{ name = "pytest", specifier = ">=8.3.0,<9.0.0" }]
 
 [[package]]
 name = "packaging"

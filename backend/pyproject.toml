@@ -16,12 +16,16 @@ dependencies = [
     "alembic>=1.13,<2.0",
     "defusedxml>=0.7.1,<0.8",
     "python-multipart>=0.0.9,<1.0",
+    "httpx>=0.27.0,<1.0.0",
 ]
+
+[project.scripts]
+orw = "orbit_backend.cli:main"
+orw-mcp = "orbit_backend.mcp_server:main"
 
 [dependency-groups]
 dev = [
     "pytest>=8.3.0,<9.0.0",
-    "httpx>=0.27.0,<1.0.0",
 ]
 
 [tool.hatch.build.targets.wheel]
