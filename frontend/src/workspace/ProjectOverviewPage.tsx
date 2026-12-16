@@ -8,6 +8,7 @@ import { listProjectTasks, sceneStudioHref } from "../sceneStudio/api";
 import { taskDebuggerHref } from "../taskDebugger/api";
 import { trainingStudioHref } from "../trainingStudio/api";
 import { evaluationLabHref } from "../evaluationLab/api";
+import { policyLibraryHref } from "../policyLibrary/api";
 import type { TaskSummary } from "../sceneStudio/types";
 import { taskCreateHref, taskStudioHref } from "../taskStudio/api";
 
@@ -119,6 +120,14 @@ export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
       </section>
 
       <ModelLibraryPanel projectId={projectId} onCount={setModelCount} />
+
+      <section className="ws-panel" aria-label={t("Policy library")}>
+        <h2>{t("Policy library")}</h2>
+        <p className="ws-muted">{t("Name checkpoints, open evaluations, and download existing artifacts.")}</p>
+        <a className="orbit-button" href={policyLibraryHref(projectId)}>
+          <ActionLabel name="Open policy library" />
+        </a>
+      </section>
 
       <section className="ws-panel ws-tasks" aria-label={t("Tasks")}>
         <h2>{t("Tasks")}</h2>
