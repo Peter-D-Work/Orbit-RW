@@ -1,6 +1,8 @@
 import { expect, test } from "@playwright/test";
 
 test("language changes preserve drafts and persist across workspace routes", async ({ page }) => {
+  // Environment diagnostics waits on a backend engine check; budget for cold CI startups.
+  test.setTimeout(120_000);
   await page.goto("/");
   await expect(page.getByRole("heading", { name: "工作区" })).toBeVisible();
   await page.getByLabel("项目名称").fill("Atlas");
@@ -13,7 +15,8 @@ test("language changes preserve drafts and persist across workspace routes", asy
   await page.reload();
   await expect(page.locator("html")).toHaveAttribute("lang", "en");
   await page.getByRole("link", { name: "Environment" }).click();
-  await expect(page.getByRole("heading", { name: "Capability" })).toBeVisible({ timeout: 30000 });
+  await expect(page.getByRole("heading", { name: "Environment" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Capability" })).toBeVisible({ timeout: 60_000 });
   await page.getByRole("button", { name: "Settings" }).click();
   await page.getByRole("radio", { name: "简体中文" }).check();
   await page.keyboard.press("Escape");

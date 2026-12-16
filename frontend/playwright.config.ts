@@ -39,6 +39,8 @@ export default defineConfig({
         ...process.env,
         ORBIT_WORKSPACE: workspace,
         ORBIT_HOST: "127.0.0.1",
+        // Keep envdiag responsive in e2e; cold engine imports can exceed the default 90s check.
+        ORBIT_ENGINE_CHECK_TIMEOUT_S: process.env.ORBIT_ENGINE_CHECK_TIMEOUT_S ?? "8",
       },
     },
     {
