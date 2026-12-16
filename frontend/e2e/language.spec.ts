@@ -140,6 +140,10 @@ test("Chinese studio workflow keeps the revision across scene, binding and debug
   await button("单步").click();
   await expect(page.getByTestId("debug-status")).toContainText("1/32");
   await checkLayout("debug");
+  await link("训练").click();
+  await expect(page.getByTestId("training-studio")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "训练工作台" })).toBeVisible();
+  await checkLayout("training");
   await link("返回项目").click();
   await expect(link("打开模型工作台")).toBeVisible();
   await checkLayout("library");
