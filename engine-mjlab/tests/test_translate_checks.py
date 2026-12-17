@@ -10,17 +10,23 @@ from pathlib import Path
 import mujoco
 import pytest
 
-from orbit_engine_mjlab.smoke_spec import SpecRejected
+from orbit_engine_mjlab.smoke_spec import BUILTIN_COMPONENT_TYPES, SpecRejected
 from orbit_engine_mjlab.translate_checks import (
+    SceneRandomizationRanges,
     collect_mjcf_assets,
+    compute_curriculum_weight,
+    parse_reward_weight_curriculum,
+    parse_scale_range,
+    parse_scene_randomization,
     reject_unsupported_scene_fields,
     resolve_decimation,
 )
 
-SUPPORTED_LOCOMOTION_COMPONENTS = frozenset(
+ALL_BUILTIN_COMPONENTS = frozenset(
     {
         "joint_pos",
         "joint_position",
+        "joint_effort",
         "constant_reward",
         "time_out",
         "uniform_velocity",
@@ -30,15 +36,22 @@ SUPPORTED_LOCOMOTION_COMPONENTS = frozenset(
         "joint_vel",
         "last_action",
         "velocity_commands",
+        "contact",
+        "sensor_reading",
         "track_lin_vel_xy",
         "track_ang_vel_z",
         "flat_orientation_l2",
         "action_rate_l2",
+        "joint_torques_l2",
+        "undesired_contacts",
         "termination_penalty",
         "bad_orientation",
         "illegal_contact",
         "reset_root_state",
         "reset_joints",
+        "joint_friction_randomize",
+        "actuator_gain_randomize",
+        "reward_weight_curriculum",
     }
 )
 
@@ -63,10 +76,11 @@ def _extract_translator_supported_components(translate_path: Path) -> set[str]:
     return found
 
 
-def test_translator_ast_covers_locomotion_support_set() -> None:
+def test_translator_ast_covers_all_builtin_components() -> None:
     translate_path = Path(__file__).resolve().parents[1] / "src" / "orbit_engine_mjlab" / "translate.py"
     found = _extract_translator_supported_components(translate_path)
-    assert found == SUPPORTED_LOCOMOTION_COMPONENTS
+    assert found == ALL_BUILTIN_COMPONENTS
+    assert found == BUILTIN_COMPONENT_TYPES
 
 
 def test_resolve_decimation_reads_task_field() -> None:
@@ -81,21 +95,138 @@ def test_resolve_decimation_rejects_control_dt_mismatch() -> None:
     assert excinfo.value.target == "decimation"
 
 
-def test_reject_contact_via_capabilities_is_out_of_scope_here() -> None:
-    # contact remains unsupported by capabilities.json; scene checks cover randomization/target/friction.
-    reject_unsupported_scene_fields({"ground": {"friction": 1.0}})
+def test_scene_randomization_supported_fields_and_nulls() -> None:
+    assert parse_scene_randomization({}) == SceneRandomizationRanges()
+    assert parse_scene_randomization(
+        {"randomization": {"friction_range": None, "robot_xy_range": None, "gravity_z_range": None}}
+    ) == SceneRandomizationRanges()
+
+    parsed = parse_scene_randomization(
+        {
+            "randomization": {
+                "friction_range": [0.5, 1.2],
+                "robot_xy_range": [-0.3, 0.3],
+                "gravity_z_range": [-10.2, -9.4],
+            }
+        }
+    )
+    assert parsed == SceneRandomizationRanges(
+        friction_range=(0.5, 1.2),
+        robot_xy_range=(-0.3, 0.3),
+        gravity_z_range=(-10.2, -9.4),
+    )
+
+    partial = parse_scene_randomization({"randomization": {"gravity_z_range": [-10.0, -9.5]}})
+    assert partial == SceneRandomizationRanges(
+        friction_range=None,
+        robot_xy_range=None,
+        gravity_z_range=(-10.0, -9.5),
+    )
+    reject_unsupported_scene_fields(
+        {
+            "ground": {"friction": 1.0},
+            "randomization": {
+                "friction_range": [0.5, 1.2],
+                "robot_xy_range": [-0.2, 0.2],
+                "gravity_z_range": [-10.5, -9.0],
+            },
+        }
+    )
 
 
-def test_reject_nonempty_randomization_and_target() -> None:
+def test_reject_unknown_randomization_invalid_ranges_and_target() -> None:
     with pytest.raises(SpecRejected) as excinfo:
-        reject_unsupported_scene_fields({"randomization": {"friction_range": [0.5, 1.2]}})
+        reject_unsupported_scene_fields({"randomization": {"mass_range": [0.8, 1.2]}})
     assert excinfo.value.code == "UNSUPPORTED_BY_ENGINE"
-    assert excinfo.value.target == "scene.randomization.friction_range"
+    assert excinfo.value.target == "scene.randomization.mass_range"
+
+    with pytest.raises(SpecRejected) as exc_neg:
+        reject_unsupported_scene_fields({"randomization": {"friction_range": [-0.2, 1.0]}})
+    assert exc_neg.value.code == "UNSUPPORTED_BY_ENGINE"
+    assert exc_neg.value.target == "scene.randomization.friction_range"
+
+    with pytest.raises(SpecRejected) as exc_inv:
+        reject_unsupported_scene_fields({"randomization": {"gravity_z_range": [-9.0, -10.5]}})
+    assert exc_inv.value.code == "UNSUPPORTED_BY_ENGINE"
+    assert exc_inv.value.target == "scene.randomization.gravity_z_range"
 
     with pytest.raises(SpecRejected) as excinfo2:
         reject_unsupported_scene_fields({"target": {"mode": "position", "position": {"x": 1.0}}})
     assert excinfo2.value.code == "UNSUPPORTED_BY_ENGINE"
     assert excinfo2.value.target == "scene.target"
+
+
+def test_parse_scale_range_and_reward_weight_curriculum() -> None:
+    assert parse_scale_range(None, default=(0.5, 1.5), field_name="friction_scale") == (0.5, 1.5)
+    assert parse_scale_range([0.7, 1.3], default=(0.5, 1.5), field_name="friction_scale") == (0.7, 1.3)
+    with pytest.raises(SpecRejected) as exc_scale:
+        parse_scale_range([-0.1, 1.0], default=(0.5, 1.5), field_name="gain_scale")
+    assert exc_scale.value.code == "UNSUPPORTED_BY_ENGINE"
+    assert exc_scale.value.target == "gain_scale"
+
+    schedule = parse_reward_weight_curriculum(
+        {
+            "target_name": "torque_pen",
+            "start_weight": -0.001,
+            "end_weight": -0.05,
+            "start_iteration": 2,
+            "end_iteration": 12,
+        },
+        reward_names={"torque_pen", "alive"},
+        steps_per_iteration=24,
+    )
+    assert schedule.start_step == 48
+    assert schedule.end_step == 288
+    assert compute_curriculum_weight(
+        0,
+        start_weight=schedule.start_weight,
+        end_weight=schedule.end_weight,
+        start_step=schedule.start_step,
+        end_step=schedule.end_step,
+    ) == pytest.approx(-0.001)
+    assert compute_curriculum_weight(
+        168,
+        start_weight=schedule.start_weight,
+        end_weight=schedule.end_weight,
+        start_step=schedule.start_step,
+        end_step=schedule.end_step,
+    ) == pytest.approx(-0.0255)
+    assert compute_curriculum_weight(
+        500,
+        start_weight=schedule.start_weight,
+        end_weight=schedule.end_weight,
+        start_step=schedule.start_step,
+        end_step=schedule.end_step,
+    ) == pytest.approx(-0.05)
+
+    with pytest.raises(SpecRejected) as exc_missing:
+        parse_reward_weight_curriculum(
+            {
+                "target_name": "missing_reward",
+                "start_weight": 0.0,
+                "end_weight": 1.0,
+                "end_iteration": 5,
+            },
+            reward_names={"alive"},
+            steps_per_iteration=24,
+        )
+    assert exc_missing.value.code == "NAME_MISSING"
+    assert exc_missing.value.target == "missing_reward"
+
+    with pytest.raises(SpecRejected) as exc_order:
+        parse_reward_weight_curriculum(
+            {
+                "target_name": "alive",
+                "start_weight": 0.0,
+                "end_weight": 1.0,
+                "start_iteration": 10,
+                "end_iteration": 5,
+            },
+            reward_names={"alive"},
+            steps_per_iteration=24,
+        )
+    assert exc_order.value.code == "UNSUPPORTED_BY_ENGINE"
+    assert exc_order.value.target == "end_iteration"
 
 
 def test_reject_non_default_plane_friction() -> None:

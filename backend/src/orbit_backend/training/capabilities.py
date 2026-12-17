@@ -241,28 +241,63 @@ def check_task_capabilities(
                 )
 
         randomization = scene.get("randomization")
-        if (
-            "scene.randomization" not in caps.scene_supported
-            and "randomization" not in caps.scene_supported
-            and isinstance(randomization, dict)
-        ):
+        if isinstance(randomization, dict):
+            all_randomization_supported = (
+                "scene.randomization" in caps.scene_supported
+                or "randomization" in caps.scene_supported
+            )
             ordered_keys = list(_RANDOMIZATION_FIELDS) + sorted(
                 key for key in randomization if key not in _RANDOMIZATION_FIELDS
             )
             for key in ordered_keys:
                 if key not in randomization:
                     continue
-                if (
-                    f"scene.randomization.{key}" in caps.scene_supported
+                val = randomization[key]
+                key_supported = (
+                    all_randomization_supported
+                    or f"scene.randomization.{key}" in caps.scene_supported
                     or f"randomization.{key}" in caps.scene_supported
-                ):
+                )
+                if not key_supported:
+                    if _is_non_empty_range(val):
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message=f"mjlab engine does not execute scene.randomization.{key}",
+                            target=f"scene.randomization.{key}",
+                        )
                     continue
-                if _is_non_empty_range(randomization[key]):
-                    return CapabilityRejection(
-                        code="UNSUPPORTED_BY_ENGINE",
-                        message=f"mjlab engine does not execute scene.randomization.{key}",
-                        target=f"scene.randomization.{key}",
-                    )
+                if val is not None:
+                    if not isinstance(val, (list, tuple)) or len(val) != 2:
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message=f"scene.randomization.{key} must be a [low, high] pair",
+                            target=f"scene.randomization.{key}",
+                        )
+                    raw_low, raw_high = val[0], val[1]
+                    if (
+                        isinstance(raw_low, bool)
+                        or isinstance(raw_high, bool)
+                        or not isinstance(raw_low, (int, float))
+                        or not isinstance(raw_high, (int, float))
+                    ):
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message=f"scene.randomization.{key} bounds must be finite numbers",
+                            target=f"scene.randomization.{key}",
+                        )
+                    low, high = float(raw_low), float(raw_high)
+                    if not (math.isfinite(low) and math.isfinite(high)) or low > high:
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message=f"scene.randomization.{key} must have finite low <= high",
+                            target=f"scene.randomization.{key}",
+                        )
+                    if key == "friction_range" and low < 0.0:
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message="scene.randomization.friction_range low must be >= 0.0",
+                            target="scene.randomization.friction_range",
+                        )
 
         if (
             "target" not in caps.scene_supported

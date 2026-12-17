@@ -27,6 +27,7 @@ from orbit_backend.domain import (
     TaskRevision,
 )
 from orbit_backend.envdiag.service import repo_root_from_package
+from orbit_backend.tasks.registry import BUILTIN_COMPONENTS
 from orbit_backend.tasks.scene import (
     SceneBoxObstacle,
     SceneGround,
@@ -112,30 +113,16 @@ def test_capabilities_json_matches_translator_and_no_gpu_imports() -> None:
     assert translate_path.is_file()
     translator_components = _extract_translator_supported_components(translate_path)
     assert caps.components == translator_components
-    assert caps.components == frozenset(
-        {
-            "joint_pos",
-            "joint_position",
-            "constant_reward",
-            "time_out",
-            "uniform_velocity",
-            "base_lin_vel",
-            "base_ang_vel",
-            "projected_gravity",
-            "joint_vel",
-            "last_action",
-            "velocity_commands",
-            "track_lin_vel_xy",
-            "track_ang_vel_z",
-            "flat_orientation_l2",
-            "action_rate_l2",
-            "termination_penalty",
-            "bad_orientation",
-            "illegal_contact",
-            "reset_root_state",
-            "reset_joints",
-        }
-    )
+    assert caps.components == frozenset(BUILTIN_COMPONENTS.keys())
+    assert len(caps.components) == 28
+    assert caps.plugins is False
+    assert {
+        "scene.randomization.friction_range",
+        "scene.randomization.robot_xy_range",
+        "scene.randomization.gravity_z_range",
+    } <= caps.scene_supported
+    assert "target" not in caps.scene_supported
+    assert "scene.target" not in caps.scene_supported
 
     # Ensure translate.py reads from capabilities instead of hardcoding a literal set.
     translate_source = translate_path.read_text(encoding="utf-8")
@@ -151,6 +138,8 @@ def _seed_experiment(
     rewards: list[dict[str, Any]] | None = None,
     terminations: list[dict[str, Any]] | None = None,
     commands: list[dict[str, Any]] | None = None,
+    randomization: list[dict[str, Any]] | None = None,
+    curriculum: list[dict[str, Any]] | None = None,
     scene: TaskScene | None = None,
 ) -> dict[str, str]:  # type: ignore[no-untyped-def]
     project = client.post("/api/v1/projects", json={"name": "cap-gate-proj"}).json()
@@ -175,6 +164,8 @@ def _seed_experiment(
         {"name": "timeout", "component_type": "time_out", "params": {"max_episode_steps": 100}}
     ]
     cmd_list = commands or []
+    rand_list = randomization or []
+    curr_list = curriculum or []
 
     with session_scope(factory) as session:
         bundle = Repository(session, Artifact).add(
@@ -209,6 +200,8 @@ def _seed_experiment(
                 actions=[TaskComponentRef.model_validate(item) for item in act_list],
                 rewards=[TaskComponentRef.model_validate(item) for item in rew_list],
                 terminations=[TaskComponentRef.model_validate(item) for item in term_list],
+                randomization=[TaskComponentRef.model_validate(item) for item in rand_list],
+                curriculum=[TaskComponentRef.model_validate(item) for item in curr_list],
                 scene=scene if scene is not None else default_task_scene(),
                 role_binding={
                     "base_body": "base",
@@ -262,13 +255,34 @@ def _assert_rejected_run(run: dict[str, Any], *, expected_code: str, expected_ta
 
 
 @pytest.mark.parametrize("kind", ["smoke", "train"])
-def test_contact_observation_rejected_before_engine_launch(client, monkeypatch, kind: str) -> None:  # type: ignore[no-untyped-def]
+def test_unsupported_builtin_in_restricted_capabilities_rejected_before_engine_launch(
+    client, monkeypatch, tmp_path: Path, kind: str
+) -> None:  # type: ignore[no-untyped-def]
     ids = _seed_experiment(
         client,
         observations=[
             {"name": "contact", "component_type": "contact", "params": {"body_names": ["base"]}},
             {"name": "q", "component_type": "joint_pos", "params": {"joint_names": ["hip"]}},
         ],
+    )
+
+    restricted_root = tmp_path / "restricted-engine"
+    restricted_root.mkdir()
+    (restricted_root / "capabilities.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "engine": "mjlab_warp",
+                "components": ["joint_pos", "joint_position", "constant_reward", "time_out"],
+                "plugins": False,
+                "scene": {
+                    "supported": ["physics.timestep", "physics.gravity", "robot_init", "obstacles"],
+                    "max_box_obstacles": 8,
+                },
+                "decimation": 4,
+            }
+        ),
+        encoding="utf-8",
     )
 
     started: list[Any] = []
@@ -278,25 +292,111 @@ def test_contact_observation_rejected_before_engine_launch(client, monkeypatch, 
         lambda **kwargs: started.append(kwargs),
     )
 
-    resp = client.post(
-        f"/api/v1/experiments/{ids['experiment_id']}/runs",
-        json={"kind": kind, "created_by": "gui"},
-    )
-    assert resp.status_code == 201, resp.text
-    run = resp.json()
-    _assert_rejected_run(run, expected_code="UNSUPPORTED_BY_ENGINE", expected_target="contact")
-    assert started == [], "engine subprocess must never be started for unsupported tasks"
+    original_settings = client.app.state.settings
+    try:
+        client.app.state.settings = replace(original_settings, engine_root=restricted_root)
+        resp = client.post(
+            f"/api/v1/experiments/{ids['experiment_id']}/runs",
+            json={"kind": kind, "created_by": "gui"},
+        )
+        assert resp.status_code == 201, resp.text
+        run = resp.json()
+        _assert_rejected_run(run, expected_code="UNSUPPORTED_BY_ENGINE", expected_target="contact")
+        assert started == [], "engine subprocess must never be started for unsupported tasks"
 
-    # Also verify persisted state on GET /runs/{id}.
-    fetched = client.get(f"/api/v1/runs/{run['id']}").json()
-    _assert_rejected_run(fetched, expected_code="UNSUPPORTED_BY_ENGINE", expected_target="contact")
+        # Also verify persisted state on GET /runs/{id}.
+        fetched = client.get(f"/api/v1/runs/{run['id']}").json()
+        _assert_rejected_run(fetched, expected_code="UNSUPPORTED_BY_ENGINE", expected_target="contact")
+    finally:
+        client.app.state.settings = original_settings
+
+
+def test_remaining_builtin_components_and_scene_randomization_pass_capability_gate() -> None:
+    snapshot = {
+        "commands": [],
+        "observations": [
+            {"name": "q", "component_type": "joint_pos", "params": {"joint_names": ["hip"]}},
+            {"name": "c", "component_type": "contact", "params": {"body_names": ["base"]}},
+            {"name": "s", "component_type": "sensor_reading", "params": {"sensor_names": ["imu"]}},
+        ],
+        "actions": [
+            {"name": "eff", "component_type": "joint_effort", "params": {"actuator_names": ["hip_motor"]}},
+        ],
+        "rewards": [
+            {"name": "torq", "component_type": "joint_torques_l2", "params": {"actuator_names": ["hip_motor"]}},
+            {"name": "bad_c", "component_type": "undesired_contacts", "params": {"body_names": ["base"]}},
+        ],
+        "terminations": [{"name": "t", "component_type": "time_out", "params": {"max_episode_steps": 100}}],
+        "events": [],
+        "randomization": [
+            {
+                "name": "fric",
+                "component_type": "joint_friction_randomize",
+                "params": {"joint_names": ["hip"], "friction_scale": [0.5, 1.5]},
+            },
+            {
+                "name": "gain",
+                "component_type": "actuator_gain_randomize",
+                "params": {"actuator_names": ["hip_motor"], "gain_scale": [0.8, 1.2]},
+            },
+        ],
+        "curriculum": [
+            {
+                "name": "curr",
+                "component_type": "reward_weight_curriculum",
+                "params": {
+                    "target_name": "torq",
+                    "start_weight": -0.001,
+                    "end_weight": -0.05,
+                    "start_iteration": 0,
+                    "end_iteration": 50,
+                },
+            },
+        ],
+        "scene": {
+            "ground": {"size_x": 10.0, "size_y": 10.0, "friction": 1.0},
+            "reset": {"fall_height": -0.1, "max_episode_steps": None},
+            "randomization": {
+                "friction_range": [0.5, 1.2],
+                "robot_xy_range": [-0.2, 0.2],
+                "gravity_z_range": [-10.5, -9.0],
+            },
+            "target": None,
+        },
+    }
+    assert check_task_capabilities(snapshot) is None
+
+
+def test_unknown_scene_randomization_key_and_invalid_range_rejected() -> None:
+    base_snapshot = {
+        "commands": [],
+        "observations": [{"name": "q", "component_type": "joint_pos", "params": {}}],
+        "actions": [{"name": "a", "component_type": "joint_position", "params": {}}],
+        "rewards": [{"name": "r", "component_type": "constant_reward", "params": {}}],
+        "terminations": [{"name": "t", "component_type": "time_out", "params": {}}],
+        "events": [],
+        "randomization": [],
+        "curriculum": [],
+    }
+    unknown = dict(base_snapshot, scene={"randomization": {"mass_range": [0.8, 1.2]}})
+    rej = check_task_capabilities(unknown)
+    assert rej is not None
+    assert rej.code == "UNSUPPORTED_BY_ENGINE"
+    assert rej.target == "scene.randomization.mass_range"
+
+    negative_fric = dict(base_snapshot, scene={"randomization": {"friction_range": [-0.5, 1.0]}})
+    rej_neg = check_task_capabilities(negative_fric)
+    assert rej_neg is not None
+    assert rej_neg.code == "UNSUPPORTED_BY_ENGINE"
+    assert rej_neg.target == "scene.randomization.friction_range"
 
 
 def test_train_rejected_even_when_completed_smoke_exists(client, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    plugin_ref = "plugin://custom_obs.py"
     ids = _seed_experiment(
         client,
         observations=[
-            {"name": "contact", "component_type": "contact", "params": {"body_names": ["base"]}},
+            {"name": "custom_obs", "component_type": plugin_ref, "params": {}},
         ],
     )
     with session_scope(client.app.state.session_factory) as session:
@@ -323,7 +423,7 @@ def test_train_rejected_even_when_completed_smoke_exists(client, monkeypatch) ->
         json={"kind": "train", "created_by": "gui"},
     )
     assert resp.status_code == 201, resp.text
-    _assert_rejected_run(resp.json(), expected_code="UNSUPPORTED_BY_ENGINE", expected_target="contact")
+    _assert_rejected_run(resp.json(), expected_code="UNSUPPORTED_BY_ENGINE", expected_target=plugin_ref)
     assert started == []
 
 
@@ -374,18 +474,6 @@ def test_unknown_component_rejected_with_unknown_component_code(client, monkeypa
     ("scene", "expected_target"),
     [
         (TaskScene(ground=SceneGround(friction=1.25)), "scene.ground.friction"),
-        (
-            TaskScene(randomization=SceneRandomization(friction_range=[0.5, 1.2])),
-            "scene.randomization.friction_range",
-        ),
-        (
-            TaskScene(randomization=SceneRandomization(gravity_z_range=[-10.5, -9.0])),
-            "scene.randomization.gravity_z_range",
-        ),
-        (
-            TaskScene(randomization=SceneRandomization(robot_xy_range=[-0.2, 0.2])),
-            "scene.randomization.robot_xy_range",
-        ),
         (
             TaskScene(target=SceneTarget(mode="position", position=SceneVec3(x=1.0, y=0.0, z=0.0))),
             "scene.target",
@@ -503,8 +591,45 @@ def test_supported_components_and_supported_scene_reach_engine_launch(client, tm
             SceneBoxObstacle(name="crate_1", position=SceneVec3(x=1.0, y=0.0, z=0.25)),
             SceneBoxObstacle(name="crate_2", position=SceneVec3(x=-1.0, y=0.5, z=0.25)),
         ],
+        randomization=SceneRandomization(
+            friction_range=[0.6, 1.2],
+            robot_xy_range=[-0.15, 0.15],
+            gravity_z_range=[-10.2, -9.4],
+        ),
     )
-    ids = _seed_experiment(client, scene=supported_scene)
+    ids = _seed_experiment(
+        client,
+        observations=[
+            {"name": "q", "component_type": "joint_pos", "params": {"joint_names": ["hip"]}},
+            {"name": "c", "component_type": "contact", "params": {"body_names": ["base"]}},
+        ],
+        actions=[
+            {"name": "a", "component_type": "joint_effort", "params": {"actuator_names": ["hip_motor"]}},
+        ],
+        rewards=[
+            {"name": "alive", "component_type": "constant_reward", "params": {"value": 1.0}, "weight": 1.0},
+            {"name": "torq", "component_type": "joint_torques_l2", "params": {"actuator_names": ["hip_motor"]}, "weight": -0.01},
+            {"name": "bad_c", "component_type": "undesired_contacts", "params": {"body_names": ["base"]}, "weight": -1.0},
+        ],
+        randomization=[
+            {"name": "fric", "component_type": "joint_friction_randomize", "params": {"joint_names": ["hip"]}},
+            {"name": "gain", "component_type": "actuator_gain_randomize", "params": {"actuator_names": ["hip_motor"]}},
+        ],
+        curriculum=[
+            {
+                "name": "curr",
+                "component_type": "reward_weight_curriculum",
+                "params": {
+                    "target_name": "torq",
+                    "start_weight": -0.001,
+                    "end_weight": -0.05,
+                    "start_iteration": 0,
+                    "end_iteration": 10,
+                },
+            },
+        ],
+        scene=supported_scene,
+    )
 
     worker = tmp_path / "ok_worker.py"
     worker.write_text(

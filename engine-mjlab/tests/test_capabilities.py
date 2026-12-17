@@ -12,10 +12,11 @@ import pytest
 
 from orbit_engine_mjlab.capabilities import (
     DEFAULT_CAPABILITIES_PATH,
+    EngineCapabilities,
     load_engine_capabilities,
     require_supported_component,
 )
-from orbit_engine_mjlab.smoke_spec import SpecRejected
+from orbit_engine_mjlab.smoke_spec import BUILTIN_COMPONENT_TYPES, SpecRejected
 
 
 def _extract_translator_supported_components(translate_path: Path) -> set[str]:
@@ -41,30 +42,8 @@ def _extract_translator_supported_components(translate_path: Path) -> set[str]:
 def test_load_default_capabilities_matches_translator() -> None:
     assert DEFAULT_CAPABILITIES_PATH.is_file()
     caps = load_engine_capabilities()
-    assert caps.components == frozenset(
-        {
-            "joint_pos",
-            "joint_position",
-            "constant_reward",
-            "time_out",
-            "uniform_velocity",
-            "base_lin_vel",
-            "base_ang_vel",
-            "projected_gravity",
-            "joint_vel",
-            "last_action",
-            "velocity_commands",
-            "track_lin_vel_xy",
-            "track_ang_vel_z",
-            "flat_orientation_l2",
-            "action_rate_l2",
-            "termination_penalty",
-            "bad_orientation",
-            "illegal_contact",
-            "reset_root_state",
-            "reset_joints",
-        }
-    )
+    assert caps.components == BUILTIN_COMPONENT_TYPES
+    assert len(caps.components) == 28
     assert caps.plugins is False
     assert caps.max_box_obstacles == 8
     assert caps.decimation == 4
@@ -76,6 +55,9 @@ def test_load_default_capabilities_matches_translator() -> None:
             "obstacles",
             "ground.friction",
             "reset.fall_height",
+            "scene.randomization.friction_range",
+            "scene.randomization.robot_xy_range",
+            "scene.randomization.gravity_z_range",
         }
     )
 
@@ -84,23 +66,20 @@ def test_load_default_capabilities_matches_translator() -> None:
 
 
 def test_supported_components_pass() -> None:
-    for ctype in (
-        "joint_pos",
-        "joint_position",
-        "constant_reward",
-        "time_out",
-        "uniform_velocity",
-        "base_lin_vel",
-        "track_lin_vel_xy",
-        "bad_orientation",
-        "reset_root_state",
-    ):
+    for ctype in sorted(BUILTIN_COMPONENT_TYPES):
         require_supported_component(ctype)
 
 
 def test_unsupported_builtin_component_code() -> None:
+    restricted = EngineCapabilities(
+        components=frozenset({"joint_pos", "joint_position"}),
+        plugins=False,
+        scene_supported=frozenset(),
+        max_box_obstacles=8,
+        decimation=4,
+    )
     with pytest.raises(SpecRejected) as excinfo:
-        require_supported_component("contact")
+        require_supported_component("contact", capabilities=restricted)
     assert excinfo.value.code == "UNSUPPORTED_BY_ENGINE"
     assert excinfo.value.target == "contact"
 
