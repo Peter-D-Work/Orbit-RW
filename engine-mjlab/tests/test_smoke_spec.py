@@ -357,3 +357,22 @@ def test_sha_helper_available_for_valid_plugin(tmp_path: Path) -> None:
 def test_sys_modules_guard_no_mjlab_required_for_tests() -> None:
     # Collection of this file must succeed on CPU CI without mjlab installed.
     assert "orbit_engine_mjlab.smoke_spec" in sys.modules
+
+
+def test_model_assets_dir_containment(tmp_path: Path) -> None:
+    good_root = tmp_path / "good"
+    good_root.mkdir()
+    assets_dir = good_root / "workspace" / "models" / "m1" / "original"
+    spec_path = _write_spec(good_root, model_assets_dir=str(assets_dir.resolve()))
+    assets_dir.mkdir(parents=True)
+    spec = load_smoke_spec(spec_path)
+    assert spec.model_assets_dir == assets_dir.resolve()
+
+    bad_root = tmp_path / "bad"
+    bad_root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    bad_spec_path = _write_spec(bad_root, model_assets_dir=str(outside.resolve()))
+    with pytest.raises(SpecRejected) as excinfo:
+        load_smoke_spec(bad_spec_path)
+    assert excinfo.value.code == "PATH_ESCAPE"

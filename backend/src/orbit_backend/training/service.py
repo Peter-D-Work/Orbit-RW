@@ -25,6 +25,7 @@ from orbit_backend.domain import (
     ExperimentSpec,
     ModelRevision,
     Project,
+    RobotModel,
     RunKind,
     SimulationBackend,
     TaskDefinition,
@@ -201,6 +202,7 @@ class ExperimentService:
         compiled = Repository(self._session, Artifact).get(model_rev.compiled_mjcf_artifact_id)
         if compiled is None:
             raise TrainingConfigError("compiled MJCF artifact missing")
+        model_assets_dir = self._resolve_model_assets_dir(model_rev)
 
         task_snap = task_revision_snapshot(task_rev)
         snapshot: dict[str, Any] = {
@@ -220,6 +222,7 @@ class ExperimentService:
             "task_revision": task_snap,
             "scene": task_snap["scene"],
             "compiled_mjcf_relative_path": compiled.relative_path,
+            "model_assets_dir": str(model_assets_dir) if model_assets_dir is not None else None,
         }
 
         rejection = check_task_capabilities(
@@ -331,6 +334,7 @@ class ExperimentService:
         smoke_spec = {
             "workspace_root": str(self._settings.workspace),
             "compiled_mjcf_path": str(compiled_abs),
+            "model_assets_dir": str(model_assets_dir) if model_assets_dir is not None else None,
             "task_revision": task_snap,
             "algorithm": snapshot["algorithm"],
             "num_envs": num_envs,
@@ -474,6 +478,7 @@ class ExperimentService:
         smoke_spec = {
             "workspace_root": str(self._settings.workspace),
             "compiled_mjcf_path": str(compiled_abs),
+            "model_assets_dir": snapshot.get("model_assets_dir"),
             "task_revision": task_snap,
             "algorithm": algo_snap,
             "num_envs": snapshot["num_envs"],
@@ -750,6 +755,16 @@ class ExperimentService:
         if project is None:
             raise TrainingConfigError(f"project not found: {project_id}")
         return project
+
+    def _resolve_model_assets_dir(self, model_rev: ModelRevision) -> Path | None:
+        robot = Repository(self._session, RobotModel).get(model_rev.model_id)
+        if robot is None or robot.base_asset_bundle_id is None:
+            return None
+        bundle = Repository(self._session, Artifact).get(robot.base_asset_bundle_id)
+        if bundle is None:
+            return None
+        bundle_path = self._store.resolve(bundle.relative_path)
+        return bundle_path.parent if bundle_path.parent.is_dir() else None
 
     def _run_output_dir(self, project_id: str, experiment_id: str, run_id: str) -> Path:
         return (

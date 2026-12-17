@@ -325,3 +325,52 @@ def test_list_project_checkpoints(client, tmp_path: Path) -> None:  # type: igno
     rows = response.json()
     assert len(rows) == 1
     assert rows[0]["checkpoint"]["id"] == ids["checkpoint_id"]
+
+
+def test_export_disables_mujoco_gl_and_passes_model_assets_dir(client, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
+    ids = _seed_checkpoint(client, client.app.state.settings.workspace)
+    captured = tmp_path / "captured.json"
+    probe = tmp_path / "probe_export.py"
+    probe.write_text(
+        f"""
+import json, os, sys
+from pathlib import Path
+spec_path = Path(sys.argv[sys.argv.index("--spec") + 1])
+spec = json.loads(spec_path.read_text(encoding="utf-8"))
+Path({str(captured)!r}).write_text(
+    json.dumps({{
+        "mujoco_gl": os.environ.get("MUJOCO_GL"),
+        "model_assets_dir": spec.get("model_assets_dir"),
+    }}),
+    encoding="utf-8",
+)
+sys.exit(1)
+""",
+        encoding="utf-8",
+    )
+
+    from orbit_backend.evaluation import service as service_mod
+
+    def _argv(self, *, module: str, spec_path: Path, output_dir: Path) -> list[str]:  # noqa: ANN001
+        return [sys.executable, str(probe), "--spec", str(spec_path), "--output-dir", str(output_dir)]
+
+    original = service_mod.EvaluationService._build_engine_argv
+    service_mod.EvaluationService._build_engine_argv = _argv  # type: ignore[method-assign]
+    try:
+        response = client.post(
+            f"/api/v1/checkpoints/{ids['checkpoint_id']}/exports",
+            json={"prefer_gpu": False},
+        )
+        assert response.status_code == 201, response.text
+        export_id = response.json()["id"]
+        _wait_status(
+            lambda: client.get(f"/api/v1/exports/{export_id}").json(),
+            want="failed",
+        )
+        assert captured.is_file()
+        data = json.loads(captured.read_text(encoding="utf-8"))
+        assert data["mujoco_gl"] == "disabled"
+        assert data["model_assets_dir"] is not None
+        assert Path(data["model_assets_dir"]).is_dir()
+    finally:
+        service_mod.EvaluationService._build_engine_argv = original  # type: ignore[method-assign]

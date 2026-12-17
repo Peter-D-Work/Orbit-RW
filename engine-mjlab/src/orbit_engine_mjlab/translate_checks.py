@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 from typing import Any
 
-from orbit_engine_mjlab.smoke_spec import SpecRejected
+from orbit_engine_mjlab.smoke_spec import SpecRejected, ensure_within_root
 
 _MUJOCO_PLANE_FRICTION = 1.0
 _FRICTION_TOL = 1e-6
@@ -119,3 +120,67 @@ def reject_unsupported_scene_fields(scene: dict[str, Any]) -> None:
                 ),
                 "scene.ground.friction",
             )
+
+
+def resolve_mjcf_assets_dir(
+    compiled_mjcf_path: Path,
+    *,
+    workspace_root: Path,
+    model_assets_dir: Path | None = None,
+) -> Path | None:
+    """Resolve the model archive root holding external meshes/textures for a compiled MJCF."""
+    workspace_resolved = workspace_root.resolve()
+    if model_assets_dir is not None:
+        resolved = ensure_within_root(
+            model_assets_dir,
+            workspace_resolved,
+            field_name="model_assets_dir",
+        )
+        return resolved if resolved.is_dir() else None
+
+    # ORBIT stores compiled revisions at models/<model_id>/revisions/<rev_id>/compiled.xml
+    # while original meshes/textures remain under models/<model_id>/original/.
+    if compiled_mjcf_path.parent.parent.name != "revisions":
+        return None
+    candidate = compiled_mjcf_path.parent.parent.parent / "original"
+    if candidate.is_symlink() or not candidate.is_dir():
+        return None
+    resolved = candidate.resolve()
+    try:
+        resolved.relative_to(workspace_resolved)
+    except ValueError:
+        return None
+    return resolved
+
+
+def collect_mjcf_assets(
+    compiled_mjcf_path: Path,
+    *,
+    workspace_root: Path,
+    model_assets_dir: Path | None = None,
+) -> dict[str, bytes]:
+    """Load non-XML model assets into a relative-path dict for ``mujoco.MjSpec.from_file``."""
+    asset_root = resolve_mjcf_assets_dir(
+        compiled_mjcf_path,
+        workspace_root=workspace_root,
+        model_assets_dir=model_assets_dir,
+    )
+    if asset_root is None:
+        return {}
+
+    workspace_resolved = workspace_root.resolve()
+    assets: dict[str, bytes] = {}
+    for entry in sorted(asset_root.rglob("*")):
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        if entry.suffix.lower() == ".xml":
+            continue
+        resolved_entry = entry.resolve()
+        try:
+            resolved_entry.relative_to(asset_root)
+            resolved_entry.relative_to(workspace_resolved)
+        except ValueError:
+            continue
+        rel = entry.relative_to(asset_root).as_posix()
+        assets[rel] = entry.read_bytes()
+    return assets
