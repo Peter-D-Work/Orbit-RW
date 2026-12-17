@@ -104,7 +104,12 @@ class Settings:
             workspace=Path(workspace).expanduser().resolve(),
             bind_host=source.get("ORBIT_HOST") or DEFAULT_BIND_HOST,
             access_token=(source.get("ORW_ACCESS_TOKEN") or "").strip() or None,
-            engine_python=Path(engine_python_raw).expanduser().resolve() if engine_python_raw else None,
+            # Keep symlinks intact so venv bin/python still discovers its pyvenv.cfg.
+            engine_python=(
+                Path(os.path.abspath(Path(engine_python_raw).expanduser()))
+                if engine_python_raw
+                else None
+            ),
             engine_root=Path(engine_root_raw).expanduser().resolve() if engine_root_raw else None,
             engine_check_timeout_s=timeout,
         )
