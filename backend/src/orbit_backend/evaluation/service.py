@@ -20,6 +20,7 @@ from orbit_backend.domain import (
     ExperimentRun,
     ExperimentSpec,
     ModelRevision,
+    RobotModel,
     TaskRevision,
 )
 from orbit_backend.envdiag.service import resolve_engine_root
@@ -116,6 +117,9 @@ class EvaluationService:
         spec = {
             "workspace_root": str(self._settings.workspace),
             "compiled_mjcf_path": str(ctx["compiled_mjcf_path"]),
+            "model_assets_dir": (
+                str(ctx["model_assets_dir"]) if ctx["model_assets_dir"] is not None else None
+            ),
             "task_revision": ctx["task_revision"],
             "checkpoint_path": str(ckpt_local),
             "output_dir": str(output_dir),
@@ -191,6 +195,9 @@ class EvaluationService:
         spec = {
             "workspace_root": str(self._settings.workspace),
             "compiled_mjcf_path": str(ctx["compiled_mjcf_path"]),
+            "model_assets_dir": (
+                str(ctx["model_assets_dir"]) if ctx["model_assets_dir"] is not None else None
+            ),
             "task_revision": ctx["task_revision"],
             "checkpoint_path": str(ckpt_local),
             "checkpoint_id": checkpoint_id,
@@ -210,7 +217,7 @@ class EvaluationService:
             output_dir=output_dir,
         )
         env = os.environ.copy()
-        env["MUJOCO_GL"] = "osmesa"
+        env["MUJOCO_GL"] = "disabled"
         env["ORBIT_WORKSPACE"] = str(self._settings.workspace)
 
         pending = {
@@ -378,6 +385,14 @@ class EvaluationService:
 
         checkpoint_path = self._store.resolve(art.relative_path)
         compiled_path = self._store.resolve(compiled.relative_path)
+        model_assets_dir: Path | None = None
+        robot = Repository(self._session, RobotModel).get(model_rev.model_id)
+        if robot is not None and robot.base_asset_bundle_id is not None:
+            bundle = Repository(self._session, Artifact).get(robot.base_asset_bundle_id)
+            if bundle is not None:
+                bundle_dir = self._store.resolve(bundle.relative_path).parent
+                if bundle_dir.is_dir():
+                    model_assets_dir = bundle_dir
         return {
             "checkpoint": ckpt,
             "checkpoint_path": checkpoint_path,
@@ -386,6 +401,7 @@ class EvaluationService:
             "model_revision_id": model_rev.id,
             "task_revision": task_revision_snapshot(task_rev),
             "compiled_mjcf_path": compiled_path,
+            "model_assets_dir": model_assets_dir,
         }
 
     def _gpu_available_for_eval(self) -> bool:

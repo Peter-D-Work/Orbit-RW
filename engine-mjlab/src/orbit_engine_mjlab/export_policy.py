@@ -156,6 +156,7 @@ def _compare_pt_onnx(
 
 
 def run_export(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -> dict[str, Any]:
+    os.environ.setdefault("MUJOCO_GL", "disabled")
     import torch
     from mjlab.envs import ManagerBasedRlEnv
     from mjlab.rl import MjlabOnPolicyRunner, RslRlVecEnvWrapper
@@ -168,7 +169,6 @@ def run_export(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -> di
     device = str(raw.get("device") or "cpu")
     if device.startswith("cuda") and not torch.cuda.is_available():
         device = "cpu"
-    os.environ.setdefault("MUJOCO_GL", "osmesa")
 
     checkpoint = Path(str(raw["checkpoint_path"])).resolve()
     checkpoint = ensure_within_root(checkpoint, smoke.output_dir, field_name="checkpoint_path")

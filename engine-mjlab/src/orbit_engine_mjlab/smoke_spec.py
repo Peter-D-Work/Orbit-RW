@@ -83,6 +83,7 @@ class SmokeSpec:
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
     algorithm: dict[str, Any] | None = None
     save_interval: int | None = None
+    model_assets_dir: Path | None = None
 
 
 def build_launch_argv(
@@ -358,6 +359,24 @@ def load_smoke_spec(spec_path: str | Path) -> SmokeSpec:
         if resume.suffix != ".pt":
             raise SpecRejected("PATH_ESCAPE", "resume_checkpoint must be a .pt file", str(resume))
 
+    assets_dir_raw = raw.get("model_assets_dir")
+    model_assets_dir: Path | None
+    if assets_dir_raw is None:
+        model_assets_dir = None
+    else:
+        assets_dir_path = ensure_within_root(
+            _resolve_absolute(assets_dir_raw, field_name="model_assets_dir"),
+            workspace_root,
+            field_name="model_assets_dir",
+        )
+        if not assets_dir_path.is_dir():
+            raise SpecRejected(
+                "PATH_ESCAPE",
+                f"model_assets_dir missing: {assets_dir_path}",
+                str(assets_dir_path),
+            )
+        model_assets_dir = assets_dir_path
+
     task_revision = raw.get("task_revision")
     if not isinstance(task_revision, dict):
         raise SpecRejected("BINDING_INCOMPLETE", "task_revision must be an object", "task_revision")
@@ -419,6 +438,7 @@ def load_smoke_spec(spec_path: str | Path) -> SmokeSpec:
         raw=raw,
         algorithm=resolved_algorithm,
         save_interval=save_interval,
+        model_assets_dir=model_assets_dir,
     )
 
 

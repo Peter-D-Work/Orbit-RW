@@ -54,6 +54,7 @@ from orbit_engine_mjlab.smoke_spec import (
     actuator_to_joint_map,
 )
 from orbit_engine_mjlab.translate_checks import (
+    collect_mjcf_assets,
     float_pair,
     reject_unsupported_scene_fields,
     resolve_decimation,
@@ -158,7 +159,15 @@ def _robot_entity_cfg(spec: SmokeSpec) -> EntityCfg:
     else:
         init_joint_pos = {".*": 0.0}
 
+    assets = collect_mjcf_assets(
+        mjcf_path,
+        workspace_root=spec.workspace_root,
+        model_assets_dir=spec.model_assets_dir,
+    )
+
     def spec_fn() -> mujoco.MjSpec:
+        if assets:
+            return mujoco.MjSpec.from_file(str(mjcf_path), assets=assets)
         return mujoco.MjSpec.from_file(str(mjcf_path))
 
     return EntityCfg(
