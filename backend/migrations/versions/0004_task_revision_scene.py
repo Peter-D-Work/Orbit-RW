@@ -19,7 +19,7 @@ branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 _DEFAULT_SCENE = {
-    "ground": {"size_x": 10.0, "size_y": 10.0, "friction": 0.8},
+    "ground": {"size_x": 10.0, "size_y": 10.0, "friction": 1.0},
     "robot_init": {
         "position": {"x": 0.0, "y": 0.0, "z": 0.0},
         "orientation": {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0},

@@ -199,21 +199,30 @@ def check_task_capabilities(
         defaults = default_task_scene()
 
         ground = scene.get("ground")
-        if (
-            "ground.friction" not in caps.scene_supported
-            and "scene.ground.friction" not in caps.scene_supported
-            and isinstance(ground, dict)
-            and ground.get("friction") is not None
-            and _float_differs(ground["friction"], defaults.ground.friction)
-        ):
-            return CapabilityRejection(
-                code="UNSUPPORTED_BY_ENGINE",
-                message=(
-                    f"mjlab engine does not execute ground.friction={ground['friction']} "
-                    f"(default {defaults.ground.friction})"
-                ),
-                target="scene.ground.friction",
-            )
+        friction_supported = (
+            "ground.friction" in caps.scene_supported or "scene.ground.friction" in caps.scene_supported
+        )
+        if isinstance(ground, dict) and ground.get("friction") is not None:
+            if friction_supported:
+                # mjlab 1.3.0 plane terrain has no friction knob; only MuJoCo default 1.0 is executable.
+                if _float_differs(ground["friction"], 1.0):
+                    return CapabilityRejection(
+                        code="UNSUPPORTED_BY_ENGINE",
+                        message=(
+                            f"mjlab 1.3.0 can only execute ground.friction=1.0 "
+                            f"(got {ground['friction']})"
+                        ),
+                        target="scene.ground.friction",
+                    )
+            elif _float_differs(ground["friction"], defaults.ground.friction):
+                return CapabilityRejection(
+                    code="UNSUPPORTED_BY_ENGINE",
+                    message=(
+                        f"mjlab engine does not execute ground.friction={ground['friction']} "
+                        f"(default {defaults.ground.friction})"
+                    ),
+                    target="scene.ground.friction",
+                )
 
         randomization = scene.get("randomization")
         if (

@@ -42,13 +42,41 @@ def test_load_default_capabilities_matches_translator() -> None:
     assert DEFAULT_CAPABILITIES_PATH.is_file()
     caps = load_engine_capabilities()
     assert caps.components == frozenset(
-        {"joint_pos", "joint_position", "constant_reward", "time_out"}
+        {
+            "joint_pos",
+            "joint_position",
+            "constant_reward",
+            "time_out",
+            "uniform_velocity",
+            "base_lin_vel",
+            "base_ang_vel",
+            "projected_gravity",
+            "joint_vel",
+            "last_action",
+            "velocity_commands",
+            "track_lin_vel_xy",
+            "track_ang_vel_z",
+            "flat_orientation_l2",
+            "action_rate_l2",
+            "termination_penalty",
+            "bad_orientation",
+            "illegal_contact",
+            "reset_root_state",
+            "reset_joints",
+        }
     )
     assert caps.plugins is False
     assert caps.max_box_obstacles == 8
     assert caps.decimation == 4
     assert caps.scene_supported == frozenset(
-        {"physics.timestep", "physics.gravity", "robot_init", "obstacles"}
+        {
+            "physics.timestep",
+            "physics.gravity",
+            "robot_init",
+            "obstacles",
+            "ground.friction",
+            "reset.fall_height",
+        }
     )
 
     translate_path = Path(__file__).resolve().parents[1] / "src" / "orbit_engine_mjlab" / "translate.py"
@@ -56,15 +84,25 @@ def test_load_default_capabilities_matches_translator() -> None:
 
 
 def test_supported_components_pass() -> None:
-    for ctype in ("joint_pos", "joint_position", "constant_reward", "time_out"):
+    for ctype in (
+        "joint_pos",
+        "joint_position",
+        "constant_reward",
+        "time_out",
+        "uniform_velocity",
+        "base_lin_vel",
+        "track_lin_vel_xy",
+        "bad_orientation",
+        "reset_root_state",
+    ):
         require_supported_component(ctype)
 
 
 def test_unsupported_builtin_component_code() -> None:
     with pytest.raises(SpecRejected) as excinfo:
-        require_supported_component("base_lin_vel")
+        require_supported_component("contact")
     assert excinfo.value.code == "UNSUPPORTED_BY_ENGINE"
-    assert excinfo.value.target == "base_lin_vel"
+    assert excinfo.value.target == "contact"
 
 
 def test_plugin_component_rejected_as_unsupported_by_engine() -> None:
