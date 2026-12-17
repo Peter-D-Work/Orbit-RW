@@ -6,6 +6,7 @@ from typing import Any
 
 import mujoco
 import torch
+import warp as wp
 
 from mjlab.actuator.xml_actuator import XmlActuatorCfg
 from mjlab.entity import Entity, EntityArticulationInfoCfg, EntityCfg
@@ -15,9 +16,11 @@ from mjlab.envs.mdp import (
     bad_orientation,
     base_ang_vel,
     base_lin_vel,
+    dr,
     flat_orientation_l2,
     generated_commands,
     is_terminated,
+    joint_torques_l2,
     last_action,
     projected_gravity,
     reset_joints_by_offset,
@@ -25,9 +28,10 @@ from mjlab.envs.mdp import (
     root_height_below_minimum,
     time_out,
 )
-from mjlab.envs.mdp.actions import JointPositionActionCfg
+from mjlab.envs.mdp.actions import JointEffortActionCfg, JointPositionActionCfg
 from mjlab.managers.action_manager import ActionTermCfg
-from mjlab.managers.event_manager import EventTermCfg
+from mjlab.managers.curriculum_manager import CurriculumTermCfg
+from mjlab.managers.event_manager import EventTermCfg, requires_model_fields
 from mjlab.managers.observation_manager import ObservationGroupCfg, ObservationTermCfg
 from mjlab.managers.reward_manager import RewardTermCfg
 from mjlab.managers.scene_entity_config import SceneEntityCfg
@@ -48,14 +52,20 @@ from orbit_engine_mjlab.capabilities import (
     load_engine_capabilities,
     require_supported_component,
 )
+from orbit_engine_mjlab.ppo_config import validate_algorithm_profile
 from orbit_engine_mjlab.smoke_spec import (
-    SpecRejected,
     SmokeSpec,
+    SpecRejected,
     actuator_to_joint_map,
+    extract_mjcf_names,
 )
 from orbit_engine_mjlab.translate_checks import (
     collect_mjcf_assets,
+    compute_curriculum_weight,
     float_pair,
+    parse_reward_weight_curriculum,
+    parse_scale_range,
+    parse_scene_randomization,
     reject_unsupported_scene_fields,
     resolve_decimation,
 )
@@ -63,6 +73,12 @@ from orbit_engine_mjlab.translate_checks import (
 _SUPPORTED_TYPES: frozenset[str] = load_engine_capabilities().components
 
 _ROBOT_ENTITY = "robot"
+
+
+def _resolve_env_ids(env: Any, env_ids: torch.Tensor | slice | None) -> torch.Tensor:
+    if env_ids is None or isinstance(env_ids, slice):
+        return torch.arange(env.num_envs, device=env.device, dtype=torch.int)
+    return env_ids.to(env.device, dtype=torch.int)
 
 
 def joint_pos(
@@ -81,6 +97,193 @@ def joint_vel(
     """Absolute joint velocities for selected joints."""
     asset: Entity = env.scene[asset_cfg.name]
     return asset.data.joint_vel[:, asset_cfg.joint_ids]
+
+
+def contact_obs(env: Any, sensor_name: str) -> torch.Tensor:
+    """Binary per-body contact indicator ``[num_envs, num_bodies]`` from a ContactSensor."""
+    sensor = env.scene[sensor_name]
+    found = sensor.data.found
+    assert found is not None
+    return (found > 0).to(dtype=torch.float32)
+
+
+class sensor_reading:
+    """Read raw named MuJoCo sensor slices as a 2D ``[num_envs, dim]`` float tensor."""
+
+    def __init__(self, cfg: ObservationTermCfg, env: Any) -> None:
+        sensor_names = tuple(cfg.params["sensor_names"])
+        entity_name = str(cfg.params.get("entity_name", _ROBOT_ENTITY))
+        mj_model = env.sim.mj_model
+        slices: list[tuple[int, int]] = []
+        for sname in sensor_names:
+            prefixed = f"{entity_name}/{sname}"
+            sid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_SENSOR, prefixed)
+            if sid < 0:
+                sid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_SENSOR, sname)
+            if sid < 0:
+                raise SpecRejected("NAME_MISSING", f"sensor not in compiled model: {sname}", sname)
+            start = int(mj_model.sensor_adr[sid])
+            dim = int(mj_model.sensor_dim[sid])
+            slices.append((start, start + dim))
+        self._slices = tuple(slices)
+
+    def __call__(
+        self,
+        env: Any,
+        sensor_names: tuple[str, ...],
+        entity_name: str = _ROBOT_ENTITY,
+    ) -> torch.Tensor:
+        del sensor_names, entity_name
+        sensordata = env.sim.data.sensordata
+        chunks = [sensordata[:, start:end] for start, end in self._slices]
+        out = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=-1)
+        if out.ndim == 1:
+            out = out.unsqueeze(-1)
+        return out.to(dtype=torch.float32)
+
+
+def undesired_contacts(
+    env: Any,
+    sensor_name: str,
+    force_threshold: float = 1.0,
+) -> torch.Tensor:
+    """Count monitored bodies experiencing contact above ``force_threshold``."""
+    sensor = env.scene[sensor_name]
+    data = sensor.data
+    if data.force_history is not None:
+        force_mag = torch.norm(data.force_history, dim=-1)  # [B, N, H]
+        in_contact = (force_mag > force_threshold).any(dim=-1)  # [B, N]
+        return in_contact.to(dtype=torch.float32).sum(dim=-1)
+    assert data.found is not None
+    return (data.found > 0).to(dtype=torch.float32).sum(dim=-1)
+
+
+@requires_model_fields("actuator_gainprm", "actuator_biasprm")
+def actuator_gain_randomize(
+    env: Any,
+    env_ids: torch.Tensor | slice | None,
+    gain_scale: tuple[float, float],
+    asset_cfg: SceneEntityCfg = SceneEntityCfg(_ROBOT_ENTITY),
+) -> None:
+    """Scale ``actuator_gainprm[..., 0]`` and ``actuator_biasprm[..., 1:3]`` for XML actuators."""
+    asset: Entity = env.scene[asset_cfg.name]
+    resolved_env_ids = _resolve_env_ids(env, env_ids)
+    assert asset.indexing.ctrl_ids is not None
+    ctrl_ids = asset.indexing.ctrl_ids[asset_cfg.actuator_ids]
+    if ctrl_ids.ndim == 0:
+        ctrl_ids = ctrl_ids.unsqueeze(0)
+    low, high = float(gain_scale[0]), float(gain_scale[1])
+    samples = low + (high - low) * torch.rand(
+        (len(resolved_env_ids), len(ctrl_ids)),
+        device=env.device,
+        dtype=torch.float32,
+    )
+    default_gainprm = env.sim.get_default_field("actuator_gainprm")
+    default_biasprm = env.sim.get_default_field("actuator_biasprm")
+    env_grid, act_grid = torch.meshgrid(resolved_env_ids, ctrl_ids, indexing="ij")
+    env.sim.model.actuator_gainprm[env_grid, act_grid, 0] = (
+        default_gainprm[ctrl_ids, 0].unsqueeze(0) * samples
+    )
+    env.sim.model.actuator_biasprm[env_grid, act_grid, 1] = (
+        default_biasprm[ctrl_ids, 1].unsqueeze(0) * samples
+    )
+    env.sim.model.actuator_biasprm[env_grid, act_grid, 2] = (
+        default_biasprm[ctrl_ids, 2].unsqueeze(0) * samples
+    )
+
+
+@requires_model_fields("geom_friction")
+def scene_friction_randomize(
+    env: Any,
+    env_ids: torch.Tensor | slice | None,
+    friction_range: tuple[float, float],
+) -> None:
+    """Randomize tangential contact friction per environment across scene geoms."""
+    resolved_env_ids = _resolve_env_ids(env, env_ids)
+    low, high = float(friction_range[0]), float(friction_range[1])
+    samples = low + (high - low) * torch.rand(
+        (len(resolved_env_ids),),
+        device=env.device,
+        dtype=torch.float32,
+    )
+    env.sim.model.geom_friction[resolved_env_ids, :, 0] = samples.unsqueeze(1)
+
+
+class scene_gravity_z_randomize:
+    """Randomize per-environment gravity Z while preserving CUDA graph safety."""
+
+    def __init__(self, cfg: EventTermCfg, env: Any) -> None:
+        del cfg
+        self._ensure_per_world_gravity(env)
+
+    @staticmethod
+    def _ensure_per_world_gravity(env: Any) -> None:
+        wp_opt = env.sim.wp_model.opt
+        cur = wp_opt.gravity
+        if cur.shape[0] == env.num_envs and cur.strides[0] != 0:
+            return
+        base_g = env.sim.mj_model.opt.gravity
+        with wp.ScopedDevice(env.sim.wp_device):
+            expanded = wp.array(
+                [wp.vec3(float(base_g[0]), float(base_g[1]), float(base_g[2]))] * env.num_envs,
+                dtype=wp.vec3,
+                device=env.sim.wp_device,
+            )
+        wp_opt.gravity = expanded
+        env.sim._model_bridge.clear_cache()
+        env.sim.create_graph()
+
+    def __call__(
+        self,
+        env: Any,
+        env_ids: torch.Tensor | slice | None,
+        gravity_z_range: tuple[float, float],
+    ) -> None:
+        self._ensure_per_world_gravity(env)
+        resolved_env_ids = _resolve_env_ids(env, env_ids)
+        low, high = float(gravity_z_range[0]), float(gravity_z_range[1])
+        gz = low + (high - low) * torch.rand(
+            (len(resolved_env_ids),),
+            device=env.device,
+            dtype=torch.float32,
+        )
+        env.sim.model.opt.gravity[resolved_env_ids, 2] = gz
+
+
+class reward_weight_curriculum:
+    """Linearly schedule a reward term's weight over ``[start_step, end_step]``."""
+
+    def __init__(self, cfg: CurriculumTermCfg, env: Any) -> None:
+        target_name = str(cfg.params["target_name"])
+        self._term_cfg = env.reward_manager.get_term_cfg(target_name)
+        self._term_cfg.weight = compute_curriculum_weight(
+            int(env.common_step_counter),
+            start_weight=float(cfg.params["start_weight"]),
+            end_weight=float(cfg.params["end_weight"]),
+            start_step=int(cfg.params["start_step"]),
+            end_step=int(cfg.params["end_step"]),
+        )
+
+    def __call__(
+        self,
+        env: Any,
+        env_ids: torch.Tensor | slice | None,
+        target_name: str,
+        start_weight: float,
+        end_weight: float,
+        start_step: int,
+        end_step: int,
+    ) -> torch.Tensor:
+        del env_ids, target_name
+        weight = compute_curriculum_weight(
+            int(env.common_step_counter),
+            start_weight=float(start_weight),
+            end_weight=float(end_weight),
+            start_step=int(start_step),
+            end_step=int(end_step),
+        )
+        self._term_cfg.weight = weight
+        return torch.tensor(weight, device=env.device, dtype=torch.float32)
 
 
 def constant_reward(env: Any, value: float = 0.0) -> torch.Tensor:
@@ -110,6 +313,49 @@ def _string_list(value: Any, *, default: list[str]) -> list[str]:
     return list(value)
 
 
+def _validate_names_present(names: list[str], *, allowed: set[str], kind: str) -> None:
+    for item_name in names:
+        if item_name not in allowed:
+            raise SpecRejected("NAME_MISSING", f"{kind} not in compiled model: {item_name}", item_name)
+
+
+def _resolve_actuator_joint_targets(
+    actuator_names: list[str],
+    *,
+    act_map: dict[str, str],
+    controlled_joints: list[str],
+) -> list[str]:
+    joint_targets: list[str] = []
+    for act_name in actuator_names:
+        if act_name in act_map:
+            joint_targets.append(act_map[act_name])
+        elif act_name in controlled_joints:
+            joint_targets.append(act_name)
+        else:
+            raise SpecRejected("NAME_MISSING", f"actuator/joint missing: {act_name}", act_name)
+    return joint_targets
+
+
+def _unique_key(mapping: dict[str, Any], preferred: str, *, prefix: str | None = None) -> str:
+    candidate = preferred if preferred not in mapping else (f"{prefix}__{preferred}" if prefix else preferred)
+    if candidate not in mapping:
+        return candidate
+    idx = 2
+    while f"{candidate}__{idx}" in mapping:
+        idx += 1
+    return f"{candidate}__{idx}"
+
+
+def _unique_sensor_name(used: set[str], preferred: str) -> str:
+    candidate = preferred
+    idx = 2
+    while candidate in used:
+        candidate = f"{preferred}__{idx}"
+        idx += 1
+    used.add(candidate)
+    return candidate
+
+
 def _component_items(task_revision: dict[str, Any], section: str) -> list[dict[str, Any]]:
     items = task_revision.get(section) or []
     if not isinstance(items, list):
@@ -122,6 +368,7 @@ def _require_supported(component_type: str) -> None:
 
 
 def _robot_asset_cfg(params: dict[str, Any], *, joint_names: list[str] | None = None) -> SceneEntityCfg:
+    del params
     if joint_names is not None:
         return SceneEntityCfg(_ROBOT_ENTITY, joint_names=tuple(joint_names))
     return SceneEntityCfg(_ROBOT_ENTITY)
@@ -236,11 +483,21 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
     binding = _binding(task)
     scene = _scene_dict(task)
     reject_unsupported_scene_fields(scene)
+    scene_rand = parse_scene_randomization(scene)
 
-    act_map = actuator_to_joint_map(spec.compiled_mjcf_path)
+    physics = scene.get("physics") or {}
+    gravity = physics.get("gravity") or {}
+    timestep = float(physics.get("timestep", 0.005))
+    decimation = resolve_decimation(task, timestep=timestep)
+
+    catalog = extract_mjcf_names(spec.compiled_mjcf_path)
+    act_map = dict(catalog.actuator_targets)
     controlled_joints = list(binding.get("controlled_joints") or [])
     if not controlled_joints:
         controlled_joints = [act_map[a] for a in binding.get("actuators") or [] if a in act_map]
+
+    sensors: list[ContactSensorCfg] = []
+    used_sensor_names: set[str] = set()
 
     # Commands
     commands: dict[str, Any] = {}
@@ -323,6 +580,51 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                 params={"command_name": velocity_command_name},
                 scale=scale,
             )
+        elif ctype == "contact":
+            default_bodies = list(binding.get("contact_bodies") or []) or sorted(catalog.bodies)
+            body_names = _string_list(params.get("body_names"), default=default_bodies)
+            if not body_names:
+                raise SpecRejected(
+                    "BINDING_INCOMPLETE",
+                    "contact observation requires body_names or model bodies",
+                    ctype,
+                )
+            _validate_names_present(body_names, allowed=catalog.bodies, kind="body")
+            sensor_name = _unique_sensor_name(used_sensor_names, f"obs_contact__{name}")
+            sensors.append(
+                ContactSensorCfg(
+                    name=sensor_name,
+                    primary=ContactMatch(
+                        mode="body",
+                        pattern=tuple(body_names),
+                        entity=_ROBOT_ENTITY,
+                    ),
+                    secondary=None,
+                    fields=("found",),
+                    reduce="maxforce",
+                    num_slots=1,
+                )
+            )
+            obs_terms[name] = ObservationTermCfg(
+                func=contact_obs,
+                params={"sensor_name": sensor_name},
+                scale=scale,
+            )
+        elif ctype == "sensor_reading":
+            default_sensors = list(binding.get("pose_sensors") or []) or sorted(catalog.sensors)
+            sensor_names = _string_list(params.get("sensor_names"), default=default_sensors)
+            if not sensor_names:
+                raise SpecRejected(
+                    "BINDING_INCOMPLETE",
+                    "sensor_reading requires sensor_names or compiled model sensors",
+                    ctype,
+                )
+            _validate_names_present(sensor_names, allowed=catalog.sensors, kind="sensor")
+            obs_terms[name] = ObservationTermCfg(
+                func=sensor_reading,
+                params={"sensor_names": tuple(sensor_names), "entity_name": _ROBOT_ENTITY},
+                scale=scale,
+            )
         else:
             raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported observation: {ctype}", ctype)
 
@@ -336,7 +638,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
         ),
     }
 
-    # Actions — mjlab JointPositionActionCfg.actuator_names matches joint names.
+    # Actions — mjlab JointPositionActionCfg / JointEffortActionCfg actuator_names match joint names.
     actions: dict[str, ActionTermCfg] = {}
     for item in _component_items(task, "actions"):
         ctype = str(item["component_type"])
@@ -348,14 +650,13 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                 params.get("actuator_names"),
                 default=list(binding.get("actuators") or []),
             )
-            joint_targets: list[str] = []
-            for act_name in actuator_names:
-                if act_name in act_map:
-                    joint_targets.append(act_map[act_name])
-                elif act_name in controlled_joints:
-                    joint_targets.append(act_name)
-                else:
-                    raise SpecRejected("NAME_MISSING", f"actuator/joint missing: {act_name}", act_name)
+            joint_targets = _resolve_actuator_joint_targets(
+                actuator_names,
+                act_map=act_map,
+                controlled_joints=controlled_joints,
+            )
+            if not joint_targets:
+                raise SpecRejected("BINDING_INCOMPLETE", "joint_position requires actuators", ctype)
             scale = float(params.get("scale", 0.5))
             use_default_offset = bool(params.get("use_default_offset", True))
             actions[name] = JointPositionActionCfg(
@@ -363,6 +664,24 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                 actuator_names=tuple(joint_targets),
                 scale=scale,
                 use_default_offset=use_default_offset,
+            )
+        elif ctype == "joint_effort":
+            actuator_names = _string_list(
+                params.get("actuator_names"),
+                default=list(binding.get("actuators") or []),
+            )
+            joint_targets = _resolve_actuator_joint_targets(
+                actuator_names,
+                act_map=act_map,
+                controlled_joints=controlled_joints,
+            )
+            if not joint_targets:
+                raise SpecRejected("BINDING_INCOMPLETE", "joint_effort requires actuators", ctype)
+            scale = float(params.get("scale", 1.0))
+            actions[name] = JointEffortActionCfg(
+                entity_name=_ROBOT_ENTITY,
+                actuator_names=tuple(joint_targets),
+                scale=scale,
             )
         else:
             raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported action: {ctype}", ctype)
@@ -427,6 +746,63 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
             )
         elif ctype == "action_rate_l2":
             rewards[name] = RewardTermCfg(func=action_rate_l2, weight=weight)
+        elif ctype == "joint_torques_l2":
+            default_actuators = list(binding.get("actuators") or []) or sorted(catalog.actuators)
+            actuator_names = _string_list(params.get("actuator_names"), default=default_actuators)
+            if not actuator_names:
+                raise SpecRejected(
+                    "BINDING_INCOMPLETE",
+                    "joint_torques_l2 requires actuator_names or role_binding.actuators",
+                    ctype,
+                )
+            _validate_names_present(actuator_names, allowed=catalog.actuators, kind="actuator")
+            rewards[name] = RewardTermCfg(
+                func=joint_torques_l2,
+                weight=weight,
+                params={
+                    "asset_cfg": SceneEntityCfg(
+                        _ROBOT_ENTITY,
+                        actuator_names=list(actuator_names),
+                    ),
+                },
+            )
+        elif ctype == "undesired_contacts":
+            body_names = _string_list(
+                params.get("body_names"),
+                default=list(binding.get("contact_bodies") or []),
+            )
+            if not body_names:
+                raise SpecRejected(
+                    "BINDING_INCOMPLETE",
+                    "undesired_contacts requires body_names or role_binding.contact_bodies",
+                    ctype,
+                )
+            _validate_names_present(body_names, allowed=catalog.bodies, kind="body")
+            sensor_name = _unique_sensor_name(used_sensor_names, f"undesired_contacts__{name}")
+            sensors.append(
+                ContactSensorCfg(
+                    name=sensor_name,
+                    primary=ContactMatch(
+                        mode="body",
+                        pattern=tuple(body_names),
+                        entity=_ROBOT_ENTITY,
+                    ),
+                    secondary=None,
+                    fields=("found", "force"),
+                    reduce="maxforce",
+                    num_slots=1,
+                    history_length=decimation,
+                )
+            )
+            force_threshold = float(params.get("force_threshold", 1.0))
+            rewards[name] = RewardTermCfg(
+                func=undesired_contacts,
+                weight=weight,
+                params={
+                    "sensor_name": sensor_name,
+                    "force_threshold": force_threshold,
+                },
+            )
         elif ctype == "termination_penalty":
             rewards[name] = RewardTermCfg(func=is_terminated, weight=weight)
         else:
@@ -438,7 +814,6 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
 
     # Terminations + contact sensors for illegal_contact
     terminations: dict[str, TerminationTermCfg] = {}
-    sensors: list[ContactSensorCfg] = []
     max_episode_steps = 200
     for item in _component_items(task, "terminations"):
         ctype = str(item["component_type"])
@@ -469,7 +844,8 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                     "illegal_contact requires body_names or role_binding.contact_bodies",
                     ctype,
                 )
-            sensor_name = f"illegal_contact__{name}"
+            _validate_names_present(body_names, allowed=catalog.bodies, kind="body")
+            sensor_name = _unique_sensor_name(used_sensor_names, f"illegal_contact__{name}")
             sensors.append(
                 ContactSensorCfg(
                     name=sensor_name,
@@ -511,17 +887,24 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
 
     # Events
     events: dict[str, EventTermCfg] = {}
+    has_reset_root_state = False
+    root_xy_pose_range: dict[str, tuple[float, float]] = (
+        {"x": scene_rand.robot_xy_range, "y": scene_rand.robot_xy_range}
+        if scene_rand.robot_xy_range is not None
+        else {}
+    )
     for item in _component_items(task, "events"):
         ctype = str(item["component_type"])
         _require_supported(ctype)
         params = item.get("params") or {}
         name = str(item.get("name") or ctype)
         if ctype == "reset_root_state":
+            has_reset_root_state = True
             events[name] = EventTermCfg(
                 func=reset_root_state_uniform,
                 mode="reset",
                 params={
-                    "pose_range": {},
+                    "pose_range": dict(root_xy_pose_range),
                     "velocity_range": {},
                     "asset_cfg": _robot_asset_cfg(params),
                 },
@@ -545,15 +928,118 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
         else:
             raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported event: {ctype}", ctype)
 
-    # Reject unsupported non-empty optional sections early.
-    for section in ("randomization", "curriculum"):
-        for item in _component_items(task, section):
-            _require_supported(str(item["component_type"]))
+    # Randomization (mapped to EventManager reset terms)
+    for item in _component_items(task, "randomization"):
+        ctype = str(item["component_type"])
+        _require_supported(ctype)
+        params = item.get("params") or {}
+        name = str(item.get("name") or ctype)
+        if ctype == "joint_friction_randomize":
+            joint_names = _string_list(params.get("joint_names"), default=controlled_joints)
+            if not joint_names:
+                raise SpecRejected(
+                    "BINDING_INCOMPLETE",
+                    "joint_friction_randomize requires joint_names or controlled_joints",
+                    ctype,
+                )
+            _validate_names_present(joint_names, allowed=catalog.joints, kind="joint")
+            friction_scale = parse_scale_range(
+                params.get("friction_scale"),
+                default=(0.5, 1.5),
+                field_name="friction_scale",
+            )
+            event_key = _unique_key(events, name, prefix="rand")
+            events[event_key] = EventTermCfg(
+                func=dr.joint_friction,
+                mode="reset",
+                params={
+                    "ranges": friction_scale,
+                    "operation": "scale",
+                    "distribution": "uniform",
+                    "asset_cfg": _robot_asset_cfg(params, joint_names=joint_names),
+                },
+            )
+        elif ctype == "actuator_gain_randomize":
+            default_actuators = list(binding.get("actuators") or []) or sorted(catalog.actuators)
+            actuator_names = _string_list(params.get("actuator_names"), default=default_actuators)
+            if not actuator_names:
+                raise SpecRejected(
+                    "BINDING_INCOMPLETE",
+                    "actuator_gain_randomize requires actuator_names or role_binding.actuators",
+                    ctype,
+                )
+            _validate_names_present(actuator_names, allowed=catalog.actuators, kind="actuator")
+            gain_scale = parse_scale_range(
+                params.get("gain_scale"),
+                default=(0.8, 1.2),
+                field_name="gain_scale",
+            )
+            event_key = _unique_key(events, name, prefix="rand")
+            events[event_key] = EventTermCfg(
+                func=actuator_gain_randomize,
+                mode="reset",
+                params={
+                    "gain_scale": gain_scale,
+                    "asset_cfg": SceneEntityCfg(
+                        _ROBOT_ENTITY,
+                        actuator_names=list(actuator_names),
+                    ),
+                },
+            )
+        else:
+            raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported randomization: {ctype}", ctype)
 
-    physics = scene.get("physics") or {}
-    gravity = physics.get("gravity") or {}
-    timestep = float(physics.get("timestep", 0.005))
-    decimation = resolve_decimation(task, timestep=timestep)
+    # Scene-level randomization (only active when corresponding range is non-null)
+    if scene_rand.robot_xy_range is not None and not has_reset_root_state:
+        events[_unique_key(events, "scene_robot_xy_randomize")] = EventTermCfg(
+            func=reset_root_state_uniform,
+            mode="reset",
+            params={
+                "pose_range": dict(root_xy_pose_range),
+                "velocity_range": {},
+                "asset_cfg": SceneEntityCfg(_ROBOT_ENTITY),
+            },
+        )
+    if scene_rand.friction_range is not None:
+        events[_unique_key(events, "scene_friction_randomize")] = EventTermCfg(
+            func=scene_friction_randomize,
+            mode="reset",
+            params={"friction_range": scene_rand.friction_range},
+        )
+    if scene_rand.gravity_z_range is not None:
+        events[_unique_key(events, "scene_gravity_z_randomize")] = EventTermCfg(
+            func=scene_gravity_z_randomize,
+            mode="reset",
+            params={"gravity_z_range": scene_rand.gravity_z_range},
+        )
+
+    # Curriculum
+    curriculum: dict[str, CurriculumTermCfg] = {}
+    steps_per_iteration = validate_algorithm_profile(spec.algorithm).num_steps_per_env
+    for item in _component_items(task, "curriculum"):
+        ctype = str(item["component_type"])
+        _require_supported(ctype)
+        params = item.get("params") or {}
+        name = str(item.get("name") or ctype)
+        if ctype == "reward_weight_curriculum":
+            schedule = parse_reward_weight_curriculum(
+                params,
+                reward_names=set(rewards.keys()),
+                steps_per_iteration=steps_per_iteration,
+            )
+            curriculum[name] = CurriculumTermCfg(
+                func=reward_weight_curriculum,
+                params={
+                    "target_name": schedule.target_name,
+                    "start_weight": schedule.start_weight,
+                    "end_weight": schedule.end_weight,
+                    "start_step": schedule.start_step,
+                    "end_step": schedule.end_step,
+                },
+            )
+        else:
+            raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported curriculum: {ctype}", ctype)
+
     episode_length_s = float(max_episode_steps) * timestep * float(decimation)
 
     entities: dict[str, EntityCfg] = {_ROBOT_ENTITY: _robot_entity_cfg(spec)}
@@ -586,7 +1072,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
         terminations=terminations,
         commands=commands,
         events=events,
-        curriculum={},
+        curriculum=curriculum,
         seed=int(spec.seed),
         episode_length_s=episode_length_s,
         sim=SimulationCfg(
