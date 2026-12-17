@@ -81,6 +81,8 @@ class SmokeSpec:
     output_dir: Path
     plugin_hashes: dict[str, str] = field(default_factory=dict)
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
+    algorithm: dict[str, Any] | None = None
+    save_interval: int | None = None
 
 
 def build_launch_argv(
@@ -384,6 +386,26 @@ def load_smoke_spec(spec_path: str | Path) -> SmokeSpec:
             "num_envs",
         ) from exc
 
+    from orbit_engine_mjlab.ppo_config import (
+        validate_algorithm_profile,
+        validate_save_interval,
+    )
+
+    profile = validate_algorithm_profile(raw.get("algorithm"))
+    save_interval = validate_save_interval(
+        raw.get("save_interval"),
+        max_iterations=max_iterations,
+    )
+    resolved_algorithm: dict[str, Any] = {
+        "id": profile.profile_id,
+        "algorithm": profile.algorithm,
+        "hyperparameters": {
+            "learning_rate": profile.learning_rate,
+            "num_steps_per_env": profile.num_steps_per_env,
+            "clip_param": profile.clip_param,
+        },
+    }
+
     return SmokeSpec(
         workspace_root=workspace_root,
         compiled_mjcf_path=compiled,
@@ -395,6 +417,8 @@ def load_smoke_spec(spec_path: str | Path) -> SmokeSpec:
         output_dir=output_dir,
         plugin_hashes=plugin_hashes,
         raw=raw,
+        algorithm=resolved_algorithm,
+        save_interval=save_interval,
     )
 
 

@@ -23,51 +23,64 @@ from mjlab.rl import (
 )
 from mjlab.utils.torch import configure_torch_backends
 
+from orbit_engine_mjlab.ppo_config import (
+    resolve_ppo_runner_params,
+    write_run_manifest,
+)
+
 
 class NonFiniteError(RuntimeError):
     """Raised when metrics or checkpoint tensors contain NaN / Inf."""
 
 
-def build_ppo_runner_cfg(*, max_iterations: int, seed: int) -> RslRlOnPolicyRunnerCfg:
-    return RslRlOnPolicyRunnerCfg(
+def build_ppo_runner_cfg(
+    *,
+    max_iterations: int,
+    seed: int,
+    algorithm: dict[str, Any] | None = None,
+    save_interval: int | None = None,
+) -> RslRlOnPolicyRunnerCfg:
+    params = resolve_ppo_runner_params(
+        max_iterations=max_iterations,
         seed=seed,
+        algorithm=algorithm,
+        save_interval=save_interval,
+    )
+    return RslRlOnPolicyRunnerCfg(
+        seed=params.seed,
         actor=RslRlModelCfg(
-            hidden_dims=(64, 64),
-            activation="elu",
-            obs_normalization=False,
-            distribution_cfg={
-                "class_name": "GaussianDistribution",
-                "init_std": 1.0,
-                "std_type": "scalar",
-            },
+            hidden_dims=params.hidden_dims,
+            activation=params.activation,
+            obs_normalization=params.obs_normalization,
+            distribution_cfg=dict(params.distribution_cfg),
         ),
         critic=RslRlModelCfg(
-            hidden_dims=(64, 64),
-            activation="elu",
-            obs_normalization=False,
+            hidden_dims=params.hidden_dims,
+            activation=params.activation,
+            obs_normalization=params.obs_normalization,
         ),
         algorithm=RslRlPpoAlgorithmCfg(
-            value_loss_coef=1.0,
-            use_clipped_value_loss=True,
-            clip_param=0.2,
-            entropy_coef=0.01,
-            num_learning_epochs=2,
-            num_mini_batches=4,
-            learning_rate=1.0e-3,
-            schedule="adaptive",
-            gamma=0.99,
-            lam=0.95,
-            desired_kl=0.01,
-            max_grad_norm=1.0,
+            value_loss_coef=params.value_loss_coef,
+            use_clipped_value_loss=params.use_clipped_value_loss,
+            clip_param=params.clip_param,
+            entropy_coef=params.entropy_coef,
+            num_learning_epochs=params.num_learning_epochs,
+            num_mini_batches=params.num_mini_batches,
+            learning_rate=params.learning_rate,
+            schedule=params.schedule,
+            gamma=params.gamma,
+            lam=params.lam,
+            desired_kl=params.desired_kl,
+            max_grad_norm=params.max_grad_norm,
         ),
-        experiment_name="orbit_smoke",
-        run_name="smoke",
-        logger="tensorboard",
-        upload_model=False,
-        save_interval=max(1, max_iterations),
-        num_steps_per_env=24,
-        max_iterations=max_iterations,
-        obs_groups={"actor": ("actor",), "critic": ("critic",)},
+        experiment_name=params.experiment_name,
+        run_name=params.run_name,
+        logger=params.logger,
+        upload_model=params.upload_model,
+        save_interval=params.save_interval,
+        num_steps_per_env=params.num_steps_per_env,
+        max_iterations=params.max_iterations,
+        obs_groups=dict(params.obs_groups),
     )
 
 
@@ -123,9 +136,11 @@ def run_ppo(
     seed: int,
     output_dir: Path,
     resume_checkpoint: Path | None,
+    algorithm: dict[str, Any] | None = None,
+    save_interval: int | None = None,
     device: str = "cuda:0",
 ) -> dict[str, Any]:
-    """Train (or resume) PPO and write checkpoint + metrics under output_dir."""
+    """Train (or resume) PPO and write checkpoint + metrics + run_manifest under output_dir."""
     configure_torch_backends()
     output_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = output_dir / "metrics.jsonl"
@@ -135,7 +150,20 @@ def run_ppo(
     log_dir = output_dir / "rsl_rl"
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    agent_cfg = build_ppo_runner_cfg(max_iterations=max_iterations, seed=seed)
+    params = resolve_ppo_runner_params(
+        max_iterations=max_iterations,
+        seed=seed,
+        algorithm=algorithm,
+        save_interval=save_interval,
+    )
+    run_manifest_path, manifest = write_run_manifest(output_dir, params)
+
+    agent_cfg = build_ppo_runner_cfg(
+        max_iterations=max_iterations,
+        seed=seed,
+        algorithm=algorithm,
+        save_interval=save_interval,
+    )
     env_cfg.seed = seed
     agent_cfg.seed = seed
     agent_cfg.max_iterations = max_iterations
@@ -216,6 +244,8 @@ def run_ppo(
         "finite": finite,
         "iterations": int(max_iterations),
         "metrics_path": str(metrics_path.resolve()),
+        "run_manifest_path": str(run_manifest_path.resolve()),
+        "engine_defaults": manifest["engine_defaults"],
     }
     if not finite:
         raise NonFiniteError("non-finite metrics or checkpoint tensors")

@@ -21,6 +21,22 @@ _RANDOMIZATION_FIELDS: tuple[str, ...] = (
     "robot_xy_range",
 )
 
+SUPPORTED_ALGORITHM_KINDS: frozenset[str] = frozenset({"rsl_rl_ppo"})
+SUPPORTED_PPO_HYPERPARAMETERS: frozenset[str] = frozenset(
+    {
+        "learning_rate",
+        "num_steps_per_env",
+        "clip_param",
+    }
+)
+_ALLOWED_ALGORITHM_TOP_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "algorithm",
+        "hyperparameters",
+    }
+)
+
 
 @dataclass(frozen=True)
 class CapabilityRejection:
@@ -286,5 +302,105 @@ def check_task_capabilities(
                 ),
                 target="scene.obstacles",
             )
+
+    return None
+
+
+def _is_positive_finite_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    numeric = float(value)
+    return math.isfinite(numeric) and numeric > 0.0
+
+
+def _is_positive_int(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and value >= 1
+
+
+def check_algorithm_profile(
+    algorithm_payload: dict[str, Any] | None,
+    *,
+    save_interval: int | None = None,
+) -> CapabilityRejection | None:
+    """Validate AlgorithmProfile hyperparameters and save_interval before engine launch.
+
+    Rejects unknown hyperparameter keys with ``UNSUPPORTED_BY_ENGINE`` rather than
+    silently ignoring them.
+    """
+    if not isinstance(algorithm_payload, dict):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message="algorithm profile must be an object",
+            target="algorithm",
+        )
+
+    unknown_top = sorted(key for key in algorithm_payload if key not in _ALLOWED_ALGORITHM_TOP_KEYS)
+    if unknown_top:
+        key = unknown_top[0]
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message=f"mjlab engine does not support algorithm profile field '{key}'",
+            target=f"algorithm.{key}",
+        )
+
+    algo_kind = algorithm_payload.get("algorithm")
+    if algo_kind is not None and (
+        not isinstance(algo_kind, str) or algo_kind not in SUPPORTED_ALGORITHM_KINDS
+    ):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message=f"mjlab engine does not support algorithm '{algo_kind}'",
+            target="algorithm.algorithm",
+        )
+
+    hparams = algorithm_payload.get("hyperparameters")
+    if hparams is None:
+        hparams = {}
+    elif not isinstance(hparams, dict):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message="algorithm hyperparameters must be an object",
+            target="algorithm.hyperparameters",
+        )
+
+    unknown_keys = sorted(key for key in hparams if key not in SUPPORTED_PPO_HYPERPARAMETERS)
+    if unknown_keys:
+        key = unknown_keys[0]
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message=(
+                f"mjlab PPO runner does not support algorithm hyperparameter '{key}' "
+                f"(supported: {', '.join(sorted(SUPPORTED_PPO_HYPERPARAMETERS))})"
+            ),
+            target=f"algorithm.hyperparameters.{key}",
+        )
+
+    if "learning_rate" in hparams and not _is_positive_finite_number(hparams["learning_rate"]):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message="algorithm hyperparameter 'learning_rate' must be a positive finite number",
+            target="algorithm.hyperparameters.learning_rate",
+        )
+
+    if "clip_param" in hparams and not _is_positive_finite_number(hparams["clip_param"]):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message="algorithm hyperparameter 'clip_param' must be a positive finite number",
+            target="algorithm.hyperparameters.clip_param",
+        )
+
+    if "num_steps_per_env" in hparams and not _is_positive_int(hparams["num_steps_per_env"]):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message="algorithm hyperparameter 'num_steps_per_env' must be a positive integer",
+            target="algorithm.hyperparameters.num_steps_per_env",
+        )
+
+    if save_interval is not None and not _is_positive_int(save_interval):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message="save_interval must be a positive integer",
+            target="save_interval",
+        )
 
     return None

@@ -35,7 +35,11 @@ from orbit_backend.envdiag.service import resolve_engine_root
 from orbit_backend.storage.artifacts import ArtifactStore
 from orbit_backend.tasks.binding import TaskRoleBinding, binding_to_hash_dict
 from orbit_backend.tasks.scene import TaskScene, scene_to_hash_dict
-from orbit_backend.training.capabilities import CapabilityRejection, check_task_capabilities
+from orbit_backend.training.capabilities import (
+    CapabilityRejection,
+    check_algorithm_profile,
+    check_task_capabilities,
+)
 from orbit_backend.training.errors import (
     ApprovalForbidden,
     CheckpointNotFound,
@@ -222,6 +226,11 @@ class ExperimentService:
             task_snap,
             engine_root=self._settings.engine_root,
         )
+        if rejection is None:
+            rejection = check_algorithm_profile(
+                snapshot["algorithm"],
+                save_interval=spec.save_interval,
+            )
         if rejection is not None:
             return self._create_rejected_run(
                 spec=spec,
@@ -323,8 +332,10 @@ class ExperimentService:
             "workspace_root": str(self._settings.workspace),
             "compiled_mjcf_path": str(compiled_abs),
             "task_revision": task_snap,
+            "algorithm": snapshot["algorithm"],
             "num_envs": num_envs,
             "max_iterations": max_iterations,
+            "save_interval": spec.save_interval,
             "seed": spec.seed,
             "resume_checkpoint": str(resume_in_output) if resume_in_output else None,
             "output_dir": str(output_dir),
@@ -408,10 +419,22 @@ class ExperimentService:
         snapshot["output_dir"] = str(output_dir)
 
         task_snap = snapshot["task_revision"]
+        algo_snap = snapshot.get("algorithm")
+        if algo_snap is None:
+            algo = Repository(self._session, AlgorithmProfile).get(spec.algorithm_profile_id)
+            if algo is not None:
+                algo_snap = algo.model_dump(mode="json")
+                snapshot["algorithm"] = algo_snap
+        save_interval = snapshot.get("save_interval", spec.save_interval)
         rejection = check_task_capabilities(
             task_snap,
             engine_root=self._settings.engine_root,
         )
+        if rejection is None:
+            rejection = check_algorithm_profile(
+                algo_snap,
+                save_interval=save_interval,
+            )
         if rejection is not None:
             self._apply_rejection_payload(snapshot=snapshot, output_dir=output_dir, rejection=rejection)
             Repository(self._session, ExperimentRun).update(
@@ -452,8 +475,10 @@ class ExperimentService:
             "workspace_root": str(self._settings.workspace),
             "compiled_mjcf_path": str(compiled_abs),
             "task_revision": task_snap,
+            "algorithm": algo_snap,
             "num_envs": snapshot["num_envs"],
             "max_iterations": snapshot["max_iterations"],
+            "save_interval": int(save_interval),
             "seed": snapshot["seed"],
             "resume_checkpoint": resume_raw,
             "output_dir": str(output_dir),
