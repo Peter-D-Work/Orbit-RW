@@ -148,9 +148,20 @@ def main(argv: list[str] | None = None) -> int:
                 seed=spec.seed,
                 output_dir=output_dir,
                 resume_checkpoint=spec.resume_checkpoint,
+                algorithm=spec.algorithm,
+                save_interval=spec.save_interval,
                 device="cuda:0",
             )
         except NonFiniteError as exc:
+            manifest_path = output_dir / "run_manifest.json"
+            engine_defaults = None
+            if manifest_path.is_file():
+                try:
+                    engine_defaults = json.loads(manifest_path.read_text(encoding="utf-8")).get(
+                        "engine_defaults"
+                    )
+                except (OSError, json.JSONDecodeError):
+                    engine_defaults = None
             payload = {
                 "status": "failed",
                 "checkpoint_path": None,
@@ -158,6 +169,8 @@ def main(argv: list[str] | None = None) -> int:
                 "finite": False,
                 "iterations": int(spec.max_iterations),
                 "metrics_path": str((output_dir / "metrics.jsonl").resolve()),
+                "run_manifest_path": str(manifest_path.resolve()) if manifest_path.is_file() else None,
+                "engine_defaults": engine_defaults,
                 "error": {"code": "NON_FINITE", "message": str(exc), "target": "checkpoint"},
             }
             _emit_result(payload, output_dir=output_dir)
@@ -170,6 +183,8 @@ def main(argv: list[str] | None = None) -> int:
             "finite": True,
             "iterations": int(train_result["iterations"]),
             "metrics_path": train_result["metrics_path"],
+            "run_manifest_path": train_result["run_manifest_path"],
+            "engine_defaults": train_result["engine_defaults"],
             "error": None,
         }
         _emit_result(payload, output_dir=output_dir)

@@ -1,0 +1,366 @@
+"""Pure-Python PPO algorithm profile validation, mapping, and run manifest builder.
+
+Must never import ``mjlab``, ``torch``, ``warp``, or ``rsl_rl`` so it can be tested
+on CPU-only CI environments.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from orbit_engine_mjlab.smoke_spec import SpecRejected
+
+SUPPORTED_ALGORITHM_KINDS: frozenset[str] = frozenset({"rsl_rl_ppo"})
+SUPPORTED_PPO_HYPERPARAMETERS: frozenset[str] = frozenset(
+    {
+        "learning_rate",
+        "num_steps_per_env",
+        "clip_param",
+    }
+)
+_ALLOWED_ALGORITHM_TOP_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "algorithm",
+        "hyperparameters",
+    }
+)
+
+# Seeded default AlgorithmProfile values (matches backend seed_algorithm_profiles).
+DEFAULT_ALGORITHM_ID = "ppo_default"
+DEFAULT_ALGORITHM_KIND = "rsl_rl_ppo"
+DEFAULT_LEARNING_RATE = 3e-4
+DEFAULT_CLIP_PARAM = 0.2
+DEFAULT_NUM_STEPS_PER_ENV = 24
+
+# Fixed PPO runner constants not exposed in AlgorithmProfile (recorded as engine defaults).
+ENGINE_DEFAULT_HIDDEN_DIMS: tuple[int, ...] = (64, 64)
+ENGINE_DEFAULT_ACTIVATION = "elu"
+ENGINE_DEFAULT_OBS_NORMALIZATION = False
+ENGINE_DEFAULT_GAMMA = 0.99
+ENGINE_DEFAULT_LAM = 0.95
+ENGINE_DEFAULT_ENTROPY_COEF = 0.01
+ENGINE_DEFAULT_NUM_LEARNING_EPOCHS = 2
+ENGINE_DEFAULT_NUM_MINI_BATCHES = 4
+ENGINE_DEFAULT_VALUE_LOSS_COEF = 1.0
+ENGINE_DEFAULT_USE_CLIPPED_VALUE_LOSS = True
+ENGINE_DEFAULT_SCHEDULE = "adaptive"
+ENGINE_DEFAULT_DESIRED_KL = 0.01
+ENGINE_DEFAULT_MAX_GRAD_NORM = 1.0
+ENGINE_DEFAULT_EXPERIMENT_NAME = "orbit_ppo"
+ENGINE_DEFAULT_RUN_NAME = "ppo"
+ENGINE_DEFAULT_LOGGER = "tensorboard"
+ENGINE_DEFAULT_UPLOAD_MODEL = False
+
+
+def _default_distribution_cfg() -> dict[str, Any]:
+    return {
+        "class_name": "GaussianDistribution",
+        "init_std": 1.0,
+        "std_type": "scalar",
+    }
+
+
+def _default_obs_groups() -> dict[str, tuple[str, ...]]:
+    return {"actor": ("actor",), "critic": ("critic",)}
+
+
+@dataclass(frozen=True)
+class ValidatedAlgorithmProfile:
+    profile_id: str
+    algorithm: str
+    learning_rate: float
+    num_steps_per_env: int
+    clip_param: float
+
+
+@dataclass(frozen=True)
+class PpoRunnerParams:
+    """Resolved RSL-RL PPO runner configuration (profile values + engine defaults)."""
+
+    # User-configured experiment and algorithm profile fields.
+    profile_id: str
+    algorithm: str
+    seed: int
+    max_iterations: int
+    save_interval: int
+    learning_rate: float
+    num_steps_per_env: int
+    clip_param: float
+
+    # Fixed engine default constants (not user-configurable in AlgorithmProfile).
+    hidden_dims: tuple[int, ...] = ENGINE_DEFAULT_HIDDEN_DIMS
+    activation: str = ENGINE_DEFAULT_ACTIVATION
+    obs_normalization: bool = ENGINE_DEFAULT_OBS_NORMALIZATION
+    distribution_cfg: dict[str, Any] = field(default_factory=_default_distribution_cfg)
+    gamma: float = ENGINE_DEFAULT_GAMMA
+    lam: float = ENGINE_DEFAULT_LAM
+    entropy_coef: float = ENGINE_DEFAULT_ENTROPY_COEF
+    num_learning_epochs: int = ENGINE_DEFAULT_NUM_LEARNING_EPOCHS
+    num_mini_batches: int = ENGINE_DEFAULT_NUM_MINI_BATCHES
+    value_loss_coef: float = ENGINE_DEFAULT_VALUE_LOSS_COEF
+    use_clipped_value_loss: bool = ENGINE_DEFAULT_USE_CLIPPED_VALUE_LOSS
+    schedule: str = ENGINE_DEFAULT_SCHEDULE
+    desired_kl: float = ENGINE_DEFAULT_DESIRED_KL
+    max_grad_norm: float = ENGINE_DEFAULT_MAX_GRAD_NORM
+    experiment_name: str = ENGINE_DEFAULT_EXPERIMENT_NAME
+    run_name: str = ENGINE_DEFAULT_RUN_NAME
+    logger: str = ENGINE_DEFAULT_LOGGER
+    upload_model: bool = ENGINE_DEFAULT_UPLOAD_MODEL
+    obs_groups: dict[str, tuple[str, ...]] = field(default_factory=_default_obs_groups)
+
+
+def _require_positive_finite_float(value: Any, *, field_name: str, target: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"algorithm hyperparameter '{field_name}' must be a positive finite number",
+            target,
+        )
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric <= 0.0:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"algorithm hyperparameter '{field_name}' must be a positive finite number",
+            target,
+        )
+    return numeric
+
+
+def _require_positive_int(value: Any, *, field_name: str, target: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} must be a positive integer",
+            target,
+        )
+    return int(value)
+
+
+def validate_algorithm_profile(
+    algorithm_payload: dict[str, Any] | None,
+) -> ValidatedAlgorithmProfile:
+    """Validate an AlgorithmProfile dict and return resolved PPO hyperparameters.
+
+    When ``algorithm_payload`` is ``None`` (legacy specs / eval / export callers),
+    returns the seeded ``ppo_default`` values. Unknown keys are never ignored and
+    always fail with ``UNSUPPORTED_BY_ENGINE``.
+    """
+    if algorithm_payload is None:
+        return ValidatedAlgorithmProfile(
+            profile_id=DEFAULT_ALGORITHM_ID,
+            algorithm=DEFAULT_ALGORITHM_KIND,
+            learning_rate=DEFAULT_LEARNING_RATE,
+            num_steps_per_env=DEFAULT_NUM_STEPS_PER_ENV,
+            clip_param=DEFAULT_CLIP_PARAM,
+        )
+
+    if not isinstance(algorithm_payload, dict):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            "algorithm profile must be an object",
+            "algorithm",
+        )
+
+    unknown_top = sorted(
+        key for key in algorithm_payload if key not in _ALLOWED_ALGORITHM_TOP_KEYS
+    )
+    if unknown_top:
+        key = unknown_top[0]
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"mjlab engine does not support algorithm profile field '{key}'",
+            f"algorithm.{key}",
+        )
+
+    raw_id = algorithm_payload.get("id")
+    if raw_id is None:
+        profile_id = DEFAULT_ALGORITHM_ID
+    elif isinstance(raw_id, str) and raw_id.strip():
+        profile_id = raw_id
+    else:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            "algorithm profile 'id' must be a non-empty string",
+            "algorithm.id",
+        )
+
+    algo_kind = algorithm_payload.get("algorithm")
+    if algo_kind is None:
+        algo_kind = DEFAULT_ALGORITHM_KIND
+    elif not isinstance(algo_kind, str) or algo_kind not in SUPPORTED_ALGORITHM_KINDS:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"mjlab engine does not support algorithm '{algo_kind}'",
+            "algorithm.algorithm",
+        )
+
+    hparams = algorithm_payload.get("hyperparameters")
+    if hparams is None:
+        hparams = {}
+    elif not isinstance(hparams, dict):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            "algorithm hyperparameters must be an object",
+            "algorithm.hyperparameters",
+        )
+
+    unknown_keys = sorted(
+        key for key in hparams if key not in SUPPORTED_PPO_HYPERPARAMETERS
+    )
+    if unknown_keys:
+        key = unknown_keys[0]
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            (
+                f"mjlab PPO runner does not support algorithm hyperparameter '{key}' "
+                f"(supported: {', '.join(sorted(SUPPORTED_PPO_HYPERPARAMETERS))})"
+            ),
+            f"algorithm.hyperparameters.{key}",
+        )
+
+    learning_rate = (
+        _require_positive_finite_float(
+            hparams["learning_rate"],
+            field_name="learning_rate",
+            target="algorithm.hyperparameters.learning_rate",
+        )
+        if "learning_rate" in hparams
+        else DEFAULT_LEARNING_RATE
+    )
+    clip_param = (
+        _require_positive_finite_float(
+            hparams["clip_param"],
+            field_name="clip_param",
+            target="algorithm.hyperparameters.clip_param",
+        )
+        if "clip_param" in hparams
+        else DEFAULT_CLIP_PARAM
+    )
+    num_steps_per_env = (
+        _require_positive_int(
+            hparams["num_steps_per_env"],
+            field_name="algorithm hyperparameter 'num_steps_per_env'",
+            target="algorithm.hyperparameters.num_steps_per_env",
+        )
+        if "num_steps_per_env" in hparams
+        else DEFAULT_NUM_STEPS_PER_ENV
+    )
+
+    return ValidatedAlgorithmProfile(
+        profile_id=profile_id,
+        algorithm=algo_kind,
+        learning_rate=learning_rate,
+        num_steps_per_env=num_steps_per_env,
+        clip_param=clip_param,
+    )
+
+
+def validate_save_interval(value: Any, *, max_iterations: int) -> int:
+    """Validate save_interval or fall back to ``max(1, max_iterations)`` when omitted."""
+    if value is None:
+        return max(1, int(max_iterations))
+    return _require_positive_int(
+        value,
+        field_name="save_interval",
+        target="save_interval",
+    )
+
+
+def resolve_ppo_runner_params(
+    *,
+    max_iterations: int,
+    seed: int,
+    algorithm: dict[str, Any] | None = None,
+    save_interval: int | None = None,
+) -> PpoRunnerParams:
+    """Map AlgorithmProfile + ExperimentSpec fields onto PPO runner parameters.
+
+    Shared identically by both smoke and formal training runs.
+    """
+    profile = validate_algorithm_profile(algorithm)
+    resolved_save_interval = validate_save_interval(
+        save_interval,
+        max_iterations=max_iterations,
+    )
+    return PpoRunnerParams(
+        profile_id=profile.profile_id,
+        algorithm=profile.algorithm,
+        seed=int(seed),
+        max_iterations=int(max_iterations),
+        save_interval=resolved_save_interval,
+        learning_rate=profile.learning_rate,
+        num_steps_per_env=profile.num_steps_per_env,
+        clip_param=profile.clip_param,
+    )
+
+
+def build_engine_defaults(params: PpoRunnerParams) -> dict[str, Any]:
+    """Return non-user-configurable PPO runner constants explicitly tagged as engine defaults."""
+    return {
+        "source": "engine_default",
+        "user_configurable": False,
+        "gamma": params.gamma,
+        "lam": params.lam,
+        "entropy_coef": params.entropy_coef,
+        "hidden_dims": list(params.hidden_dims),
+        "num_learning_epochs": params.num_learning_epochs,
+        "num_mini_batches": params.num_mini_batches,
+        "activation": params.activation,
+        "obs_normalization": params.obs_normalization,
+        "value_loss_coef": params.value_loss_coef,
+        "use_clipped_value_loss": params.use_clipped_value_loss,
+        "schedule": params.schedule,
+        "desired_kl": params.desired_kl,
+        "max_grad_norm": params.max_grad_norm,
+        "distribution_cfg": dict(params.distribution_cfg),
+        "experiment_name": params.experiment_name,
+        "run_name": params.run_name,
+        "logger": params.logger,
+        "upload_model": params.upload_model,
+    }
+
+
+def build_run_manifest(params: PpoRunnerParams) -> dict[str, Any]:
+    """Build run_manifest.json separating user-configured values from engine defaults."""
+    return {
+        "schema_version": 1,
+        "algorithm_profile": {
+            "source": "algorithm_profile",
+            "user_configurable": True,
+            "id": params.profile_id,
+            "algorithm": params.algorithm,
+            "hyperparameters": {
+                "learning_rate": params.learning_rate,
+                "num_steps_per_env": params.num_steps_per_env,
+                "clip_param": params.clip_param,
+            },
+        },
+        "experiment": {
+            "source": "experiment_spec",
+            "user_configurable": True,
+            "max_iterations": params.max_iterations,
+            "save_interval": params.save_interval,
+            "seed": params.seed,
+        },
+        "engine_defaults": build_engine_defaults(params),
+    }
+
+
+def write_run_manifest(
+    output_dir: Path,
+    params: PpoRunnerParams,
+) -> tuple[Path, dict[str, Any]]:
+    """Atomically write ``output_dir / 'run_manifest.json'`` and return path + payload."""
+    manifest = build_run_manifest(params)
+    manifest_path = output_dir / "run_manifest.json"
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = manifest_path.with_suffix(manifest_path.suffix + ".tmp")
+    tmp.write_text(json.dumps(manifest, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+    os.replace(tmp, manifest_path)
+    return manifest_path, manifest
