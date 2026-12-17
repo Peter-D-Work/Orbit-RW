@@ -5,7 +5,23 @@
     "joint_pos",
     "joint_position",
     "constant_reward",
-    "time_out"
+    "time_out",
+    "uniform_velocity",
+    "base_lin_vel",
+    "base_ang_vel",
+    "projected_gravity",
+    "joint_vel",
+    "last_action",
+    "velocity_commands",
+    "track_lin_vel_xy",
+    "track_ang_vel_z",
+    "flat_orientation_l2",
+    "action_rate_l2",
+    "termination_penalty",
+    "bad_orientation",
+    "illegal_contact",
+    "reset_root_state",
+    "reset_joints"
   ],
   "plugins": false,
   "scene": {
@@ -13,14 +29,14 @@
       "physics.timestep",
       "physics.gravity",
       "robot_init",
-      "obstacles"
+      "obstacles",
+      "ground.friction",
+      "reset.fall_height"
     ],
     "max_box_obstacles": 8,
     "unsupported": [
-      "ground.friction",
       "scene.randomization",
-      "target",
-      "reset.fall_height"
+      "target"
     ]
   },
   "decimation": 4

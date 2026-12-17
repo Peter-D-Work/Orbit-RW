@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import mujoco
@@ -11,15 +10,37 @@ import torch
 from mjlab.actuator.xml_actuator import XmlActuatorCfg
 from mjlab.entity import Entity, EntityArticulationInfoCfg, EntityCfg
 from mjlab.envs import ManagerBasedRlEnvCfg
-from mjlab.envs.mdp import time_out
+from mjlab.envs.mdp import (
+    action_rate_l2,
+    bad_orientation,
+    base_ang_vel,
+    base_lin_vel,
+    flat_orientation_l2,
+    generated_commands,
+    is_terminated,
+    last_action,
+    projected_gravity,
+    reset_joints_by_offset,
+    reset_root_state_uniform,
+    root_height_below_minimum,
+    time_out,
+)
 from mjlab.envs.mdp.actions import JointPositionActionCfg
 from mjlab.managers.action_manager import ActionTermCfg
+from mjlab.managers.event_manager import EventTermCfg
 from mjlab.managers.observation_manager import ObservationGroupCfg, ObservationTermCfg
 from mjlab.managers.reward_manager import RewardTermCfg
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.managers.termination_manager import TerminationTermCfg
 from mjlab.scene import SceneCfg
+from mjlab.sensor import ContactMatch, ContactSensorCfg
 from mjlab.sim import MujocoCfg, SimulationCfg
+from mjlab.tasks.velocity.mdp import (
+    UniformVelocityCommandCfg,
+    illegal_contact,
+    track_angular_velocity,
+    track_linear_velocity,
+)
 from mjlab.terrains import TerrainEntityCfg
 from mjlab.viewer import ViewerConfig
 
@@ -31,6 +52,11 @@ from orbit_engine_mjlab.smoke_spec import (
     SpecRejected,
     SmokeSpec,
     actuator_to_joint_map,
+)
+from orbit_engine_mjlab.translate_checks import (
+    float_pair,
+    reject_unsupported_scene_fields,
+    resolve_decimation,
 )
 
 _SUPPORTED_TYPES: frozenset[str] = load_engine_capabilities().components
@@ -45,6 +71,15 @@ def joint_pos(
     """Absolute joint positions for selected joints."""
     asset: Entity = env.scene[asset_cfg.name]
     return asset.data.joint_pos[:, asset_cfg.joint_ids]
+
+
+def joint_vel(
+    env: Any,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg(_ROBOT_ENTITY),
+) -> torch.Tensor:
+    """Absolute joint velocities for selected joints."""
+    asset: Entity = env.scene[asset_cfg.name]
+    return asset.data.joint_vel[:, asset_cfg.joint_ids]
 
 
 def constant_reward(env: Any, value: float = 0.0) -> torch.Tensor:
@@ -83,6 +118,19 @@ def _component_items(task_revision: dict[str, Any], section: str) -> list[dict[s
 
 def _require_supported(component_type: str) -> None:
     require_supported_component(component_type)
+
+
+def _robot_asset_cfg(params: dict[str, Any], *, joint_names: list[str] | None = None) -> SceneEntityCfg:
+    if joint_names is not None:
+        return SceneEntityCfg(_ROBOT_ENTITY, joint_names=tuple(joint_names))
+    return SceneEntityCfg(_ROBOT_ENTITY)
+
+
+def _first_velocity_command_name(commands: dict[str, Any]) -> str | None:
+    for name, cfg in commands.items():
+        if isinstance(cfg, UniformVelocityCommandCfg):
+            return name
+    return None
 
 
 def _robot_entity_cfg(spec: SmokeSpec) -> EntityCfg:
@@ -178,10 +226,39 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
     task = spec.task_revision
     binding = _binding(task)
     scene = _scene_dict(task)
+    reject_unsupported_scene_fields(scene)
+
     act_map = actuator_to_joint_map(spec.compiled_mjcf_path)
     controlled_joints = list(binding.get("controlled_joints") or [])
     if not controlled_joints:
         controlled_joints = [act_map[a] for a in binding.get("actuators") or [] if a in act_map]
+
+    # Commands
+    commands: dict[str, Any] = {}
+    for item in _component_items(task, "commands"):
+        ctype = str(item["component_type"])
+        _require_supported(ctype)
+        params = item.get("params") or {}
+        name = str(item.get("name") or ctype)
+        if ctype == "uniform_velocity":
+            heading_command = bool(params.get("heading_command", False))
+            ranges = UniformVelocityCommandCfg.Ranges(
+                lin_vel_x=float_pair(params.get("lin_vel_x"), default=(-1.0, 1.0), field_name="lin_vel_x"),
+                lin_vel_y=float_pair(params.get("lin_vel_y"), default=(-0.5, 0.5), field_name="lin_vel_y"),
+                ang_vel_z=float_pair(params.get("ang_vel_z"), default=(-1.0, 1.0), field_name="ang_vel_z"),
+                heading=(-3.141592653589793, 3.141592653589793) if heading_command else None,
+            )
+            commands[name] = UniformVelocityCommandCfg(
+                entity_name=_ROBOT_ENTITY,
+                resampling_time_range=(10.0, 10.0),
+                heading_command=heading_command,
+                debug_vis=False,
+                ranges=ranges,
+            )
+        else:
+            raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported command: {ctype}", ctype)
+
+    velocity_command_name = _first_velocity_command_name(commands)
 
     # Observations
     obs_terms: dict[str, ObservationTermCfg] = {}
@@ -190,13 +267,51 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
         _require_supported(ctype)
         params = item.get("params") or {}
         name = str(item.get("name") or ctype)
+        scale = float(params.get("scale", 1.0))
         if ctype == "joint_pos":
             joint_names = _string_list(params.get("joint_names"), default=controlled_joints)
-            scale = float(params.get("scale", 1.0))
-            asset_cfg = SceneEntityCfg(_ROBOT_ENTITY, joint_names=tuple(joint_names))
             obs_terms[name] = ObservationTermCfg(
                 func=joint_pos,
-                params={"asset_cfg": asset_cfg},
+                params={"asset_cfg": _robot_asset_cfg(params, joint_names=joint_names)},
+                scale=scale,
+            )
+        elif ctype == "joint_vel":
+            joint_names = _string_list(params.get("joint_names"), default=controlled_joints)
+            obs_terms[name] = ObservationTermCfg(
+                func=joint_vel,
+                params={"asset_cfg": _robot_asset_cfg(params, joint_names=joint_names)},
+                scale=scale,
+            )
+        elif ctype == "base_lin_vel":
+            obs_terms[name] = ObservationTermCfg(
+                func=base_lin_vel,
+                params={"asset_cfg": _robot_asset_cfg(params)},
+                scale=scale,
+            )
+        elif ctype == "base_ang_vel":
+            obs_terms[name] = ObservationTermCfg(
+                func=base_ang_vel,
+                params={"asset_cfg": _robot_asset_cfg(params)},
+                scale=scale,
+            )
+        elif ctype == "projected_gravity":
+            obs_terms[name] = ObservationTermCfg(
+                func=projected_gravity,
+                params={"asset_cfg": _robot_asset_cfg(params)},
+                scale=scale,
+            )
+        elif ctype == "last_action":
+            obs_terms[name] = ObservationTermCfg(func=last_action, scale=scale)
+        elif ctype == "velocity_commands":
+            if velocity_command_name is None:
+                raise SpecRejected(
+                    "UNSUPPORTED_BY_ENGINE",
+                    "velocity_commands requires a uniform_velocity command",
+                    ctype,
+                )
+            obs_terms[name] = ObservationTermCfg(
+                func=generated_commands,
+                params={"command_name": velocity_command_name},
                 scale=scale,
             )
         else:
@@ -261,6 +376,50 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                 weight=weight,
                 params={"value": value},
             )
+        elif ctype == "track_lin_vel_xy":
+            if velocity_command_name is None:
+                raise SpecRejected(
+                    "UNSUPPORTED_BY_ENGINE",
+                    "track_lin_vel_xy requires a uniform_velocity command",
+                    ctype,
+                )
+            std = float(params.get("std", 0.5))
+            rewards[name] = RewardTermCfg(
+                func=track_linear_velocity,
+                weight=weight,
+                params={
+                    "command_name": velocity_command_name,
+                    "std": std,
+                    "asset_cfg": _robot_asset_cfg(params),
+                },
+            )
+        elif ctype == "track_ang_vel_z":
+            if velocity_command_name is None:
+                raise SpecRejected(
+                    "UNSUPPORTED_BY_ENGINE",
+                    "track_ang_vel_z requires a uniform_velocity command",
+                    ctype,
+                )
+            std = float(params.get("std", 0.5))
+            rewards[name] = RewardTermCfg(
+                func=track_angular_velocity,
+                weight=weight,
+                params={
+                    "command_name": velocity_command_name,
+                    "std": std,
+                    "asset_cfg": _robot_asset_cfg(params),
+                },
+            )
+        elif ctype == "flat_orientation_l2":
+            rewards[name] = RewardTermCfg(
+                func=flat_orientation_l2,
+                weight=weight,
+                params={"asset_cfg": _robot_asset_cfg(params)},
+            )
+        elif ctype == "action_rate_l2":
+            rewards[name] = RewardTermCfg(func=action_rate_l2, weight=weight)
+        elif ctype == "termination_penalty":
+            rewards[name] = RewardTermCfg(func=is_terminated, weight=weight)
         else:
             raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported reward: {ctype}", ctype)
 
@@ -268,8 +427,9 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
         # Keep training numerically alive even if caller omitted rewards.
         rewards["constant"] = RewardTermCfg(func=constant_reward, weight=1.0, params={"value": 1.0})
 
-    # Terminations
+    # Terminations + contact sensors for illegal_contact
     terminations: dict[str, TerminationTermCfg] = {}
+    sensors: list[ContactSensorCfg] = []
     max_episode_steps = 200
     for item in _component_items(task, "terminations"):
         ctype = str(item["component_type"])
@@ -280,21 +440,111 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
             if "max_episode_steps" in params:
                 max_episode_steps = int(params["max_episode_steps"])
             terminations[name] = TerminationTermCfg(func=time_out, time_out=True)
+        elif ctype == "bad_orientation":
+            limit_angle = float(params.get("limit_angle", 1.0))
+            terminations[name] = TerminationTermCfg(
+                func=bad_orientation,
+                params={
+                    "limit_angle": limit_angle,
+                    "asset_cfg": _robot_asset_cfg(params),
+                },
+            )
+        elif ctype == "illegal_contact":
+            body_names = _string_list(
+                params.get("body_names"),
+                default=list(binding.get("contact_bodies") or []),
+            )
+            if not body_names:
+                raise SpecRejected(
+                    "BINDING_INCOMPLETE",
+                    "illegal_contact requires body_names or role_binding.contact_bodies",
+                    ctype,
+                )
+            sensor_name = f"illegal_contact__{name}"
+            sensors.append(
+                ContactSensorCfg(
+                    name=sensor_name,
+                    primary=ContactMatch(
+                        mode="body",
+                        pattern=tuple(body_names),
+                        entity=_ROBOT_ENTITY,
+                    ),
+                    secondary=ContactMatch(mode="body", pattern="terrain"),
+                    fields=("found", "force"),
+                    reduce="maxforce",
+                    num_slots=1,
+                    history_length=4,
+                )
+            )
+            terminations[name] = TerminationTermCfg(
+                func=illegal_contact,
+                params={"sensor_name": sensor_name, "force_threshold": 1.0},
+            )
         else:
             raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported termination: {ctype}", ctype)
+
+    reset = scene.get("reset") or {}
+    if isinstance(reset, dict) and reset.get("fall_height") is not None:
+        fall_height = float(reset["fall_height"])
+        terminations.setdefault(
+            "fall_height",
+            TerminationTermCfg(
+                func=root_height_below_minimum,
+                params={
+                    "minimum_height": fall_height,
+                    "asset_cfg": SceneEntityCfg(_ROBOT_ENTITY),
+                },
+            ),
+        )
 
     if not terminations:
         terminations["time_out"] = TerminationTermCfg(func=time_out, time_out=True)
 
+    # Events
+    events: dict[str, EventTermCfg] = {}
+    for item in _component_items(task, "events"):
+        ctype = str(item["component_type"])
+        _require_supported(ctype)
+        params = item.get("params") or {}
+        name = str(item.get("name") or ctype)
+        if ctype == "reset_root_state":
+            events[name] = EventTermCfg(
+                func=reset_root_state_uniform,
+                mode="reset",
+                params={
+                    "pose_range": {},
+                    "velocity_range": {},
+                    "asset_cfg": _robot_asset_cfg(params),
+                },
+            )
+        elif ctype == "reset_joints":
+            joint_names = _string_list(params.get("joint_names"), default=controlled_joints)
+            position_range = float_pair(
+                params.get("position_range"),
+                default=(-0.1, 0.1),
+                field_name="position_range",
+            )
+            events[name] = EventTermCfg(
+                func=reset_joints_by_offset,
+                mode="reset",
+                params={
+                    "position_range": position_range,
+                    "velocity_range": (0.0, 0.0),
+                    "asset_cfg": _robot_asset_cfg(params, joint_names=joint_names),
+                },
+            )
+        else:
+            raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported event: {ctype}", ctype)
+
     # Reject unsupported non-empty optional sections early.
-    for section in ("commands", "events", "randomization", "curriculum"):
+    for section in ("randomization", "curriculum"):
         for item in _component_items(task, section):
             _require_supported(str(item["component_type"]))
 
     physics = scene.get("physics") or {}
     gravity = physics.get("gravity") or {}
     timestep = float(physics.get("timestep", 0.005))
-    decimation = 4
+    decimation = resolve_decimation(task, timestep=timestep)
     episode_length_s = float(max_episode_steps) * timestep * float(decimation)
 
     entities: dict[str, EntityCfg] = {_ROBOT_ENTITY: _robot_entity_cfg(spec)}
@@ -317,6 +567,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
         scene=SceneCfg(
             terrain=TerrainEntityCfg(terrain_type="plane", env_spacing=env_spacing),
             entities=entities,
+            sensors=tuple(sensors),
             num_envs=int(spec.num_envs),
             extent=2.0,
         ),
@@ -324,7 +575,8 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
         actions=actions,
         rewards=rewards,
         terminations=terminations,
-        commands={},
+        commands=commands,
+        events=events,
         curriculum={},
         seed=int(spec.seed),
         episode_length_s=episode_length_s,

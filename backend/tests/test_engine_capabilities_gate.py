@@ -32,7 +32,6 @@ from orbit_backend.tasks.scene import (
     SceneGround,
     ScenePhysics,
     SceneRandomization,
-    SceneReset,
     SceneRobotInit,
     SceneTarget,
     SceneVec3,
@@ -113,7 +112,30 @@ def test_capabilities_json_matches_translator_and_no_gpu_imports() -> None:
     assert translate_path.is_file()
     translator_components = _extract_translator_supported_components(translate_path)
     assert caps.components == translator_components
-    assert caps.components == frozenset({"joint_pos", "joint_position", "constant_reward", "time_out"})
+    assert caps.components == frozenset(
+        {
+            "joint_pos",
+            "joint_position",
+            "constant_reward",
+            "time_out",
+            "uniform_velocity",
+            "base_lin_vel",
+            "base_ang_vel",
+            "projected_gravity",
+            "joint_vel",
+            "last_action",
+            "velocity_commands",
+            "track_lin_vel_xy",
+            "track_ang_vel_z",
+            "flat_orientation_l2",
+            "action_rate_l2",
+            "termination_penalty",
+            "bad_orientation",
+            "illegal_contact",
+            "reset_root_state",
+            "reset_joints",
+        }
+    )
 
     # Ensure translate.py reads from capabilities instead of hardcoding a literal set.
     translate_source = translate_path.read_text(encoding="utf-8")
@@ -240,11 +262,11 @@ def _assert_rejected_run(run: dict[str, Any], *, expected_code: str, expected_ta
 
 
 @pytest.mark.parametrize("kind", ["smoke", "train"])
-def test_base_lin_vel_rejected_before_engine_launch(client, monkeypatch, kind: str) -> None:  # type: ignore[no-untyped-def]
+def test_contact_observation_rejected_before_engine_launch(client, monkeypatch, kind: str) -> None:  # type: ignore[no-untyped-def]
     ids = _seed_experiment(
         client,
         observations=[
-            {"name": "lin_vel", "component_type": "base_lin_vel", "params": {"body_name": "base"}},
+            {"name": "contact", "component_type": "contact", "params": {"body_names": ["base"]}},
             {"name": "q", "component_type": "joint_pos", "params": {"joint_names": ["hip"]}},
         ],
     )
@@ -262,19 +284,19 @@ def test_base_lin_vel_rejected_before_engine_launch(client, monkeypatch, kind: s
     )
     assert resp.status_code == 201, resp.text
     run = resp.json()
-    _assert_rejected_run(run, expected_code="UNSUPPORTED_BY_ENGINE", expected_target="base_lin_vel")
+    _assert_rejected_run(run, expected_code="UNSUPPORTED_BY_ENGINE", expected_target="contact")
     assert started == [], "engine subprocess must never be started for unsupported tasks"
 
     # Also verify persisted state on GET /runs/{id}.
     fetched = client.get(f"/api/v1/runs/{run['id']}").json()
-    _assert_rejected_run(fetched, expected_code="UNSUPPORTED_BY_ENGINE", expected_target="base_lin_vel")
+    _assert_rejected_run(fetched, expected_code="UNSUPPORTED_BY_ENGINE", expected_target="contact")
 
 
 def test_train_rejected_even_when_completed_smoke_exists(client, monkeypatch) -> None:  # type: ignore[no-untyped-def]
     ids = _seed_experiment(
         client,
         observations=[
-            {"name": "lin_vel", "component_type": "base_lin_vel", "params": {"body_name": "base"}},
+            {"name": "contact", "component_type": "contact", "params": {"body_names": ["base"]}},
         ],
     )
     with session_scope(client.app.state.session_factory) as session:
@@ -301,7 +323,7 @@ def test_train_rejected_even_when_completed_smoke_exists(client, monkeypatch) ->
         json={"kind": "train", "created_by": "gui"},
     )
     assert resp.status_code == 201, resp.text
-    _assert_rejected_run(resp.json(), expected_code="UNSUPPORTED_BY_ENGINE", expected_target="base_lin_vel")
+    _assert_rejected_run(resp.json(), expected_code="UNSUPPORTED_BY_ENGINE", expected_target="contact")
     assert started == []
 
 
@@ -368,7 +390,6 @@ def test_unknown_component_rejected_with_unknown_component_code(client, monkeypa
             TaskScene(target=SceneTarget(mode="position", position=SceneVec3(x=1.0, y=0.0, z=0.0))),
             "scene.target",
         ),
-        (TaskScene(reset=SceneReset(fall_height=0.2)), "scene.reset.fall_height"),
     ],
 )
 def test_unsupported_scene_fields_rejected_before_engine_launch(
@@ -392,6 +413,24 @@ def test_unsupported_scene_fields_rejected_before_engine_launch(
     assert resp.status_code == 201, resp.text
     _assert_rejected_run(resp.json(), expected_code="UNSUPPORTED_BY_ENGINE", expected_target=expected_target)
     assert started == []
+
+
+def test_supported_friction_and_fall_height_pass_capability_gate() -> None:
+    snapshot = {
+        "commands": [],
+        "observations": [{"name": "q", "component_type": "joint_pos", "params": {}}],
+        "actions": [{"name": "a", "component_type": "joint_position", "params": {}}],
+        "rewards": [{"name": "r", "component_type": "constant_reward", "params": {}}],
+        "terminations": [{"name": "t", "component_type": "time_out", "params": {}}],
+        "events": [],
+        "randomization": [],
+        "curriculum": [],
+        "scene": {
+            "ground": {"size_x": 10.0, "size_y": 10.0, "friction": 1.0},
+            "reset": {"fall_height": -0.1, "max_episode_steps": None},
+        },
+    }
+    assert check_task_capabilities(snapshot) is None
 
 
 def test_more_than_8_obstacles_rejected() -> None:

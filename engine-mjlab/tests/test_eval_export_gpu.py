@@ -37,7 +37,7 @@ def _task_revision() -> dict:
         "decimation": 4,
         "content_sha256": "a" * 64,
         "scene": {
-            "ground": {"size_x": 4.0, "size_y": 4.0, "friction": 0.8},
+            "ground": {"size_x": 4.0, "size_y": 4.0, "friction": 1.0},
             "robot_init": {
                 "position": {"x": 0.0, "y": 0.0, "z": 0.0},
                 "orientation": {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0},

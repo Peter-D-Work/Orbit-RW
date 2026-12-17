@@ -41,7 +41,7 @@ def _create_task(client: TestClient, project_id: str) -> dict:
 
 def test_default_scene_is_ground_plus_default_pose() -> None:
     scene = default_task_scene()
-    assert scene.ground.friction == 0.8
+    assert scene.ground.friction == 1.0
     assert scene.ground.size_x == 10.0
     assert scene.robot_init.position.z == 0.0
     assert scene.obstacles == []
@@ -97,7 +97,7 @@ def test_save_and_reread_scene_round_trip(client: TestClient) -> None:
 
     created = _create_task(client, project_id)
     assert "scene" in created
-    assert created["scene"]["ground"]["friction"] == 0.8
+    assert created["scene"]["ground"]["friction"] == 1.0
     original_hash = created["content_sha256"]
 
     scene_payload = {

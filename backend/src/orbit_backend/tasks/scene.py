@@ -31,7 +31,7 @@ class SceneQuat(DomainModel):
 class SceneGround(DomainModel):
     size_x: float = Field(10.0, gt=0)
     size_y: float = Field(10.0, gt=0)
-    friction: float = Field(0.8, ge=0)
+    friction: float = Field(1.0, ge=0)
 
 
 class SceneRobotInit(DomainModel):
