@@ -133,12 +133,16 @@ class ModelImportService:
             root_rel = f"{original_prefix}/{package.root_mjcf}"
             root_stored = next(item for item in written if item.relative_path == root_rel)
 
-            spec, compile_error, compiled_xml, _model = _compile_archived_root(
+            spec, compile_error, compiled_xml, compiled_model = _compile_archived_root(
                 self._store,
                 original_prefix=original_prefix,
                 root_mjcf=package.root_mjcf,
             )
-            structure = extract_structure(spec) if spec is not None else _empty_structure()
+            structure = (
+                extract_structure(spec, model=compiled_model)
+                if spec is not None
+                else _empty_structure()
+            )
             diagnostics = build_diagnostics(
                 spec,
                 unsupported_xml_paths=unsupported,
@@ -539,7 +543,11 @@ class ModelImportService:
             root_mjcf=root_mjcf,
             overrides=overrides,
         )
-        structure = extract_structure(spec) if spec is not None else _empty_structure()
+        structure = (
+            extract_structure(spec, model=compiled_model)
+            if spec is not None
+            else _empty_structure()
+        )
         diag_objs = build_diagnostics(
             spec, unsupported_xml_paths=unsupported_xml_paths, compile_error=compile_error
         )

@@ -26,7 +26,7 @@ PLACEHOLDER_SHA = "0" * 64
 def _structure(folder: str) -> dict:
     path = FIXTURES / folder / "robot.xml"
     spec = mujoco.MjSpec.from_file(str(path))
-    return extract_structure(spec)
+    return extract_structure(spec, model=spec.compile())
 
 
 def _base_body(folder: str) -> str:
@@ -244,3 +244,169 @@ def test_task_content_hash_is_stable() -> None:
     )
     assert first == second
     assert len(first) == 64
+
+
+MULTI_BODY_MULTI_SENSOR_XML = """<mujoco model="passive_and_sensors">
+  <worldbody>
+    <body name="base" pos="0 0 0.4">
+      <freejoint name="root"/>
+      <inertial pos="0 0 0" mass="3.0" diaginertia="0.03 0.03 0.03"/>
+      <geom name="base_col" type="box" size="0.12 0.1 0.05"/>
+      <site name="imu_site" pos="0 0 0" size="0.01"/>
+      <body name="leg_l" pos="0 0.1 0">
+        <inertial pos="0 0 -0.1" mass="0.5" diaginertia="0.002 0.002 0.002"/>
+        <joint name="hip_l" type="hinge" axis="0 1 0" range="-1 1"/>
+        <geom name="leg_l_col" type="capsule" fromto="0 0 0 0 0 -0.2" size="0.02"/>
+        <site name="foot_site" pos="0 0 -0.2" size="0.015"/>
+      </body>
+      <body name="leg_r" pos="0 -0.1 0">
+        <inertial pos="0 0 -0.1" mass="0.5" diaginertia="0.002 0.002 0.002"/>
+        <joint name="hip_r" type="hinge" axis="0 1 0" range="-1 1"/>
+        <geom name="leg_r_col" type="capsule" fromto="0 0 0 0 0 -0.2" size="0.02"/>
+      </body>
+      <body name="passive_tail" pos="-0.15 0 0">
+        <inertial pos="-0.05 0 0" mass="0.1" diaginertia="0.001 0.001 0.001"/>
+        <joint name="tail_passive" type="hinge" axis="0 1 0" range="-0.5 0.5"/>
+        <geom name="tail_col" type="capsule" fromto="0 0 0 -0.1 0 0" size="0.01"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor name="hip_l_motor" joint="hip_l" ctrlrange="-1 1"/>
+    <motor name="hip_r_motor" joint="hip_r" ctrlrange="-1 1"/>
+  </actuator>
+  <sensor>
+    <framequat name="orientation" objtype="site" objname="imu_site"/>
+    <gyro name="imu_ang_vel" site="imu_site"/>
+    <touch name="foot_touch" site="foot_site"/>
+  </sensor>
+</mujoco>
+"""
+
+
+def test_sensor_reading_uses_real_compiled_dimensions_and_rejects_missing_dim() -> None:
+    spec = mujoco.MjSpec.from_string(MULTI_BODY_MULTI_SENSOR_XML)
+    compiled_structure = extract_structure(spec, model=spec.compile())
+    uncompiled_structure = extract_structure(spec)
+
+    task = TaskRevision(
+        task_id=new_id("tsk"),
+        revision_number=1,
+        control_dt=0.02,
+        decimation=4,
+        observations=[
+            TaskComponentRef(
+                name="imu_and_touch",
+                component_type="sensor_reading",
+                params={"sensor_names": ["orientation", "imu_ang_vel", "foot_touch"]},
+            ),
+        ],
+        actions=[
+            TaskComponentRef(
+                name="act",
+                component_type="joint_position",
+                params={"actuator_names": ["*"]},
+            )
+        ],
+        content_sha256=PLACEHOLDER_SHA,
+    )
+
+    valid = validate_task_against_model(task, compiled_structure)
+    assert valid.status == "valid", valid.diagnostics
+    # framequat(4) + gyro(3) + touch(1) = 8 (not 3)
+    assert valid.observation_dim == 8
+    assert valid.action_dim == 2
+
+    missing_dim = validate_task_against_model(task, uncompiled_structure)
+    assert missing_dim.status == "invalid"
+    assert missing_dim.observation_dim is None
+    assert any(item.code == "missing_sensor_dim" for item in missing_dim.diagnostics)
+
+
+def test_star_expansion_honors_role_binding_and_matches_debugger() -> None:
+    from orbit_backend.tasks.binding import TaskRoleBinding
+    from orbit_backend.tasks.debug import TaskDebugSession
+    from orbit_backend.tasks.scene import default_task_scene
+
+    spec = mujoco.MjSpec.from_string(MULTI_BODY_MULTI_SENSOR_XML)
+    mj_model = spec.compile()
+    structure = extract_structure(spec, model=mj_model)
+
+    # Role binding excludes passive hinge joint `tail_passive`, extra body `passive_tail`,
+    # and extra sensor `foot_touch`.
+    binding = TaskRoleBinding(
+        base_body="base",
+        controlled_joints=["hip_l", "hip_r"],
+        actuators=["hip_l_motor", "hip_r_motor"],
+        contact_bodies=["leg_l", "leg_r"],
+        pose_sensors=["orientation", "imu_ang_vel"],
+    )
+    task = TaskRevision(
+        task_id=new_id("tsk"),
+        revision_number=1,
+        control_dt=0.02,
+        decimation=4,
+        observations=[
+            TaskComponentRef(name="q", component_type="joint_pos", params={"joint_names": ["*"]}),
+            TaskComponentRef(name="qd", component_type="joint_vel", params={"joint_names": ["*"]}),
+            TaskComponentRef(name="contacts", component_type="contact", params={"body_names": ["*"]}),
+            TaskComponentRef(name="imu", component_type="sensor_reading", params={"sensor_names": ["*"]}),
+            TaskComponentRef(name="prev_act", component_type="last_action", params={}),
+        ],
+        actions=[
+            TaskComponentRef(
+                name="act",
+                component_type="joint_position",
+                params={"actuator_names": ["*"]},
+            )
+        ],
+        role_binding=binding,
+        content_sha256=PLACEHOLDER_SHA,
+    )
+
+    validated = validate_task_against_model(task, structure)
+    assert validated.status == "valid", validated.diagnostics
+    # q(2) + qd(2) + contacts(2) + imu(4+3=7) + prev_act(2) = 15
+    assert validated.observation_dim == 15
+    assert validated.action_dim == 2
+
+    dbg = TaskDebugSession(
+        model_id="mdl_test",
+        model_revision_id="mrev_test",
+        task_id=task.task_id,
+        task_revision_id=task.id,
+        task=task,
+        scene=default_task_scene(),
+        binding=binding,
+        model=mj_model,
+    )
+    snap = dbg.snapshot()
+    assert snap["observation_dim"] == validated.observation_dim == 15
+    assert len(snap["observation_vector"]) == 15
+
+    # When contact_bodies and pose_sensors are empty, ["*"] falls back to all non-world bodies
+    # (4: base, leg_l, leg_r, passive_tail) and all sensors (4+3+1=8).
+    fallback_binding = TaskRoleBinding(
+        base_body="base",
+        controlled_joints=["hip_l", "hip_r"],
+        actuators=["hip_l_motor", "hip_r_motor"],
+        contact_bodies=[],
+        pose_sensors=[],
+    )
+    fallback_task = task.model_copy(update={"role_binding": fallback_binding})
+    fallback_val = validate_task_against_model(fallback_task, structure)
+    assert fallback_val.status == "valid", fallback_val.diagnostics
+    # q(2) + qd(2) + contacts(4 non-world bodies) + imu(4+3+1=8) + prev_act(2) = 18
+    assert fallback_val.observation_dim == 18
+
+    fallback_dbg = TaskDebugSession(
+        model_id="mdl_test",
+        model_revision_id="mrev_test",
+        task_id=fallback_task.task_id,
+        task_revision_id=fallback_task.id,
+        task=fallback_task,
+        scene=default_task_scene(),
+        binding=fallback_binding,
+        model=mj_model,
+    )
+    assert fallback_dbg.snapshot()["observation_dim"] == fallback_val.observation_dim == 18

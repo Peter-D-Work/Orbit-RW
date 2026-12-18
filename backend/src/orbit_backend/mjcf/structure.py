@@ -28,6 +28,11 @@ _GEOM_TYPE_NAMES = {
     int(mujoco.mjtGeom.mjGEOM_SDF): "sdf",
 }
 
+_SENSOR_TYPE_NAMES = {
+    int(value): name.removeprefix("mjSENS_").lower()
+    for name, value in mujoco.mjtSensor.__members__.items()
+}
+
 
 @dataclass(frozen=True)
 class Diagnostic:
@@ -45,7 +50,10 @@ class Diagnostic:
         }
 
 
-def extract_structure(spec: mujoco.MjSpec) -> dict[str, Any]:
+def extract_structure(
+    spec: mujoco.MjSpec,
+    model: mujoco.MjModel | None = None,
+) -> dict[str, Any]:
     bodies: list[dict[str, Any]] = []
     for body in spec.bodies:
         mass: float | None
@@ -86,7 +94,26 @@ def extract_structure(spec: mujoco.MjSpec) -> dict[str, Any]:
         }
         for actuator in spec.actuators
     ]
-    sensors = [{"name": sensor.name or ""} for sensor in spec.sensors]
+    sensors: list[dict[str, Any]] = []
+    for index, sensor in enumerate(spec.sensors):
+        sensor_name = sensor.name or ""
+        sensor_type = _SENSOR_TYPE_NAMES.get(int(sensor.type), f"unknown:{int(sensor.type)}")
+        sensor_dim: int | None = None
+        if model is not None:
+            sid = (
+                mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SENSOR, sensor_name)
+                if sensor_name
+                else index
+            )
+            if 0 <= sid < int(model.nsensor):
+                sensor_dim = int(model.sensor_dim[sid])
+        sensors.append(
+            {
+                "name": sensor_name,
+                "type": sensor_type,
+                "dim": sensor_dim,
+            }
+        )
     tendons = [{"name": tendon.name or ""} for tendon in spec.tendons]
     return {
         "bodies": bodies,

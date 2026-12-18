@@ -588,8 +588,9 @@ class TaskDebugSession:
     def _all_bodies(self) -> list[str]:
         return [
             name
-            for index in range(self.model.nbody)
+            for index in range(1, self.model.nbody)
             if (name := mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_BODY, index))
+            and name != "world"
         ]
 
     def _all_sensors(self) -> list[str]:

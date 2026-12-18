@@ -65,11 +65,13 @@ def validate_task_against_model(
     model_structure: dict[str, Any],
     *,
     plugins_root: Path | None = None,
+    role_binding: Any | None = None,
 ) -> TaskValidationResult:
     """Validate a task revision against an extracted model structure tree."""
     diagnostics: list[ValidationItem] = []
     plugin_hashes: dict[str, str] = {}
-    catalog = _ModelCatalog(model_structure)
+    effective_binding = role_binding if role_binding is not None else task.role_binding
+    catalog = _ModelCatalog(model_structure, role_binding=effective_binding)
 
     obs_dim = 0
     action_dim = 0
@@ -100,7 +102,14 @@ def validate_task_against_model(
                 diagnostics=diagnostics,
             )
 
-            dim = _compute_dim(resolved, params, resolved_refs)
+            dim = _compute_dim(
+                resolved,
+                params,
+                resolved_refs,
+                catalog=catalog,
+                target=target,
+                diagnostics=diagnostics,
+            )
             if section == "observations":
                 if resolved.component_type == "last_action":
                     last_action_slots.append(target)
@@ -122,14 +131,23 @@ def validate_task_against_model(
         else:
             obs_dim += action_dim
 
-    if action_dim > 0 and catalog.actuator_count > 0 and action_dim != catalog.actuator_count:
+    if (
+        action_dim > 0
+        and catalog.expected_actuator_count > 0
+        and action_dim != catalog.expected_actuator_count
+    ):
+        subject = (
+            "bound actuator count"
+            if "actuator" in catalog.role_lists
+            else "model actuator count"
+        )
         diagnostics.append(
             ValidationItem(
                 level="ERROR",
                 code="action_dim_mismatch",
                 message=(
-                    f"action dimension {action_dim} does not match model actuator count "
-                    f"{catalog.actuator_count}"
+                    f"action dimension {action_dim} does not match {subject} "
+                    f"{catalog.expected_actuator_count}"
                 ),
                 target="actions",
             )
@@ -290,7 +308,7 @@ def bind_walking_template(task: TaskRevision, *, base_body: str) -> TaskRevision
 
 
 class _ModelCatalog:
-    def __init__(self, structure: dict[str, Any]) -> None:
+    def __init__(self, structure: dict[str, Any], *, role_binding: Any = None) -> None:
         self.bodies = _named_set(structure.get("bodies"))
         self.joints = _named_set(structure.get("joints"))
         self.hinge_joints = {
@@ -300,9 +318,25 @@ class _ModelCatalog:
         }
         self.actuators = _named_set(structure.get("actuators"))
         self.sensors = _named_set(structure.get("sensors"))
+        self.sensor_dims: dict[str, int] = {}
+        for item in structure.get("sensors") or []:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "")
+            if not name:
+                continue
+            raw_dim = item.get("dim")
+            if isinstance(raw_dim, int) and not isinstance(raw_dim, bool) and raw_dim > 0:
+                self.sensor_dims[name] = raw_dim
         self.geoms = _named_set(structure.get("geoms"))
         self.sites = _named_set(structure.get("sites"))
+        self.role_lists = _extract_role_binding_lists(role_binding)
         self.actuator_count = len(self.actuators)
+        self.expected_actuator_count = (
+            len(self.role_lists["actuator"])
+            if "actuator" in self.role_lists
+            else self.actuator_count
+        )
 
     def names_for(self, kind: RefKind) -> set[str]:
         return {
@@ -315,9 +349,34 @@ class _ModelCatalog:
         }[kind]
 
     def expand_star(self, kind: RefKind) -> list[str]:
+        bound = self.role_lists.get(kind)
+        if bound:
+            return list(bound)
         if kind == "joint":
             return sorted(self.hinge_joints)
+        if kind == "body":
+            return sorted(name for name in self.bodies if name != "world")
         return sorted(self.names_for(kind))
+
+
+def _extract_role_binding_lists(binding: Any) -> dict[RefKind, list[str]]:
+    if binding is None:
+        return {}
+    mapping: dict[RefKind, str] = {
+        "joint": "controlled_joints",
+        "actuator": "actuators",
+        "body": "contact_bodies",
+        "sensor": "pose_sensors",
+        "site": "target_sites",
+    }
+    result: dict[RefKind, list[str]] = {}
+    for kind, field in mapping.items():
+        raw = binding.get(field) if isinstance(binding, dict) else getattr(binding, field, None)
+        if isinstance(raw, list) and raw:
+            names = [str(item) for item in raw if isinstance(item, str) and item]
+            if names:
+                result[kind] = names
+    return result
 
 
 def _named_set(items: Any) -> set[str]:
@@ -523,6 +582,10 @@ def _compute_dim(
     component: BuiltinComponent,
     params: dict[str, Any],
     resolved_refs: dict[str, list[str]],
+    *,
+    catalog: _ModelCatalog | None = None,
+    target: str = "",
+    diagnostics: list[ValidationItem] | None = None,
 ) -> int | None:
     if component.dim_mode == "none":
         return None
@@ -541,6 +604,33 @@ def _compute_dim(
                 names = [raw]
             else:
                 return None
+        if component.component_type == "sensor_reading":
+            if catalog is None:
+                return None
+            total = 0
+            valid = True
+            for sensor_name in names:
+                if sensor_name not in catalog.sensors:
+                    valid = False
+                    continue
+                sensor_dim = catalog.sensor_dims.get(sensor_name)
+                if sensor_dim is None:
+                    valid = False
+                    if diagnostics is not None:
+                        diagnostics.append(
+                            ValidationItem(
+                                level="ERROR",
+                                code="missing_sensor_dim",
+                                message=(
+                                    f"sensor {sensor_name!r} is missing compiled dimension "
+                                    "metadata on the bound ModelRevision"
+                                ),
+                                target=f"{target}.params.{key}" if target else key,
+                            )
+                        )
+                    continue
+                total += sensor_dim
+            return total if valid else None
         return len(names) * component.dim_per_ref
     return None
 

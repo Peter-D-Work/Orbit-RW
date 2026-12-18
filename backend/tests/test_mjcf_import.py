@@ -198,3 +198,51 @@ def test_missing_project_returns_404(client: TestClient) -> None:
     )
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "NOT_FOUND"
+
+
+def test_import_records_real_sensor_dimensions_and_types(client: TestClient, project_id: str) -> None:
+    xml = b"""<mujoco model="multi_sensor">
+  <worldbody>
+    <body name="base" pos="0 0 0.5">
+      <freejoint name="root"/>
+      <inertial pos="0 0 0" mass="2.0" diaginertia="0.02 0.02 0.02"/>
+      <geom name="base_col" type="box" size="0.1 0.1 0.05"/>
+      <site name="imu_site" pos="0 0 0" size="0.01"/>
+      <site name="foot_site" pos="0 0 -0.05" size="0.02"/>
+    </body>
+  </worldbody>
+  <sensor>
+    <framequat name="orientation" objtype="site" objname="imu_site"/>
+    <gyro name="imu_ang_vel" site="imu_site"/>
+    <accelerometer name="imu_lin_acc" site="imu_site"/>
+    <touch name="foot_touch" site="foot_site"/>
+  </sensor>
+</mujoco>
+"""
+    response = _post_model(client, project_id, filename="robot.xml", data=xml, name="multi-sensor")
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body["validation_status"] == "valid"
+
+    expected = {
+        "orientation": ("framequat", 4),
+        "imu_ang_vel": ("gyro", 3),
+        "imu_lin_acc": ("accelerometer", 3),
+        "foot_touch": ("touch", 1),
+    }
+    sensors_by_name = {item["name"]: (item["type"], item["dim"]) for item in body["structure"]["sensors"]}
+    assert sensors_by_name == expected
+
+    got = client.get(f"/api/v1/models/{body['model_id']}/revisions/{body['revision_id']}")
+    assert got.status_code == 200, got.text
+    got_sensors = {item["name"]: (item["type"], item["dim"]) for item in got.json()["structure"]["sensors"]}
+    assert got_sensors == expected
+
+    import mujoco
+    from orbit_backend.mjcf.structure import extract_structure
+
+    spec = mujoco.MjSpec.from_string(xml.decode("utf-8"))
+    uncompiled = extract_structure(spec)
+    assert all(item["dim"] is None for item in uncompiled["sensors"])
+    compiled = extract_structure(spec, model=spec.compile())
+    assert {item["name"]: (item["type"], item["dim"]) for item in compiled["sensors"]} == expected

@@ -386,13 +386,15 @@ class TaskService:
         inspected = importer.get_revision(
             model_id=model_revision.model_id, revision_id=model_revision_id
         )
+        effective_binding = binding if binding is not None else _as_binding(revision.role_binding)
         task_validation = validate_task_against_model(
             revision,
             inspected.structure,
             plugins_root=self._plugins_root,
+            role_binding=effective_binding,
         )
         return evaluate_role_binding(
-            binding if binding is not None else _as_binding(revision.role_binding),
+            effective_binding,
             inspected.structure,
             task=revision,
             observation_dim=task_validation.observation_dim,

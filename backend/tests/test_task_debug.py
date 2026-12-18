@@ -345,3 +345,106 @@ def test_debug_evaluates_scene_reset_fall_height(client: TestClient) -> None:
     assert body["status"] == "terminated"
     assert any(item["triggered"] and item["name"] == "fall_height" for item in body["terminations"])
     assert body["stop_reason"] and "fall_height" in body["stop_reason"]
+
+
+def test_debug_and_validate_api_match_multidim_sensor_and_star_binding(client: TestClient) -> None:
+    project_id = _project(client)
+    xml = b"""<mujoco model="passive_sensor_api">
+  <worldbody>
+    <body name="base" pos="0 0 0.4">
+      <freejoint name="root"/>
+      <inertial pos="0 0 0" mass="3.0" diaginertia="0.03 0.03 0.03"/>
+      <geom name="base_col" type="box" size="0.12 0.1 0.05"/>
+      <site name="imu_site" pos="0 0 0" size="0.01"/>
+      <body name="leg_l" pos="0 0.1 0">
+        <inertial pos="0 0 -0.1" mass="0.5" diaginertia="0.002 0.002 0.002"/>
+        <joint name="hip_l" type="hinge" axis="0 1 0" range="-1 1"/>
+        <geom name="leg_l_col" type="capsule" fromto="0 0 0 0 0 -0.2" size="0.02"/>
+        <site name="foot_site" pos="0 0 -0.2" size="0.015"/>
+      </body>
+      <body name="leg_r" pos="0 -0.1 0">
+        <inertial pos="0 0 -0.1" mass="0.5" diaginertia="0.002 0.002 0.002"/>
+        <joint name="hip_r" type="hinge" axis="0 1 0" range="-1 1"/>
+        <geom name="leg_r_col" type="capsule" fromto="0 0 0 0 0 -0.2" size="0.02"/>
+      </body>
+      <body name="passive_tail" pos="-0.15 0 0">
+        <inertial pos="-0.05 0 0" mass="0.1" diaginertia="0.001 0.001 0.001"/>
+        <joint name="tail_passive" type="hinge" axis="0 1 0" range="-0.5 0.5"/>
+        <geom name="tail_col" type="capsule" fromto="0 0 0 -0.1 0 0" size="0.01"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor name="hip_l_motor" joint="hip_l" ctrlrange="-1 1"/>
+    <motor name="hip_r_motor" joint="hip_r" ctrlrange="-1 1"/>
+  </actuator>
+  <sensor>
+    <framequat name="orientation" objtype="site" objname="imu_site"/>
+    <gyro name="imu_ang_vel" site="imu_site"/>
+    <touch name="foot_touch" site="foot_site"/>
+  </sensor>
+</mujoco>
+"""
+    imported = client.post(
+        f"/api/v1/projects/{project_id}/models",
+        data={"created_by": "gui", "name": "passive-sensor"},
+        files={"file": ("robot.xml", xml, "application/octet-stream")},
+    )
+    assert imported.status_code == 201, imported.text
+    model_rev_id = imported.json()["revision_id"]
+
+    created = client.post(
+        f"/api/v1/projects/{project_id}/tasks",
+        json={
+            "name": "multidim-star-task",
+            "control_dt": 0.02,
+            "decimation": 4,
+            "observations": [
+                {"name": "q", "component_type": "joint_pos", "params": {"joint_names": ["*"]}},
+                {"name": "imu", "component_type": "sensor_reading", "params": {"sensor_names": ["*"]}},
+                {"name": "contacts", "component_type": "contact", "params": {"body_names": ["*"]}},
+                {"name": "prev_act", "component_type": "last_action", "params": {}},
+            ],
+            "actions": [
+                {"name": "act", "component_type": "joint_position", "params": {"actuator_names": ["*"]}}
+            ],
+            "rewards": [
+                {"name": "alive", "component_type": "constant_reward", "params": {"value": 1.0}, "weight": 1.0}
+            ],
+            "terminations": [
+                {"name": "timeout", "component_type": "time_out", "params": {"max_episode_steps": 10}}
+            ],
+            "role_binding": {
+                "base_body": "base",
+                "controlled_joints": ["hip_l", "hip_r"],
+                "actuators": ["hip_l_motor", "hip_r_motor"],
+                "contact_bodies": ["leg_l", "leg_r"],
+                "pose_sensors": ["orientation", "imu_ang_vel"],
+                "target_sites": [],
+            },
+        },
+    )
+    assert created.status_code == 201, created.text
+    task = created.json()
+
+    validated = client.post(
+        f"/api/v1/tasks/{task['task_id']}/revisions/{task['revision_id']}/validate",
+        json={"model_revision_id": model_rev_id},
+    )
+    assert validated.status_code == 200, validated.text
+    val_body = validated.json()
+    assert val_body["status"] == "valid"
+    # q(2) + imu(4+3=7) + contacts(2) + prev_act(2) = 13
+    assert val_body["observation_dim"] == 13
+    assert val_body["action_dim"] == 2
+
+    opened = client.post(
+        f"/api/v1/tasks/{task['task_id']}/revisions/{task['revision_id']}/debug/sessions",
+        json={"model_revision_id": model_rev_id, "max_steps": 8},
+    )
+    assert opened.status_code == 201, opened.text
+    snap = opened.json()
+    assert snap["observation_dim"] == val_body["observation_dim"] == 13
+    assert len(snap["observation_vector"]) == 13
+    by_name = {row["name"]: row["dim"] for row in snap["observations"]}
+    assert by_name == {"q": 2, "imu": 7, "contacts": 2, "prev_act": 2}
