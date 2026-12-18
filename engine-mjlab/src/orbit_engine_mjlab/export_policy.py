@@ -15,6 +15,7 @@ import os
 import shutil
 import sys
 import traceback
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -100,13 +101,67 @@ def _load_export_as_smoke(spec_path: Path) -> tuple[SmokeSpec, dict[str, Any]]:
     return smoke, raw
 
 
+def _extract_obs_tensor(obs: Any) -> Any:
+    """Return the actor observation tensor from a TensorDict, Mapping, dict, or raw tensor."""
+    if isinstance(obs, Mapping) or (hasattr(obs, "keys") and hasattr(obs, "__getitem__")):
+        keys = list(obs.keys())
+        if "actor" in keys:
+            return _extract_obs_tensor(obs["actor"])
+        for key in keys:
+            resolved = _extract_obs_tensor(obs[key])
+            if resolved is not None and hasattr(resolved, "shape"):
+                return resolved
+        return None
+    return obs
+
+
+def _extract_onnx_input_dim(onnx_input_shape: Sequence[Any]) -> int:
+    shape = list(onnx_input_shape)
+    if not shape:
+        raise RuntimeError("ONNX input shape is empty")
+    if len(shape) > 1 and all(isinstance(dim, int) and not isinstance(dim, bool) for dim in shape[1:]):
+        dim = int(np.prod(shape[1:]))
+    elif isinstance(shape[-1], int) and not isinstance(shape[-1], bool):
+        dim = int(shape[-1])
+    else:
+        raise RuntimeError(f"cannot determine static ONNX input dimension from shape {shape!r}")
+    if dim <= 0:
+        raise RuntimeError(f"ONNX input dimension must be positive, got {dim} from shape {shape!r}")
+    return dim
+
+
+def _resolve_obs_dim(
+    obs: Any,
+    *,
+    onnx_input_shape: Sequence[Any] | None = None,
+) -> int:
+    """Extract actor observation dimension and optionally verify against ONNX input shape."""
+    sample = _extract_obs_tensor(obs)
+    if sample is None or not hasattr(sample, "shape"):
+        raise RuntimeError("unable to extract observation tensor from environment observations")
+    shape = tuple(int(dim) for dim in sample.shape)
+    if not shape:
+        raise RuntimeError("observation tensor must be at least 1D")
+    obs_dim = int(np.prod(shape[1:])) if len(shape) > 1 else int(shape[0])
+    if obs_dim <= 0:
+        raise RuntimeError(f"resolved observation_dim must be positive, got {obs_dim}")
+    if onnx_input_shape is not None:
+        onnx_dim = _extract_onnx_input_dim(onnx_input_shape)
+        if obs_dim != onnx_dim:
+            raise RuntimeError(
+                f"observation_dim mismatch: env observation dim {obs_dim} != "
+                f"ONNX input dim {onnx_dim} (onnx_input_shape={list(onnx_input_shape)!r})"
+            )
+    return obs_dim
+
+
 def _compare_pt_onnx(
     *,
     runner: Any,
     onnx_path: Path,
     num_samples: int = 8,
     seed: int = 0,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], list[Any]]:
     """Compare the exported ONNX graph against the same ``as_onnx()`` PT module."""
     import onnxruntime as ort
     import torch
@@ -120,6 +175,7 @@ def _compare_pt_onnx(
     )
     input_meta = session.get_inputs()[0]
     feed_name = input_meta.name
+    onnx_input_shape = list(input_meta.shape)
     dummy = onnx_model.get_dummy_inputs()
     if isinstance(dummy, (tuple, list)):
         dummy = dummy[0]
@@ -146,13 +202,16 @@ def _compare_pt_onnx(
                 )
             )
     peak = max(errors) if errors else float("inf")
-    return {
-        "max_abs_error": float(peak),
-        "threshold": ONNX_MAX_ABS_ERROR_THRESHOLD,
-        "passed": peak < ONNX_MAX_ABS_ERROR_THRESHOLD,
-        "num_samples": num_samples,
-        "backend": "onnxruntime",
-    }
+    return (
+        {
+            "max_abs_error": float(peak),
+            "threshold": ONNX_MAX_ABS_ERROR_THRESHOLD,
+            "passed": peak < ONNX_MAX_ABS_ERROR_THRESHOLD,
+            "num_samples": num_samples,
+            "backend": "onnxruntime",
+        },
+        onnx_input_shape,
+    )
 
 
 def run_export(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -> dict[str, Any]:
@@ -191,21 +250,18 @@ def run_export(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -> di
         shutil.copy2(checkpoint, pt_path)
 
         # Move actor to CPU for consistency check.
-        consistency = _compare_pt_onnx(runner=runner, onnx_path=onnx_path, seed=int(raw.get("seed") or 0))
+        consistency, onnx_input_shape = _compare_pt_onnx(
+            runner=runner,
+            onnx_path=onnx_path,
+            seed=int(raw.get("seed") or 0),
+        )
         if not consistency["passed"]:
             raise RuntimeError(
                 f"PT/ONNX max_abs_error {consistency['max_abs_error']} >= {ONNX_MAX_ABS_ERROR_THRESHOLD}"
             )
 
         obs = env.get_observations()
-        if isinstance(obs, dict):
-            sample = next(iter(obs.values()))
-        else:
-            sample = obs
-        if hasattr(sample, "shape"):
-            observation_dim = int(np.prod(sample.shape[1:])) if len(sample.shape) > 1 else int(sample.shape[0])
-        else:
-            observation_dim = 0
+        observation_dim = _resolve_obs_dim(obs, onnx_input_shape=onnx_input_shape)
         action_dim = int(env.num_actions) if hasattr(env, "num_actions") else 0
 
         manifest = {
