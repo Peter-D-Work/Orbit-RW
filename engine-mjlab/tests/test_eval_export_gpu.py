@@ -378,3 +378,319 @@ def test_multidim_sensor_and_star_binding_export_manifest_consistency_gpu(tmp_pa
     # q(2) + qd(2) + contacts(2) + imu(4+3=7) + prev_act(2) = 15 (excludes passive joint & foot_touch)
     assert manifest["observation_dim"] == onnx_input_dim == 15
     assert manifest["action_dim"] == 2
+
+
+def test_joint_effort_full_mdp_smoke_train_eval_export_gpu(tmp_path: Path) -> None:
+    """Generic multi-body full-MDP GPU E2E: joint_effort + contact + sensor_reading + DR + curriculum."""
+    os.environ["MUJOCO_GL"] = "egl"
+
+    import onnxruntime as ort
+
+    from orbit_engine_mjlab.evaluate import _load_eval_as_smoke, run_evaluation
+    from orbit_engine_mjlab.export_policy import _load_export_as_smoke, run_export
+    from orbit_engine_mjlab.ppo import run_ppo
+    from orbit_engine_mjlab.smoke import EXIT_OK, main as smoke_main
+    from orbit_engine_mjlab.smoke_spec import SmokeSpec
+    from orbit_engine_mjlab.translate import build_env_cfg
+
+    workspace = tmp_path / "workspace"
+    artifacts = workspace / "artifacts"
+    artifacts.mkdir(parents=True)
+    mjcf = artifacts / "robot.xml"
+    mjcf.write_text(MULTI_BODY_MULTI_SENSOR_XML, encoding="utf-8")
+
+    task_revision = {
+        "id": "trev_gpu_joint_effort_full_mdp",
+        "task_id": "tsk_gpu_joint_effort_full_mdp",
+        "revision_number": 1,
+        "control_dt": 0.02,
+        "decimation": 4,
+        "content_sha256": "e" * 64,
+        "scene": {
+            "ground": {"size_x": 8.0, "size_y": 8.0, "friction": 1.0},
+            "robot_init": {
+                "position": {"x": 0.0, "y": 0.0, "z": 0.4},
+                "orientation": {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0},
+                "joint_positions": {},
+            },
+            "obstacles": [],
+            "physics": {
+                "gravity": {"x": 0.0, "y": 0.0, "z": -9.81},
+                "timestep": 0.005,
+            },
+            "reset": {"fall_height": 0.05, "max_episode_steps": 64},
+            "randomization": {
+                "friction_range": [0.7, 1.3],
+                "gravity_z_range": [-10.0, -9.6],
+                "robot_xy_range": [-0.1, 0.1],
+            },
+        },
+        "role_binding": {
+            "base_body": "base",
+            "controlled_joints": ["hip_l", "hip_r"],
+            "actuators": ["hip_l_motor", "hip_r_motor"],
+            "contact_bodies": ["leg_l", "leg_r"],
+            "pose_sensors": ["orientation", "imu_ang_vel"],
+            "target_sites": [],
+        },
+        "commands": [
+            {
+                "name": "twist",
+                "component_type": "uniform_velocity",
+                "params": {
+                    "lin_vel_x": [-0.3, 0.3],
+                    "lin_vel_y": [-0.2, 0.2],
+                    "ang_vel_z": [-0.5, 0.5],
+                    "heading_command": False,
+                },
+            }
+        ],
+        "observations": [
+            {"name": "base_lin_vel", "component_type": "base_lin_vel", "params": {"body_name": "base", "scale": 1.0}},
+            {"name": "base_ang_vel", "component_type": "base_ang_vel", "params": {"body_name": "base", "scale": 1.0}},
+            {"name": "projected_gravity", "component_type": "projected_gravity", "params": {"body_name": "base"}},
+            {"name": "q", "component_type": "joint_pos", "params": {"joint_names": ["*"]}},
+            {"name": "qd", "component_type": "joint_vel", "params": {"joint_names": ["*"]}},
+            {"name": "prev_act", "component_type": "last_action", "params": {}},
+            {"name": "vel_cmd", "component_type": "velocity_commands", "params": {}},
+            {"name": "contacts", "component_type": "contact", "params": {"body_names": ["*"]}},
+            {"name": "imu", "component_type": "sensor_reading", "params": {"sensor_names": ["*"]}},
+        ],
+        "actions": [
+            {
+                "name": "effort",
+                "component_type": "joint_effort",
+                "params": {"actuator_names": ["*"], "scale": 1.0},
+            }
+        ],
+        "rewards": [
+            {
+                "name": "track_lin_vel",
+                "component_type": "track_lin_vel_xy",
+                "params": {"body_name": "base", "std": 0.5},
+                "weight": 1.0,
+            },
+            {
+                "name": "track_ang_vel",
+                "component_type": "track_ang_vel_z",
+                "params": {"body_name": "base", "std": 0.5},
+                "weight": 1.0,
+            },
+            {
+                "name": "upright",
+                "component_type": "flat_orientation_l2",
+                "params": {"body_name": "base"},
+                "weight": -1.0,
+            },
+            {
+                "name": "action_rate_l2",
+                "component_type": "action_rate_l2",
+                "params": {},
+                "weight": -0.1,
+            },
+            {
+                "name": "joint_torques_l2",
+                "component_type": "joint_torques_l2",
+                "params": {"actuator_names": ["*"]},
+                "weight": -0.01,
+            },
+            {
+                "name": "undesired_contacts",
+                "component_type": "undesired_contacts",
+                "params": {"body_names": ["base"], "force_threshold": 1.0},
+                "weight": -0.5,
+            },
+        ],
+        "terminations": [
+            {
+                "name": "fell_over",
+                "component_type": "bad_orientation",
+                "params": {"body_name": "base", "limit_angle": 1.2},
+            },
+            {
+                "name": "timeout",
+                "component_type": "time_out",
+                "params": {"max_episode_steps": 64},
+            },
+        ],
+        "events": [
+            {
+                "name": "reset_root",
+                "component_type": "reset_root_state",
+                "params": {"body_name": "base"},
+            },
+            {
+                "name": "reset_joints",
+                "component_type": "reset_joints",
+                "params": {"joint_names": ["*"], "position_range": [-0.05, 0.05]},
+            },
+        ],
+        "randomization": [
+            {
+                "name": "joint_friction_dr",
+                "component_type": "joint_friction_randomize",
+                "params": {"joint_names": ["*"], "friction_scale": [0.9, 1.1]},
+            },
+            {
+                "name": "actuator_gain_dr",
+                "component_type": "actuator_gain_randomize",
+                "params": {"actuator_names": ["*"], "gain_scale": [0.85, 1.15]},
+            },
+        ],
+        "curriculum": [
+            {
+                "name": "action_rate_weight",
+                "component_type": "reward_weight_curriculum",
+                "params": {
+                    "target_name": "action_rate_l2",
+                    "start_weight": -0.1,
+                    "end_weight": -0.5,
+                    "start_iteration": 0,
+                    "end_iteration": 10,
+                },
+            }
+        ],
+    }
+
+    # Static expected obs dim:
+    # base_lin_vel(3) + base_ang_vel(3) + projected_gravity(3) + q(2) + qd(2)
+    # + prev_act(2) + vel_cmd(3) + contacts(2) + imu(4+3=7) = 27
+    expected_obs_dim = 27
+    expected_action_dim = 2
+
+    # 1. Smoke stage (via CLI entrypoint)
+    smoke_out = artifacts / "smoke"
+    smoke_out.mkdir()
+    smoke_spec_payload = {
+        "workspace_root": str(workspace.resolve()),
+        "compiled_mjcf_path": str(mjcf.resolve()),
+        "task_revision": task_revision,
+        "num_envs": 16,
+        "max_iterations": 1,
+        "save_interval": 1,
+        "seed": 0,
+        "resume_checkpoint": None,
+        "output_dir": str(smoke_out.resolve()),
+        "plugin_hashes": {},
+    }
+    smoke_spec_path = smoke_out / "smoke_spec.json"
+    smoke_spec_path.write_text(json.dumps(smoke_spec_payload, indent=2) + "\n", encoding="utf-8")
+    exit_code = smoke_main(["--spec", str(smoke_spec_path), "--output-dir", str(smoke_out)])
+    assert exit_code == EXIT_OK
+    smoke_result = json.loads((smoke_out / "result.json").read_text(encoding="utf-8"))
+    assert smoke_result["status"] == "completed"
+    assert smoke_result["finite"] is True
+    assert smoke_result["error"] is None
+    smoke_manifest = json.loads((smoke_out / "run_manifest.json").read_text(encoding="utf-8"))
+    assert smoke_manifest.get("engine_defaults")
+
+    # 2. Train stage (PPO multi-iteration)
+    train_out = artifacts / "train"
+    train_out.mkdir()
+    train_spec = SmokeSpec(
+        workspace_root=workspace.resolve(),
+        compiled_mjcf_path=mjcf.resolve(),
+        task_revision=task_revision,
+        num_envs=16,
+        max_iterations=2,
+        seed=0,
+        resume_checkpoint=None,
+        output_dir=train_out.resolve(),
+        plugin_hashes={},
+        raw={},
+        save_interval=1,
+    )
+    env_cfg = build_env_cfg(train_spec)
+    train_result = run_ppo(
+        env_cfg=env_cfg,
+        max_iterations=2,
+        seed=0,
+        output_dir=train_out,
+        resume_checkpoint=None,
+        save_interval=1,
+        device="cuda:0",
+    )
+    checkpoint = Path(train_result["checkpoint_path"])
+    assert checkpoint.is_file()
+    ckpt_payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    actor_sd = ckpt_payload.get("actor_state_dict") or ckpt_payload.get("model_state_dict") or {}
+    first_weight = next(
+        v
+        for k, v in actor_sd.items()
+        if ("actor.0.weight" in k or "mlp.0.weight" in k) and hasattr(v, "shape") and len(v.shape) == 2
+    )
+    assert int(first_weight.shape[1]) == expected_obs_dim
+
+    # 3. Evaluate stage (trajectory.npz + rollout.mp4)
+    eval_out = artifacts / "eval"
+    eval_out.mkdir()
+    ckpt_eval = eval_out / "checkpoint.pt"
+    shutil.copy2(checkpoint, ckpt_eval)
+    eval_spec = {
+        "workspace_root": str(workspace.resolve()),
+        "compiled_mjcf_path": str(mjcf.resolve()),
+        "task_revision": task_revision,
+        "checkpoint_path": str(ckpt_eval.resolve()),
+        "output_dir": str(eval_out.resolve()),
+        "num_episodes": 1,
+        "seed": 0,
+        "max_steps": 32,
+        "device": "cuda:0",
+        "mujoco_gl": "egl",
+        "num_envs": 1,
+        "max_iterations": 1,
+    }
+    eval_spec_path = eval_out / "eval_spec.json"
+    eval_spec_path.write_text(json.dumps(eval_spec, indent=2) + "\n", encoding="utf-8")
+    smoke_eval, raw_eval = _load_eval_as_smoke(eval_spec_path)
+    eval_result = run_evaluation(smoke=smoke_eval, raw=raw_eval, output_dir=eval_out)
+    assert eval_result["ok"] is True
+
+    traj_path = eval_out / "trajectory.npz"
+    video_path = eval_out / "rollout.mp4"
+    assert traj_path.is_file()
+    assert video_path.is_file()
+    assert video_path.stat().st_size > 64
+    traj_data = np.load(traj_path, allow_pickle=False)
+    assert traj_data["joint_pos"].shape[0] >= 1
+    for key in traj_data.files:
+        arr = traj_data[key]
+        if np.issubdtype(arr.dtype, np.number):
+            assert bool(np.all(np.isfinite(arr))), f"non-finite values in trajectory[{key!r}]"
+
+    # 4. Export ONNX stage (< 1e-5 + manifest/ONNX/static observation_dim consistency)
+    export_out = artifacts / "export"
+    export_out.mkdir()
+    ckpt_export = export_out / "checkpoint.pt"
+    shutil.copy2(checkpoint, ckpt_export)
+    export_spec = {
+        "workspace_root": str(workspace.resolve()),
+        "compiled_mjcf_path": str(mjcf.resolve()),
+        "task_revision": task_revision,
+        "checkpoint_path": str(ckpt_export.resolve()),
+        "checkpoint_id": "ckpt_gpu_joint_effort",
+        "checkpoint_sha256": "f" * 64,
+        "model_revision_id": "mrev_gpu_joint_effort",
+        "export_id": "xprt_gpu_joint_effort",
+        "output_dir": str(export_out.resolve()),
+        "device": "cpu",
+        "seed": 0,
+        "num_envs": 1,
+        "max_iterations": 1,
+    }
+    export_spec_path = export_out / "export_spec.json"
+    export_spec_path.write_text(json.dumps(export_spec, indent=2) + "\n", encoding="utf-8")
+    smoke_export, raw_export = _load_export_as_smoke(export_spec_path)
+    export_result = run_export(smoke=smoke_export, raw=raw_export, output_dir=export_out)
+    assert export_result["ok"] is True
+    assert float(export_result["max_abs_error"]) < 1e-5
+    assert (export_out / "policy.onnx").is_file()
+    assert (export_out / "policy.pt").is_file()
+
+    manifest = json.loads((export_out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["consistency"]["passed"] is True
+    assert float(manifest["consistency"]["max_abs_error"]) < 1e-5
+    session = ort.InferenceSession(str(export_out / "policy.onnx"), providers=["CPUExecutionProvider"])
+    onnx_input_dim = int(session.get_inputs()[0].shape[-1])
+    assert manifest["observation_dim"] == onnx_input_dim == expected_obs_dim
+    assert manifest["action_dim"] == expected_action_dim
