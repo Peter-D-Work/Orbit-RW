@@ -410,3 +410,312 @@ def test_star_expansion_honors_role_binding_and_matches_debugger() -> None:
         model=mj_model,
     )
     assert fallback_dbg.snapshot()["observation_dim"] == fallback_val.observation_dim == 18
+
+
+def test_task_validator_rejects_non_finite_ranges_bounds_curriculum_and_dt_mismatch() -> None:
+    import math
+    from orbit_backend.tasks.scene import ScenePhysics, TaskScene
+
+    structure = _structure("quadruped")
+
+    def _base_task(**overrides):
+        kwargs = dict(
+            task_id=new_id("tsk"),
+            revision_number=1,
+            control_dt=0.02,
+            decimation=4,
+            commands=[
+                TaskComponentRef(name="vel", component_type="uniform_velocity", params={})
+            ],
+            observations=[
+                TaskComponentRef(
+                    name="q", component_type="joint_pos", params={"joint_names": ["*"]}
+                )
+            ],
+            actions=[
+                TaskComponentRef(
+                    name="act",
+                    component_type="joint_position",
+                    params={"actuator_names": ["*"]},
+                )
+            ],
+            rewards=[
+                TaskComponentRef(
+                    name="track",
+                    component_type="track_lin_vel_xy",
+                    params={"body_name": "trunk", "std": 0.5},
+                    weight=1.0,
+                )
+            ],
+            terminations=[
+                TaskComponentRef(
+                    name="tilt",
+                    component_type="bad_orientation",
+                    params={"body_name": "trunk", "limit_angle": 1.0},
+                ),
+                TaskComponentRef(
+                    name="timeout",
+                    component_type="time_out",
+                    params={"max_episode_steps": 100},
+                ),
+            ],
+            events=[
+                TaskComponentRef(
+                    name="reset_j",
+                    component_type="reset_joints",
+                    params={"joint_names": ["*"], "position_range": [-0.1, 0.1]},
+                )
+            ],
+            randomization=[],
+            curriculum=[],
+            content_sha256=PLACEHOLDER_SHA,
+        )
+        kwargs.update(overrides)
+        return TaskRevision(**kwargs)
+
+    # Baseline is valid
+    assert validate_task_against_model(_base_task(), structure).status == "valid"
+
+    # Non-finite float and float_list params
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        res_std = validate_task_against_model(
+            _base_task(
+                rewards=[
+                    TaskComponentRef(
+                        name="track",
+                        component_type="track_lin_vel_xy",
+                        params={"body_name": "trunk", "std": bad},
+                        weight=1.0,
+                    )
+                ]
+            ),
+            structure,
+        )
+        assert res_std.status == "invalid"
+        assert any(d.code == "non_finite_param" for d in res_std.diagnostics)
+
+        res_list = validate_task_against_model(
+            _base_task(
+                commands=[
+                    TaskComponentRef(
+                        name="vel",
+                        component_type="uniform_velocity",
+                        params={"lin_vel_x": [bad, 1.0]},
+                    )
+                ]
+            ),
+            structure,
+        )
+        assert res_list.status == "invalid"
+        assert any(d.code == "non_finite_param" for d in res_list.diagnostics)
+
+    # Reversed ranges & wrong lengths & negative scale ranges
+    bad_range_cases = [
+        dict(
+            commands=[
+                TaskComponentRef(
+                    name="vel",
+                    component_type="uniform_velocity",
+                    params={"lin_vel_x": [1.0, -1.0]},
+                )
+            ]
+        ),
+        dict(
+            commands=[
+                TaskComponentRef(
+                    name="vel",
+                    component_type="uniform_velocity",
+                    params={"lin_vel_y": [0.5]},
+                )
+            ]
+        ),
+        dict(
+            commands=[
+                TaskComponentRef(
+                    name="vel",
+                    component_type="uniform_velocity",
+                    params={"ang_vel_z": [2.0, -2.0]},
+                )
+            ]
+        ),
+        dict(
+            events=[
+                TaskComponentRef(
+                    name="reset_j",
+                    component_type="reset_joints",
+                    params={"joint_names": ["*"], "position_range": [0.2, -0.2]},
+                )
+            ]
+        ),
+        dict(
+            randomization=[
+                TaskComponentRef(
+                    name="fric",
+                    component_type="joint_friction_randomize",
+                    params={"joint_names": ["*"], "friction_scale": [-0.1, 1.0]},
+                )
+            ]
+        ),
+        dict(
+            randomization=[
+                TaskComponentRef(
+                    name="gain",
+                    component_type="actuator_gain_randomize",
+                    params={"actuator_names": ["*"], "gain_scale": [1.2, 0.8]},
+                )
+            ]
+        ),
+    ]
+    for overrides in bad_range_cases:
+        res = validate_task_against_model(_base_task(**overrides), structure)
+        assert res.status == "invalid", overrides
+        assert any(d.code == "invalid_range" for d in res.diagnostics), res.diagnostics
+
+    # std <= 0, force_threshold <= 0, limit_angle <= 0 or > pi, max_episode_steps < 1
+    out_of_range_cases = [
+        dict(
+            rewards=[
+                TaskComponentRef(
+                    name="track",
+                    component_type="track_lin_vel_xy",
+                    params={"body_name": "trunk", "std": 0.0},
+                )
+            ]
+        ),
+        dict(
+            rewards=[
+                TaskComponentRef(
+                    name="track_yaw",
+                    component_type="track_ang_vel_z",
+                    params={"body_name": "trunk", "std": -0.25},
+                )
+            ]
+        ),
+        dict(
+            rewards=[
+                TaskComponentRef(
+                    name="bad_c",
+                    component_type="undesired_contacts",
+                    params={"body_names": ["trunk"], "force_threshold": 0.0},
+                )
+            ]
+        ),
+        dict(
+            terminations=[
+                TaskComponentRef(
+                    name="tilt",
+                    component_type="bad_orientation",
+                    params={"body_name": "trunk", "limit_angle": 0.0},
+                )
+            ]
+        ),
+        dict(
+            terminations=[
+                TaskComponentRef(
+                    name="tilt",
+                    component_type="bad_orientation",
+                    params={"body_name": "trunk", "limit_angle": math.pi + 0.1},
+                )
+            ]
+        ),
+        dict(
+            terminations=[
+                TaskComponentRef(
+                    name="timeout",
+                    component_type="time_out",
+                    params={"max_episode_steps": 0},
+                )
+            ]
+        ),
+    ]
+    for overrides in out_of_range_cases:
+        res = validate_task_against_model(_base_task(**overrides), structure)
+        assert res.status == "invalid", overrides
+        assert any(d.code == "param_out_of_range" for d in res.diagnostics), res.diagnostics
+
+    # Dangling curriculum target_name & invalid iteration order
+    res_dangling = validate_task_against_model(
+        _base_task(
+            curriculum=[
+                TaskComponentRef(
+                    name="curr",
+                    component_type="reward_weight_curriculum",
+                    params={
+                        "target_name": "nonexistent_reward",
+                        "start_weight": 0.0,
+                        "end_weight": 1.0,
+                        "start_iteration": 0,
+                        "end_iteration": 10,
+                    },
+                )
+            ]
+        ),
+        structure,
+    )
+    assert res_dangling.status == "invalid"
+    assert any(d.code == "unknown_reward_target" for d in res_dangling.diagnostics)
+
+    res_neg_start = validate_task_against_model(
+        _base_task(
+            curriculum=[
+                TaskComponentRef(
+                    name="curr",
+                    component_type="reward_weight_curriculum",
+                    params={
+                        "target_name": "track",
+                        "start_weight": 0.0,
+                        "end_weight": 1.0,
+                        "start_iteration": -1,
+                        "end_iteration": 10,
+                    },
+                )
+            ]
+        ),
+        structure,
+    )
+    assert res_neg_start.status == "invalid"
+    assert any(d.code == "param_out_of_range" for d in res_neg_start.diagnostics)
+
+    res_bad_end = validate_task_against_model(
+        _base_task(
+            curriculum=[
+                TaskComponentRef(
+                    name="curr",
+                    component_type="reward_weight_curriculum",
+                    params={
+                        "target_name": "track",
+                        "start_weight": 0.0,
+                        "end_weight": 1.0,
+                        "start_iteration": 10,
+                        "end_iteration": 5,
+                    },
+                )
+            ]
+        ),
+        structure,
+    )
+    assert res_bad_end.status == "invalid"
+    assert any(d.code == "param_out_of_range" for d in res_bad_end.diagnostics)
+
+    # control_dt != scene.physics.timestep * decimation
+    res_dt = validate_task_against_model(
+        _base_task(
+            control_dt=0.05,
+            decimation=4,
+            scene=TaskScene(physics=ScenePhysics(timestep=0.005)),
+        ),
+        structure,
+    )
+    assert res_dt.status == "invalid"
+    assert any(d.code == "control_dt_mismatch" for d in res_dt.diagnostics)
+
+    # Matching custom timestep * decimation == control_dt passes
+    res_dt_ok = validate_task_against_model(
+        _base_task(
+            control_dt=0.01,
+            decimation=5,
+            scene=TaskScene(physics=ScenePhysics(timestep=0.002)),
+        ),
+        structure,
+    )
+    assert res_dt_ok.status == "valid", res_dt_ok.diagnostics

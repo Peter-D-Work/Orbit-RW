@@ -18,10 +18,8 @@ import pytest
 from orbit_backend.db.engine import session_scope
 from orbit_backend.db.repository import Repository
 from orbit_backend.domain import (
-    Artifact,
     ExperimentRun,
     ModelRevision,
-    RobotModel,
     TaskComponentRef,
     TaskDefinition,
     TaskRevision,
@@ -40,6 +38,7 @@ from orbit_backend.tasks.scene import (
     default_task_scene,
 )
 from orbit_backend.training.capabilities import (
+    check_backend_id,
     check_task_capabilities,
     load_engine_capabilities,
     resolve_capabilities_path,
@@ -141,15 +140,21 @@ def _seed_experiment(
     randomization: list[dict[str, Any]] | None = None,
     curriculum: list[dict[str, Any]] | None = None,
     scene: TaskScene | None = None,
+    control_dt: float = 0.02,
+    decimation: int = 4,
+    role_binding: dict[str, Any] | None = None,
+    backend_id: str = "mjlab_warp",
 ) -> dict[str, str]:  # type: ignore[no-untyped-def]
     project = client.post("/api/v1/projects", json={"name": "cap-gate-proj"}).json()
     project_id = project["id"]
+    model_resp = client.post(
+        f"/api/v1/projects/{project_id}/models",
+        data={"created_by": "gui", "name": "bot"},
+        files={"file": ("robot.xml", MINIMAL_MJCF.encode("utf-8"), "application/xml")},
+    )
+    assert model_resp.status_code == 201, model_resp.text
+    model_body = model_resp.json()
     factory = client.app.state.session_factory
-    store = client.app.state.artifact_store
-    rel = f"{project_id}/models/m1/compiled.xml"
-    abs_path = store.root / rel
-    abs_path.parent.mkdir(parents=True, exist_ok=True)
-    abs_path.write_text(MINIMAL_MJCF, encoding="utf-8")
 
     obs_list = observations if observations is not None else [
         {"name": "q", "component_type": "joint_pos", "params": {"joint_names": ["hip"]}}
@@ -166,26 +171,20 @@ def _seed_experiment(
     cmd_list = commands or []
     rand_list = randomization or []
     curr_list = curriculum or []
+    binding_payload = (
+        role_binding
+        if role_binding is not None
+        else {
+            "base_body": "base",
+            "controlled_joints": ["hip"],
+            "actuators": ["hip_motor"],
+            "contact_bodies": [],
+            "pose_sensors": [],
+            "target_sites": [],
+        }
+    )
 
     with session_scope(factory) as session:
-        bundle = Repository(session, Artifact).add(
-            Artifact(kind="mjcf_bundle", relative_path=f"{project_id}/robot.xml", size_bytes=1, sha256=SHA)
-        )
-        compiled = Repository(session, Artifact).add(
-            Artifact(kind="compiled_mjcf", relative_path=rel, size_bytes=len(MINIMAL_MJCF), sha256=SHA)
-        )
-        robot = Repository(session, RobotModel).add(
-            RobotModel(project_id=project_id, name="bot", base_asset_bundle_id=bundle.id)
-        )
-        mrev = Repository(session, ModelRevision).add(
-            ModelRevision(
-                model_id=robot.id,
-                revision_number=1,
-                compiled_mjcf_artifact_id=compiled.id,
-                content_sha256=SHA,
-                created_by="gui",
-            )
-        )
         task = Repository(session, TaskDefinition).add(
             TaskDefinition(project_id=project_id, name="gate_task")
         )
@@ -193,8 +192,8 @@ def _seed_experiment(
             TaskRevision(
                 task_id=task.id,
                 revision_number=1,
-                control_dt=0.02,
-                decimation=4,
+                control_dt=control_dt,
+                decimation=decimation,
                 commands=[TaskComponentRef.model_validate(item) for item in cmd_list],
                 observations=[TaskComponentRef.model_validate(item) for item in obs_list],
                 actions=[TaskComponentRef.model_validate(item) for item in act_list],
@@ -203,20 +202,14 @@ def _seed_experiment(
                 randomization=[TaskComponentRef.model_validate(item) for item in rand_list],
                 curriculum=[TaskComponentRef.model_validate(item) for item in curr_list],
                 scene=scene if scene is not None else default_task_scene(),
-                role_binding={
-                    "base_body": "base",
-                    "controlled_joints": ["hip"],
-                    "actuators": ["hip_motor"],
-                    "contact_bodies": [],
-                    "pose_sensors": [],
-                    "target_sites": [],
-                },
+                role_binding=binding_payload,
                 content_sha256=SHA,
             )
         )
         project_ids = {
             "project_id": project_id,
-            "model_revision_id": mrev.id,
+            "model_id": model_body["model_id"],
+            "model_revision_id": model_body["revision_id"],
             "task_id": task.id,
             "task_revision_id": trev.id,
         }
@@ -227,6 +220,7 @@ def _seed_experiment(
             "name": "exp-gate",
             "model_revision_id": project_ids["model_revision_id"],
             "task_revision_id": project_ids["task_revision_id"],
+            "backend_id": backend_id,
             "num_envs": 32,
             "max_iterations": 3,
         },
@@ -629,6 +623,8 @@ def test_supported_components_and_supported_scene_reach_engine_launch(client, tm
             },
         ],
         scene=supported_scene,
+        control_dt=0.008,
+        decimation=4,
     )
 
     worker = tmp_path / "ok_worker.py"
@@ -912,3 +908,380 @@ def test_capability_gate_max_episode_steps_conflict_and_undesired_contacts_force
     assert rej_thresh is not None
     assert rej_thresh.code == "UNSUPPORTED_BY_ENGINE"
     assert rej_thresh.target == "undesired_contacts.force_threshold"
+
+
+def test_capability_gate_rejects_backend_and_strict_numeric_violations() -> None:
+    import math
+
+    assert check_backend_id("mjlab_warp") is None
+    rej_cpu = check_backend_id("mujoco_cpu")
+    assert rej_cpu is not None
+    assert rej_cpu.code == "UNSUPPORTED_BY_ENGINE"
+    assert rej_cpu.target == "backend_id"
+
+    base_snapshot = {
+        "control_dt": 0.02,
+        "decimation": 4,
+        "commands": [
+            {
+                "name": "vel",
+                "component_type": "uniform_velocity",
+                "params": {"lin_vel_x": [-1.0, 1.0]},
+            }
+        ],
+        "observations": [{"name": "q", "component_type": "joint_pos", "params": {"joint_names": ["hip"]}}],
+        "actions": [{"name": "a", "component_type": "joint_position", "params": {"actuator_names": ["hip_motor"]}}],
+        "rewards": [
+            {
+                "name": "track",
+                "component_type": "track_lin_vel_xy",
+                "params": {"body_name": "base", "std": 0.5},
+                "weight": 1.0,
+            }
+        ],
+        "terminations": [
+            {"name": "tilt", "component_type": "bad_orientation", "params": {"body_name": "base", "limit_angle": 1.0}},
+            {"name": "t", "component_type": "time_out", "params": {"max_episode_steps": 100}},
+        ],
+        "events": [],
+        "randomization": [],
+        "curriculum": [],
+        "scene": {
+            "ground": {"size_x": 10.0, "size_y": 10.0, "friction": 1.0},
+            "robot_init": {
+                "position": {"x": 0.0, "y": 0.0, "z": 0.0},
+                "orientation": {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0},
+                "joint_positions": {"hip": 0.0},
+            },
+            "physics": {"gravity": {"x": 0.0, "y": 0.0, "z": -9.81}, "timestep": 0.005},
+            "reset": {"fall_height": -0.5, "max_episode_steps": None},
+            "randomization": {"friction_range": [0.5, 1.2], "gravity_z_range": None, "robot_xy_range": None},
+            "obstacles": [],
+            "target": None,
+        },
+    }
+    assert check_task_capabilities(base_snapshot) is None
+
+    cases = [
+        # NaN / Inf in control_dt and timestep
+        ({**base_snapshot, "control_dt": float("nan")}, "control_dt"),
+        ({**base_snapshot, "control_dt": float("inf")}, "control_dt"),
+        ({**base_snapshot, "control_dt": 0.05}, "control_dt"),
+        ({**base_snapshot, "scene": {**base_snapshot["scene"], "physics": {"timestep": 0.0}}}, "scene.physics.timestep"),
+        ({**base_snapshot, "scene": {**base_snapshot["scene"], "physics": {"timestep": float("nan")}}}, "scene.physics.timestep"),
+        # Zero quaternion
+        (
+            {
+                **base_snapshot,
+                "scene": {
+                    **base_snapshot["scene"],
+                    "robot_init": {"orientation": {"w": 0.0, "x": 0.0, "y": 0.0, "z": 0.0}},
+                },
+            },
+            "scene.robot_init.orientation",
+        ),
+        # Reversed command range & NaN command range
+        (
+            {
+                **base_snapshot,
+                "commands": [
+                    {"name": "vel", "component_type": "uniform_velocity", "params": {"lin_vel_x": [1.0, -1.0]}}
+                ],
+            },
+            "uniform_velocity.lin_vel_x",
+        ),
+        (
+            {
+                **base_snapshot,
+                "commands": [
+                    {"name": "vel", "component_type": "uniform_velocity", "params": {"lin_vel_x": [float("nan"), 1.0]}}
+                ],
+            },
+            "uniform_velocity.lin_vel_x",
+        ),
+        # std <= 0 and limit_angle > pi
+        (
+            {
+                **base_snapshot,
+                "rewards": [
+                    {"name": "track", "component_type": "track_lin_vel_xy", "params": {"body_name": "base", "std": 0.0}}
+                ],
+            },
+            "track_lin_vel_xy.std",
+        ),
+        (
+            {
+                **base_snapshot,
+                "terminations": [
+                    {
+                        "name": "tilt",
+                        "component_type": "bad_orientation",
+                        "params": {"body_name": "base", "limit_angle": math.pi + 0.5},
+                    }
+                ],
+            },
+            "bad_orientation.limit_angle",
+        ),
+        # Non-finite weight
+        (
+            {
+                **base_snapshot,
+                "rewards": [
+                    {
+                        "name": "track",
+                        "component_type": "track_lin_vel_xy",
+                        "params": {"body_name": "base", "std": 0.5},
+                        "weight": float("inf"),
+                    }
+                ],
+            },
+            "track_lin_vel_xy.weight",
+        ),
+    ]
+    for mutated, expected_target in cases:
+        rej = check_task_capabilities(mutated)
+        assert rej is not None, expected_target
+        assert rej.code == "UNSUPPORTED_BY_ENGINE"
+        assert rej.target == expected_target
+
+
+@pytest.mark.parametrize("actor", ["gui", "cli", "mcp"])
+@pytest.mark.parametrize(
+    ("scenario", "expected_code"),
+    [
+        ("invalid_model_status", "MODEL_INVALID"),
+        ("pending_model_status", "MODEL_INVALID"),
+        ("cross_project_model", "MODEL_INVALID"),
+        ("invalid_task_unknown_joint", "TASK_INVALID"),
+        ("invalid_task_dt_mismatch", "TASK_INVALID"),
+        ("unbound_role_binding", "ROLE_BINDING_UNBOUND"),
+        ("invalid_role_binding", "ROLE_BINDING_INVALID"),
+        ("mujoco_cpu_backend", "UNSUPPORTED_BY_ENGINE"),
+        ("invalid_algorithm", "UNSUPPORTED_BY_ENGINE"),
+    ],
+)
+def test_unified_preflight_gate_blocks_start_run_across_gui_cli_mcp(
+    client,
+    monkeypatch,
+    actor: str,
+    scenario: str,
+    expected_code: str,
+) -> None:  # type: ignore[no-untyped-def]
+    from orbit_backend.domain import AlgorithmProfile, ExperimentSpec
+
+    kwargs: dict[str, Any] = {}
+    if scenario == "invalid_task_unknown_joint":
+        kwargs["observations"] = [
+            {"name": "q", "component_type": "joint_pos", "params": {"joint_names": ["ghost_joint"]}}
+        ]
+    elif scenario == "invalid_task_dt_mismatch":
+        kwargs["control_dt"] = 0.05
+        kwargs["decimation"] = 4
+    elif scenario == "unbound_role_binding":
+        kwargs["role_binding"] = {}
+    elif scenario == "invalid_role_binding":
+        kwargs["role_binding"] = {
+            "base_body": "base",
+            "controlled_joints": ["nonexistent_joint"],
+            "actuators": ["hip_motor"],
+            "contact_bodies": [],
+            "pose_sensors": [],
+            "target_sites": [],
+        }
+    elif scenario == "mujoco_cpu_backend":
+        kwargs["backend_id"] = "mujoco_cpu"
+
+    ids = _seed_experiment(client, **kwargs)
+
+    # Create a high-cost experiment with completed smoke run so any bypass would hit pending_approval.
+    algo_id = "ppo_default"
+    model_rev_id = ids["model_revision_id"]
+    with session_scope(client.app.state.session_factory) as session:
+        if scenario == "invalid_model_status":
+            Repository(session, ModelRevision).update(model_rev_id, validation_status="invalid")
+        elif scenario == "pending_model_status":
+            Repository(session, ModelRevision).update(model_rev_id, validation_status="pending")
+        elif scenario == "cross_project_model":
+            other_proj = client.post("/api/v1/projects", json={"name": "other-proj"}).json()
+            other_model = client.post(
+                f"/api/v1/projects/{other_proj['id']}/models",
+                data={"created_by": "gui", "name": "foreign"},
+                files={"file": ("robot.xml", MINIMAL_MJCF.encode("utf-8"), "application/xml")},
+            )
+            assert other_model.status_code == 201
+            model_rev_id = other_model.json()["revision_id"]
+        elif scenario == "invalid_algorithm":
+            bad_algo = Repository(session, AlgorithmProfile).add(
+                AlgorithmProfile(
+                    id=f"ppo_bad_{actor}",
+                    algorithm="rsl_rl_ppo",
+                    hyperparameters={"learning_rate": 3e-4, "gamma": 0.99},
+                )
+            )
+            algo_id = bad_algo.id
+
+        high_spec = Repository(session, ExperimentSpec).add(
+            ExperimentSpec(
+                project_id=ids["project_id"],
+                name=f"high-{scenario}-{actor}",
+                model_revision_id=model_rev_id,
+                task_revision_id=ids["task_revision_id"],
+                backend_id="mujoco_cpu" if scenario == "mujoco_cpu_backend" else "mjlab_warp",
+                algorithm_profile_id=algo_id,
+                num_envs=512,
+                max_iterations=100,
+                save_interval=25,
+            )
+        )
+        Repository(session, ExperimentRun).add(
+            ExperimentRun(
+                experiment_spec_id=high_spec.id,
+                kind="smoke",
+                status="completed",
+                spec_snapshot={"project_id": ids["project_id"]},
+                dependency_versions={},
+                created_by="gui",
+            )
+        )
+        high_exp_id = high_spec.id
+
+    started: list[Any] = []
+    monkeypatch.setattr(
+        client.app.state.training_orchestrator,
+        "start_process",
+        lambda **kw: started.append(kw),
+    )
+
+    resp = client.post(
+        f"/api/v1/experiments/{high_exp_id}/runs",
+        headers={"X-Orbit-Actor": actor},
+        json={"kind": "train", "created_by": actor},
+    )
+    assert resp.status_code == 201, resp.text
+    run = resp.json()
+    assert run["status"] == "failed", f"must not enter pending_approval or start ({scenario}/{actor})"
+    assert run["spec_snapshot"]["error"]["code"] == expected_code
+    assert started == [], "engine subprocess must never start when preflight gate fails"
+    gpu_lock_file = client.app.state.settings.workspace / "locks" / "gpu.lock"
+    assert not gpu_lock_file.exists(), "GPU lock must never be touched on preflight failure"
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected_code"),
+    [
+        ("invalid_model_status", "MODEL_INVALID"),
+        ("invalid_task_snapshot", "TASK_INVALID"),
+        ("unbound_role_binding", "ROLE_BINDING_UNBOUND"),
+        ("invalid_role_binding", "ROLE_BINDING_INVALID"),
+        ("mujoco_cpu_backend", "UNSUPPORTED_BY_ENGINE"),
+        ("invalid_algorithm", "UNSUPPORTED_BY_ENGINE"),
+    ],
+)
+def test_unified_preflight_gate_blocks_approve_run(
+    client,
+    monkeypatch,
+    mutation: str,
+    expected_code: str,
+) -> None:  # type: ignore[no-untyped-def]
+    ids = _seed_experiment(client)
+    exp_high = client.post(
+        f"/api/v1/projects/{ids['project_id']}/experiments",
+        json={
+            "name": f"approve-{mutation}",
+            "model_revision_id": ids["model_revision_id"],
+            "task_revision_id": ids["task_revision_id"],
+            "num_envs": 512,
+            "max_iterations": 100,
+        },
+    ).json()
+    with session_scope(client.app.state.session_factory) as session:
+        Repository(session, ExperimentRun).add(
+            ExperimentRun(
+                experiment_spec_id=exp_high["id"],
+                kind="smoke",
+                status="completed",
+                spec_snapshot={"project_id": ids["project_id"]},
+                dependency_versions={},
+                created_by="gui",
+            )
+        )
+
+    pending = client.post(
+        f"/api/v1/experiments/{exp_high['id']}/runs",
+        headers={"X-Orbit-Actor": "mcp"},
+        json={"kind": "train", "created_by": "mcp"},
+    )
+    assert pending.status_code == 201, pending.text
+    pending_run = pending.json()
+    assert pending_run["status"] == "pending_approval"
+    token = pending_run["spec_snapshot"]["_approval"]["token"]
+
+    with session_scope(client.app.state.session_factory) as session:
+        row = Repository(session, ExperimentRun).get(pending_run["id"])
+        assert row is not None
+        mutated = dict(row.spec_snapshot)
+        if mutation == "invalid_model_status":
+            Repository(session, ModelRevision).update(ids["model_revision_id"], validation_status="invalid")
+        elif mutation == "invalid_task_snapshot":
+            task_copy = dict(mutated["task_revision"])
+            task_copy["observations"] = [
+                {"name": "q", "component_type": "joint_pos", "params": {"joint_names": ["ghost_joint"]}}
+            ]
+            mutated["task_revision"] = task_copy
+            Repository(session, ExperimentRun).update(pending_run["id"], spec_snapshot=mutated)
+        elif mutation == "unbound_role_binding":
+            task_copy = dict(mutated["task_revision"])
+            task_copy["role_binding"] = {
+                "model_revision_id": None,
+                "base_body": None,
+                "controlled_joints": [],
+                "actuators": [],
+                "contact_bodies": [],
+                "pose_sensors": [],
+                "target_sites": [],
+            }
+            mutated["task_revision"] = task_copy
+            Repository(session, ExperimentRun).update(pending_run["id"], spec_snapshot=mutated)
+        elif mutation == "invalid_role_binding":
+            task_copy = dict(mutated["task_revision"])
+            task_copy["role_binding"] = {
+                "model_revision_id": None,
+                "base_body": "missing_body",
+                "controlled_joints": ["hip"],
+                "actuators": ["hip_motor"],
+                "contact_bodies": [],
+                "pose_sensors": [],
+                "target_sites": [],
+            }
+            mutated["task_revision"] = task_copy
+            Repository(session, ExperimentRun).update(pending_run["id"], spec_snapshot=mutated)
+        elif mutation == "mujoco_cpu_backend":
+            mutated["backend_id"] = "mujoco_cpu"
+            Repository(session, ExperimentRun).update(pending_run["id"], spec_snapshot=mutated)
+        elif mutation == "invalid_algorithm":
+            mutated["algorithm"] = {
+                "id": "ppo_default",
+                "algorithm": "rsl_rl_ppo",
+                "hyperparameters": {"learning_rate": -1.0},
+            }
+            Repository(session, ExperimentRun).update(pending_run["id"], spec_snapshot=mutated)
+
+    started: list[Any] = []
+    monkeypatch.setattr(
+        client.app.state.training_orchestrator,
+        "start_process",
+        lambda **kw: started.append(kw),
+    )
+
+    approved = client.post(
+        f"/api/v1/runs/{pending_run['id']}/approve",
+        headers={"X-Orbit-Actor": "gui"},
+        json={"actor": "gui", "approval_token": token},
+    )
+    assert approved.status_code == 200, approved.text
+    body = approved.json()
+    assert body["status"] == "failed"
+    assert body["spec_snapshot"]["error"]["code"] == expected_code
+    assert started == [], "engine subprocess must never start when approve_run preflight fails"
+    gpu_lock_file = client.app.state.settings.workspace / "locks" / "gpu.lock"
+    assert not gpu_lock_file.exists(), "GPU lock must never be touched on approve_run preflight failure"

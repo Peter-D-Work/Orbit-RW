@@ -21,7 +21,28 @@ _RANDOMIZATION_FIELDS: tuple[str, ...] = (
     "robot_xy_range",
 )
 
+SUPPORTED_TRAINING_BACKENDS: frozenset[str] = frozenset({"mjlab_warp"})
 SUPPORTED_ALGORITHM_KINDS: frozenset[str] = frozenset({"rsl_rl_ppo"})
+_DT_TOL = 1e-6
+_QUAT_NORM_SQ_MIN = 1e-12
+_RANGE_PARAM_RULES: dict[tuple[str, str], bool] = {
+    ("uniform_velocity", "lin_vel_x"): False,
+    ("uniform_velocity", "lin_vel_y"): False,
+    ("uniform_velocity", "ang_vel_z"): False,
+    ("reset_joints", "position_range"): False,
+    ("joint_friction_randomize", "friction_scale"): True,
+    ("actuator_gain_randomize", "gain_scale"): True,
+}
+_SCALE_PARAM_COMPONENTS: frozenset[str] = frozenset(
+    {
+        "base_lin_vel",
+        "base_ang_vel",
+        "joint_pos",
+        "joint_vel",
+        "joint_position",
+        "joint_effort",
+    }
+)
 SUPPORTED_PPO_HYPERPARAMETERS: frozenset[str] = frozenset(
     {
         "learning_rate",
@@ -152,6 +173,122 @@ def _float_differs(value: Any, default: float) -> bool:
     return not math.isclose(numeric, default, rel_tol=0.0, abs_tol=1e-9)
 
 
+def check_backend_id(backend_id: Any) -> CapabilityRejection | None:
+    """Reject non-mjlab backends before launching GPU training."""
+    if not isinstance(backend_id, str) or backend_id not in SUPPORTED_TRAINING_BACKENDS:
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message=f"training launch requires backend 'mjlab_warp' (got {backend_id!r})",
+            target="backend_id",
+        )
+    return None
+
+
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(float(value))
+
+
+def _check_finite_range_pair(
+    value: Any,
+    *,
+    target: str,
+    non_negative: bool = False,
+) -> CapabilityRejection | None:
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message=f"{target} must be a [low, high] pair",
+            target=target,
+        )
+    raw_low, raw_high = value[0], value[1]
+    if not (_is_finite_number(raw_low) and _is_finite_number(raw_high)):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message=f"{target} bounds must be finite numbers",
+            target=target,
+        )
+    low, high = float(raw_low), float(raw_high)
+    if low > high:
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message=f"{target} must have finite low <= high",
+            target=target,
+        )
+    if non_negative and low < 0.0:
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message=f"{target} low must be >= 0.0",
+            target=target,
+        )
+    return None
+
+
+def _check_vec3_dict(
+    value: Any,
+    *,
+    target: str,
+    positive: bool = False,
+) -> CapabilityRejection | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message=f"{target} must be an object",
+            target=target,
+        )
+    for axis in ("x", "y", "z"):
+        if axis not in value or value[axis] is None:
+            continue
+        raw = value[axis]
+        if positive:
+            if not _is_positive_finite_number(raw):
+                return CapabilityRejection(
+                    code="UNSUPPORTED_BY_ENGINE",
+                    message=f"{target}.{axis} must be a positive finite number",
+                    target=f"{target}.{axis}",
+                )
+        elif not _is_finite_number(raw):
+            return CapabilityRejection(
+                code="UNSUPPORTED_BY_ENGINE",
+                message=f"{target}.{axis} must be a finite number",
+                target=f"{target}.{axis}",
+            )
+    return None
+
+
+def _check_quat_dict(value: Any, *, target: str) -> CapabilityRejection | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message=f"{target} must be an object",
+            target=target,
+        )
+    defaults = {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0}
+    coords: list[float] = []
+    for axis, default in defaults.items():
+        raw = value.get(axis, default)
+        if not _is_finite_number(raw):
+            return CapabilityRejection(
+                code="UNSUPPORTED_BY_ENGINE",
+                message=f"{target}.{axis} must be a finite number",
+                target=f"{target}.{axis}",
+            )
+        coords.append(float(raw))
+    norm_sq = sum(c * c for c in coords)
+    if not math.isfinite(norm_sq) or norm_sq <= _QUAT_NORM_SQ_MIN:
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message=f"{target} must be a non-zero quaternion",
+            target=target,
+        )
+    return None
+
+
 def check_task_capabilities(
     task_snapshot: dict[str, Any],
     *,
@@ -210,8 +347,74 @@ def check_task_capabilities(
                     message=f"mjlab engine does not support component_type: {ctype}",
                     target=ctype,
                 )
+            raw_weight = item.get("weight")
+            if raw_weight is not None and not _is_finite_number(raw_weight):
+                return CapabilityRejection(
+                    code="UNSUPPORTED_BY_ENGINE",
+                    message=f"{ctype}.weight must be a finite number",
+                    target=f"{ctype}.weight",
+                )
             params = item.get("params")
             if isinstance(params, dict):
+                for (rule_ctype, rule_key), non_neg in _RANGE_PARAM_RULES.items():
+                    if ctype == rule_ctype and params.get(rule_key) is not None:
+                        rej = _check_finite_range_pair(
+                            params[rule_key],
+                            target=f"{ctype}.{rule_key}",
+                            non_negative=non_neg,
+                        )
+                        if rej is not None:
+                            return rej
+                if ctype in _SCALE_PARAM_COMPONENTS and params.get("scale") is not None:
+                    if not _is_finite_number(params["scale"]):
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message=f"{ctype}.scale must be a finite number",
+                            target=f"{ctype}.scale",
+                        )
+                if ctype in {"track_lin_vel_xy", "track_ang_vel_z"}:
+                    raw_std = params.get("std")
+                    if raw_std is not None and not _is_positive_finite_number(raw_std):
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message=f"{ctype}.std must be a positive finite number",
+                            target=f"{ctype}.std",
+                        )
+                elif ctype == "bad_orientation":
+                    raw_angle = params.get("limit_angle")
+                    if raw_angle is not None and (
+                        not _is_finite_number(raw_angle)
+                        or not (0.0 < float(raw_angle) <= math.pi)
+                    ):
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message="bad_orientation.limit_angle must be finite and in (0, pi]",
+                            target="bad_orientation.limit_angle",
+                        )
+                elif ctype == "reward_weight_curriculum":
+                    for wkey in ("start_weight", "end_weight"):
+                        if params.get(wkey) is not None and not _is_finite_number(params[wkey]):
+                            return CapabilityRejection(
+                                code="UNSUPPORTED_BY_ENGINE",
+                                message=f"reward_weight_curriculum.{wkey} must be a finite number",
+                                target=f"reward_weight_curriculum.{wkey}",
+                            )
+                    raw_start = params.get("start_iteration", 0)
+                    if isinstance(raw_start, bool) or not isinstance(raw_start, int) or raw_start < 0:
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message="reward_weight_curriculum.start_iteration must be a non-negative integer",
+                            target="reward_weight_curriculum.start_iteration",
+                        )
+                    raw_end = params.get("end_iteration")
+                    if raw_end is not None and (
+                        isinstance(raw_end, bool) or not isinstance(raw_end, int) or raw_end < raw_start
+                    ):
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message="reward_weight_curriculum.end_iteration must be an integer >= start_iteration",
+                            target="reward_weight_curriculum.end_iteration",
+                        )
                 if ctype == "constant_reward":
                     inject = params.get("inject_non_finite", False)
                     if inject is not None and not isinstance(inject, bool):
@@ -228,6 +431,13 @@ def check_task_capabilities(
                                 "(CPU debugger probe only)"
                             ),
                             target="constant_reward.inject_non_finite",
+                        )
+                    raw_val = params.get("value")
+                    if raw_val is not None and not _is_finite_number(raw_val):
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message="constant_reward.value must be a finite number",
+                            target="constant_reward.value",
                         )
                 elif ctype == "undesired_contacts":
                     raw_thresh = params.get("force_threshold")
@@ -257,35 +467,75 @@ def check_task_capabilities(
                             )
                         timeout_steps = raw_steps
 
+    defaults = default_task_scene()
+    timestep: float = float(defaults.physics.timestep)
     scene = task_snapshot.get("scene")
     if isinstance(scene, dict):
-        defaults = default_task_scene()
+        physics = scene.get("physics")
+        if isinstance(physics, dict):
+            if "timestep" in physics and physics["timestep"] is not None:
+                if not _is_positive_finite_number(physics["timestep"]):
+                    return CapabilityRejection(
+                        code="UNSUPPORTED_BY_ENGINE",
+                        message="scene.physics.timestep must be a positive finite number",
+                        target="scene.physics.timestep",
+                    )
+                timestep = float(physics["timestep"])
+            rej = _check_vec3_dict(physics.get("gravity"), target="scene.physics.gravity")
+            if rej is not None:
+                return rej
 
         ground = scene.get("ground")
         friction_supported = (
             "ground.friction" in caps.scene_supported or "scene.ground.friction" in caps.scene_supported
         )
-        if isinstance(ground, dict) and ground.get("friction") is not None:
-            if friction_supported:
-                # mjlab 1.3.0 plane terrain has no friction knob; only MuJoCo default 1.0 is executable.
-                if _float_differs(ground["friction"], 1.0):
+        if isinstance(ground, dict):
+            for size_key in ("size_x", "size_y"):
+                if ground.get(size_key) is not None and not _is_positive_finite_number(ground[size_key]):
+                    return CapabilityRejection(
+                        code="UNSUPPORTED_BY_ENGINE",
+                        message=f"scene.ground.{size_key} must be a positive finite number",
+                        target=f"scene.ground.{size_key}",
+                    )
+            if ground.get("friction") is not None:
+                if friction_supported:
+                    # mjlab 1.3.0 plane terrain has no friction knob; only MuJoCo default 1.0 is executable.
+                    if _float_differs(ground["friction"], 1.0):
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message=(
+                                f"mjlab 1.3.0 can only execute ground.friction=1.0 "
+                                f"(got {ground['friction']})"
+                            ),
+                            target="scene.ground.friction",
+                        )
+                elif _float_differs(ground["friction"], defaults.ground.friction):
                     return CapabilityRejection(
                         code="UNSUPPORTED_BY_ENGINE",
                         message=(
-                            f"mjlab 1.3.0 can only execute ground.friction=1.0 "
-                            f"(got {ground['friction']})"
+                            f"mjlab engine does not execute ground.friction={ground['friction']} "
+                            f"(default {defaults.ground.friction})"
                         ),
                         target="scene.ground.friction",
                     )
-            elif _float_differs(ground["friction"], defaults.ground.friction):
-                return CapabilityRejection(
-                    code="UNSUPPORTED_BY_ENGINE",
-                    message=(
-                        f"mjlab engine does not execute ground.friction={ground['friction']} "
-                        f"(default {defaults.ground.friction})"
-                    ),
-                    target="scene.ground.friction",
-                )
+
+        robot_init = scene.get("robot_init")
+        if isinstance(robot_init, dict):
+            rej = _check_vec3_dict(robot_init.get("position"), target="scene.robot_init.position")
+            if rej is not None:
+                return rej
+            rej = _check_quat_dict(robot_init.get("orientation"), target="scene.robot_init.orientation")
+            if rej is not None:
+                return rej
+            jpos = robot_init.get("joint_positions")
+            if isinstance(jpos, dict):
+                for jname, jval in jpos.items():
+                    if not _is_finite_number(jval):
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message=f"scene.robot_init.joint_positions.{jname} must be a finite number",
+                            target=f"scene.robot_init.joint_positions.{jname}",
+                        )
 
         randomization = scene.get("randomization")
         if isinstance(randomization, dict):
@@ -358,6 +608,13 @@ def check_task_capabilities(
             )
 
         reset = scene.get("reset")
+        if isinstance(reset, dict) and reset.get("fall_height") is not None:
+            if not _is_finite_number(reset["fall_height"]):
+                return CapabilityRejection(
+                    code="UNSUPPORTED_BY_ENGINE",
+                    message="scene.reset.fall_height must be a finite number",
+                    target="scene.reset.fall_height",
+                )
         if (
             "reset.fall_height" not in caps.scene_supported
             and "scene.reset.fall_height" not in caps.scene_supported
@@ -392,14 +649,61 @@ def check_task_capabilities(
                 )
 
         obstacles = scene.get("obstacles")
-        if isinstance(obstacles, list) and len(obstacles) > caps.max_box_obstacles:
+        if isinstance(obstacles, list):
+            if len(obstacles) > caps.max_box_obstacles:
+                return CapabilityRejection(
+                    code="UNSUPPORTED_BY_ENGINE",
+                    message=(
+                        f"mjlab engine supports at most {caps.max_box_obstacles} box obstacles "
+                        f"(got {len(obstacles)})"
+                    ),
+                    target="scene.obstacles",
+                )
+            for idx, obs in enumerate(obstacles):
+                if not isinstance(obs, dict):
+                    continue
+                obs_target = f"scene.obstacles[{idx}]"
+                rej = _check_vec3_dict(obs.get("position"), target=f"{obs_target}.position")
+                if rej is not None:
+                    return rej
+                rej = _check_vec3_dict(
+                    obs.get("half_extents"),
+                    target=f"{obs_target}.half_extents",
+                    positive=True,
+                )
+                if rej is not None:
+                    return rej
+                rej = _check_quat_dict(obs.get("orientation"), target=f"{obs_target}.orientation")
+                if rej is not None:
+                    return rej
+
+    raw_decimation = task_snapshot.get("decimation", caps.decimation)
+    if not _is_positive_int(raw_decimation):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message=f"decimation must be a positive integer (got {raw_decimation!r})",
+            target="decimation",
+        )
+    decimation = int(raw_decimation)
+
+    if "control_dt" in task_snapshot and task_snapshot["control_dt"] is not None:
+        raw_control_dt = task_snapshot["control_dt"]
+        if not _is_positive_finite_number(raw_control_dt):
+            return CapabilityRejection(
+                code="UNSUPPORTED_BY_ENGINE",
+                message=f"control_dt must be a positive finite number (got {raw_control_dt!r})",
+                target="control_dt",
+            )
+        control_dt = float(raw_control_dt)
+        expected_dt = timestep * float(decimation)
+        if not math.isfinite(expected_dt) or abs(control_dt - expected_dt) > _DT_TOL:
             return CapabilityRejection(
                 code="UNSUPPORTED_BY_ENGINE",
                 message=(
-                    f"mjlab engine supports at most {caps.max_box_obstacles} box obstacles "
-                    f"(got {len(obstacles)})"
+                    f"control_dt={control_dt} != scene.physics.timestep*decimation="
+                    f"{timestep}*{decimation}={expected_dt}"
                 ),
-                target="scene.obstacles",
+                target="control_dt",
             )
 
     return None

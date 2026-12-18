@@ -11,14 +11,31 @@ import pytest
 from orbit_backend.db.engine import session_scope
 from orbit_backend.db.repository import Repository
 from orbit_backend.domain import (
-    Artifact,
-    ModelRevision,
-    RobotModel,
+    TaskComponentRef,
     TaskDefinition,
     TaskRevision,
 )
 
 SHA = "c" * 64
+
+MINIMAL_VALID_MJCF = """<mujoco model="train_bot">
+  <worldbody>
+    <body name="base" pos="0 0 0.5">
+      <inertial pos="0 0 0" mass="2.0" diaginertia="0.01 0.01 0.01"/>
+      <freejoint name="root"/>
+      <geom name="torso" type="box" size="0.1 0.1 0.05"/>
+      <body name="leg" pos="0 0 -0.2">
+        <inertial pos="0 0 0" mass="0.5" diaginertia="0.002 0.002 0.002"/>
+        <joint name="hip" type="hinge" axis="0 1 0" damping="0.5"/>
+        <geom name="leg_geom" type="capsule" size="0.03 0.15"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor name="hip_motor" joint="hip" gear="20"/>
+  </actuator>
+</mujoco>
+"""
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="process control tests need Linux")
 
@@ -26,43 +43,15 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="process control
 def _seed_model_and_task(client, workspace: Path) -> dict[str, str]:  # type: ignore[no-untyped-def]
     project = client.post("/api/v1/projects", json={"name": "train-proj"}).json()
     project_id = project["id"]
-    factory = client.app.state.session_factory
-    store = client.app.state.artifact_store
-    rel = f"{project_id}/models/m1/compiled.xml"
-    abs_path = store.root / rel
-    abs_path.parent.mkdir(parents=True, exist_ok=True)
-    # Minimal MJCF with body/actuator names for role_binding validation if engine ran;
-    # fake worker never loads it.
-    abs_path.write_text(
-        """
-<mujoco>
-  <worldbody>
-    <body name="base"><freejoint/><geom size="0.1" mass="1"/></body>
-  </worldbody>
-  <actuator><motor name="m1" joint="base"/></actuator>
-</mujoco>
-""".strip(),
-        encoding="utf-8",
+    model_resp = client.post(
+        f"/api/v1/projects/{project_id}/models",
+        data={"created_by": "gui", "name": "bot"},
+        files={"file": ("robot.xml", MINIMAL_VALID_MJCF.encode("utf-8"), "application/xml")},
     )
+    assert model_resp.status_code == 201, model_resp.text
+    model_body = model_resp.json()
+    factory = client.app.state.session_factory
     with session_scope(factory) as session:
-        bundle = Repository(session, Artifact).add(
-            Artifact(kind="mjcf_bundle", relative_path=f"{project_id}/robot.xml", size_bytes=1, sha256=SHA)
-        )
-        compiled = Repository(session, Artifact).add(
-            Artifact(kind="compiled_mjcf", relative_path=rel, size_bytes=10, sha256=SHA)
-        )
-        robot = Repository(session, RobotModel).add(
-            RobotModel(project_id=project_id, name="bot", base_asset_bundle_id=bundle.id)
-        )
-        mrev = Repository(session, ModelRevision).add(
-            ModelRevision(
-                model_id=robot.id,
-                revision_number=1,
-                compiled_mjcf_artifact_id=compiled.id,
-                content_sha256=SHA,
-                created_by="gui",
-            )
-        )
         task = Repository(session, TaskDefinition).add(
             TaskDefinition(project_id=project_id, name="walk")
         )
@@ -72,11 +61,36 @@ def _seed_model_and_task(client, workspace: Path) -> dict[str, str]:  # type: ig
                 revision_number=1,
                 control_dt=0.02,
                 decimation=4,
+                observations=[
+                    TaskComponentRef(name="q", component_type="joint_pos", params={"joint_names": ["hip"]})
+                ],
+                actions=[
+                    TaskComponentRef(
+                        name="a",
+                        component_type="joint_position",
+                        params={"actuator_names": ["hip_motor"]},
+                    )
+                ],
+                rewards=[
+                    TaskComponentRef(
+                        name="alive",
+                        component_type="constant_reward",
+                        params={"value": 1.0},
+                        weight=1.0,
+                    )
+                ],
+                terminations=[
+                    TaskComponentRef(
+                        name="timeout",
+                        component_type="time_out",
+                        params={"max_episode_steps": 100},
+                    )
+                ],
                 content_sha256=SHA,
                 role_binding={
                     "base_body": "base",
-                    "controlled_joints": [],
-                    "actuators": ["m1"],
+                    "controlled_joints": ["hip"],
+                    "actuators": ["hip_motor"],
                     "contact_bodies": [],
                     "pose_sensors": [],
                     "target_sites": [],
@@ -85,7 +99,9 @@ def _seed_model_and_task(client, workspace: Path) -> dict[str, str]:  # type: ig
         )
         return {
             "project_id": project_id,
-            "model_revision_id": mrev.id,
+            "model_id": model_body["model_id"],
+            "model_revision_id": model_body["revision_id"],
+            "task_id": task.id,
             "task_revision_id": trev.id,
         }
 
@@ -334,3 +350,79 @@ def test_compare_runs_endpoint(client, settings):  # type: ignore[no-untyped-def
     assert compared.status_code == 200
     payload = compared.json()
     assert len(payload["runs"]) == 2
+
+
+def test_training_api_rejects_mujoco_cpu_backend_and_unbound_role_binding(
+    client, monkeypatch, settings
+) -> None:  # type: ignore[no-untyped-def]
+    ids = _seed_model_and_task(client, settings.workspace)
+    started: list[object] = []
+    monkeypatch.setattr(
+        client.app.state.training_orchestrator,
+        "start_process",
+        lambda **kwargs: started.append(kwargs),
+    )
+
+    # 1. Experiment created with mujoco_cpu backend must be rejected at start_run.
+    cpu_exp = client.post(
+        f"/api/v1/projects/{ids['project_id']}/experiments",
+        json={
+            "name": "exp-cpu-backend",
+            "model_revision_id": ids["model_revision_id"],
+            "task_revision_id": ids["task_revision_id"],
+            "backend_id": "mujoco_cpu",
+        },
+    )
+    assert cpu_exp.status_code == 201, cpu_exp.text
+    cpu_run = client.post(
+        f"/api/v1/experiments/{cpu_exp.json()['id']}/runs",
+        headers={"X-Orbit-Actor": "cli"},
+        json={"kind": "smoke", "created_by": "cli"},
+    )
+    assert cpu_run.status_code == 201, cpu_run.text
+    assert cpu_run.json()["status"] == "failed"
+    assert cpu_run.json()["spec_snapshot"]["error"]["code"] == "UNSUPPORTED_BY_ENGINE"
+    assert cpu_run.json()["spec_snapshot"]["error"]["target"] == "backend_id"
+
+    # 2. Task with empty (unbound) role_binding must be rejected at start_run.
+    unbound_task = client.post(
+        f"/api/v1/projects/{ids['project_id']}/tasks",
+        json={
+            "name": "unbound-walk",
+            "control_dt": 0.02,
+            "decimation": 4,
+            "observations": [
+                {"name": "q", "component_type": "joint_pos", "params": {"joint_names": ["hip"]}}
+            ],
+            "actions": [
+                {"name": "a", "component_type": "joint_position", "params": {"actuator_names": ["hip_motor"]}}
+            ],
+            "rewards": [
+                {"name": "alive", "component_type": "constant_reward", "params": {"value": 1.0}, "weight": 1.0}
+            ],
+            "terminations": [
+                {"name": "timeout", "component_type": "time_out", "params": {"max_episode_steps": 100}}
+            ],
+        },
+    )
+    assert unbound_task.status_code == 201, unbound_task.text
+    unbound_exp = client.post(
+        f"/api/v1/projects/{ids['project_id']}/experiments",
+        json={
+            "name": "exp-unbound",
+            "model_revision_id": ids["model_revision_id"],
+            "task_revision_id": unbound_task.json()["revision_id"],
+            "num_envs": 512,
+            "max_iterations": 100,
+        },
+    )
+    assert unbound_exp.status_code == 201, unbound_exp.text
+    unbound_run = client.post(
+        f"/api/v1/experiments/{unbound_exp.json()['id']}/runs",
+        headers={"X-Orbit-Actor": "mcp"},
+        json={"kind": "smoke", "created_by": "mcp"},
+    )
+    assert unbound_run.status_code == 201, unbound_run.text
+    assert unbound_run.json()["status"] == "failed"
+    assert unbound_run.json()["spec_snapshot"]["error"]["code"] == "ROLE_BINDING_UNBOUND"
+    assert started == []

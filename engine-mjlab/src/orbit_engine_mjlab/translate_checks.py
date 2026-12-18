@@ -12,6 +12,7 @@ from orbit_engine_mjlab.smoke_spec import SpecRejected, ensure_within_root
 _MUJOCO_PLANE_FRICTION = 1.0
 _FRICTION_TOL = 1e-6
 _DT_TOL = 1e-6
+_QUAT_NORM_SQ_MIN = 1e-12
 DEFAULT_MAX_EPISODE_STEPS = 1000
 
 SUPPORTED_SCENE_RANDOMIZATION_FIELDS: tuple[str, ...] = (
@@ -255,46 +256,129 @@ def compute_curriculum_weight(
 def float_pair(value: Any, *, default: tuple[float, float], field_name: str) -> tuple[float, float]:
     if value is None:
         return default
-    if not isinstance(value, (list, tuple)) or len(value) != 2:
-        raise SpecRejected("UNKNOWN_COMPONENT", f"{field_name} must be a [low, high] pair", field_name)
-    return (float(value[0]), float(value[1]))
+    return validate_range_pair(value, field_name=field_name, target=field_name, non_negative=False)
+
+
+def parse_finite_float(
+    value: Any,
+    *,
+    default: float,
+    field_name: str,
+    target: str | None = None,
+) -> float:
+    """Validate an optional finite float, falling back to ``default``."""
+    if value is None:
+        return float(default)
+    return _finite_float(value, field_name=field_name, target=field_name if target is None else target)
+
+
+def parse_limit_angle(
+    value: Any,
+    *,
+    default: float = 1.0,
+    field_name: str = "bad_orientation.limit_angle",
+) -> float:
+    """Validate an optional tilt angle in ``(0, pi]``, falling back to ``default``."""
+    if value is None:
+        return float(default)
+    angle = _finite_float(value, field_name=field_name, target=field_name)
+    if not (0.0 < angle <= math.pi):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} must be in (0, pi] (got {angle})",
+            field_name,
+        )
+    return angle
+
+
+def parse_vec3(
+    value: Any,
+    *,
+    default: tuple[float, float, float],
+    field_name: str,
+    positive: bool = False,
+) -> tuple[float, float, float]:
+    """Validate a ``{x, y, z}`` dict of finite (optionally positive) floats."""
+    if value is None:
+        return default
+    if not isinstance(value, dict):
+        raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"{field_name} must be an object", field_name)
+    axes = ("x", "y", "z")
+    parsed: list[float] = []
+    for axis, fallback in zip(axes, default, strict=True):
+        raw = value.get(axis)
+        axis_target = f"{field_name}.{axis}"
+        if raw is None:
+            num = float(fallback)
+        elif positive:
+            num = parse_positive_float(raw, default=fallback, field_name=axis_target)
+        else:
+            num = _finite_float(raw, field_name=axis_target, target=axis_target)
+        parsed.append(num)
+    return (parsed[0], parsed[1], parsed[2])
+
+
+def parse_quat(
+    value: Any,
+    *,
+    field_name: str,
+) -> tuple[float, float, float, float]:
+    """Validate a ``{w, x, y, z}`` quaternion with finite components and non-zero norm."""
+    if value is None:
+        return (1.0, 0.0, 0.0, 0.0)
+    if not isinstance(value, dict):
+        raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"{field_name} must be an object", field_name)
+    defaults = (("w", 1.0), ("x", 0.0), ("y", 0.0), ("z", 0.0))
+    coords: list[float] = []
+    for axis, fallback in defaults:
+        raw = value.get(axis)
+        axis_target = f"{field_name}.{axis}"
+        num = (
+            float(fallback)
+            if raw is None
+            else _finite_float(raw, field_name=axis_target, target=axis_target)
+        )
+        coords.append(num)
+    norm_sq = sum(c * c for c in coords)
+    if not math.isfinite(norm_sq) or norm_sq <= _QUAT_NORM_SQ_MIN:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} must be a non-zero quaternion (norm^2 > {_QUAT_NORM_SQ_MIN})",
+            field_name,
+        )
+    return (coords[0], coords[1], coords[2], coords[3])
 
 
 def resolve_decimation(task_revision: dict[str, Any], *, timestep: float) -> int:
-    """Read TaskRevision.decimation and reject control_dt / timestep mismatches."""
+    """Read TaskRevision.decimation and reject invalid timestep / control_dt mismatches."""
+    timestep_f = parse_positive_float(
+        timestep,
+        default=0.005,
+        field_name="scene.physics.timestep",
+    )
     raw = task_revision.get("decimation", 4)
-    try:
-        decimation = int(raw)
-    except (TypeError, ValueError) as exc:
-        raise SpecRejected(
-            "UNSUPPORTED_BY_ENGINE",
-            f"decimation must be a positive integer (got {raw!r})",
-            "decimation",
-        ) from exc
-    if isinstance(raw, bool) or decimation <= 0:
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
         raise SpecRejected(
             "UNSUPPORTED_BY_ENGINE",
             f"decimation must be a positive integer (got {raw!r})",
             "decimation",
         )
+    decimation = int(raw)
 
     control_dt = task_revision.get("control_dt")
     if control_dt is not None:
-        try:
-            control_dt_f = float(control_dt)
-        except (TypeError, ValueError) as exc:
-            raise SpecRejected(
-                "UNSUPPORTED_BY_ENGINE",
-                f"control_dt must be a finite float (got {control_dt!r})",
-                "control_dt",
-            ) from exc
-        expected = float(timestep) * float(decimation)
-        if abs(control_dt_f - expected) > _DT_TOL:
+        control_dt_f = parse_positive_float(
+            control_dt,
+            default=timestep_f * float(decimation),
+            field_name="control_dt",
+        )
+        expected = timestep_f * float(decimation)
+        if not math.isfinite(expected) or abs(control_dt_f - expected) > _DT_TOL:
             raise SpecRejected(
                 "UNSUPPORTED_BY_ENGINE",
                 (
                     f"control_dt={control_dt_f} != timestep*decimation="
-                    f"{timestep}*{decimation}={expected}"
+                    f"{timestep_f}*{decimation}={expected}"
                 ),
                 "decimation",
             )
@@ -302,7 +386,7 @@ def resolve_decimation(task_revision: dict[str, Any], *, timestep: float) -> int
 
 
 def reject_unsupported_scene_fields(scene: dict[str, Any]) -> None:
-    """Validate scene.randomization ranges, reject scene.target, and constrain ground.friction."""
+    """Validate scene numerics/randomization ranges, reject scene.target, and constrain ground.friction."""
     parse_scene_randomization(scene)
 
     if scene.get("target") is not None:
@@ -312,26 +396,101 @@ def reject_unsupported_scene_fields(scene: dict[str, Any]) -> None:
             "scene.target",
         )
 
-    ground = scene.get("ground") or {}
-    if isinstance(ground, dict) and ground.get("friction") is not None:
-        try:
-            friction = float(ground["friction"])
-        except (TypeError, ValueError) as exc:
-            raise SpecRejected(
-                "UNSUPPORTED_BY_ENGINE",
-                f"ground.friction must be a float (got {ground['friction']!r})",
-                "scene.ground.friction",
-            ) from exc
-        # mjlab 1.3.0 TerrainEntityCfg plane has no friction knob; MuJoCo plane default is 1.0.
-        if not math.isfinite(friction) or abs(friction - _MUJOCO_PLANE_FRICTION) > _FRICTION_TOL:
-            raise SpecRejected(
-                "UNSUPPORTED_BY_ENGINE",
-                (
-                    f"mjlab 1.3.0 cannot set plane friction; only friction={_MUJOCO_PLANE_FRICTION} "
-                    f"is accepted (got {friction})"
-                ),
-                "scene.ground.friction",
+    physics = scene.get("physics")
+    if isinstance(physics, dict):
+        if "timestep" in physics and physics["timestep"] is not None:
+            parse_positive_float(
+                physics["timestep"],
+                default=0.005,
+                field_name="scene.physics.timestep",
             )
+        if "gravity" in physics and physics["gravity"] is not None:
+            parse_vec3(
+                physics["gravity"],
+                default=(0.0, 0.0, -9.81),
+                field_name="scene.physics.gravity",
+            )
+
+    robot_init = scene.get("robot_init")
+    if isinstance(robot_init, dict):
+        if robot_init.get("position") is not None:
+            parse_vec3(
+                robot_init["position"],
+                default=(0.0, 0.0, 0.0),
+                field_name="scene.robot_init.position",
+            )
+        if robot_init.get("orientation") is not None:
+            parse_quat(
+                robot_init["orientation"],
+                field_name="scene.robot_init.orientation",
+            )
+        jpos = robot_init.get("joint_positions")
+        if isinstance(jpos, dict):
+            for jname, jval in jpos.items():
+                _finite_float(
+                    jval,
+                    field_name=f"scene.robot_init.joint_positions.{jname}",
+                    target=f"scene.robot_init.joint_positions.{jname}",
+                )
+
+    reset = scene.get("reset")
+    if isinstance(reset, dict) and reset.get("fall_height") is not None:
+        _finite_float(
+            reset["fall_height"],
+            field_name="scene.reset.fall_height",
+            target="scene.reset.fall_height",
+        )
+
+    obstacles = scene.get("obstacles")
+    if isinstance(obstacles, list):
+        for idx, obs in enumerate(obstacles):
+            if not isinstance(obs, dict):
+                continue
+            prefix = f"scene.obstacles[{idx}]"
+            if obs.get("position") is not None:
+                parse_vec3(
+                    obs["position"],
+                    default=(0.0, 0.0, 0.0),
+                    field_name=f"{prefix}.position",
+                )
+            if obs.get("half_extents") is not None:
+                parse_vec3(
+                    obs["half_extents"],
+                    default=(0.25, 0.25, 0.25),
+                    field_name=f"{prefix}.half_extents",
+                    positive=True,
+                )
+            if obs.get("orientation") is not None:
+                parse_quat(
+                    obs["orientation"],
+                    field_name=f"{prefix}.orientation",
+                )
+
+    ground = scene.get("ground") or {}
+    if isinstance(ground, dict):
+        for size_key in ("size_x", "size_y"):
+            if ground.get(size_key) is not None:
+                parse_positive_float(
+                    ground[size_key],
+                    default=10.0,
+                    field_name=f"scene.ground.{size_key}",
+                )
+        if ground.get("friction") is not None:
+            friction = _finite_float(
+                ground["friction"],
+                field_name="scene.ground.friction",
+                target="scene.ground.friction",
+            )
+            # mjlab 1.3.0 TerrainEntityCfg plane has no friction knob; MuJoCo plane default is 1.0.
+            if abs(friction - _MUJOCO_PLANE_FRICTION) > _FRICTION_TOL:
+                raise SpecRejected(
+                    "UNSUPPORTED_BY_ENGINE",
+                    (
+                        f"mjlab 1.3.0 cannot set plane friction; only friction={_MUJOCO_PLANE_FRICTION} "
+                        f"is accepted (got {friction})"
+                    ),
+                    "scene.ground.friction",
+                )
 
 
 def resolve_mjcf_assets_dir(
