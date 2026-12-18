@@ -119,12 +119,13 @@ test("Chinese studio workflow keeps the revision across scene, binding and debug
   await first.fill("velocity");
   await link("场景").click();
   await expect(page.getByTestId("scene-preview")).toBeVisible();
-  await page.getByLabel("添加一个箱形障碍物").check();
+  await expect(page.getByTestId("ground-friction-notice")).toBeVisible();
+  await button("添加障碍物").click();
   await checkLayout("scene");
   const sceneUrl = page.url();
   await button("保存场景修订").click();
   await expect(page).not.toHaveURL(sceneUrl);
-  await expect(page.getByLabel("添加一个箱形障碍物")).toBeChecked();
+  await expect(page.locator('input[name="obstacle.0.name"]')).toHaveValue("crate");
   await link("角色绑定").click();
   const names = page.getByLabel("受控关节");
   await names.fill("fl_hip_joint\n");

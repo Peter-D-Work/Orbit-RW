@@ -3,7 +3,20 @@ import { useEffect, useState, type FormEvent } from "react";
 import { TaskNav, StudioHeader, Button, Feedback, Form, NumericInput } from "../design";
 import { fetchTaskRevision, saveTaskScene, sceneStudioHref } from "./api";
 import { ScenePreview } from "./ScenePreview";
-import { defaultScene, type TaskScene } from "./types";
+import {
+  addObstacleDraft,
+  draftFromScene,
+  hasUnsupportedStaticFriction,
+  isIdentityQuaternion,
+  previewSceneFromDraft,
+  removeObstacleDraft,
+  sceneFromDraft,
+  validateSceneDraft,
+  type ObstacleDraft,
+  type SceneDraft,
+  type SceneDraftValidationError,
+} from "./sceneDraft";
+import { defaultScene, MAX_BOX_OBSTACLES, type SceneVec3, type TaskScene } from "./types";
 
 type Props = {
   projectId: string;
@@ -11,87 +24,42 @@ type Props = {
   revisionId: string;
 };
 
-type ObstacleDraft = {
-  name: string;
-  position: { x: number; y: number; z: number };
-  half_extents: { x: number; y: number; z: number };
-};
+function formatRange(range: [number, number] | null, emptyLabel: string): string {
+  return range ? `[${range[0]}, ${range[1]}]` : emptyLabel;
+}
 
-function sceneFromDraft(
-  base: TaskScene,
-  friction: number,
-  height: number,
-  gravityZ: number,
-  timestep: number,
-  groundSize: number,
-  obstacle: ObstacleDraft | null,
-  frictionLow: string,
-  frictionHigh: string,
-): TaskScene {
-  const randomization = { ...base.randomization };
-  if (frictionLow !== "" && frictionHigh !== "") {
-    randomization.friction_range = [Number(frictionLow), Number(frictionHigh)];
-  } else {
-    randomization.friction_range = null;
+function formatVec3(vec: SceneVec3): string {
+  return `(${vec.x}, ${vec.y}, ${vec.z})`;
+}
+
+function formatTarget(target: TaskScene["target"], emptyLabel: string): string {
+  if (!target) return emptyLabel;
+  if (target.mode === "position" && target.position) {
+    return `position ${formatVec3(target.position)}`;
   }
-  return {
-    ...base,
-    ground: {
-      size_x: groundSize,
-      size_y: groundSize,
-      friction,
-    },
-    robot_init: {
-      ...base.robot_init,
-      position: { ...base.robot_init.position, z: height },
-    },
-    physics: {
-      ...base.physics,
-      gravity: { ...base.physics.gravity, z: gravityZ },
-      timestep,
-    },
-    obstacles: obstacle
-      ? [
-          {
-            name: obstacle.name,
-            position: obstacle.position,
-            half_extents: obstacle.half_extents,
-            orientation: { w: 1, x: 0, y: 0, z: 0 },
-          },
-        ]
-      : [],
-    randomization,
-  };
+  if (target.mode === "direction" && target.direction) {
+    return `direction ${formatVec3(target.direction)}`;
+  }
+  return target.mode;
 }
 
 export function SceneStudioPage(props: Props) {
   const t = useT();
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [requestError, setRequestError] = useState<string | null>(null);
+  const [validationError, setValidationError] = useState<SceneDraftValidationError | null>(null);
   const [saving, setSaving] = useState(false);
   const [taskName, setTaskName] = useState("");
   const [revisionNumber, setRevisionNumber] = useState(1);
   const [contentHash, setContentHash] = useState("");
-  const [baseScene, setBaseScene] = useState<TaskScene>(defaultScene());
-
-  const [friction, setFriction] = useState(0.8);
-  const [height, setHeight] = useState(0);
-  const [gravityZ, setGravityZ] = useState(-9.81);
-  const [timestep, setTimestep] = useState(0.005);
-  const [groundSize, setGroundSize] = useState(10);
-  const [includeObstacle, setIncludeObstacle] = useState(false);
-  const [obstacle, setObstacle] = useState<ObstacleDraft>({
-    name: "crate",
-    position: { x: 1, y: 0, z: 0.25 },
-    half_extents: { x: 0.25, y: 0.25, z: 0.25 },
-  });
-  const [frictionLow, setFrictionLow] = useState("");
-  const [frictionHigh, setFrictionHigh] = useState("");
+  const [baseScene, setBaseScene] = useState<TaskScene>(() => defaultScene());
+  const [draft, setDraft] = useState<SceneDraft>(() => draftFromScene(defaultScene()));
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
-    setError(null);
+    setRequestError(null);
+    setValidationError(null);
     void fetchTaskRevision(props.taskId, props.revisionId)
       .then((revision) => {
         if (cancelled) return;
@@ -99,30 +67,12 @@ export function SceneStudioPage(props: Props) {
         setRevisionNumber(revision.revision_number);
         setContentHash(revision.content_sha256);
         setBaseScene(revision.scene);
-        setFriction(revision.scene.ground.friction);
-        setHeight(revision.scene.robot_init.position.z);
-        setGravityZ(revision.scene.physics.gravity.z);
-        setTimestep(revision.scene.physics.timestep);
-        setGroundSize(revision.scene.ground.size_x);
-        const first = revision.scene.obstacles[0];
-        if (first) {
-          setIncludeObstacle(true);
-          setObstacle({
-            name: first.name,
-            position: { ...first.position },
-            half_extents: { ...first.half_extents },
-          });
-        } else {
-          setIncludeObstacle(false);
-        }
-        const range = revision.scene.randomization.friction_range;
-        setFrictionLow(range ? String(range[0]) : "");
-        setFrictionHigh(range ? String(range[1]) : "");
+        setDraft(draftFromScene(revision.scene));
         setLoading(false);
       })
       .catch((err: Error) => {
         if (!cancelled) {
-          setError(err.message);
+          setRequestError(err.message);
           setLoading(false);
         }
       });
@@ -131,27 +81,52 @@ export function SceneStudioPage(props: Props) {
     };
   }, [props.taskId, props.revisionId]);
 
-  const draftScene = sceneFromDraft(
-    baseScene,
-    friction,
-    height,
-    gravityZ,
-    timestep,
-    groundSize,
-    includeObstacle ? obstacle : null,
-    frictionLow,
-    frictionHigh,
-  );
+  const previewScene = previewSceneFromDraft(baseScene, draft);
+  const frictionUnsupported = hasUnsupportedStaticFriction(draft.friction);
+
+  function updateField<K extends Exclude<keyof SceneDraft, "obstacles">>(
+    key: K,
+    value: SceneDraft[K],
+  ) {
+    setValidationError(null);
+    setDraft((current) => ({ ...current, [key]: value }));
+  }
+
+  function updateObstacle(index: number, updater: (current: ObstacleDraft) => ObstacleDraft) {
+    setValidationError(null);
+    setDraft((current) => ({
+      ...current,
+      obstacles: current.obstacles.map((item, itemIndex) =>
+        itemIndex === index ? updater(item) : item,
+      ),
+    }));
+  }
+
+  function formatValidationError(err: SceneDraftValidationError): string {
+    if (err.fieldLabelKey) {
+      return t(err.key, t(err.fieldLabelKey), ...(err.args ?? []));
+    }
+    return t(err.key, ...(err.args ?? []));
+  }
 
   async function onSave(event: FormEvent) {
     event.preventDefault();
+    const invalid = validateSceneDraft(draft);
+    if (invalid) {
+      setValidationError(invalid);
+      setRequestError(null);
+      return;
+    }
+
     setSaving(true);
-    setError(null);
+    setRequestError(null);
+    setValidationError(null);
     try {
-      const saved = await saveTaskScene(props.taskId, props.revisionId, draftScene);
+      const nextScene = sceneFromDraft(baseScene, draft);
+      const saved = await saveTaskScene(props.taskId, props.revisionId, nextScene);
       window.location.assign(sceneStudioHref(props.projectId, saved.task_id, saved.revision_id));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Save failed");
+      setRequestError(err instanceof Error ? err.message : "Save failed");
       setSaving(false);
     }
   }
@@ -172,7 +147,10 @@ export function SceneStudioPage(props: Props) {
         </header>
 
         {loading ? <Feedback kind="loading">{t("Loading scene…")}</Feedback> : null}
-        {error ? <Feedback kind="error" request>{error}</Feedback> : null}
+        {validationError ? (
+          <Feedback kind="error">{formatValidationError(validationError)}</Feedback>
+        ) : null}
+        {requestError ? <Feedback kind="error" request>{requestError}</Feedback> : null}
 
         {!loading && contentHash ? (
           <div className="scene-studio-grid">
@@ -181,23 +159,56 @@ export function SceneStudioPage(props: Props) {
               <p className="ws-muted">
                 {t("Edit mass and damping in Model Studio.")}
               </p>
-              <Form id="scene-edit" className="orbit-stack" onSubmit={onSave} data-testid="scene-form">
-                <label className="scene-field">
+              <Form
+                id="scene-edit"
+                className="orbit-stack"
+                onSubmit={onSave}
+                noValidate
+                data-testid="scene-form"
+              >
+                <label className="scene-field scene-full">
                   <span>{t("Ground friction")}</span>
                   <NumericInput
                     label={t("Ground friction")}
                     name="ground.friction"
-                    value={friction}
-                    onChange={(event) => setFriction(Number(event.target.value))}
+                    value={draft.friction}
+                    onChange={(event) => updateField("friction", event.target.value)}
+                  />
+                </label>
+                <p className="scene-note" data-testid="ground-friction-notice">
+                  {t(
+                    "mjlab_warp (mjlab 1.3.0) only supports static ground.friction = 1.0. Use randomization.friction_range to vary ground friction.",
+                  )}
+                </p>
+                {frictionUnsupported ? (
+                  <p
+                    className="scene-warning"
+                    role="status"
+                    data-testid="ground-friction-warning"
+                  >
+                    {t(
+                      "Warning: ground.friction = {0} will be rejected by mjlab_warp (mjlab 1.3.0). Keep 1.0 here and use randomization.friction_range for varied friction.",
+                      draft.friction.trim(),
+                    )}
+                  </p>
+                ) : null}
+
+                <label className="scene-field">
+                  <span>{t("Ground half-extent X")}</span>
+                  <NumericInput
+                    label={t("Ground half-extent X")}
+                    name="ground.size_x"
+                    value={draft.groundSizeX}
+                    onChange={(event) => updateField("groundSizeX", event.target.value)}
                   />
                 </label>
                 <label className="scene-field">
-                  <span>{t("Ground half-extent")}</span>
+                  <span>{t("Ground half-extent Y")}</span>
                   <NumericInput
-                    label={t("Ground half-extent")}
-                    name="ground.size_x"
-                    value={groundSize}
-                    onChange={(event) => setGroundSize(Number(event.target.value))}
+                    label={t("Ground half-extent Y")}
+                    name="ground.size_y"
+                    value={draft.groundSizeY}
+                    onChange={(event) => updateField("groundSizeY", event.target.value)}
                   />
                 </label>
                 <label className="scene-field">
@@ -205,8 +216,8 @@ export function SceneStudioPage(props: Props) {
                   <NumericInput
                     label={t("Robot initial height")}
                     name="robot_init.position.z"
-                    value={height}
-                    onChange={(event) => setHeight(Number(event.target.value))}
+                    value={draft.robotHeight}
+                    onChange={(event) => updateField("robotHeight", event.target.value)}
                   />
                 </label>
                 <label className="scene-field">
@@ -214,57 +225,75 @@ export function SceneStudioPage(props: Props) {
                   <NumericInput
                     label={t("Gravity z")}
                     name="physics.gravity.z"
-                    value={gravityZ}
-                    onChange={(event) => setGravityZ(Number(event.target.value))}
+                    value={draft.gravityZ}
+                    onChange={(event) => updateField("gravityZ", event.target.value)}
                   />
                 </label>
-                <label className="scene-field">
+                <label className="scene-field scene-full">
                   <span>{t("Physics timestep")}</span>
                   <NumericInput
                     label={t("Physics timestep")}
                     name="physics.timestep"
-                    value={timestep}
-                    onChange={(event) => setTimestep(Number(event.target.value))}
+                    value={draft.timestep}
+                    onChange={(event) => updateField("timestep", event.target.value)}
                   />
                 </label>
 
-                <label className="scene-field scene-check">
-                  <input
-                    type="checkbox"
-                    checked={includeObstacle}
-                    onChange={(event) => setIncludeObstacle(event.target.checked)}
-                  />
-                  <span>{t("Include one box obstacle")}</span>
-                </label>
+                <div className="scene-obstacles-header">
+                  <span>
+                    {t("Obstacles ({0}/{1})", draft.obstacles.length, MAX_BOX_OBSTACLES)}
+                  </span>
+                </div>
+                <Button
+                  data-testid="add-obstacle"
+                  disabled={draft.obstacles.length >= MAX_BOX_OBSTACLES}
+                  onClick={() => {
+                    setValidationError(null);
+                    setDraft((current) => addObstacleDraft(current));
+                  }}
+                >
+                  {t("Add obstacle")}
+                </Button>
 
-                {includeObstacle ? (
-                  <fieldset className="scene-obstacle scene-box orbit-stack">
-                    <legend>{t("Obstacle")}</legend>
+                {draft.obstacles.length === 0 ? (
+                  <p className="scene-note">{t("No obstacles configured.")}</p>
+                ) : null}
+
+                {draft.obstacles.map((obstacle, index) => (
+                  <fieldset
+                    key={`obstacle-${index}`}
+                    className="scene-obstacle scene-box orbit-stack"
+                    data-testid={`scene-obstacle-${index}`}
+                  >
+                    <legend>{t("Obstacle {0}", index + 1)}</legend>
                     <label className="scene-field">
                       <span>{t("Name")}</span>
                       <input
                         className="orbit-number"
-                        name="obstacle.name"
+                        name={`obstacle.${index}.name`}
                         value={obstacle.name}
                         onChange={(event) =>
-                          setObstacle((current) => ({ ...current, name: event.target.value }))
+                          updateObstacle(index, (current) => ({
+                            ...current,
+                            name: event.target.value,
+                          }))
                         }
                       />
                     </label>
                     <span className="scene-axis-label">{t("Position")}</span>
                     {(["x", "y", "z"] as const).map((axis) => (
-                      <label key={`pos-${axis}`} className="scene-field">
+                      <label key={`pos-${index}-${axis}`} className="scene-field">
                         <span>{axis}</span>
                         <NumericInput
                           label={t("Obstacle position {0}", axis)}
-                          name={`obstacle.position.${axis}`}
+                          name={`obstacle.${index}.position.${axis}`}
                           value={obstacle.position[axis]}
                           onChange={(event) =>
-                            setObstacle((current) => ({
+                            updateObstacle(index, (current) => ({
                               ...current,
                               position: {
                                 ...current.position,
-                                [axis]: Number(event.target.value),
+                                [axis]: event.target.value,
                               },
                             }))
                           }
@@ -273,26 +302,46 @@ export function SceneStudioPage(props: Props) {
                     ))}
                     <span className="scene-axis-label">{t("Half-extent")}</span>
                     {(["x", "y", "z"] as const).map((axis) => (
-                      <label key={`ext-${axis}`} className="scene-field">
+                      <label key={`ext-${index}-${axis}`} className="scene-field">
                         <span>{axis}</span>
                         <NumericInput
                           label={t("Obstacle half-extent {0}", axis)}
-                          name={`obstacle.half_extents.${axis}`}
+                          name={`obstacle.${index}.half_extents.${axis}`}
                           value={obstacle.half_extents[axis]}
                           onChange={(event) =>
-                            setObstacle((current) => ({
+                            updateObstacle(index, (current) => ({
                               ...current,
                               half_extents: {
                                 ...current.half_extents,
-                                [axis]: Number(event.target.value),
+                                [axis]: event.target.value,
                               },
                             }))
                           }
                         />
                       </label>
                     ))}
+                    {!isIdentityQuaternion(obstacle.orientation) ? (
+                      <p className="scene-meta" data-testid={`obstacle-orientation-${index}`}>
+                        {t(
+                          "Orientation (preserved): w={0}, x={1}, y={2}, z={3}",
+                          obstacle.orientation.w,
+                          obstacle.orientation.x,
+                          obstacle.orientation.y,
+                          obstacle.orientation.z,
+                        )}
+                      </p>
+                    ) : null}
+                    <Button
+                      data-testid={`remove-obstacle-${index}`}
+                      onClick={() => {
+                        setValidationError(null);
+                        setDraft((current) => removeObstacleDraft(current, index));
+                      }}
+                    >
+                      {t("Remove obstacle")}
+                    </Button>
                   </fieldset>
-                ) : null}
+                ))}
 
                 <fieldset className="scene-obstacle orbit-stack">
                   <legend>{t("Domain randomization (ranges only)")}</legend>
@@ -301,8 +350,8 @@ export function SceneStudioPage(props: Props) {
                     <NumericInput
                       label={t("Friction range low")}
                       name="randomization.friction_range.low"
-                      value={frictionLow}
-                      onChange={(event) => setFrictionLow(event.target.value)}
+                      value={draft.frictionLow}
+                      onChange={(event) => updateField("frictionLow", event.target.value)}
                     />
                   </label>
                   <label className="scene-field">
@@ -310,10 +359,39 @@ export function SceneStudioPage(props: Props) {
                     <NumericInput
                       label={t("Friction range high")}
                       name="randomization.friction_range.high"
-                      value={frictionHigh}
-                      onChange={(event) => setFrictionHigh(event.target.value)}
+                      value={draft.frictionHigh}
+                      onChange={(event) => updateField("frictionHigh", event.target.value)}
                     />
                   </label>
+                </fieldset>
+
+                <fieldset
+                  className="scene-obstacle orbit-stack"
+                  data-testid="scene-preserved-fields"
+                >
+                  <legend>{t("Preserved task fields")}</legend>
+                  <dl className="scene-preserved-list">
+                    <div>
+                      <dt>{t("Gravity z range")}</dt>
+                      <dd>{formatRange(baseScene.randomization.gravity_z_range, t("None"))}</dd>
+                    </div>
+                    <div>
+                      <dt>{t("Robot xy range")}</dt>
+                      <dd>{formatRange(baseScene.randomization.robot_xy_range, t("None"))}</dd>
+                    </div>
+                    <div>
+                      <dt>{t("Target")}</dt>
+                      <dd>{formatTarget(baseScene.target, t("None"))}</dd>
+                    </div>
+                    <div>
+                      <dt>{t("Reset fall height")}</dt>
+                      <dd>{baseScene.reset.fall_height}</dd>
+                    </div>
+                    <div>
+                      <dt>{t("Max episode steps")}</dt>
+                      <dd>{baseScene.reset.max_episode_steps ?? t("Default")}</dd>
+                    </div>
+                  </dl>
                 </fieldset>
 
                 <p className="ws-muted">
@@ -324,10 +402,10 @@ export function SceneStudioPage(props: Props) {
 
             <section className="ws-panel scene-preview-panel" aria-label={t("Scene preview")}>
               <h2>{t("Preview")}</h2>
-              <ScenePreview scene={draftScene} />
+              <ScenePreview scene={previewScene} />
               <div className="scene-legend">
                 <span>{t("Initial pose")}</span>
-                {includeObstacle && <span>{t("Obstacle")}</span>}
+                {draft.obstacles.length > 0 && <span>{t("Obstacle")}</span>}
               </div>
               <div className="scene-save">
                 <Button form="scene-edit" type="submit" variant="primary" disabled={saving}>
