@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import mujoco
@@ -46,6 +47,7 @@ from mjlab.tasks.velocity.mdp import (
     track_linear_velocity,
 )
 from mjlab.terrains import TerrainEntityCfg
+from mjlab.utils.lab_api.math import quat_apply_inverse
 from mjlab.viewer import ViewerConfig
 
 from orbit_engine_mjlab.capabilities import (
@@ -60,14 +62,19 @@ from orbit_engine_mjlab.smoke_spec import (
     extract_mjcf_names,
 )
 from orbit_engine_mjlab.translate_checks import (
+    check_constant_reward_gpu_params,
     collect_mjcf_assets,
     compute_curriculum_weight,
     float_pair,
+    parse_positive_float,
     parse_reward_weight_curriculum,
     parse_scale_range,
     parse_scene_randomization,
     reject_unsupported_scene_fields,
     resolve_decimation,
+    resolve_max_episode_steps,
+    resolve_reset_root_body,
+    resolve_target_body,
 )
 
 _SUPPORTED_TYPES: frozenset[str] = load_engine_capabilities().components
@@ -79,6 +86,113 @@ def _resolve_env_ids(env: Any, env_ids: torch.Tensor | slice | None) -> torch.Te
     if env_ids is None or isinstance(env_ids, slice):
         return torch.arange(env.num_envs, device=env.device, dtype=torch.int)
     return env_ids.to(env.device, dtype=torch.int)
+
+
+def _single_body_slice(tensor: torch.Tensor, asset_cfg: SceneEntityCfg) -> torch.Tensor:
+    """Select the single target body slice ``[num_envs, D]`` from ``[num_envs, num_bodies, D]``."""
+    selected = tensor[:, asset_cfg.body_ids, :]
+    if selected.ndim == 3:
+        if selected.shape[1] != 1:
+            raise ValueError(
+                f"Expected exactly 1 body for {asset_cfg.body_names!r}, got {selected.shape[1]}"
+            )
+        return selected.squeeze(1)
+    return selected
+
+
+def body_lin_vel(
+    env: Any,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg(_ROBOT_ENTITY),
+) -> torch.Tensor:
+    """Target body linear velocity in its local link frame ``[num_envs, 3]``."""
+    asset: Entity = env.scene[asset_cfg.name]
+    quat_w = _single_body_slice(asset.data.body_link_quat_w, asset_cfg)
+    lin_vel_w = _single_body_slice(asset.data.body_link_lin_vel_w, asset_cfg)
+    return quat_apply_inverse(quat_w, lin_vel_w)
+
+
+def body_ang_vel(
+    env: Any,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg(_ROBOT_ENTITY),
+) -> torch.Tensor:
+    """Target body angular velocity in its local link frame ``[num_envs, 3]``."""
+    asset: Entity = env.scene[asset_cfg.name]
+    quat_w = _single_body_slice(asset.data.body_link_quat_w, asset_cfg)
+    ang_vel_w = _single_body_slice(asset.data.body_link_ang_vel_w, asset_cfg)
+    return quat_apply_inverse(quat_w, ang_vel_w)
+
+
+def body_projected_gravity(
+    env: Any,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg(_ROBOT_ENTITY),
+) -> torch.Tensor:
+    """Gravity unit vector projected into the target body's link frame ``[num_envs, 3]``."""
+    asset: Entity = env.scene[asset_cfg.name]
+    quat_w = _single_body_slice(asset.data.body_link_quat_w, asset_cfg)
+    return quat_apply_inverse(quat_w, asset.data.gravity_vec_w)
+
+
+def body_track_linear_velocity(
+    env: Any,
+    std: float,
+    command_name: str,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg(_ROBOT_ENTITY),
+) -> torch.Tensor:
+    """Track commanded planar linear velocity using the target body's local frame."""
+    command = env.command_manager.get_command(command_name)
+    assert command is not None, f"Command '{command_name}' not found."
+    actual = body_lin_vel(env, asset_cfg)
+    xy_error = torch.sum(torch.square(command[:, :2] - actual[:, :2]), dim=1)
+    z_error = torch.square(actual[:, 2])
+    lin_vel_error = xy_error + z_error
+    return torch.exp(-lin_vel_error / std**2)
+
+
+def body_track_angular_velocity(
+    env: Any,
+    std: float,
+    command_name: str,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg(_ROBOT_ENTITY),
+) -> torch.Tensor:
+    """Track commanded yaw rate using the target body's local frame."""
+    command = env.command_manager.get_command(command_name)
+    assert command is not None, f"Command '{command_name}' not found."
+    actual = body_ang_vel(env, asset_cfg)
+    z_error = torch.square(command[:, 2] - actual[:, 2])
+    xy_error = torch.sum(torch.square(actual[:, :2]), dim=1)
+    ang_vel_error = z_error + xy_error
+    return torch.exp(-ang_vel_error / std**2)
+
+
+def body_flat_orientation_l2(
+    env: Any,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg(_ROBOT_ENTITY),
+) -> torch.Tensor:
+    """Penalize non-flat orientation of the target body."""
+    proj_g = body_projected_gravity(env, asset_cfg)
+    return torch.sum(torch.square(proj_g[:, :2]), dim=1)
+
+
+def body_bad_orientation(
+    env: Any,
+    limit_angle: float,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg(_ROBOT_ENTITY),
+) -> torch.Tensor:
+    """Terminate when the target body's tilt angle exceeds ``limit_angle``."""
+    proj_g = body_projected_gravity(env, asset_cfg)
+    cos_tilt = torch.clamp(-proj_g[:, 2], -1.0, 1.0)
+    return torch.acos(cos_tilt).abs() > limit_angle
+
+
+def body_height_below_minimum(
+    env: Any,
+    minimum_height: float,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg(_ROBOT_ENTITY),
+) -> torch.Tensor:
+    """Terminate when the target body's world Z height is below ``minimum_height``."""
+    asset: Entity = env.scene[asset_cfg.name]
+    pos_w = _single_body_slice(asset.data.body_link_pos_w, asset_cfg)
+    return pos_w[:, 2] < minimum_height
 
 
 def joint_pos(
@@ -367,8 +481,25 @@ def _require_supported(component_type: str) -> None:
     require_supported_component(component_type)
 
 
-def _robot_asset_cfg(params: dict[str, Any], *, joint_names: list[str] | None = None) -> SceneEntityCfg:
-    del params
+def _body_name_pattern(body_name: str) -> str:
+    if re.search(r"[.^$*+?{}\[\]\\|()]", body_name):
+        return re.escape(body_name)
+    return body_name
+
+
+def _robot_asset_cfg(
+    *,
+    body_name: str | None = None,
+    joint_names: list[str] | None = None,
+) -> SceneEntityCfg:
+    if body_name is not None and joint_names is not None:
+        return SceneEntityCfg(
+            _ROBOT_ENTITY,
+            body_names=(_body_name_pattern(body_name),),
+            joint_names=tuple(joint_names),
+        )
+    if body_name is not None:
+        return SceneEntityCfg(_ROBOT_ENTITY, body_names=(_body_name_pattern(body_name),))
     if joint_names is not None:
         return SceneEntityCfg(_ROBOT_ENTITY, joint_names=tuple(joint_names))
     return SceneEntityCfg(_ROBOT_ENTITY)
@@ -495,6 +626,23 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
     controlled_joints = list(binding.get("controlled_joints") or [])
     if not controlled_joints:
         controlled_joints = [act_map[a] for a in binding.get("actuators") or [] if a in act_map]
+    base_body = str(binding.get("base_body") or "")
+    root_body = catalog.root_body
+
+    def _resolve_body_binding(
+        params: dict[str, Any],
+        *,
+        component_type: str,
+    ) -> tuple[bool, SceneEntityCfg]:
+        target_body = resolve_target_body(
+            params,
+            base_body=base_body,
+            bodies=catalog.bodies,
+            component_type=component_type,
+        )
+        if root_body is not None and target_body == root_body:
+            return True, _robot_asset_cfg()
+        return False, _robot_asset_cfg(body_name=target_body)
 
     sensors: list[ContactSensorCfg] = []
     used_sensor_names: set[str] = set()
@@ -538,32 +686,35 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
             joint_names = _string_list(params.get("joint_names"), default=controlled_joints)
             obs_terms[name] = ObservationTermCfg(
                 func=joint_pos,
-                params={"asset_cfg": _robot_asset_cfg(params, joint_names=joint_names)},
+                params={"asset_cfg": _robot_asset_cfg(joint_names=joint_names)},
                 scale=scale,
             )
         elif ctype == "joint_vel":
             joint_names = _string_list(params.get("joint_names"), default=controlled_joints)
             obs_terms[name] = ObservationTermCfg(
                 func=joint_vel,
-                params={"asset_cfg": _robot_asset_cfg(params, joint_names=joint_names)},
+                params={"asset_cfg": _robot_asset_cfg(joint_names=joint_names)},
                 scale=scale,
             )
         elif ctype == "base_lin_vel":
+            is_root, asset_cfg = _resolve_body_binding(params, component_type=ctype)
             obs_terms[name] = ObservationTermCfg(
-                func=base_lin_vel,
-                params={"asset_cfg": _robot_asset_cfg(params)},
+                func=base_lin_vel if is_root else body_lin_vel,
+                params={"asset_cfg": asset_cfg},
                 scale=scale,
             )
         elif ctype == "base_ang_vel":
+            is_root, asset_cfg = _resolve_body_binding(params, component_type=ctype)
             obs_terms[name] = ObservationTermCfg(
-                func=base_ang_vel,
-                params={"asset_cfg": _robot_asset_cfg(params)},
+                func=base_ang_vel if is_root else body_ang_vel,
+                params={"asset_cfg": asset_cfg},
                 scale=scale,
             )
         elif ctype == "projected_gravity":
+            is_root, asset_cfg = _resolve_body_binding(params, component_type=ctype)
             obs_terms[name] = ObservationTermCfg(
-                func=projected_gravity,
-                params={"asset_cfg": _robot_asset_cfg(params)},
+                func=projected_gravity if is_root else body_projected_gravity,
+                params={"asset_cfg": asset_cfg},
                 scale=scale,
             )
         elif ctype == "last_action":
@@ -698,7 +849,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
         name = str(item.get("name") or ctype)
         weight = float(item.get("weight", 1.0))
         if ctype == "constant_reward":
-            value = float(params.get("value", 0.0))
+            value = check_constant_reward_gpu_params(params)
             rewards[name] = RewardTermCfg(
                 func=constant_reward,
                 weight=weight,
@@ -712,13 +863,14 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                     ctype,
                 )
             std = float(params.get("std", 0.5))
+            is_root, asset_cfg = _resolve_body_binding(params, component_type=ctype)
             rewards[name] = RewardTermCfg(
-                func=track_linear_velocity,
+                func=track_linear_velocity if is_root else body_track_linear_velocity,
                 weight=weight,
                 params={
                     "command_name": velocity_command_name,
                     "std": std,
-                    "asset_cfg": _robot_asset_cfg(params),
+                    "asset_cfg": asset_cfg,
                 },
             )
         elif ctype == "track_ang_vel_z":
@@ -729,20 +881,22 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                     ctype,
                 )
             std = float(params.get("std", 0.5))
+            is_root, asset_cfg = _resolve_body_binding(params, component_type=ctype)
             rewards[name] = RewardTermCfg(
-                func=track_angular_velocity,
+                func=track_angular_velocity if is_root else body_track_angular_velocity,
                 weight=weight,
                 params={
                     "command_name": velocity_command_name,
                     "std": std,
-                    "asset_cfg": _robot_asset_cfg(params),
+                    "asset_cfg": asset_cfg,
                 },
             )
         elif ctype == "flat_orientation_l2":
+            is_root, asset_cfg = _resolve_body_binding(params, component_type=ctype)
             rewards[name] = RewardTermCfg(
-                func=flat_orientation_l2,
+                func=flat_orientation_l2 if is_root else body_flat_orientation_l2,
                 weight=weight,
-                params={"asset_cfg": _robot_asset_cfg(params)},
+                params={"asset_cfg": asset_cfg},
             )
         elif ctype == "action_rate_l2":
             rewards[name] = RewardTermCfg(func=action_rate_l2, weight=weight)
@@ -794,7 +948,11 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                     history_length=decimation,
                 )
             )
-            force_threshold = float(params.get("force_threshold", 1.0))
+            force_threshold = parse_positive_float(
+                params.get("force_threshold"),
+                default=1.0,
+                field_name="undesired_contacts.force_threshold",
+            )
             rewards[name] = RewardTermCfg(
                 func=undesired_contacts,
                 weight=weight,
@@ -814,23 +972,22 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
 
     # Terminations + contact sensors for illegal_contact
     terminations: dict[str, TerminationTermCfg] = {}
-    max_episode_steps = 200
+    max_episode_steps = resolve_max_episode_steps(task)
     for item in _component_items(task, "terminations"):
         ctype = str(item["component_type"])
         _require_supported(ctype)
         params = item.get("params") or {}
         name = str(item.get("name") or ctype)
         if ctype == "time_out":
-            if "max_episode_steps" in params:
-                max_episode_steps = int(params["max_episode_steps"])
             terminations[name] = TerminationTermCfg(func=time_out, time_out=True)
         elif ctype == "bad_orientation":
             limit_angle = float(params.get("limit_angle", 1.0))
+            is_root, asset_cfg = _resolve_body_binding(params, component_type=ctype)
             terminations[name] = TerminationTermCfg(
-                func=bad_orientation,
+                func=bad_orientation if is_root else body_bad_orientation,
                 params={
                     "limit_angle": limit_angle,
-                    "asset_cfg": _robot_asset_cfg(params),
+                    "asset_cfg": asset_cfg,
                 },
             )
         elif ctype == "illegal_contact":
@@ -871,15 +1028,23 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
     reset = scene.get("reset") or {}
     if isinstance(reset, dict) and reset.get("fall_height") is not None:
         fall_height = float(reset["fall_height"])
+        is_root, fall_asset_cfg = _resolve_body_binding({}, component_type="fall_height")
         terminations.setdefault(
             "fall_height",
             TerminationTermCfg(
-                func=root_height_below_minimum,
+                func=root_height_below_minimum if is_root else body_height_below_minimum,
                 params={
                     "minimum_height": fall_height,
-                    "asset_cfg": SceneEntityCfg(_ROBOT_ENTITY),
+                    "asset_cfg": fall_asset_cfg,
                 },
             ),
+        )
+
+    has_time_out = any(term.time_out for term in terminations.values())
+    if isinstance(reset, dict) and reset.get("max_episode_steps") is not None and not has_time_out:
+        terminations[_unique_key(terminations, "time_out")] = TerminationTermCfg(
+            func=time_out,
+            time_out=True,
         )
 
     if not terminations:
@@ -899,6 +1064,12 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
         params = item.get("params") or {}
         name = str(item.get("name") or ctype)
         if ctype == "reset_root_state":
+            resolve_reset_root_body(
+                params,
+                base_body=base_body,
+                root_body=root_body,
+                bodies=catalog.bodies,
+            )
             has_reset_root_state = True
             events[name] = EventTermCfg(
                 func=reset_root_state_uniform,
@@ -906,7 +1077,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                 params={
                     "pose_range": dict(root_xy_pose_range),
                     "velocity_range": {},
-                    "asset_cfg": _robot_asset_cfg(params),
+                    "asset_cfg": _robot_asset_cfg(),
                 },
             )
         elif ctype == "reset_joints":
@@ -922,7 +1093,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                 params={
                     "position_range": position_range,
                     "velocity_range": (0.0, 0.0),
-                    "asset_cfg": _robot_asset_cfg(params, joint_names=joint_names),
+                    "asset_cfg": _robot_asset_cfg(joint_names=joint_names),
                 },
             )
         else:
@@ -956,7 +1127,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                     "ranges": friction_scale,
                     "operation": "scale",
                     "distribution": "uniform",
-                    "asset_cfg": _robot_asset_cfg(params, joint_names=joint_names),
+                    "asset_cfg": _robot_asset_cfg(joint_names=joint_names),
                 },
             )
         elif ctype == "actuator_gain_randomize":

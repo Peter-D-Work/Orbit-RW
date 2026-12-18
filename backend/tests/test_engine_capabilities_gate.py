@@ -830,3 +830,85 @@ def test_static_validation_and_cpu_debugger_unaffected_by_gpu_gate(client) -> No
     step_body = step_resp.json()
     assert step_body["step"] == 1
     assert step_body["observation_dim"] == 4
+
+
+def test_constant_reward_inject_non_finite_rejected_before_gpu_launch(client, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    ids = _seed_experiment(
+        client,
+        rewards=[
+            {
+                "name": "probe",
+                "component_type": "constant_reward",
+                "params": {"value": 0.0, "inject_non_finite": True},
+                "weight": 1.0,
+            }
+        ],
+    )
+    started: list[Any] = []
+    monkeypatch.setattr(
+        client.app.state.training_orchestrator,
+        "start_process",
+        lambda **kwargs: started.append(kwargs),
+    )
+
+    resp = client.post(
+        f"/api/v1/experiments/{ids['experiment_id']}/runs",
+        json={"kind": "smoke", "created_by": "gui"},
+    )
+    assert resp.status_code == 201, resp.text
+    _assert_rejected_run(
+        resp.json(),
+        expected_code="UNSUPPORTED_BY_ENGINE",
+        expected_target="constant_reward.inject_non_finite",
+    )
+    assert started == []
+
+
+def test_capability_gate_max_episode_steps_conflict_and_undesired_contacts_force_threshold() -> None:
+    assert "force_threshold" in BUILTIN_COMPONENTS["undesired_contacts"].params_schema
+    assert BUILTIN_COMPONENTS["undesired_contacts"].params_schema["force_threshold"].default == 1.0
+
+    base_snapshot = {
+        "commands": [],
+        "observations": [{"name": "q", "component_type": "joint_pos", "params": {"joint_names": ["hip"]}}],
+        "actions": [{"name": "a", "component_type": "joint_position", "params": {"actuator_names": ["hip_motor"]}}],
+        "rewards": [
+            {
+                "name": "alive",
+                "component_type": "constant_reward",
+                "params": {"value": 1.0, "inject_non_finite": False},
+            },
+            {
+                "name": "bad_c",
+                "component_type": "undesired_contacts",
+                "params": {"body_names": ["base"], "force_threshold": 2.5},
+            },
+        ],
+        "terminations": [{"name": "t", "component_type": "time_out", "params": {"max_episode_steps": 100}}],
+        "events": [],
+        "randomization": [],
+        "curriculum": [],
+        "scene": {"reset": {"fall_height": -0.5, "max_episode_steps": 100}},
+    }
+    assert check_task_capabilities(base_snapshot) is None
+
+    conflict = dict(base_snapshot, scene={"reset": {"fall_height": -0.5, "max_episode_steps": 250}})
+    rej_conflict = check_task_capabilities(conflict)
+    assert rej_conflict is not None
+    assert rej_conflict.code == "UNSUPPORTED_BY_ENGINE"
+    assert rej_conflict.target == "scene.reset.max_episode_steps"
+
+    bad_thresh = dict(
+        base_snapshot,
+        rewards=[
+            {
+                "name": "bad_c",
+                "component_type": "undesired_contacts",
+                "params": {"body_names": ["base"], "force_threshold": 0.0},
+            }
+        ],
+    )
+    rej_thresh = check_task_capabilities(bad_thresh)
+    assert rej_thresh is not None
+    assert rej_thresh.code == "UNSUPPORTED_BY_ENGINE"
+    assert rej_thresh.target == "undesired_contacts.force_threshold"

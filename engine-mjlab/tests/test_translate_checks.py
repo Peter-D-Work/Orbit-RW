@@ -10,16 +10,22 @@ from pathlib import Path
 import mujoco
 import pytest
 
-from orbit_engine_mjlab.smoke_spec import BUILTIN_COMPONENT_TYPES, SpecRejected
+from orbit_engine_mjlab.smoke_spec import BUILTIN_COMPONENT_TYPES, SpecRejected, extract_mjcf_names
 from orbit_engine_mjlab.translate_checks import (
+    DEFAULT_MAX_EPISODE_STEPS,
     SceneRandomizationRanges,
+    check_constant_reward_gpu_params,
     collect_mjcf_assets,
     compute_curriculum_weight,
+    parse_positive_float,
     parse_reward_weight_curriculum,
     parse_scale_range,
     parse_scene_randomization,
     reject_unsupported_scene_fields,
     resolve_decimation,
+    resolve_max_episode_steps,
+    resolve_reset_root_body,
+    resolve_target_body,
 )
 
 ALL_BUILTIN_COMPONENTS = frozenset(
@@ -322,3 +328,169 @@ def test_collect_mjcf_assets_explicit_nested_dir_and_escape(tmp_path: Path) -> N
     with pytest.raises(SpecRejected) as excinfo:
         collect_mjcf_assets(compiled, workspace_root=ws, model_assets_dir=outside_dir)
     assert excinfo.value.code == "PATH_ESCAPE"
+
+
+def test_extract_mjcf_names_records_root_body(tmp_path: Path) -> None:
+    mjcf = tmp_path / "multi_body.xml"
+    mjcf.write_text(
+        """<mujoco model="multi">
+  <worldbody>
+    <light pos="0 0 3"/>
+    <geom name="floor" type="plane" size="5 5 0.1"/>
+    <body name="pelvis" pos="0 0 0.5">
+      <freejoint name="root"/>
+      <body name="torso" pos="0 0 0.2">
+        <joint name="waist" type="hinge" axis="0 1 0"/>
+        <body name="head" pos="0 0 0.2"/>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>
+""",
+        encoding="utf-8",
+    )
+    catalog = extract_mjcf_names(mjcf)
+    assert catalog.root_body == "pelvis"
+    assert catalog.bodies == {"pelvis", "torso", "head"}
+
+
+def test_resolve_target_body_and_reset_root_body() -> None:
+    bodies = {"pelvis", "torso", "foot"}
+    assert (
+        resolve_target_body(
+            {"body_name": "torso"},
+            base_body="pelvis",
+            bodies=bodies,
+            component_type="base_lin_vel",
+        )
+        == "torso"
+    )
+    assert (
+        resolve_target_body(
+            {},
+            base_body="pelvis",
+            bodies=bodies,
+            component_type="base_lin_vel",
+        )
+        == "pelvis"
+    )
+    with pytest.raises(SpecRejected) as exc_missing:
+        resolve_target_body(
+            {"body_name": "ghost_link"},
+            base_body="pelvis",
+            bodies=bodies,
+            component_type="projected_gravity",
+        )
+    assert exc_missing.value.code == "NAME_MISSING"
+    assert exc_missing.value.target == "ghost_link"
+
+    assert (
+        resolve_reset_root_body(
+            {"body_name": "pelvis"},
+            base_body="torso",
+            root_body="pelvis",
+            bodies=bodies,
+        )
+        == "pelvis"
+    )
+    with pytest.raises(SpecRejected) as exc_non_root:
+        resolve_reset_root_body(
+            {"body_name": "torso"},
+            base_body="pelvis",
+            root_body="pelvis",
+            bodies=bodies,
+        )
+    assert exc_non_root.value.code == "UNSUPPORTED_BY_ENGINE"
+    assert exc_non_root.value.target == "reset_root_state.body_name"
+
+    with pytest.raises(SpecRejected) as exc_missing_reset:
+        resolve_reset_root_body(
+            {"body_name": "nonexistent"},
+            base_body="pelvis",
+            root_body="pelvis",
+            bodies=bodies,
+        )
+    assert exc_missing_reset.value.code == "NAME_MISSING"
+    assert exc_missing_reset.value.target == "nonexistent"
+
+
+def test_resolve_max_episode_steps_all_combinations() -> None:
+    # 1. Only scene.reset.max_episode_steps
+    assert (
+        resolve_max_episode_steps(
+            {
+                "scene": {"reset": {"max_episode_steps": 250}},
+                "terminations": [{"name": "t", "component_type": "time_out", "params": {}}],
+            }
+        )
+        == 250
+    )
+    assert resolve_max_episode_steps({"scene": {"reset": {"max_episode_steps": 75}}}) == 75
+
+    # 2. Only time_out.params.max_episode_steps
+    assert (
+        resolve_max_episode_steps(
+            {
+                "scene": {"reset": {"max_episode_steps": None}},
+                "terminations": [
+                    {"name": "t", "component_type": "time_out", "params": {"max_episode_steps": 300}}
+                ],
+            }
+        )
+        == 300
+    )
+
+    # 3. Both set and equal
+    assert (
+        resolve_max_episode_steps(
+            {
+                "scene": {"reset": {"max_episode_steps": 400}},
+                "terminations": [
+                    {"name": "t", "component_type": "time_out", "params": {"max_episode_steps": 400}}
+                ],
+            }
+        )
+        == 400
+    )
+
+    # 4. Both set and conflicting -> reject
+    with pytest.raises(SpecRejected) as exc_conflict:
+        resolve_max_episode_steps(
+            {
+                "scene": {"reset": {"max_episode_steps": 200}},
+                "terminations": [
+                    {"name": "t", "component_type": "time_out", "params": {"max_episode_steps": 100}}
+                ],
+            }
+        )
+    assert exc_conflict.value.code == "UNSUPPORTED_BY_ENGINE"
+    assert exc_conflict.value.target == "scene.reset.max_episode_steps"
+
+    # 5. Neither set -> unified default 1000
+    assert resolve_max_episode_steps({}) == DEFAULT_MAX_EPISODE_STEPS == 1000
+    assert (
+        resolve_max_episode_steps(
+            {
+                "scene": {"reset": {"fall_height": -0.5, "max_episode_steps": None}},
+                "terminations": [{"name": "t", "component_type": "time_out", "params": {}}],
+            }
+        )
+        == 1000
+    )
+
+
+def test_check_constant_reward_gpu_params_and_positive_float() -> None:
+    assert check_constant_reward_gpu_params({"value": 2.5}) == pytest.approx(2.5)
+    assert check_constant_reward_gpu_params({"value": 1.0, "inject_non_finite": False}) == pytest.approx(1.0)
+
+    with pytest.raises(SpecRejected) as exc_inf:
+        check_constant_reward_gpu_params({"value": 0.0, "inject_non_finite": True})
+    assert exc_inf.value.code == "UNSUPPORTED_BY_ENGINE"
+    assert exc_inf.value.target == "constant_reward.inject_non_finite"
+
+    assert parse_positive_float(None, default=1.0, field_name="undesired_contacts.force_threshold") == 1.0
+    assert parse_positive_float(2.5, default=1.0, field_name="undesired_contacts.force_threshold") == 2.5
+    with pytest.raises(SpecRejected) as exc_thresh:
+        parse_positive_float(0.0, default=1.0, field_name="undesired_contacts.force_threshold")
+    assert exc_thresh.value.code == "UNSUPPORTED_BY_ENGINE"
+    assert exc_thresh.value.target == "undesired_contacts.force_threshold"
