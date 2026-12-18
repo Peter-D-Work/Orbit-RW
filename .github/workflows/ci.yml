@@ -103,6 +103,9 @@ jobs:
       - name: Run Vitest
         run: npm test
 
+      - name: Run production build
+        run: npm run build
+
   playwright:
     name: playwright
     runs-on: ubuntu-latest

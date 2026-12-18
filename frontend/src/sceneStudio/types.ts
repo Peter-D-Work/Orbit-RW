@@ -1,6 +1,15 @@
 export type SceneVec3 = { x: number; y: number; z: number };
 export type SceneQuat = { w: number; x: number; y: number; z: number };
 
+export const MAX_BOX_OBSTACLES = 8;
+
+export type SceneObstacle = {
+  name: string;
+  position: SceneVec3;
+  half_extents: SceneVec3;
+  orientation: SceneQuat;
+};
+
 export type TaskScene = {
   ground: { size_x: number; size_y: number; friction: number };
   robot_init: {
@@ -8,12 +17,7 @@ export type TaskScene = {
     orientation: SceneQuat;
     joint_positions: Record<string, number>;
   };
-  obstacles: Array<{
-    name: string;
-    position: SceneVec3;
-    half_extents: SceneVec3;
-    orientation: SceneQuat;
-  }>;
+  obstacles: SceneObstacle[];
   target: {
     mode: "position" | "direction";
     position: SceneVec3 | null;
@@ -75,7 +79,7 @@ export const FORBIDDEN_SCENE_FIELDS = ["mass", "damping", "inertia"] as const;
 
 export function defaultScene(): TaskScene {
   return {
-    ground: { size_x: 10, size_y: 10, friction: 0.8 },
+    ground: { size_x: 10, size_y: 10, friction: 1.0 },
     robot_init: {
       position: { x: 0, y: 0, z: 0 },
       orientation: { w: 1, x: 0, y: 0, z: 0 },
