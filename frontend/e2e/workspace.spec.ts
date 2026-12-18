@@ -13,10 +13,28 @@ test("workspace retains projects and supports project management on narrow scree
   await expect(link).toBeVisible();
   await page.reload();
   await expect(link).toBeVisible();
+  const projectRow = page.locator(".ws-list-item").filter({ has: link });
+  await projectRow.hover();
+  await expect(projectRow.getByRole("link")).toHaveCount(1);
+  for (const name of ["Rename", "Archive"]) {
+    await expect(projectRow.getByRole("button", { name })).toHaveCSS("color", "rgb(23, 23, 27)");
+  }
   await page.screenshot({ path: "test-results/home.png" });
-  await link.click();
+  await projectRow.click({ position: { x: 18, y: 24 } });
   await expect(page.getByRole("heading", { name: "Model library" })).toBeVisible();
   const overviewUrl = page.url();
+  const nav = page.locator(".project-sections");
+  await expect(nav.getByRole("link")).toHaveCount(5);
+  await nav.getByRole("link", { name: "Tasks", exact: true }).click();
+  await expect(page.locator(".ws-tasks")).toBeVisible();
+  await expect(page.locator(".project-title")).toHaveCount(0);
+  await nav.getByRole("link", { name: "Models", exact: true }).click();
+  await expect(page.locator(".ws-tasks")).toHaveCount(0);
+  await expect(page.locator("#project-models")).toBeVisible();
+  await page.goBack();
+  await expect(nav.getByRole("link", { name: "Tasks", exact: true })).toHaveAttribute("aria-current", "page");
+  await page.locator(".project-link").click();
+  await expect(page).toHaveURL(overviewUrl);
   await expect(page.getByText(/No models yet/)).toBeVisible();
   await expect(page.getByRole("button", { name: "Import" })).toBeDisabled();
   await page.getByLabel("MJCF file").setInputFiles("../backend/tests/fixtures/mjcf/arm/robot.xml");
@@ -50,7 +68,7 @@ test("workspace retains projects and supports project management on narrow scree
   page.once("dialog", dialog => dialog.accept());
   await page.getByRole("button", { name: "Archive" }).click();
   await expect(page.locator(".ws-counts strong").first()).toHaveText("0");
-  await page.getByText("Back to projects").click();
+  await page.getByRole("link", { name: "Projects", exact: true }).click();
   const renamed = name + " B";
   page.once("dialog", dialog => dialog.accept(renamed));
   await page.getByRole("listitem").filter({ hasText: name }).getByText("Rename").click();

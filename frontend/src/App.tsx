@@ -34,6 +34,9 @@ import { ProjectOverviewPage } from "./workspace/ProjectOverviewPage";
 import { parseWorkspaceRoute } from "./workspace/route";
 import { ActionLabel, AppFrame, Feedback } from "./design";
 import "./workspace/workspace.css";
+import "./design/studio.css";
+import "./workspace/projectHub.css";
+import "./design/motion.css";
 
 export function getServiceLabel(): string {
   return "ORBIT Robot Training Workbench";
@@ -147,7 +150,7 @@ export default function App() {
   }
   if (workspaceRoute?.kind === "overview") {
     return (
-      <AppFrame home={false}>
+      <AppFrame projectId={workspaceRoute.projectId}>
         <ProjectOverviewPage projectId={workspaceRoute.projectId} serviceLabel={t("ORBIT Robot Training Workbench")} />
       </AppFrame>
     );

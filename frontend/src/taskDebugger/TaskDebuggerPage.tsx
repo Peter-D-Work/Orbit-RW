@@ -1,10 +1,12 @@
+import { useTrainingContext } from "../design/useTrainingContext";
+import { TaskContext } from "../design/TaskContext";
 import { useT } from "../i18n";
 import { useEffect, useState } from "react";
-import { Badge, TaskNav, StudioHeader, Button, Feedback, Form, NumericInput } from "../design";
+import { Badge, Button, Feedback, Form, NumericInput } from "../design";
 import { validateTaskRevision } from "../taskStudio/api";
 import type { ValidationReport } from "../taskStudio/types";
 import { listProjectModels } from "../workspace/api";
-import { openDebugSession, resetDebugSession, stepDebugSession, taskDebuggerHref } from "./api";
+import { openDebugSession, resetDebugSession, stepDebugSession } from "./api";
 import type { DebugSnapshot, ModelOption } from "./types";
 
 type Props = {
@@ -15,6 +17,7 @@ type Props = {
 
 export function TaskDebuggerPage(props: Props) {
   const t = useT();
+  const training = useTrainingContext(props.projectId, props.revisionId);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -95,11 +98,6 @@ export function TaskDebuggerPage(props: Props) {
       setSessionId(next.session_id);
       setSnapshot(next);
       setActionText((next.actions[0]?.values ?? []).join(", "));
-      window.history.replaceState(
-        {},
-        "",
-        taskDebuggerHref(props.projectId, props.taskId, props.revisionId),
-      );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to open debug session");
     } finally {
@@ -135,18 +133,8 @@ export function TaskDebuggerPage(props: Props) {
 
   return (
     <div className="ws task-debugger" data-testid="task-debugger">
-      <StudioHeader projectId={props.projectId} />
-
+      <TaskContext {...props} current="Debugger" training={training} detail={t("Single-environment CPU session")} />
       <main className="ws-shell task-debugger-layout">
-        <header className="ws-header">
-          <div>
-            <h1>{t("Task Debugger")}</h1>
-            <p>
-              {t("Single-environment CPU session ·")} <code>{props.revisionId}</code>
-            </p>
-          </div>
-          <TaskNav {...props} current="Debugger" />
-        </header>
 
         {loading ? <Feedback kind="loading">{t("Loading debugger…")}</Feedback> : null}
         {error ? <Feedback kind="error" request>{error}</Feedback> : null}

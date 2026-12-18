@@ -116,3 +116,15 @@
   .scene-preview-panel { height: 46dvh; }
   .scene-form-panel { position: static; width: 100%; }
 }
+
+.scene-picker { display: flex; gap: 4px; flex-wrap: wrap; }
+.scene-picker button { padding: 4px; width: 32px; }
+.scene-picker button[aria-pressed=true] { background: var(--lime); color: var(--ink); }
+.scene-box[data-selected=true] { box-shadow: inset 3px 0 var(--lime); }
+.scene-box[data-selected=true] legend { color: var(--lime); }
+.scene-legend { max-width: 52%; flex-wrap: wrap; justify-content: end; }
+.scene-legend span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+.scene-picker button[data-hover=true]:not([aria-pressed=true]) { background: var(--blue); color: var(--ink); }
+.scene-box[data-hover=true]:not([data-selected=true]) { box-shadow: inset 3px 0 var(--blue); }
+.scene-preview[data-hit=true] { cursor: pointer; }

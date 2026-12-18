@@ -1,3 +1,4 @@
+import { trainingQuery, type TrainingContext } from "./useTrainingContext";
 import { ActionLabel } from "./Controls";
 import { taskStudioHref } from "../taskStudio/api";
 import { sceneStudioHref } from "../sceneStudio/api";
@@ -8,7 +9,7 @@ import { evaluationLabHref } from "../evaluationLab/api";
 import { useT } from "../i18n";
 
 const destinations = [
-  ["Task", taskStudioHref],
+  ["Setup", taskStudioHref],
   ["Scene", sceneStudioHref],
   ["Role Binding", bindingStudioHref],
   ["Debugger", taskDebuggerHref],
@@ -16,19 +17,23 @@ const destinations = [
   ["Evaluation", evaluationLabHref],
 ] as const;
 
-export function TaskNav({ projectId, taskId, revisionId, current }: {
+export type TaskTool = typeof destinations[number][0];
+
+export function TaskNav({ projectId, taskId, revisionId, training, current }: {
   projectId: string;
   taskId: string;
   revisionId: string;
-  current: typeof destinations[number][0];
+  training?: TrainingContext;
+  current?: TaskTool;
 }) {
   const t = useT();
+  const search = trainingQuery(training);
   return (
-    <nav className="orbit-nav task-nav" aria-label={t("Task revision")}>
-      {destinations.map(([name, href]) => (
+    <nav className={current ? "orbit-nav task-nav" : "task-steps"} aria-label={t("Task tools")}>
+      {destinations.map(([name, href], index) => (
         name === current
-          ? <span key={name} aria-current="page"><ActionLabel name={name} /></span>
-          : <a key={name} href={href(projectId, taskId, revisionId)}><ActionLabel name={name} /></a>
+          ? <span key={name} aria-current="page"><i aria-hidden="true" data-step={index + 1} /><ActionLabel name={name} /></span>
+          : <a key={name} href={href(projectId, taskId, revisionId) + search}><i aria-hidden="true" data-step={index + 1} /><ActionLabel name={name} /></a>
       ))}
     </nav>
   );

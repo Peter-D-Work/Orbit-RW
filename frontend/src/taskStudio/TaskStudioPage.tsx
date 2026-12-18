@@ -1,6 +1,9 @@
+import { useTrainingContext } from "../design/useTrainingContext";
+import { TaskContext } from "../design/TaskContext";
+import { RevisionHistory } from "../design/RevisionHistory";
 import { useT } from "../i18n";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { TaskNav, StudioHeader, Button, Feedback, Form, NumericInput } from "../design";
+import { Button, Feedback, Form, NumericInput } from "../design";
 import { listProjectModels } from "../workspace/api";
 import {
   fetchModelRevisionStructure,
@@ -64,6 +67,7 @@ function TaskIndex({ sections }: { sections: SectionState }) {
   const t = useT();
   const [active, setActive] = useState("timing");
   useEffect(() => {
+    const editor = document.getElementById("task-edit")!;
     const panels = document.querySelectorAll<HTMLElement>("#task-edit section[id]");
     // At the bottom of short sections the requested anchor cannot reach the top.
     const anchor = () => {
@@ -71,18 +75,28 @@ function TaskIndex({ sections }: { sections: SectionState }) {
       if (Object.hasOwn(indexPaths, id)) setActive(id);
     };
     const sync = () => {
+      const nested = getComputedStyle(editor).overflowY === "auto";
+      const top = nested ? editor.getBoundingClientRect().top : 0;
       let current = "timing";
       for (const panel of panels) {
-        if (panel.getBoundingClientRect().top > 40) break;
+        if (panel.getBoundingClientRect().top > top + 40) break;
         current = panel.id;
       }
-      setActive(current);
-      if (window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 1) anchor();
+      const atEnd = nested ? editor.scrollTop + editor.clientHeight >= editor.scrollHeight - 1
+        : window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 1;
+      const target = document.getElementById(location.hash.slice(1));
+      if (atEnd && target && editor.contains(target) && target.getBoundingClientRect().top >= top - 1) {
+        anchor();
+      } else {
+        setActive(current);
+      }
     };
     sync();
+    editor.addEventListener("scroll", sync, { passive: true });
     window.addEventListener("scroll", sync, { passive: true });
     window.addEventListener("hashchange", anchor);
     return () => {
+      editor.removeEventListener("scroll", sync);
       window.removeEventListener("scroll", sync);
       window.removeEventListener("hashchange", anchor);
     };
@@ -111,6 +125,7 @@ export function TaskStudioPage(props: Props) {
   const [taskName, setTaskName] = useState("");
   const [revisionNumber, setRevisionNumber] = useState(1);
   const [currentRevisionId, setCurrentRevisionId] = useState(props.revisionId);
+  const training = useTrainingContext(props.projectId, currentRevisionId);
   const [contentHash, setContentHash] = useState("");
   const [controlDt, setControlDt] = useState(0.02);
   const [decimation, setDecimation] = useState(4);
@@ -269,19 +284,10 @@ export function TaskStudioPage(props: Props) {
 
   return (
     <div className="ws task-studio" data-testid="task-studio">
-      <StudioHeader projectId={props.projectId} />
-
+      <TaskContext {...props} current="Setup" training={training} revisionId={currentRevisionId} name={taskName} revisionNumber={revisionNumber} detail={t("{0} active rewards", rewardCount)}>
+        {contentHash && <RevisionHistory {...props} revisionId={currentRevisionId} href={taskStudioHref} />}
+      </TaskContext>
       <main className="ws-shell task-studio-layout">
-        <header className="ws-header">
-          <div>
-            <h1>{t("Task Studio")}</h1>
-            <p>
-              {taskName || t("Task")} {t("· revision #")}{revisionNumber} · {rewardCount} {t("active rewards ·")}{" "}
-              <code>{currentRevisionId}</code>
-            </p>
-          </div>
-          <TaskNav {...props} revisionId={currentRevisionId} current="Task" />
-        </header>
 
         {loading ? <Feedback kind="loading">{t("Loading task…")}</Feedback> : null}
         {error ? <Feedback kind="error" request>{error}</Feedback> : null}

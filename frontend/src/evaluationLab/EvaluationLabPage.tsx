@@ -1,3 +1,5 @@
+import { trainingQuery, useTrainingContext } from "../design/useTrainingContext";
+import { TaskContext } from "../design/TaskContext";
 import "../experimentLayout.css";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -7,8 +9,6 @@ import {
   Feedback,
   Form,
   NumericInput,
-  StudioHeader,
-  TaskNav,
 } from "../design";
 import { useT } from "../i18n";
 import {
@@ -63,6 +63,15 @@ export function EvaluationLabPage(props: Props) {
   const [seed, setSeed] = useState(42);
   const [maxSteps, setMaxSteps] = useState(250);
 
+  const origin = useTrainingContext(props.projectId, props.revisionId);
+  function contextFor(row?: CheckpointRow) {
+    return row?.experiment_id ? {
+      id: row.experiment_id, name: row.experiment_name, runId: row.run_id || row.checkpoint.run_id,
+    } : origin;
+  }
+  const training = origin || new URLSearchParams(location.search).has("checkpoint")
+    ? contextFor(rows.find(row => row.checkpoint.id === selectedCkptId))
+    : undefined;
   const selection = useRef(0);
 
   function resetReplay() {
@@ -76,7 +85,10 @@ export function EvaluationLabPage(props: Props) {
   function selectCheckpoint(id: string) {
     if (id === selectedCkptId) return;
     resetReplay();
+    const next = contextFor(rows.find(row => row.checkpoint.id === id));
+    history.replaceState(null, "", evaluationLabHref(props.projectId, props.taskId, props.revisionId) + trainingQuery(next, id));
     setSelectedCkptId(id);
+    setExportJob(null);
     setEvaluations([]);
     setError(null);
   }
@@ -94,7 +106,16 @@ export function EvaluationLabPage(props: Props) {
         if (cancelled) return;
         setRows(items);
         const forTask = items.filter((row) => row.task_revision_id === props.revisionId);
-        setSelectedCkptId(forTask[0]?.checkpoint.id ?? "");
+        const params = new URLSearchParams(location.search);
+        const requested = params.get("checkpoint");
+        const experiment = params.get("experiment");
+        const run = params.get("run");
+        const scoped = forTask.find(row =>
+          (!experiment || row.experiment_id === experiment) && (!run || (row.run_id || row.checkpoint.run_id) === run)
+        );
+        const match = forTask.find(row => row.checkpoint.id === requested);
+        setSelectedCkptId((requested ? match : scoped)?.checkpoint.id ?? "");
+        if (requested && !match) setError("Checkpoint unavailable for this revision.");
       })
       .catch((err: unknown) => {
         if (!cancelled) setError(err instanceof Error ? err.message : "Failed to load evaluation lab");
@@ -134,8 +155,8 @@ export function EvaluationLabPage(props: Props) {
         .then((payload) => {
           if (selection.current !== version) return;
           setDetail(payload);
-          if (payload.evaluation.status === "completed") {
-            void loadTrajectory(payload.evaluation.id).catch(() => {
+          if (payload.evaluation.status !== "running") {
+            if (payload.evaluation.status === "completed") void loadTrajectory(payload.evaluation.id).catch(() => {
               if (selection.current === version) setError("Failed to load trajectory");
             });
             void listEvaluations(selectedCkptId).then(items => {
@@ -156,7 +177,7 @@ export function EvaluationLabPage(props: Props) {
     if (!exportJob || exportJob.status !== "running") return;
     const handle = window.setInterval(() => {
       void getExport(exportJob.id)
-        .then(setExportJob)
+        .then(job => setExportJob(current => current?.id === job.id ? job : current))
         .catch(() => {
           /* soft fail */
         });
@@ -181,6 +202,7 @@ export function EvaluationLabPage(props: Props) {
     if (!response.ok) throw new Error("Failed to load trajectory");
     const payload = (await response.json()) as TrajectoryPayload;
     if (selection.current !== version) return;
+    if (!payload.frames.length) throw new Error("Failed to load trajectory");
     setTrajectory(payload);
     setFrameIndex(0);
   }
@@ -199,7 +221,6 @@ export function EvaluationLabPage(props: Props) {
       resetReplay();
       setDetail(payload);
       setEvaluations(await listEvaluations(selectedCkptId));
-      window.history.replaceState({}, "", evaluationLabHref(props.projectId, props.taskId, props.revisionId));
       if (payload.evaluation.status === "completed") await loadTrajectory(created.id);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to start evaluation");
@@ -258,33 +279,21 @@ export function EvaluationLabPage(props: Props) {
 
   return (
     <div className="ws evaluation-lab" data-testid="evaluation-lab">
-      <StudioHeader projectId={props.projectId} />
+      <TaskContext {...props} current="Evaluation" training={training} />
       <main className="ws-shell experiment-layout evaluation-lab">
-        <header className="ws-header">
-          <div>
-            <h1>{t("Evaluation Lab")}</h1>
-            <p className="ws-muted">
-              {t("Checkpoint rollout, trajectory replay, video, and ONNX export.")}
-            </p>
-          </div>
-          <TaskNav
-            projectId={props.projectId}
-            taskId={props.taskId}
-            revisionId={props.revisionId}
-            current="Evaluation"
-          />
-        </header>
 
         {loading ? <Feedback kind="loading">{t("Loading evaluation lab…")}</Feedback> : null}
         {error ? (
-          <Feedback kind="error" request>
-            {error}
+          <Feedback kind="error" request={error !== "Checkpoint unavailable for this revision."}>
+            {error === "Checkpoint unavailable for this revision." ? t(error) : error}
           </Feedback>
         ) : null}
 
         <div className="experiment-results">
           <section className="ws-panel" aria-label={t("Checkpoints")}>
             <h2>{t("Checkpoints")}</h2>
+            {!loading && !error && !!filtered.length && !selectedCkptId &&
+              <Feedback kind="empty">{t("No checkpoint for this run. Select another checkpoint to switch runs.")}</Feedback>}
             {filtered.length === 0 ? <Feedback kind="empty">{t("Train this revision to generate a checkpoint.")}</Feedback> : null}
             <ul className="orbit-stack experiment-list">
               {filtered.map((row) => (
@@ -333,7 +342,7 @@ export function EvaluationLabPage(props: Props) {
               {evaluations.map((item) => (
                 <li key={item.id}>
                   <Button className="experiment-choice" aria-pressed={detail?.evaluation.id === item.id} disabled={busy} onClick={() => void onSelectEvaluation(item.id)}>
-                    …{item.id.slice(-10)} <Badge tone="violet">{item.status}</Badge>
+                    …{item.id.slice(-10)} <Badge tone="violet">{t(item.status === "failed" ? "Failed" : item.status === "completed" ? "Completed" : "Running")}</Badge>
                   </Button>
                 </li>
               ))}
@@ -342,13 +351,13 @@ export function EvaluationLabPage(props: Props) {
 
           <section className="ws-panel" aria-label={t("Export")}>
             <h2>{t("Export")}</h2>
-            <Button type="button" disabled={busy || !selectedCkptId} onClick={() => void onExport()}>
+            <Button type="button" disabled={busy || !selectedCkptId || exportJob?.status === "running"} onClick={() => void onExport()}>
               <ActionLabel name="Export ONNX bundle" />
             </Button>
             {exportJob ? (
               <div className="orbit-stack">
                 <p>
-                  <Badge tone={exportJob.status === "completed" ? "lime" : "yellow"}>{exportJob.status}</Badge>{" "}
+                  <Badge tone={exportJob.status === "completed" ? "lime" : "yellow"}>{t(exportJob.status === "failed" ? "Failed" : exportJob.status === "completed" ? "Completed" : "Running")}</Badge>{" "}
                   {t("Checkpoint")} · …{exportJob.checkpoint_id.slice(-6)}
                 </p>
                 {exportJob.max_abs_error != null ? (
@@ -375,7 +384,10 @@ export function EvaluationLabPage(props: Props) {
                 bodyNames={trajectory?.body_names ?? []}
                 frameIndex={frameIndex}
               />
-              {!trajectory ? <p className="evaluation-hint">{t("Select a completed evaluation to replay.")}</p> : null}
+              {!trajectory && <p className="evaluation-hint">
+                {detail?.evaluation.status === "failed" ? t("Evaluation failed. No trajectory is available.") :
+                  detail?.evaluation.status === "running" ? t("Running") : t("Select a completed evaluation to replay.")}
+              </p>}
               <div className="evaluation-controls">
                 <Button type="button" disabled={!trajectory} onClick={() => setPlaying((value) => !value)}>
                   <ActionLabel name={playing ? "Pause replay" : "Play replay"} />

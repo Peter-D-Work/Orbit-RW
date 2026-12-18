@@ -2,38 +2,65 @@ import { ActionLabel } from "./Controls";
 import { useT } from "../i18n";
 import { Settings } from "./Settings";
 import { Brand } from "./Orbit";
-import type { ComponentProps, ReactNode } from "react";
+import { useEffect, useState, type ComponentProps, type ReactNode } from "react";
+import { getProjectOverview, projectNameHint } from "../workspace/api";
 
 export function ProjectNav({
   home,
   projectId,
   environment,
   activity,
+  task,
 }: {
   home?: boolean;
   projectId?: string;
   environment?: boolean;
   activity?: boolean;
+  task?: boolean;
 }) {
   const t = useT();
   return (
     <nav className="orbit-nav" aria-label={t("Workspace")}>
-      <a href="/" aria-current={home ? "page" : undefined}><ActionLabel name="Projects" /></a>
-      <a href="/environment" aria-current={environment ? "page" : undefined}><ActionLabel name="Environment" /></a>
-      <a href={projectId ? `/projects/${projectId}/activity` : "/activity"} aria-current={activity ? "page" : undefined}><ActionLabel name="Activity" /></a>
-      {projectId ? <a href={`/projects/${projectId}`}><ActionLabel name="Back to project" /></a> : null}
-      {!projectId && home === false && !environment && !activity ? <span aria-current="page"><ActionLabel name="Overview" /></span> : null}
-      <Settings />
+      {task && projectId ?
+        <a href={`/projects/${projectId}#tasks`} className="back-tasks">
+          <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6">
+            <path d="M7 3 2 8l5 5M2 8h12" />
+          </svg>
+          <ActionLabel name="Task list" />
+        </a> :
+        <a href="/" aria-current={home ? "page" : undefined}><ActionLabel name="Projects" /></a>}
+      <Settings projectId={projectId} environment={environment} activity={activity} />
     </nav>
   );
 }
 
 type Navigation = ComponentProps<typeof ProjectNav>;
 
-export function StudioHeader(props: Navigation) {
+export function ProjectLink({ projectId }: { projectId: string }) {
+  const t = useT();
+  const [name, setName] = useState<string | null>(() => projectNameHint(projectId));
+  useEffect(() => {
+    let cancelled = false;
+    void getProjectOverview(projectId).then(({ project }) => {
+      if (!cancelled) setName(project.name);
+    }).catch(() => { if (!cancelled) setName(null); });
+    return () => { cancelled = true; };
+  }, [projectId]);
   return (
-    <header className="ws-bar">
+    <a className="project-link" href={`/projects/${projectId}`} aria-label={t("Back to project")}
+      title={name ? `${t("Back to project")} · ${name}` : t("Back to project")}>
+      {name === null ? t("Back to project") : name || <span className="name-placeholder" aria-hidden="true" />}
+    </a>
+  );
+}
+
+export function StudioHeader({ children, ...props }: Navigation & { children?: ReactNode }) {
+  const { projectId } = props;
+  return (
+    <header className="ws-bar studio-bar">
       <Brand />
+      {projectId && <ProjectLink key={projectId} projectId={projectId} />}
+      {children}
       <ProjectNav {...props} />
     </header>
   );
@@ -47,7 +74,7 @@ export function AppFrame({ children, ...navigation }: Navigation & { children: R
       {children}
       <footer className="ws-bar">
         <span>{t("Orbit Studio / Robot training")}</span>
-        <a href="#root">{t("↑ Top")}</a>
+        <a href="#root" onClick={event => { event.preventDefault(); window.scrollTo(0, 0); }}>{t("↑ Top")}</a>
       </footer>
     </div>
   );

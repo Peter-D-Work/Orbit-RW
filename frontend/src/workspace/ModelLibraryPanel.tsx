@@ -123,7 +123,7 @@ export function ModelLibraryPanel({ projectId, onCount }: Props) {
   }
 
   return (
-    <section id="models" className="ws-panel">
+    <section id="project-models" className="ws-panel">
       <h2>{t("Model library")}</h2>
 
 
@@ -201,7 +201,7 @@ export function ModelLibraryPanel({ projectId, onCount }: Props) {
                 ))}
               </DataTable>
 
-              <details open>
+              <details open={models.length === 1}>
                 <summary>{t("Readiness")}</summary>
                 <dl className="ws-status-grid orbit-stack">
                   {READINESS_LABELS.map(({ key, label }) => (

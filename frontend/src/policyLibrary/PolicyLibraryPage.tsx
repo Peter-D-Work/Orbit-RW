@@ -1,4 +1,6 @@
 import "../experimentLayout.css";
+import { ProjectSections } from "../workspace/ProjectSections";
+import { getProjectOverview, type ProjectOverview } from "../workspace/api";
 import "./policyLibrary.css";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
@@ -42,6 +44,7 @@ const STATUS_TONE: Record<PolicyLifecycleStatus, "neutral" | "violet" | "lime" |
 
 export function PolicyLibraryPage(props: Props) {
   const t = useT();
+  const [overview, setOverview] = useState<ProjectOverview>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -67,6 +70,7 @@ export function PolicyLibraryPage(props: Props) {
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
+    void getProjectOverview(props.projectId).then(data => { if (!cancelled) setOverview(data); }).catch(() => {});
     reload()
       .catch((err: unknown) => {
         if (!cancelled) setError(err instanceof Error ? err.message : "Failed to load policies");
@@ -146,15 +150,9 @@ export function PolicyLibraryPage(props: Props) {
   return (
     <div className="ws policy-library" data-testid="policy-library">
       <StudioHeader projectId={props.projectId} />
-      <main className="ws-shell experiment-layout">
-        <header className="ws-header">
-          <div>
-            <h1>{t("Policy library")}</h1>
-            <p className="ws-muted">
-              {t("Name checkpoints, open evaluations, and download existing artifacts.")}
-            </p>
-          </div>
-        </header>
+      <main className="ws-shell experiment-layout project-hub">
+        <ProjectSections projectId={props.projectId} current="policies" overview={overview}
+          policies={loading || (error && !rows.length) ? undefined : rows.length} />
 
         {loading ? <Feedback kind="loading">{t("Loading policies…")}</Feedback> : null}
         {error ? (
@@ -256,19 +254,20 @@ export function PolicyLibraryPage(props: Props) {
                     <dl>
                       <div><dt>{t("Experiment")}</dt><dd>{row.experiment_name}</dd></div>
                       <div><dt>{t("Model revision")}</dt><dd><code>{row.model_revision_id}</code></dd></div>
+                      {row.evaluation_status === "failed" && <div><dt>{t("Evaluation")}</dt><dd><Badge tone="yellow">{t("Failed")}</Badge></dd></div>}
                       <div><dt>{t("Resume checkpoint")}</dt><dd><code>{row.resume_checkpoint_id}</code></dd></div>
                     </dl>
                     <div className="policy-links">
                       {row.latest_evaluation_id ? (
-                        <a href={evaluationLabHref(props.projectId, row.task_id, row.task_revision_id)}>
+                        <a href={evaluationLabHref(props.projectId, row.task_id, row.task_revision_id) + "?checkpoint=" + encodeURIComponent(row.checkpoint_id)}>
                           <ActionLabel name="Open evaluation" />
                         </a>
                       ) : (
-                        <a href={evaluationLabHref(props.projectId, row.task_id, row.task_revision_id)}>
+                        <a href={evaluationLabHref(props.projectId, row.task_id, row.task_revision_id) + "?checkpoint=" + encodeURIComponent(row.checkpoint_id)}>
                           <ActionLabel name="Open Evaluation Lab" />
                         </a>
                       )}
-                      <a href={trainingStudioHref(props.projectId, row.task_id, row.task_revision_id)}>
+                      <a href={trainingStudioHref(props.projectId, row.task_id, row.task_revision_id) + "?experiment=" + encodeURIComponent(row.experiment_id)}>
                         <ActionLabel name="Continue training" />
                       </a>
                     </div>

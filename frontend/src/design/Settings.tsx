@@ -2,7 +2,11 @@ import { useRef } from "react";
 import { useLanguage, useT } from "../i18n";
 import { ActionLabel, Button } from "./Controls";
 
-export function Settings() {
+export function Settings({ projectId, environment, activity }: {
+  projectId?: string;
+  environment?: boolean;
+  activity?: boolean;
+}) {
   const ref = useRef<HTMLDialogElement>(null);
   const { language, choose } = useLanguage();
   const t = useT();
@@ -30,6 +34,10 @@ export function Settings() {
             </label>
           ))}
         </fieldset>
+        <div className="settings-links">
+          <a href="/environment" aria-current={environment ? "page" : undefined}>{t("Environment")} <span aria-hidden="true">↗</span></a>
+          <a href={projectId ? `/projects/${projectId}/activity` : "/activity"} aria-current={activity ? "page" : undefined}>{t("Activity")} <span aria-hidden="true">↗</span></a>
+        </div>
       </dialog>
     </>
   );

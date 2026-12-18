@@ -1,16 +1,179 @@
-.training-param-row, .training-metrics-grid {
+.ws .ws-shell.training-studio-layout {
+  width: min(94%, 1640px);
+  grid-template-columns: clamp(260px, 22vw, 330px) minmax(0,1fr);
+  gap: 20px clamp(20px, 2vw, 40px);
+  margin: 18px auto 36px;
+}
+.training-studio-layout .ws-muted, .training-studio-layout .ws-header p { font-size: var(--caption); }
+.training-studio-layout .experiment-setup {
+  width: min(100%,680px);
+  grid-column: 1 / -1;
+  justify-self: center;
+  margin: 0 auto;
+  padding: clamp(14px, 2vw, 32px);
+  background: var(--plate);
+  border-radius: var(--panel-radius);
+}
+.training-param-row, .training-tiles {
   display: grid;
-  gap: var(--space-3);
+  gap: 10px;
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
-.training-actions { display: flex; gap: var(--space-2); flex-wrap: wrap; }
+.training-actions, .training-line, .training-checkpoints ul, .plot-key {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+.training-line { gap: var(--space-3); }
+.training-actions { margin-left: auto; }
 .training-actions .training-stop:not(:disabled,:hover) { color: var(--danger); }
-.training-actions .training-stop + button { margin-left: auto; }
-.training-metrics-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.training-metrics-grid > div:nth-child(4) { grid-column: span 2; }
-.training-metrics-grid > div:nth-child(n+4) { font-size: var(--control); }
-.training-spark-value { font-size: clamp(21px, 2vw, 32px); }
-.training-log { grid-column: 1 / -1; min-width: 0; }
+.experiment-index, .experiment-heading { grid-column: 1 / -1; }
+.experiment-heading { background: var(--stage); padding: 12px; border-radius: var(--panel-radius); }
+.experiment-heading > div:first-of-type { flex: 1 1 290px; min-width: 0; }
+.experiment-heading > div:first-of-type strong {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.training-studio-layout .experiment-cards strong {
+  font: 600 18px/1.5 var(--mono);
+  text-transform: none;
+  -webkit-text-stroke: 0;
+}
+.experiment-cards { display: grid; grid-template-columns: repeat(auto-fill,minmax(min(100%,340px),1fr)); gap: 12px; }
+.experiment-cards .experiment-choice {
+  display: grid;
+  grid-template-columns: minmax(0,1fr);
+  height: 100%;
+  padding: 20px;
+  gap: 12px;
+  border-radius: var(--panel-radius);
+}
+.experiment-cards :is(code,span) { font-size: var(--caption); }
+.experiment-cards .experiment-choice > span { background: var(--key); padding: 10px; color: var(--paper); border-radius: var(--radius); }
+.experiment-cards .experiment-choice:hover > span { background: var(--lime); color: var(--ink); }
+.run-index ul { max-height: 50vh; overflow: auto; scrollbar-width: thin; }
+.run-index .experiment-choice { display: grid; grid-template-columns: 1fr auto; gap: 6px; padding: 12px; }
+.run-index code { grid-column: 1/-1; font-size: var(--caption); }
+.run-index.orbit-settings { width: min(460px, 94vw); background: var(--ink); }
+.ws .run-index p { margin: 12px 0; color: var(--muted); }
+.experiment-index > .training-line { justify-content: space-between; }
+.run-dashboard[data-empty=true] { grid-column: 1 / -1; }
+.run-dashboard .training-actions select {
+  width: 188px; max-width: 100%; height: 37px; font-size: 13px;
+  border: none; background: var(--key); border-radius: var(--radius);
+}
+.run-dashboard .training-note { color: var(--yellow); }
+.training-note a { text-decoration: underline; }
+.training-tiles { grid-template-columns: repeat(4,minmax(0,1fr)); }
+.experiment-index .first-experiment {
+  background: var(--plate);
+  padding: clamp(18px,3vw,38px);
+  border-radius: var(--panel-radius);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 24px;
+}
+.first-experiment div { flex: 1 1 250px; }
+.first-experiment svg { width: 96px; height: 72px; color: var(--lime); }
+.first-experiment .orbit-button { min-height: var(--submit-height); }
+.ws .first-experiment p { margin-top: 8px; color: var(--muted); font-size: var(--control); }
+.training-tiles > *, .metric-chart, .resource-card, .training-checkpoints {
+  position: relative;
+  background: var(--plate);
+  padding: 14px 16px;
+  font: 500 var(--control)/1.5 var(--mono);
+  color: var(--muted);
+  border-radius: var(--panel-radius);
+  text-align: left;
+  border: 0;
+  min-width: 0;
+}
+.training-tiles button { cursor: pointer; }
+.training-tiles button::before, .plot-key span::before, .plot-tooltip span::before {
+  content: ""; display: inline-block; width: 8px; height: 8px; background: var(--tone);
+  margin-right: 8px; border-radius: 50%;
+}
+.training-tiles button:hover { background: var(--key); }
+.training-tiles button[aria-pressed=true] { box-shadow: inset 0 -3px var(--tone); color: var(--paper); }
+.training-tiles strong { display: block; font-size: clamp(18px,1.7vw,30px); color: var(--paper); font-variant-numeric: tabular-nums; }
+.training-tiles small { color: var(--muted); font-size: var(--caption); }
+.training-tiles progress::-webkit-progress-bar { background: var(--line); }
+.training-tiles progress::-webkit-progress-value { background: var(--lime); }
+.training-tiles progress { appearance: none; border: none; position: absolute; inset: auto 10% 8px; accent-color: var(--lime); width: 80%; height: 4px; }
+.metric-chart { font-size: var(--caption); }
+.metric-chart .training-line { justify-content: space-between; }
+.metric-chart > p { padding: 5vh 0; text-align: center; }
+.metric-chart .plot {
+  position: relative;
+  height: clamp(200px,28vh,340px);
+  container-type: inline-size;
+  margin: 18px 28px 42px 74px;
+  cursor: crosshair;
+  font-variant-numeric: tabular-nums;
+}
+.plot svg { width: 100%; height: 100%; overflow: visible; position: relative; }
+.plot .x-tick, .plot .y-tick { white-space: nowrap; }
+.plot :is(svg,span,i) { pointer-events: none; }
+.plot .y-tick {
+  position: absolute;
+  width: 100%;
+  right: 0;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+}
+.plot .y-tick::after { content: ""; border-top: 1px dashed var(--line); flex: 0 0 100%; }
+.plot .x-tick { position: absolute; top: calc(100% + 10px); transform: translateX(-50%); }
+.plot i { position: absolute; width: 8px; height: 8px; background: var(--tone); border-radius: 50%; transform: translate(-50%,-50%); }
+.plot-cursor { position: absolute; top: 0; bottom: 0; border-left: 1px dashed var(--paper); }
+.plot-key { gap: var(--space-4); min-height: 20px; color: var(--paper); }
+.plot-tooltip {
+  position: absolute;
+  top: 4px;
+  z-index: 1;
+  pointer-events: none;
+  color: var(--paper);
+  background: var(--ink);
+  padding: 10px 12px;
+  width: min(260px, calc(50% - 12px));
+  border-radius: var(--radius);
+  box-shadow: 0 4px 16px var(--scrim);
+}
+.plot-tooltip > div { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--muted); }
+.plot-tooltip b { display: block; color: var(--lime); margin: 2px 0 6px; font-size: var(--control); }
+.plot-tooltip span { display: flex; align-items: center; }
+.plot-tooltip strong { margin-left: auto; font-size: var(--control); }
+@container (max-width: 480px) {
+  .plot-tooltip { width: min(242px, 100%); inset-inline: 0 !important; margin-inline: auto; }
+  .plot-tooltip[data-low=true] { top: auto; bottom: 4px; }
+}
+.ws .resources { gap: 10px; }
+.ws .resources h2 { min-height: 37px; font-size: 14px; }
+.ws .resources h2:lang(zh) { font-size: var(--section); }
+.resources .resource-note { color: var(--yellow); font-size: var(--caption); }
+.resources .resource-card { padding: 16px 18px; color: var(--muted); font-size: var(--caption); }
+.resources .resource-card h3 {
+  color: var(--paper); display: flex; gap: 8px; align-items: center;
+  font-size: var(--section); text-transform: uppercase;
+}
+.resource-card h3::before { content: ""; width: 8px; height: 14px; background: var(--tone); }
+.resource-value { display: flex; align-items: baseline; gap: 10px; margin: 4px 0; flex-wrap: wrap; }
+.resource-value strong { font-size: 28px; color: var(--paper); font-variant-numeric: tabular-nums; }
+.resource-card progress { appearance: none; display: block; width: 100%; border: 0; height: 5px; margin: 2px 0 10px; background: var(--line); }
+.resource-card progress::-webkit-progress-bar { background: var(--line); }
+.resource-card progress::-webkit-progress-value { background: var(--tone); }
+.resource-card progress::-moz-progress-bar { background: var(--tone); }
+.resource-card > div + div { margin-top: var(--space-3); }
+.resources details { color: var(--muted); font-size: var(--caption); }
+.training-checkpoints a { display: block; background: var(--key); padding: 8px; border-radius: var(--radius); color: var(--paper); }
+.training-checkpoints a:hover { background: var(--paper); color: var(--ink); }
+.training-log summary { cursor: pointer; padding: 8px 0; }
 .training-log pre {
   margin: 0;
   max-height: 240px;
@@ -20,10 +183,24 @@
   border-radius: var(--radius);
   font-size: var(--caption);
 }
-@media (max-width: 600px) {
+@media (max-width: 1100px) {
+  .training-tiles > * { padding: 12px 8px; font-size: var(--caption); }
+}
+@media (max-width: 960px) {
+  .ws .resources { grid-template-columns: repeat(3,minmax(0,1fr)); }
+  .resources > :is(h2,p,details) { grid-column: 1 / -1; }
+  .ws .training-studio-layout .resources { order: 1; }
+}
+@media (max-width: 680px) {
+  .ws .resources { grid-template-columns: minmax(0,1fr); }
+  .run-dashboard .training-actions select { width: 100%; }
+  .ws .resources .resource-card { padding: 12px; }
+  .experiment-heading > button { flex: 1; }
+  .run-index ul { grid-template-columns: minmax(0,1fr); }
+  .training-tiles { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .training-actions { margin-left: 0; width: 100%; }
   .training-actions button { flex: 1 1 auto; }
-  .training-metrics-grid { grid-template-columns: minmax(0, 1fr); }
-  .training-metrics-grid > div:nth-child(4) { grid-column: auto; }
-  .training-spark { display: grid; grid-template-columns: 1fr 1fr; }
-  .training-spark svg { grid-column: 2; grid-row: 1 / 3; align-self: center; }
+  .training-actions .orbit-button { padding-inline: 6px; }
+  .plot .x-tick[data-minor=true] { display: none; }
+  .metric-chart .plot { margin-inline: 58px 18px; font-size: 10px; }
 }
