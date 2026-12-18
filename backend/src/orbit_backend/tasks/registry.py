@@ -282,6 +282,12 @@ def _build_registry() -> dict[str, BuiltinComponent]:
             description="Penalize contacts on non-foot bodies.",
             params_schema={
                 "body_names": _p("string_list", required=True),
+                "force_threshold": _p(
+                    "float",
+                    default=1.0,
+                    unit="N",
+                    description="Positive contact force magnitude threshold",
+                ),
             },
             ref_params={"body_names": "body"},
         ),

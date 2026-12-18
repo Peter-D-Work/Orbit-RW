@@ -161,6 +161,7 @@ class MjcfNameCatalog:
     sensors: set[str]
     sites: set[str]
     actuator_targets: dict[str, str]
+    root_body: str | None = None
 
 
 def extract_mjcf_names(compiled_mjcf_path: Path) -> MjcfNameCatalog:
@@ -173,6 +174,16 @@ def extract_mjcf_names(compiled_mjcf_path: Path) -> MjcfNameCatalog:
     sensors: set[str] = set()
     sites: set[str] = set()
     actuator_targets: dict[str, str] = {}
+    root_body: str | None = None
+
+    worldbody = root.find("worldbody")
+    if worldbody is not None:
+        for child in list(worldbody):
+            if child.tag == "body":
+                name = child.get("name")
+                if name:
+                    root_body = name
+                break
 
     for body in root.iter("body"):
         name = body.get("name")
@@ -216,6 +227,7 @@ def extract_mjcf_names(compiled_mjcf_path: Path) -> MjcfNameCatalog:
         sensors=sensors,
         sites=sites,
         actuator_targets=actuator_targets,
+        root_body=root_body,
     )
 
 

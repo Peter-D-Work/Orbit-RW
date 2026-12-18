@@ -45,7 +45,7 @@ def _locomotion_task_revision(**overrides: object) -> dict:
                 "gravity": {"x": 0.0, "y": 0.0, "z": -9.81},
                 "timestep": 0.005,
             },
-            "reset": {"fall_height": -0.5, "max_episode_steps": 200},
+            "reset": {"fall_height": -0.5, "max_episode_steps": 100},
             "randomization": {
                 "friction_range": None,
                 "gravity_z_range": None,
@@ -615,3 +615,294 @@ def test_build_env_cfg_rejects_plugin_and_scene_target(tmp_path: Path) -> None:
         build_env_cfg(_smoke_spec(tmp_path, task_target))
     assert excinfo2.value.code == "UNSUPPORTED_BY_ENGINE"
     assert excinfo2.value.target == "scene.target"
+
+
+def test_non_root_body_binding_uses_child_body_kinematics_on_gpu(tmp_path: Path) -> None:
+    pytest.importorskip("mjlab")
+    from mjlab.envs import ManagerBasedRlEnv
+    from mjlab.utils.lab_api.math import quat_apply_inverse
+    from orbit_engine_mjlab.translate import (
+        body_bad_orientation,
+        body_flat_orientation_l2,
+        body_height_below_minimum,
+        body_lin_vel,
+        body_projected_gravity,
+        body_track_angular_velocity,
+        body_track_linear_velocity,
+        body_ang_vel,
+        build_env_cfg,
+    )
+
+    # Multi-body floating robot with role_binding.base_body pointing to child body 'thigh'
+    # pitched by 1.2 rad relative to flat kinematic root 'base' at z=0.60 (thigh at z=0.45).
+    task = {
+        "control_dt": 0.02,
+        "decimation": 4,
+        "scene": {
+            "ground": {"size_x": 4.0, "size_y": 4.0, "friction": 1.0},
+            "robot_init": {
+                "position": {"x": 0.0, "y": 0.0, "z": 0.60},
+                "orientation": {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0},
+                "joint_positions": {"hip": 1.2, "knee": 0.0},
+            },
+            "obstacles": [],
+            "physics": {
+                "gravity": {"x": 0.0, "y": 0.0, "z": -9.81},
+                "timestep": 0.005,
+            },
+            # base starts at z=0.60, thigh link origin is 0.15m below -> z=0.45 < 0.50.
+            "reset": {"fall_height": 0.50, "max_episode_steps": 50},
+            "randomization": {
+                "friction_range": None,
+                "gravity_z_range": None,
+                "robot_xy_range": None,
+            },
+            "target": None,
+        },
+        "role_binding": {
+            "base_body": "thigh",
+            "controlled_joints": ["hip", "knee"],
+            "actuators": ["hip_motor", "knee_motor"],
+            "contact_bodies": ["foot"],
+            "pose_sensors": [],
+            "target_sites": [],
+        },
+        "commands": [
+            {
+                "name": "velocity",
+                "component_type": "uniform_velocity",
+                "params": {
+                    "lin_vel_x": [0.5, 0.5],
+                    "lin_vel_y": [0.0, 0.0],
+                    "ang_vel_z": [0.5, 0.5],
+                    "heading_command": False,
+                },
+            }
+        ],
+        "observations": [
+            {"name": "child_lin_vel", "component_type": "base_lin_vel", "params": {"body_name": "thigh"}},
+            {"name": "child_ang_vel", "component_type": "base_ang_vel", "params": {"body_name": "thigh"}},
+            {
+                "name": "child_proj_grav",
+                "component_type": "projected_gravity",
+                "params": {"body_name": "thigh"},
+            },
+        ],
+        "actions": [
+            {
+                "name": "act",
+                "component_type": "joint_effort",
+                "params": {"actuator_names": ["hip_motor", "knee_motor"], "scale": 1.0},
+            }
+        ],
+        "rewards": [
+            {
+                "name": "track_lin",
+                "component_type": "track_lin_vel_xy",
+                "params": {"std": 0.5, "body_name": "thigh"},
+                "weight": 1.0,
+            },
+            {
+                "name": "track_ang",
+                "component_type": "track_ang_vel_z",
+                "params": {"std": 0.5, "body_name": "thigh"},
+                "weight": 1.0,
+            },
+            {
+                "name": "flat",
+                "component_type": "flat_orientation_l2",
+                "params": {"body_name": "thigh"},
+                "weight": 1.0,
+            },
+        ],
+        "terminations": [
+            {
+                "name": "tilt",
+                "component_type": "bad_orientation",
+                "params": {"body_name": "thigh", "limit_angle": 0.5},
+            },
+        ],
+        "events": [
+            {"name": "reset_root", "component_type": "reset_root_state", "params": {"body_name": "base"}},
+            {
+                "name": "reset_joints",
+                "component_type": "reset_joints",
+                "params": {"joint_names": ["hip", "knee"], "position_range": [0.0, 0.0]},
+            },
+        ],
+        "randomization": [],
+        "curriculum": [],
+    }
+    cfg = build_env_cfg(
+        _smoke_spec(tmp_path, task, mjcf_xml=_floating_robot_mjcf(actuator_kind="motor"), num_envs=4)
+    )
+    assert cfg.observations["actor"].terms["child_lin_vel"].func is body_lin_vel
+    assert cfg.observations["actor"].terms["child_ang_vel"].func is body_ang_vel
+    assert cfg.observations["actor"].terms["child_proj_grav"].func is body_projected_gravity
+    assert cfg.rewards["track_lin"].func is body_track_linear_velocity
+    assert cfg.rewards["track_ang"].func is body_track_angular_velocity
+    assert cfg.rewards["flat"].func is body_flat_orientation_l2
+    assert cfg.terminations["tilt"].func is body_bad_orientation
+    assert cfg.terminations["fall_height"].func is body_height_below_minimum
+    # Only scene.reset.max_episode_steps=50 was set (no time_out component), so time_out is added too.
+    assert "time_out" in cfg.terminations
+    assert abs(cfg.episode_length_s - (50 * 0.005 * 4)) < 1e-9
+
+    env = ManagerBasedRlEnv(cfg, device="cuda:0")
+    try:
+        obs, _ = env.reset()
+        robot = env.scene["robot"]
+        # Drive hip joint with strong effort so thigh has distinct velocity/orientation from root base.
+        thigh_ids, _ = robot.find_bodies(["thigh"])
+        assert len(thigh_ids) == 1
+        thigh_idx = thigh_ids[0]
+
+        # Directly inspect post-reset state before auto-reset wipes it:
+        thigh_quat_w = robot.data.body_link_quat_w[:, thigh_idx, :]
+        thigh_pos_w = robot.data.body_link_pos_w[:, thigh_idx, :]
+        root_pos_w = robot.data.root_link_pos_w
+
+        # Expected projected gravity on thigh vs root (thigh pitched by 1.2 rad around Y -> gx != 0).
+        expected_thigh_grav = quat_apply_inverse(thigh_quat_w, robot.data.gravity_vec_w)
+        root_grav = robot.data.projected_gravity_b
+        actor_obs = obs["actor"]
+        obs_proj_grav = actor_obs[:, 6:9]
+        assert torch.allclose(obs_proj_grav, expected_thigh_grav, atol=1e-4)
+        assert float((obs_proj_grav - root_grav).abs().max()) > 0.5
+
+        # Set root world linear velocity + hip joint velocity so thigh lin_vel, ang_vel, and
+        # projected gravity all differ sharply from the kinematic root 'base'.
+        robot.data.write_root_velocity(
+            torch.tensor([[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]], device="cuda:0").repeat(4, 1)
+        )
+        robot.data.write_joint_state(
+            position=torch.tensor([[1.2, 0.0]], device="cuda:0").repeat(4, 1),
+            velocity=torch.tensor([[3.0, 0.0]], device="cuda:0").repeat(4, 1),
+        )
+        env.sim.forward()
+
+        thigh_quat_w = robot.data.body_link_quat_w[:, thigh_idx, :]
+        thigh_lin_w = robot.data.body_link_lin_vel_w[:, thigh_idx, :]
+        thigh_ang_w = robot.data.body_link_ang_vel_w[:, thigh_idx, :]
+        expected_lin_b = quat_apply_inverse(thigh_quat_w, thigh_lin_w)
+        expected_ang_b = quat_apply_inverse(thigh_quat_w, thigh_ang_w)
+        expected_grav_b = quat_apply_inverse(thigh_quat_w, robot.data.gravity_vec_w)
+
+        # Verify through ObservationManager itself (not just calling helper functions directly).
+        computed_obs = env.observation_manager.compute(update_history=True)["actor"]
+        actual_lin_b = computed_obs[:, 0:3]
+        actual_ang_b = computed_obs[:, 3:6]
+        actual_grav_b = computed_obs[:, 6:9]
+
+        assert torch.allclose(actual_lin_b, expected_lin_b, atol=1e-4)
+        assert torch.allclose(actual_ang_b, expected_ang_b, atol=1e-4)
+        assert torch.allclose(actual_grav_b, expected_grav_b, atol=1e-4)
+        # Child local linear velocity (rotated by 1.2 rad), angular velocity (~3 rad/s), and
+        # projected gravity all differ significantly from root 'base'.
+        assert float((actual_lin_b - robot.data.root_link_lin_vel_b).abs().max()) > 0.5
+        assert float((actual_ang_b - robot.data.root_link_ang_vel_b).abs().max()) > 2.0
+        assert float((actual_grav_b - robot.data.projected_gravity_b).abs().max()) > 0.5
+
+        # Rewards on thigh differ from root calculations.
+        flat_cfg = env.reward_manager.get_term_cfg("flat").params["asset_cfg"]
+        track_lin_cfg = env.reward_manager.get_term_cfg("track_lin").params["asset_cfg"]
+        track_ang_cfg = env.reward_manager.get_term_cfg("track_ang").params["asset_cfg"]
+        flat_val = body_flat_orientation_l2(env, flat_cfg)
+        root_flat_val = torch.sum(torch.square(robot.data.projected_gravity_b[:, :2]), dim=1)
+        assert float((flat_val - root_flat_val).abs().max()) > 0.5
+
+        track_ang_val = body_track_angular_velocity(env, std=0.5, command_name="velocity", asset_cfg=track_ang_cfg)
+        cmd = env.command_manager.get_command("velocity")
+        root_ang = robot.data.root_link_ang_vel_b
+        root_track_ang = torch.exp(
+            -(torch.square(cmd[:, 2] - root_ang[:, 2]) + torch.sum(torch.square(root_ang[:, :2]), dim=1))
+            / (0.5**2)
+        )
+        assert float((track_ang_val - root_track_ang).abs().max()) > 0.1
+
+        # Verify track_lin matches body_lin_vel formula and differs significantly from root track_lin.
+        track_lin_val = body_track_linear_velocity(env, std=0.5, command_name="velocity", asset_cfg=track_lin_cfg)
+        expected_track_lin = torch.exp(
+            -(
+                torch.sum(torch.square(cmd[:, :2] - expected_lin_b[:, :2]), dim=1)
+                + torch.square(expected_lin_b[:, 2])
+            )
+            / (0.5**2)
+        )
+        root_lin = robot.data.root_link_lin_vel_b
+        root_track_lin = torch.exp(
+            -(torch.sum(torch.square(cmd[:, :2] - root_lin[:, :2]), dim=1) + torch.square(root_lin[:, 2]))
+            / (0.5**2)
+        )
+        assert torch.allclose(track_lin_val, expected_track_lin, atol=1e-4)
+        assert float((track_lin_val - root_track_lin).abs().max()) > 0.1
+
+        # Terminations: bad_orientation triggers on tilted thigh (>0.5 rad) while root is flat (<0.5 rad).
+        tilt_cfg = env.termination_manager.get_term_cfg("tilt").params["asset_cfg"]
+        assert body_bad_orientation(env, limit_angle=0.5, asset_cfg=tilt_cfg).all()
+        assert not (torch.acos(torch.clamp(-robot.data.projected_gravity_b[:, 2], -1.0, 1.0)).abs() > 0.5).any()
+
+        # Terminations: fall_height triggers on thigh (z=0.45 < 0.50) while root base is at z=0.60 >= 0.50.
+        fall_cfg = env.termination_manager.get_term_cfg("fall_height").params["asset_cfg"]
+        assert (root_pos_w[:, 2] > 0.55).all()
+        assert (thigh_pos_w[:, 2] < 0.50).all()
+        assert body_height_below_minimum(env, minimum_height=0.50, asset_cfg=fall_cfg).all()
+    finally:
+        env.close()
+
+
+def test_build_env_cfg_rejects_non_root_reset_missing_body_episode_conflict_and_inject_nan(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("mjlab")
+    from orbit_engine_mjlab.smoke_spec import SpecRejected
+    from orbit_engine_mjlab.translate import build_env_cfg
+
+    # 1. reset_root_state pointing to non-root child body -> UNSUPPORTED_BY_ENGINE
+    task_non_root_reset = _full_floating_task_revision()
+    task_non_root_reset["events"][0]["params"]["body_name"] = "thigh"
+    with pytest.raises(SpecRejected) as exc_reset:
+        build_env_cfg(
+            _smoke_spec(tmp_path, task_non_root_reset, mjcf_xml=_floating_robot_mjcf())
+        )
+    assert exc_reset.value.code == "UNSUPPORTED_BY_ENGINE"
+    assert exc_reset.value.target == "reset_root_state.body_name"
+
+    # 2. observation body_name missing from MJCF -> NAME_MISSING
+    task_missing_body = _full_floating_task_revision()
+    task_missing_body["observations"][0]["params"]["body_name"] = "nonexistent_link"
+    with pytest.raises(SpecRejected) as exc_missing:
+        build_env_cfg(
+            _smoke_spec(tmp_path, task_missing_body, mjcf_xml=_floating_robot_mjcf())
+        )
+    assert exc_missing.value.code == "NAME_MISSING"
+    assert exc_missing.value.target == "nonexistent_link"
+
+    # 3. conflicting scene.reset.max_episode_steps vs time_out.params.max_episode_steps
+    task_conflict = _full_floating_task_revision(max_episode_steps=100)
+    task_conflict["scene"]["reset"]["max_episode_steps"] = 250
+    with pytest.raises(SpecRejected) as exc_conflict:
+        build_env_cfg(
+            _smoke_spec(tmp_path, task_conflict, mjcf_xml=_floating_robot_mjcf())
+        )
+    assert exc_conflict.value.code == "UNSUPPORTED_BY_ENGINE"
+    assert exc_conflict.value.target == "scene.reset.max_episode_steps"
+
+    # 4. both max_episode_steps omitted -> unified default 1000
+    task_default_steps = _full_floating_task_revision()
+    task_default_steps["scene"]["reset"]["max_episode_steps"] = None
+    task_default_steps["terminations"][0]["params"] = {}
+    cfg_default = build_env_cfg(
+        _smoke_spec(tmp_path, task_default_steps, mjcf_xml=_floating_robot_mjcf())
+    )
+    assert abs(cfg_default.episode_length_s - (1000 * 0.005 * 4)) < 1e-9
+
+    # 5. constant_reward inject_non_finite=True -> UNSUPPORTED_BY_ENGINE
+    task_nan = _full_floating_task_revision()
+    task_nan["rewards"][2]["params"]["inject_non_finite"] = True
+    with pytest.raises(SpecRejected) as exc_nan:
+        build_env_cfg(
+            _smoke_spec(tmp_path, task_nan, mjcf_xml=_floating_robot_mjcf())
+        )
+    assert exc_nan.value.code == "UNSUPPORTED_BY_ENGINE"
+    assert exc_nan.value.target == "constant_reward.inject_non_finite"

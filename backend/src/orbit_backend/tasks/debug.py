@@ -23,6 +23,7 @@ from orbit_backend.tasks.registry import get_component
 from orbit_backend.tasks.scene import TaskScene
 
 MAX_DEBUG_STEPS = 64
+DEFAULT_MAX_EPISODE_STEPS = 1000
 DebugStatus = Literal["running", "terminated", "stopped"]
 
 
@@ -85,12 +86,14 @@ class TaskDebugSession:
     _stop_reason: str | None = field(default=None, init=False)
     _non_finite_field: str | None = field(default=None, init=False)
     _last_snapshot: dict[str, Any] = field(default_factory=dict, init=False)
+    _max_episode_steps: int = field(default=DEFAULT_MAX_EPISODE_STEPS, init=False)
 
     def __post_init__(self) -> None:
         if self.max_steps < 1 or self.max_steps > MAX_DEBUG_STEPS:
             raise TaskDebugRejected(f"max_steps must be in [1, {MAX_DEBUG_STEPS}]")
         if is_binding_empty(self.binding):
             raise TaskDebugRejected("role_binding is required before single-environment debug")
+        self._max_episode_steps = self._resolve_max_episode_steps()
         self.model.opt.timestep = float(self.scene.physics.timestep)
         self.model.opt.gravity[:] = [
             float(self.scene.physics.gravity.x),
@@ -449,13 +452,48 @@ class TaskDebugSession:
             return 0.0
         return 0.0
 
+    def _resolve_max_episode_steps(self) -> int:
+        scene_steps = self.scene.reset.max_episode_steps
+        if scene_steps is not None and (isinstance(scene_steps, bool) or not isinstance(scene_steps, int) or scene_steps < 1):
+            raise TaskDebugRejected(f"scene.reset.max_episode_steps must be a positive integer (got {scene_steps!r})")
+
+        timeout_steps: int | None = None
+        for component in self.task.terminations:
+            if component.component_type != "time_out":
+                continue
+            raw_steps = component.params.get("max_episode_steps")
+            if raw_steps is None:
+                continue
+            if isinstance(raw_steps, bool) or not isinstance(raw_steps, int) or raw_steps < 1:
+                raise TaskDebugRejected(
+                    f"time_out.params.max_episode_steps must be a positive integer (got {raw_steps!r})"
+                )
+            if timeout_steps is not None and timeout_steps != raw_steps:
+                raise TaskDebugRejected(
+                    f"conflicting time_out.params.max_episode_steps values: {timeout_steps} != {raw_steps}"
+                )
+            timeout_steps = raw_steps
+
+        if scene_steps is not None and timeout_steps is not None and scene_steps != timeout_steps:
+            raise TaskDebugRejected(
+                f"conflicting max_episode_steps: scene.reset.max_episode_steps={scene_steps} "
+                f"!= time_out.params.max_episode_steps={timeout_steps}"
+            )
+        if scene_steps is not None:
+            return scene_steps
+        if timeout_steps is not None:
+            return timeout_steps
+        return DEFAULT_MAX_EPISODE_STEPS
+
     def _eval_terminations(self) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
+        has_time_out = False
         for component in self.task.terminations:
             triggered = False
             reason = ""
             if component.component_type == "time_out":
-                limit = int(component.params.get("max_episode_steps", 1000))
+                has_time_out = True
+                limit = self._max_episode_steps
                 triggered = self._step >= limit
                 reason = f"step {self._step} >= max_episode_steps {limit}" if triggered else ""
             elif component.component_type == "bad_orientation":
@@ -477,6 +515,34 @@ class TaskDebugSession:
                 {
                     "name": component.name,
                     "component_type": component.component_type,
+                    "triggered": triggered,
+                    "reason": reason,
+                }
+            )
+
+        if not has_time_out and self.scene.reset.max_episode_steps is not None:
+            limit = self._max_episode_steps
+            triggered = self._step >= limit
+            reason = f"step {self._step} >= max_episode_steps {limit}" if triggered else ""
+            rows.append(
+                {
+                    "name": "time_out",
+                    "component_type": "time_out",
+                    "triggered": triggered,
+                    "reason": reason,
+                }
+            )
+
+        if self.scene.reset.fall_height is not None and not any(row["name"] == "fall_height" for row in rows):
+            min_height = float(self.scene.reset.fall_height)
+            body = str(self.binding.base_body or "")
+            height = self._body_height(body)
+            triggered = height < min_height
+            reason = f"height {height:.4f} < fall_height {min_height}" if triggered else ""
+            rows.append(
+                {
+                    "name": "fall_height",
+                    "component_type": "fall_height",
                     "triggered": triggered,
                     "reason": reason,
                 }
@@ -535,6 +601,13 @@ class TaskDebugSession:
 
     def _body_id(self, name: str) -> int:
         return int(mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, name))
+
+    def _body_height(self, name: str) -> float:
+        assert self._data is not None
+        body_id = self._body_id(name)
+        if body_id < 0:
+            return 0.0
+        return float(self._data.xpos[body_id][2])
 
     def _body_vel_local(self, name: str) -> list[float]:
         assert self._data is not None

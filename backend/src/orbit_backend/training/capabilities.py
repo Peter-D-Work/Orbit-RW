@@ -167,6 +167,7 @@ def check_task_capabilities(
     except CapabilitiesLoadError as exc:
         return exc.rejection
 
+    timeout_steps: int | None = None
     for section in TASK_SECTIONS:
         items = task_snapshot.get(section) or []
         if not isinstance(items, list):
@@ -209,6 +210,52 @@ def check_task_capabilities(
                     message=f"mjlab engine does not support component_type: {ctype}",
                     target=ctype,
                 )
+            params = item.get("params")
+            if isinstance(params, dict):
+                if ctype == "constant_reward":
+                    inject = params.get("inject_non_finite", False)
+                    if inject is not None and not isinstance(inject, bool):
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message="constant_reward.inject_non_finite must be a boolean",
+                            target="constant_reward.inject_non_finite",
+                        )
+                    if inject is True:
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message=(
+                                "mjlab engine does not execute constant_reward.inject_non_finite=True "
+                                "(CPU debugger probe only)"
+                            ),
+                            target="constant_reward.inject_non_finite",
+                        )
+                elif ctype == "undesired_contacts":
+                    raw_thresh = params.get("force_threshold")
+                    if raw_thresh is not None and not _is_positive_finite_number(raw_thresh):
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message="undesired_contacts.force_threshold must be a positive finite number",
+                            target="undesired_contacts.force_threshold",
+                        )
+                elif ctype == "time_out":
+                    raw_steps = params.get("max_episode_steps")
+                    if raw_steps is not None:
+                        if not _is_positive_int(raw_steps):
+                            return CapabilityRejection(
+                                code="UNSUPPORTED_BY_ENGINE",
+                                message="time_out.params.max_episode_steps must be a positive integer",
+                                target="time_out.max_episode_steps",
+                            )
+                        if timeout_steps is not None and timeout_steps != raw_steps:
+                            return CapabilityRejection(
+                                code="UNSUPPORTED_BY_ENGINE",
+                                message=(
+                                    f"conflicting time_out.params.max_episode_steps values: "
+                                    f"{timeout_steps} != {raw_steps}"
+                                ),
+                                target="time_out.max_episode_steps",
+                            )
+                        timeout_steps = raw_steps
 
     scene = task_snapshot.get("scene")
     if isinstance(scene, dict):
@@ -326,6 +373,23 @@ def check_task_capabilities(
                 ),
                 target="scene.reset.fall_height",
             )
+        if isinstance(reset, dict) and reset.get("max_episode_steps") is not None:
+            scene_steps = reset["max_episode_steps"]
+            if not _is_positive_int(scene_steps):
+                return CapabilityRejection(
+                    code="UNSUPPORTED_BY_ENGINE",
+                    message="scene.reset.max_episode_steps must be a positive integer",
+                    target="scene.reset.max_episode_steps",
+                )
+            if timeout_steps is not None and scene_steps != timeout_steps:
+                return CapabilityRejection(
+                    code="UNSUPPORTED_BY_ENGINE",
+                    message=(
+                        f"conflicting max_episode_steps: scene.reset.max_episode_steps={scene_steps} "
+                        f"!= time_out.params.max_episode_steps={timeout_steps}"
+                    ),
+                    target="scene.reset.max_episode_steps",
+                )
 
         obstacles = scene.get("obstacles")
         if isinstance(obstacles, list) and len(obstacles) > caps.max_box_obstacles:

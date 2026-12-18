@@ -12,6 +12,7 @@ from orbit_engine_mjlab.smoke_spec import SpecRejected, ensure_within_root
 _MUJOCO_PLANE_FRICTION = 1.0
 _FRICTION_TOL = 1e-6
 _DT_TOL = 1e-6
+DEFAULT_MAX_EPISODE_STEPS = 1000
 
 SUPPORTED_SCENE_RANDOMIZATION_FIELDS: tuple[str, ...] = (
     "friction_range",
@@ -395,3 +396,172 @@ def collect_mjcf_assets(
         rel = entry.relative_to(asset_root).as_posix()
         assets[rel] = entry.read_bytes()
     return assets
+
+
+def _positive_int(value: Any, *, field_name: str, target: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} must be a positive integer (got {value!r})",
+            target,
+        )
+    return value
+
+
+def parse_positive_float(value: Any, *, default: float, field_name: str) -> float:
+    """Validate an optional positive finite float, falling back to ``default``."""
+    if value is None:
+        return float(default)
+    numeric = _finite_float(value, field_name=field_name, target=field_name)
+    if numeric <= 0.0:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} must be > 0.0 (got {numeric})",
+            field_name,
+        )
+    return numeric
+
+
+def resolve_target_body(
+    params: dict[str, Any],
+    *,
+    base_body: str | None,
+    bodies: set[str] | frozenset[str],
+    component_type: str,
+) -> str:
+    """Resolve target body from ``params['body_name']`` or fallback ``role_binding.base_body``."""
+    raw = params.get("body_name")
+    if raw is not None:
+        if not isinstance(raw, str) or not raw.strip():
+            raise SpecRejected(
+                "BINDING_INCOMPLETE",
+                f"{component_type} body_name must be a non-empty string",
+                f"{component_type}.body_name",
+            )
+        target_body = raw
+    else:
+        if not isinstance(base_body, str) or not base_body.strip():
+            raise SpecRejected(
+                "BINDING_INCOMPLETE",
+                f"{component_type} requires body_name or role_binding.base_body",
+                f"{component_type}.body_name",
+            )
+        target_body = base_body
+
+    if target_body not in bodies:
+        raise SpecRejected(
+            "NAME_MISSING",
+            f"{component_type} body not in compiled model: {target_body}",
+            target_body,
+        )
+    return target_body
+
+
+def resolve_reset_root_body(
+    params: dict[str, Any],
+    *,
+    base_body: str | None,
+    root_body: str | None,
+    bodies: set[str] | frozenset[str],
+) -> str:
+    """Validate ``reset_root_state`` body_name; reject non-root bodies explicitly."""
+    target_body = resolve_target_body(
+        params,
+        base_body=base_body,
+        bodies=bodies,
+        component_type="reset_root_state",
+    )
+    if root_body is None or target_body != root_body:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            (
+                f"reset_root_state can only reset kinematic root body {root_body!r} "
+                f"(got {target_body!r})"
+            ),
+            "reset_root_state.body_name",
+        )
+    return target_body
+
+
+def resolve_max_episode_steps(task_revision: dict[str, Any]) -> int:
+    """Unify ``scene.reset.max_episode_steps`` and ``time_out.params.max_episode_steps``.
+
+    - If both are explicitly provided and unequal, reject with ``UNSUPPORTED_BY_ENGINE``.
+    - If only one is provided, use it.
+    - If neither is provided, default to ``DEFAULT_MAX_EPISODE_STEPS`` (1000).
+    """
+    scene_steps: int | None = None
+    scene = task_revision.get("scene")
+    if isinstance(scene, dict):
+        reset = scene.get("reset")
+        if isinstance(reset, dict) and reset.get("max_episode_steps") is not None:
+            scene_steps = _positive_int(
+                reset["max_episode_steps"],
+                field_name="scene.reset.max_episode_steps",
+                target="scene.reset.max_episode_steps",
+            )
+
+    timeout_steps: int | None = None
+    terminations = task_revision.get("terminations") or []
+    if isinstance(terminations, list):
+        for item in terminations:
+            if not isinstance(item, dict) or item.get("component_type") != "time_out":
+                continue
+            params = item.get("params") or {}
+            if not isinstance(params, dict):
+                continue
+            raw_steps = params.get("max_episode_steps")
+            if raw_steps is None:
+                continue
+            parsed = _positive_int(
+                raw_steps,
+                field_name="time_out.params.max_episode_steps",
+                target="time_out.max_episode_steps",
+            )
+            if timeout_steps is not None and timeout_steps != parsed:
+                raise SpecRejected(
+                    "UNSUPPORTED_BY_ENGINE",
+                    (
+                        f"conflicting time_out.params.max_episode_steps values: "
+                        f"{timeout_steps} != {parsed}"
+                    ),
+                    "time_out.max_episode_steps",
+                )
+            timeout_steps = parsed
+
+    if scene_steps is not None and timeout_steps is not None and scene_steps != timeout_steps:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            (
+                f"conflicting max_episode_steps: scene.reset.max_episode_steps={scene_steps} "
+                f"!= time_out.params.max_episode_steps={timeout_steps}"
+            ),
+            "scene.reset.max_episode_steps",
+        )
+    if scene_steps is not None:
+        return scene_steps
+    if timeout_steps is not None:
+        return timeout_steps
+    return DEFAULT_MAX_EPISODE_STEPS
+
+
+def check_constant_reward_gpu_params(params: dict[str, Any]) -> float:
+    """Validate ``constant_reward`` params for GPU execution; reject ``inject_non_finite=True``."""
+    inject = params.get("inject_non_finite", False)
+    if inject is not None and not isinstance(inject, bool):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"constant_reward.inject_non_finite must be a boolean (got {inject!r})",
+            "constant_reward.inject_non_finite",
+        )
+    if inject is True:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            "mjlab translator does not execute constant_reward.inject_non_finite=True (CPU debugger probe only)",
+            "constant_reward.inject_non_finite",
+        )
+    return _finite_float(
+        params.get("value", 0.0),
+        field_name="constant_reward.value",
+        target="constant_reward.value",
+    )
