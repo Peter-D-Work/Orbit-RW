@@ -72,11 +72,11 @@ ParameterTargetType = Literal["body", "joint", "geom", "site", "actuator", "sens
 
 
 class DomainModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
 class ImmutableDomainModel(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
 
 class Project(DomainModel):

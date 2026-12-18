@@ -44,7 +44,7 @@ class BuiltinComponentOut(BaseModel):
 
 
 class TaskComponentIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     name: str
     component_type: str
@@ -53,7 +53,7 @@ class TaskComponentIn(BaseModel):
 
 
 class TaskCreateIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     name: str
     control_dt: float = Field(gt=0)
@@ -72,7 +72,7 @@ class TaskCreateIn(BaseModel):
 
 
 class TaskRevisionCreateIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     parent_revision_id: str
     scene: dict[str, Any] | None = None
@@ -208,7 +208,7 @@ class TaskDebugOpenIn(BaseModel):
 
 
 class TaskDebugStepIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     steps: int = Field(default=1, ge=1, le=MAX_DEBUG_STEPS)
     actions: list[float] | None = None

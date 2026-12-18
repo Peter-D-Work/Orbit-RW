@@ -18,14 +18,14 @@ router = APIRouter(tags=["simulation"])
 
 
 class ActuatorControlIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     name: str = Field(min_length=1)
     ctrl: float
 
 
 class ExternalForceIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     body: str = Field(min_length=1)
     force: list[float] = Field(min_length=3, max_length=3)
@@ -33,7 +33,7 @@ class ExternalForceIn(BaseModel):
 
 
 class ControlIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     actuators: list[ActuatorControlIn] | None = None
     forces: list[ExternalForceIn] | None = None
@@ -41,7 +41,7 @@ class ControlIn(BaseModel):
 
 
 class SpeedIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     speed: float | None = Field(default=None, ge=MIN_SPEED, le=MAX_SPEED)
 

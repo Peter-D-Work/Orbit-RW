@@ -17,10 +17,15 @@ from orbit_engine_mjlab.translate_checks import (
     check_constant_reward_gpu_params,
     collect_mjcf_assets,
     compute_curriculum_weight,
+    float_pair,
+    parse_finite_float,
+    parse_limit_angle,
     parse_positive_float,
+    parse_quat,
     parse_reward_weight_curriculum,
     parse_scale_range,
     parse_scene_randomization,
+    parse_vec3,
     reject_unsupported_scene_fields,
     resolve_decimation,
     resolve_max_episode_steps,
@@ -494,3 +499,80 @@ def test_check_constant_reward_gpu_params_and_positive_float() -> None:
         parse_positive_float(0.0, default=1.0, field_name="undesired_contacts.force_threshold")
     assert exc_thresh.value.code == "UNSUPPORTED_BY_ENGINE"
     assert exc_thresh.value.target == "undesired_contacts.force_threshold"
+
+
+def test_float_pair_and_resolve_decimation_reject_non_finite_reversed_and_non_positive() -> None:
+    import math
+
+    # float_pair valid cases
+    assert float_pair(None, default=(-1.0, 1.0), field_name="lin_vel_x") == (-1.0, 1.0)
+    assert float_pair([-0.5, 0.5], default=(-1.0, 1.0), field_name="lin_vel_x") == (-0.5, 0.5)
+    assert float_pair([0.0, 0.0], default=(-1.0, 1.0), field_name="lin_vel_x") == (0.0, 0.0)
+
+    # float_pair rejects NaN, +/-Inf, reversed order, bad length, bool
+    for bad_pair in (
+        [float("nan"), 1.0],
+        [-1.0, float("nan")],
+        [float("-inf"), 1.0],
+        [-1.0, float("inf")],
+        [1.0, -1.0],
+        [0.5],
+        [True, 1.0],
+    ):
+        with pytest.raises(SpecRejected) as exc:
+            float_pair(bad_pair, default=(-1.0, 1.0), field_name="lin_vel_x")
+        assert exc.value.code == "UNSUPPORTED_BY_ENGINE"
+        assert exc.value.target == "lin_vel_x"
+
+    # resolve_decimation rejects non-positive / non-finite timestep & control_dt & invalid decimation
+    for bad_ts in (0.0, -0.005, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(SpecRejected) as exc_ts:
+            resolve_decimation({"decimation": 4, "control_dt": 0.02}, timestep=bad_ts)
+        assert exc_ts.value.code == "UNSUPPORTED_BY_ENGINE"
+        assert exc_ts.value.target == "scene.physics.timestep"
+
+    for bad_dt in (0.0, -0.02, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(SpecRejected) as exc_dt:
+            resolve_decimation({"decimation": 4, "control_dt": bad_dt}, timestep=0.005)
+        assert exc_dt.value.code == "UNSUPPORTED_BY_ENGINE"
+        assert exc_dt.value.target == "control_dt"
+
+    for bad_dec in (0, -2, True, 4.5):
+        with pytest.raises(SpecRejected) as exc_dec:
+            resolve_decimation({"decimation": bad_dec, "control_dt": 0.02}, timestep=0.005)
+        assert exc_dec.value.code == "UNSUPPORTED_BY_ENGINE"
+        assert exc_dec.value.target == "decimation"
+
+    # Strict numeric helpers: parse_finite_float, parse_limit_angle, parse_vec3, parse_quat
+    for bad_num in (float("nan"), float("inf"), float("-inf"), True):
+        with pytest.raises(SpecRejected):
+            parse_finite_float(bad_num, default=1.0, field_name="scale")
+        with pytest.raises(SpecRejected):
+            parse_positive_float(bad_num, default=0.5, field_name="track_lin_vel_xy.std")
+
+    with pytest.raises(SpecRejected):
+        parse_positive_float(-0.1, default=0.5, field_name="track_lin_vel_xy.std")
+    with pytest.raises(SpecRejected):
+        parse_limit_angle(0.0)
+    with pytest.raises(SpecRejected):
+        parse_limit_angle(math.pi + 0.1)
+    assert parse_limit_angle(math.pi) == pytest.approx(math.pi)
+
+    with pytest.raises(SpecRejected) as exc_quat:
+        parse_quat({"w": 0.0, "x": 0.0, "y": 0.0, "z": 0.0}, field_name="scene.robot_init.orientation")
+    assert exc_quat.value.target == "scene.robot_init.orientation"
+
+    with pytest.raises(SpecRejected) as exc_vec:
+        parse_vec3({"x": 0.0, "y": 0.25, "z": 0.25}, default=(0.25, 0.25, 0.25), field_name="half", positive=True)
+    assert exc_vec.value.target == "half.x"
+
+    # reject_unsupported_scene_fields also catches zero quat and non-positive timestep
+    with pytest.raises(SpecRejected) as exc_scene_quat:
+        reject_unsupported_scene_fields(
+            {"robot_init": {"orientation": {"w": 0.0, "x": 0.0, "y": 0.0, "z": 0.0}}}
+        )
+    assert exc_scene_quat.value.target == "scene.robot_init.orientation"
+
+    with pytest.raises(SpecRejected) as exc_scene_ts:
+        reject_unsupported_scene_fields({"physics": {"timestep": 0.0}})
+    assert exc_scene_ts.value.target == "scene.physics.timestep"

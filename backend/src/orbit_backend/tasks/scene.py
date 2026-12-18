@@ -6,9 +6,10 @@ remain ModelRevision ParameterOverrides — never scene fields.
 
 from __future__ import annotations
 
+import math
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, ValidationInfo, field_validator, model_validator
 
 from orbit_backend.domain import DomainModel
 
@@ -27,6 +28,13 @@ class SceneQuat(DomainModel):
     y: float = 0.0
     z: float = 0.0
 
+    @model_validator(mode="after")
+    def _non_zero_norm(self) -> SceneQuat:
+        norm_sq = self.w * self.w + self.x * self.x + self.y * self.y + self.z * self.z
+        if not math.isfinite(norm_sq) or norm_sq <= 1e-12:
+            raise ValueError("quaternion must be non-zero (w^2 + x^2 + y^2 + z^2 > 1e-12)")
+        return self
+
 
 class SceneGround(DomainModel):
     size_x: float = Field(10.0, gt=0)
@@ -38,6 +46,14 @@ class SceneRobotInit(DomainModel):
     position: SceneVec3 = Field(default_factory=SceneVec3)
     orientation: SceneQuat = Field(default_factory=SceneQuat)
     joint_positions: dict[str, float] = Field(default_factory=dict)
+
+    @field_validator("joint_positions")
+    @classmethod
+    def _finite_joint_positions(cls, value: dict[str, float]) -> dict[str, float]:
+        for joint_name, pos in value.items():
+            if isinstance(pos, bool) or not math.isfinite(float(pos)):
+                raise ValueError(f"joint_positions[{joint_name!r}] must be finite")
+        return value
 
 
 class SceneBoxObstacle(DomainModel):
@@ -87,14 +103,22 @@ class SceneRandomization(DomainModel):
 
     @field_validator("friction_range", "gravity_z_range", "robot_xy_range")
     @classmethod
-    def _pair_range(cls, value: list[float] | None) -> list[float] | None:
+    def _pair_range(
+        cls,
+        value: list[float] | None,
+        info: ValidationInfo,
+    ) -> list[float] | None:
         if value is None:
             return None
         if len(value) != 2:
             raise ValueError("randomization ranges must be [low, high]")
         low, high = float(value[0]), float(value[1])
+        if not (math.isfinite(low) and math.isfinite(high)):
+            raise ValueError("randomization range values must be finite")
         if low > high:
             raise ValueError("randomization range low must be <= high")
+        if info.field_name == "friction_range" and low < 0.0:
+            raise ValueError("friction_range low must be >= 0")
         return [low, high]
 
 

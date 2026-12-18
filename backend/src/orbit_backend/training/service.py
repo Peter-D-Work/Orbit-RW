@@ -12,6 +12,7 @@ from hmac import compare_digest
 from pathlib import Path
 from typing import Any, Literal
 
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from orbit_backend.config import Settings
@@ -33,12 +34,22 @@ from orbit_backend.domain import (
     utcnow,
 )
 from orbit_backend.envdiag.service import resolve_engine_root
+from orbit_backend.mjcf.errors import InvalidMjcfPackage
+from orbit_backend.mjcf.overrides import OverrideError
+from orbit_backend.mjcf.service import ModelImportService
 from orbit_backend.storage.artifacts import ArtifactStore
-from orbit_backend.tasks.binding import TaskRoleBinding, binding_to_hash_dict
+from orbit_backend.tasks.binding import (
+    TaskRoleBinding,
+    binding_to_hash_dict,
+    evaluate_role_binding,
+)
+from orbit_backend.tasks.registry import TASK_SECTIONS
 from orbit_backend.tasks.scene import TaskScene, scene_to_hash_dict
+from orbit_backend.tasks.validate import validate_task_against_model
 from orbit_backend.training.capabilities import (
     CapabilityRejection,
     check_algorithm_profile,
+    check_backend_id,
     check_task_capabilities,
 )
 from orbit_backend.training.errors import (
@@ -196,15 +207,16 @@ class ExperimentService:
         algo = Repository(self._session, AlgorithmProfile).get(spec.algorithm_profile_id)
         if model_rev is None or task_rev is None or algo is None:
             raise TrainingConfigError("experiment references missing model/task/algorithm")
-        if model_rev.compiled_mjcf_artifact_id is None:
-            raise TrainingConfigError("model revision has no compiled MJCF")
 
-        compiled = Repository(self._session, Artifact).get(model_rev.compiled_mjcf_artifact_id)
-        if compiled is None:
-            raise TrainingConfigError("compiled MJCF artifact missing")
+        compiled = (
+            Repository(self._session, Artifact).get(model_rev.compiled_mjcf_artifact_id)
+            if model_rev.compiled_mjcf_artifact_id is not None
+            else None
+        )
         model_assets_dir = self._resolve_model_assets_dir(model_rev)
 
         task_snap = task_revision_snapshot(task_rev)
+        algo_snap = algo.model_dump(mode="json")
         snapshot: dict[str, Any] = {
             "project_id": spec.project_id,
             "experiment_spec_id": spec.id,
@@ -214,26 +226,26 @@ class ExperimentService:
             "task_revision_id": spec.task_revision_id,
             "backend_id": spec.backend_id,
             "algorithm_profile_id": spec.algorithm_profile_id,
-            "algorithm": algo.model_dump(mode="json"),
+            "algorithm": algo_snap,
             "num_envs": num_envs,
             "max_iterations": max_iterations,
             "save_interval": spec.save_interval,
             "seed": spec.seed,
             "task_revision": task_snap,
             "scene": task_snap["scene"],
-            "compiled_mjcf_relative_path": compiled.relative_path,
+            "compiled_mjcf_relative_path": compiled.relative_path if compiled is not None else None,
             "model_assets_dir": str(model_assets_dir) if model_assets_dir is not None else None,
         }
 
-        rejection = check_task_capabilities(
-            task_snap,
-            engine_root=self._settings.engine_root,
+        rejection = self._validate_run_preflight(
+            spec=spec,
+            model_rev=model_rev,
+            task_rev=task_rev,
+            task_snap=task_snap,
+            algo_snap=algo_snap,
+            save_interval=spec.save_interval,
+            backend_id=spec.backend_id,
         )
-        if rejection is None:
-            rejection = check_algorithm_profile(
-                snapshot["algorithm"],
-                save_interval=spec.save_interval,
-            )
         if rejection is not None:
             return self._create_rejected_run(
                 spec=spec,
@@ -244,6 +256,8 @@ class ExperimentService:
                 snapshot=snapshot,
                 rejection=rejection,
             )
+
+        assert compiled is not None
 
         if kind == "train":
             self._assert_smoke_gate(experiment_id)
@@ -422,7 +436,9 @@ class ExperimentService:
         output_dir.mkdir(parents=True, exist_ok=True)
         snapshot["output_dir"] = str(output_dir)
 
-        task_snap = snapshot["task_revision"]
+        model_rev = Repository(self._session, ModelRevision).get(spec.model_revision_id)
+        task_rev = Repository(self._session, TaskRevision).get(spec.task_revision_id)
+        task_snap = snapshot.get("task_revision")
         algo_snap = snapshot.get("algorithm")
         if algo_snap is None:
             algo = Repository(self._session, AlgorithmProfile).get(spec.algorithm_profile_id)
@@ -430,15 +446,15 @@ class ExperimentService:
                 algo_snap = algo.model_dump(mode="json")
                 snapshot["algorithm"] = algo_snap
         save_interval = snapshot.get("save_interval", spec.save_interval)
-        rejection = check_task_capabilities(
-            task_snap,
-            engine_root=self._settings.engine_root,
+        rejection = self._validate_run_preflight(
+            spec=spec,
+            model_rev=model_rev,
+            task_rev=task_rev,
+            task_snap=task_snap if isinstance(task_snap, dict) else {},
+            algo_snap=algo_snap,
+            save_interval=save_interval,
+            backend_id=snapshot.get("backend_id", spec.backend_id),
         )
-        if rejection is None:
-            rejection = check_algorithm_profile(
-                algo_snap,
-                save_interval=save_interval,
-            )
         if rejection is not None:
             self._apply_rejection_payload(snapshot=snapshot, output_dir=output_dir, rejection=rejection)
             Repository(self._session, ExperimentRun).update(
@@ -671,6 +687,190 @@ class ExperimentService:
         self.get_run(run_id)
         return Repository(self._session, Checkpoint).find(run_id=run_id, limit=10_000)
 
+    def _validate_run_preflight(
+        self,
+        *,
+        spec: ExperimentSpec,
+        model_rev: ModelRevision | None,
+        task_rev: TaskRevision | None,
+        task_snap: dict[str, Any],
+        algo_snap: dict[str, Any] | None,
+        save_interval: int | None,
+        backend_id: str | None = None,
+    ) -> CapabilityRejection | None:
+        """Unified Model + Task + Role Binding + Capability + Algorithm + Backend gate."""
+        effective_backend = backend_id if backend_id is not None else spec.backend_id
+        backend_rej = check_backend_id(effective_backend)
+        if backend_rej is None and effective_backend != spec.backend_id:
+            backend_rej = check_backend_id(spec.backend_id)
+        if backend_rej is not None:
+            return backend_rej
+
+        # 2. Model ownership, validation_status == "valid", compiled MJCF, and compile check.
+        if model_rev is None:
+            return CapabilityRejection(
+                code="MODEL_INVALID",
+                message=f"model revision not found: {spec.model_revision_id}",
+                target="model_revision_id",
+            )
+        robot = Repository(self._session, RobotModel).get(model_rev.model_id)
+        if robot is None or robot.project_id != spec.project_id:
+            return CapabilityRejection(
+                code="MODEL_INVALID",
+                message="model revision does not belong to experiment project",
+                target="model_revision_id",
+            )
+        if model_rev.validation_status != "valid":
+            return CapabilityRejection(
+                code="MODEL_INVALID",
+                message=(
+                    f"model revision validation_status must be 'valid' "
+                    f"(got {model_rev.validation_status!r})"
+                ),
+                target="model_revision_id",
+            )
+        if model_rev.compiled_mjcf_artifact_id is None:
+            return CapabilityRejection(
+                code="MODEL_INVALID",
+                message="model revision has no compiled MJCF artifact",
+                target="model_revision_id",
+            )
+        compiled = Repository(self._session, Artifact).get(model_rev.compiled_mjcf_artifact_id)
+        if compiled is None or not self._store.resolve(compiled.relative_path).is_file():
+            return CapabilityRejection(
+                code="MODEL_INVALID",
+                message="compiled MJCF artifact is missing",
+                target="model_revision_id",
+            )
+
+        importer = ModelImportService(self._session, self._store)
+        try:
+            validated_model = importer.validate_revision(
+                model_id=model_rev.model_id,
+                revision_id=model_rev.id,
+                backend_id=effective_backend,
+            )
+        except (LookupError, InvalidMjcfPackage, OverrideError, OSError, ValueError) as exc:
+            return CapabilityRejection(
+                code="MODEL_INVALID",
+                message=f"model revision failed to compile: {exc}",
+                target="model_revision_id",
+            )
+        if validated_model["validation_status"] != "valid":
+            model_errors = [
+                item.get("message")
+                for item in validated_model.get("diagnostics") or []
+                if isinstance(item, dict) and item.get("level") == "ERROR" and item.get("message")
+            ]
+            detail = model_errors[0] if model_errors else "model revision compile validation failed"
+            return CapabilityRejection(
+                code="MODEL_INVALID",
+                message=str(detail),
+                target="model_revision_id",
+            )
+        structure = validated_model["structure"]
+
+        # 3. Task ownership, schema integrity, and Task <-> Model static validation.
+        if task_rev is None:
+            return CapabilityRejection(
+                code="TASK_INVALID",
+                message=f"task revision not found: {spec.task_revision_id}",
+                target="task_revision_id",
+            )
+        task_def = Repository(self._session, TaskDefinition).get(task_rev.task_id)
+        if task_def is None or task_def.project_id != spec.project_id:
+            return CapabilityRejection(
+                code="TASK_INVALID",
+                message="task revision does not belong to experiment project",
+                target="task_revision_id",
+            )
+        try:
+            effective_task = TaskRevision.model_validate(task_snap)
+        except ValidationError as exc:
+            first = exc.errors()[0] if exc.errors() else {"loc": ("task_revision",), "msg": str(exc)}
+            loc = ".".join(str(part) for part in first.get("loc", ("task_revision",)))
+            return CapabilityRejection(
+                code="TASK_INVALID",
+                message=f"task snapshot invalid: {first.get('msg', str(exc))}",
+                target=loc or "task_revision",
+            )
+
+        task_validation = validate_task_against_model(
+            effective_task,
+            structure,
+            plugins_root=self._settings.plugins_root,
+        )
+        if task_validation.status != "valid":
+            errors = [item for item in task_validation.diagnostics if item.level == "ERROR"]
+            first_err = errors[0] if errors else None
+            if first_err is not None and first_err.code == "unknown_component_type":
+                ctype = _component_type_for_target(effective_task, first_err.target) or first_err.target
+                return CapabilityRejection(
+                    code="UNKNOWN_COMPONENT",
+                    message=first_err.message,
+                    target=ctype,
+                )
+            if first_err is not None and first_err.code.startswith("plugin_"):
+                cap_rej = check_task_capabilities(
+                    task_snap,
+                    engine_root=self._settings.engine_root,
+                )
+                if cap_rej is not None:
+                    return cap_rej
+            return CapabilityRejection(
+                code="TASK_INVALID",
+                message=(
+                    f"{first_err.code}: {first_err.message}"
+                    if first_err is not None
+                    else "task revision failed validation against model"
+                ),
+                target=first_err.target if first_err is not None else "task_revision",
+            )
+
+        # 4. Role binding evaluation (reject unbound and invalid).
+        binding = effective_task.role_binding
+        if not isinstance(binding, TaskRoleBinding):
+            binding = TaskRoleBinding.model_validate(binding)
+        binding_eval = evaluate_role_binding(
+            binding,
+            structure,
+            task=effective_task,
+            observation_dim=task_validation.observation_dim,
+            action_dim=task_validation.action_dim,
+        )
+        if binding_eval.status != "valid":
+            if binding_eval.status == "unbound":
+                return CapabilityRejection(
+                    code="ROLE_BINDING_UNBOUND",
+                    message="task role_binding is unbound; bind robot roles before launching training",
+                    target="role_binding",
+                )
+            binding_errors = [item for item in binding_eval.diagnostics if item.level == "ERROR"]
+            first_b = binding_errors[0] if binding_errors else None
+            return CapabilityRejection(
+                code="ROLE_BINDING_INVALID",
+                message=(
+                    f"{first_b.code}: {first_b.message}"
+                    if first_b is not None
+                    else "task role_binding is invalid for bound model revision"
+                ),
+                target=first_b.target if first_b is not None else "role_binding",
+            )
+
+        # 5. Engine capability gate.
+        cap_rejection = check_task_capabilities(
+            task_snap,
+            engine_root=self._settings.engine_root,
+        )
+        if cap_rejection is not None:
+            return cap_rejection
+
+        # 6. Algorithm profile validation.
+        return check_algorithm_profile(
+            algo_snap,
+            save_interval=save_interval,
+        )
+
     def _create_rejected_run(
         self,
         *,
@@ -808,6 +1008,25 @@ class ExperimentService:
             "--output-dir",
             str(output_dir),
         ]
+
+
+def _component_type_for_target(task: TaskRevision, target: str) -> str | None:
+    """Resolve ``component_type`` from a validation target such as ``rewards[0].mystery``."""
+    bracket = target.find("[")
+    close = target.find("]", bracket + 1) if bracket > 0 else -1
+    if bracket <= 0 or close <= bracket + 1:
+        return None
+    section = target[:bracket]
+    if section not in TASK_SECTIONS:
+        return None
+    index_raw = target[bracket + 1 : close]
+    if not index_raw.isdigit():
+        return None
+    items = getattr(task, section, None)
+    idx = int(index_raw)
+    if isinstance(items, list) and 0 <= idx < len(items):
+        return items[idx].component_type
+    return None
 
 
 def _dependency_versions() -> dict[str, str]:

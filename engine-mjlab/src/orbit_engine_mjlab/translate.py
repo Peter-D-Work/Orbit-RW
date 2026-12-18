@@ -66,10 +66,14 @@ from orbit_engine_mjlab.translate_checks import (
     collect_mjcf_assets,
     compute_curriculum_weight,
     float_pair,
+    parse_finite_float,
+    parse_limit_angle,
     parse_positive_float,
+    parse_quat,
     parse_reward_weight_curriculum,
     parse_scale_range,
     parse_scene_randomization,
+    parse_vec3,
     reject_unsupported_scene_fields,
     resolve_decimation,
     resolve_max_episode_steps,
@@ -533,9 +537,26 @@ def _robot_entity_cfg(spec: SmokeSpec) -> EntityCfg:
 
     init_joint_pos: dict[str, float]
     if joint_positions:
-        init_joint_pos = {str(k): float(v) for k, v in joint_positions.items()}
+        init_joint_pos = {
+            str(k): parse_finite_float(
+                v,
+                default=0.0,
+                field_name=f"scene.robot_init.joint_positions.{k}",
+            )
+            for k, v in joint_positions.items()
+        }
     else:
         init_joint_pos = {".*": 0.0}
+
+    init_pos = parse_vec3(
+        position,
+        default=(0.0, 0.0, 0.0),
+        field_name="scene.robot_init.position",
+    )
+    init_rot = parse_quat(
+        orientation,
+        field_name="scene.robot_init.orientation",
+    )
 
     assets = collect_mjcf_assets(
         mjcf_path,
@@ -551,17 +572,8 @@ def _robot_entity_cfg(spec: SmokeSpec) -> EntityCfg:
     return EntityCfg(
         spec_fn=spec_fn,
         init_state=EntityCfg.InitialStateCfg(
-            pos=(
-                float(position.get("x", 0.0)),
-                float(position.get("y", 0.0)),
-                float(position.get("z", 0.0)),
-            ),
-            rot=(
-                float(orientation.get("w", 1.0)),
-                float(orientation.get("x", 0.0)),
-                float(orientation.get("y", 0.0)),
-                float(orientation.get("z", 0.0)),
-            ),
+            pos=init_pos,
+            rot=init_rot,
             joint_pos=init_joint_pos,
             joint_vel={".*": 0.0},
         ),
@@ -578,22 +590,14 @@ def _box_obstacle_entity(obstacle: dict[str, Any]) -> EntityCfg:
     position = obstacle.get("position") or {}
     half = obstacle.get("half_extents") or {}
     orientation = obstacle.get("orientation") or {}
-    pos = (
-        float(position.get("x", 0.0)),
-        float(position.get("y", 0.0)),
-        float(position.get("z", 0.0)),
+    pos = parse_vec3(position, default=(0.0, 0.0, 0.0), field_name=f"scene.obstacles.{name}.position")
+    size = parse_vec3(
+        half,
+        default=(0.25, 0.25, 0.25),
+        field_name=f"scene.obstacles.{name}.half_extents",
+        positive=True,
     )
-    size = (
-        float(half.get("x", 0.25)),
-        float(half.get("y", 0.25)),
-        float(half.get("z", 0.25)),
-    )
-    quat = (
-        float(orientation.get("w", 1.0)),
-        float(orientation.get("x", 0.0)),
-        float(orientation.get("y", 0.0)),
-        float(orientation.get("z", 0.0)),
-    )
+    quat = parse_quat(orientation, field_name=f"scene.obstacles.{name}.orientation")
 
     def spec_fn() -> mujoco.MjSpec:
         spec = mujoco.MjSpec()
@@ -617,8 +621,16 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
     scene_rand = parse_scene_randomization(scene)
 
     physics = scene.get("physics") or {}
-    gravity = physics.get("gravity") or {}
-    timestep = float(physics.get("timestep", 0.005))
+    gravity = parse_vec3(
+        physics.get("gravity"),
+        default=(0.0, 0.0, -9.81),
+        field_name="scene.physics.gravity",
+    )
+    timestep = parse_positive_float(
+        physics.get("timestep"),
+        default=0.005,
+        field_name="scene.physics.timestep",
+    )
     decimation = resolve_decimation(task, timestep=timestep)
 
     catalog = extract_mjcf_names(spec.compiled_mjcf_path)
@@ -681,7 +693,11 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
         _require_supported(ctype)
         params = item.get("params") or {}
         name = str(item.get("name") or ctype)
-        scale = float(params.get("scale", 1.0))
+        scale = parse_finite_float(
+            params.get("scale"),
+            default=1.0,
+            field_name=f"observations.{name}.scale",
+        )
         if ctype == "joint_pos":
             joint_names = _string_list(params.get("joint_names"), default=controlled_joints)
             obs_terms[name] = ObservationTermCfg(
@@ -808,7 +824,11 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
             )
             if not joint_targets:
                 raise SpecRejected("BINDING_INCOMPLETE", "joint_position requires actuators", ctype)
-            scale = float(params.get("scale", 0.5))
+            scale = parse_finite_float(
+                params.get("scale"),
+                default=0.5,
+                field_name=f"actions.{name}.scale",
+            )
             use_default_offset = bool(params.get("use_default_offset", True))
             actions[name] = JointPositionActionCfg(
                 entity_name=_ROBOT_ENTITY,
@@ -828,7 +848,11 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
             )
             if not joint_targets:
                 raise SpecRejected("BINDING_INCOMPLETE", "joint_effort requires actuators", ctype)
-            scale = float(params.get("scale", 1.0))
+            scale = parse_finite_float(
+                params.get("scale"),
+                default=1.0,
+                field_name=f"actions.{name}.scale",
+            )
             actions[name] = JointEffortActionCfg(
                 entity_name=_ROBOT_ENTITY,
                 actuator_names=tuple(joint_targets),
@@ -847,7 +871,11 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
         _require_supported(ctype)
         params = item.get("params") or {}
         name = str(item.get("name") or ctype)
-        weight = float(item.get("weight", 1.0))
+        weight = parse_finite_float(
+            item.get("weight"),
+            default=1.0,
+            field_name=f"rewards.{name}.weight",
+        )
         if ctype == "constant_reward":
             value = check_constant_reward_gpu_params(params)
             rewards[name] = RewardTermCfg(
@@ -862,7 +890,11 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                     "track_lin_vel_xy requires a uniform_velocity command",
                     ctype,
                 )
-            std = float(params.get("std", 0.5))
+            std = parse_positive_float(
+                params.get("std"),
+                default=0.5,
+                field_name="track_lin_vel_xy.std",
+            )
             is_root, asset_cfg = _resolve_body_binding(params, component_type=ctype)
             rewards[name] = RewardTermCfg(
                 func=track_linear_velocity if is_root else body_track_linear_velocity,
@@ -880,7 +912,11 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                     "track_ang_vel_z requires a uniform_velocity command",
                     ctype,
                 )
-            std = float(params.get("std", 0.5))
+            std = parse_positive_float(
+                params.get("std"),
+                default=0.5,
+                field_name="track_ang_vel_z.std",
+            )
             is_root, asset_cfg = _resolve_body_binding(params, component_type=ctype)
             rewards[name] = RewardTermCfg(
                 func=track_angular_velocity if is_root else body_track_angular_velocity,
@@ -981,7 +1017,11 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
         if ctype == "time_out":
             terminations[name] = TerminationTermCfg(func=time_out, time_out=True)
         elif ctype == "bad_orientation":
-            limit_angle = float(params.get("limit_angle", 1.0))
+            limit_angle = parse_limit_angle(
+                params.get("limit_angle"),
+                default=1.0,
+                field_name="bad_orientation.limit_angle",
+            )
             is_root, asset_cfg = _resolve_body_binding(params, component_type=ctype)
             terminations[name] = TerminationTermCfg(
                 func=bad_orientation if is_root else body_bad_orientation,
@@ -1027,7 +1067,11 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
 
     reset = scene.get("reset") or {}
     if isinstance(reset, dict) and reset.get("fall_height") is not None:
-        fall_height = float(reset["fall_height"])
+        fall_height = parse_finite_float(
+            reset["fall_height"],
+            default=-0.5,
+            field_name="scene.reset.fall_height",
+        )
         is_root, fall_asset_cfg = _resolve_body_binding({}, component_type="fall_height")
         terminations.setdefault(
             "fall_height",
@@ -1223,7 +1267,17 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
             entities[key] = _box_obstacle_entity(obstacle)
 
     ground = scene.get("ground") or {}
-    env_spacing = max(float(ground.get("size_x", 10.0)), float(ground.get("size_y", 10.0))) / 4.0
+    size_x = parse_positive_float(
+        ground.get("size_x"),
+        default=10.0,
+        field_name="scene.ground.size_x",
+    )
+    size_y = parse_positive_float(
+        ground.get("size_y"),
+        default=10.0,
+        field_name="scene.ground.size_y",
+    )
+    env_spacing = max(size_x, size_y) / 4.0
     env_spacing = max(env_spacing, 2.0)
 
     base_body = str(binding.get("base_body") or "base")
@@ -1251,11 +1305,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
             njmax=128,
             mujoco=MujocoCfg(
                 timestep=timestep,
-                gravity=(
-                    float(gravity.get("x", 0.0)),
-                    float(gravity.get("y", 0.0)),
-                    float(gravity.get("z", -9.81)),
-                ),
+                gravity=gravity,
             ),
         ),
         viewer=ViewerConfig(

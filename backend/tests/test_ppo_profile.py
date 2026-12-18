@@ -17,10 +17,7 @@ from orbit_backend.db.engine import session_scope
 from orbit_backend.db.repository import Repository
 from orbit_backend.domain import (
     AlgorithmProfile,
-    Artifact,
     ExperimentRun,
-    ModelRevision,
-    RobotModel,
     TaskComponentRef,
     TaskDefinition,
     TaskRevision,
@@ -60,12 +57,14 @@ def _seed_experiment(
 ) -> dict[str, str]:  # type: ignore[no-untyped-def]
     project = client.post("/api/v1/projects", json={"name": "ppo-profile-proj"}).json()
     project_id = project["id"]
+    model_resp = client.post(
+        f"/api/v1/projects/{project_id}/models",
+        data={"created_by": "gui", "name": "bot"},
+        files={"file": ("robot.xml", MINIMAL_MJCF.encode("utf-8"), "application/xml")},
+    )
+    assert model_resp.status_code == 201, model_resp.text
+    model_body = model_resp.json()
     factory = client.app.state.session_factory
-    store = client.app.state.artifact_store
-    rel = f"{project_id}/models/m1/compiled.xml"
-    abs_path = store.root / rel
-    abs_path.parent.mkdir(parents=True, exist_ok=True)
-    abs_path.write_text(MINIMAL_MJCF, encoding="utf-8")
 
     algo_id = "ppo_default"
     with session_scope(factory) as session:
@@ -73,24 +72,6 @@ def _seed_experiment(
             Repository(session, AlgorithmProfile).add(algorithm_profile)
             algo_id = algorithm_profile.id
 
-        bundle = Repository(session, Artifact).add(
-            Artifact(kind="mjcf_bundle", relative_path=f"{project_id}/robot.xml", size_bytes=1, sha256=SHA)
-        )
-        compiled = Repository(session, Artifact).add(
-            Artifact(kind="compiled_mjcf", relative_path=rel, size_bytes=len(MINIMAL_MJCF), sha256=SHA)
-        )
-        robot = Repository(session, RobotModel).add(
-            RobotModel(project_id=project_id, name="bot", base_asset_bundle_id=bundle.id)
-        )
-        mrev = Repository(session, ModelRevision).add(
-            ModelRevision(
-                model_id=robot.id,
-                revision_number=1,
-                compiled_mjcf_artifact_id=compiled.id,
-                content_sha256=SHA,
-                created_by="gui",
-            )
-        )
         task = Repository(session, TaskDefinition).add(
             TaskDefinition(project_id=project_id, name="ppo_task")
         )
@@ -130,7 +111,7 @@ def _seed_experiment(
         )
         ids = {
             "project_id": project_id,
-            "model_revision_id": mrev.id,
+            "model_revision_id": model_body["revision_id"],
             "task_revision_id": trev.id,
         }
 

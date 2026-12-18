@@ -7,6 +7,7 @@ items (level/code/message/target) without launching GPU simulation.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -24,6 +25,26 @@ from orbit_backend.tasks.registry import (
 )
 
 ValidationLevel = Literal["ERROR", "WARNING"]
+
+_DT_TOL = 1e-6
+
+# (component_type, param_name) -> non_negative (True requires low >= 0.0)
+_RANGE_PAIR_PARAMS: dict[tuple[str, str], bool] = {
+    ("uniform_velocity", "lin_vel_x"): False,
+    ("uniform_velocity", "lin_vel_y"): False,
+    ("uniform_velocity", "ang_vel_z"): False,
+    ("reset_joints", "position_range"): False,
+    ("joint_friction_randomize", "friction_scale"): True,
+    ("actuator_gain_randomize", "gain_scale"): True,
+}
+
+_POSITIVE_FLOAT_PARAMS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("track_lin_vel_xy", "std"),
+        ("track_ang_vel_z", "std"),
+        ("undesired_contacts", "force_threshold"),
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -76,11 +97,27 @@ def validate_task_against_model(
     obs_dim = 0
     action_dim = 0
     last_action_slots: list[str] = []
+    reward_names = {item.name for item in task.rewards}
+
+    _validate_task_timing(task, diagnostics=diagnostics)
 
     for section in TASK_SECTIONS:
         components: list[TaskComponentRef] = getattr(task, section)
         for index, component in enumerate(components):
             target = f"{section}[{index}].{component.name}"
+            if component.weight is not None and (
+                isinstance(component.weight, bool)
+                or not isinstance(component.weight, (int, float))
+                or not math.isfinite(float(component.weight))
+            ):
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code="non_finite_weight",
+                        message="component weight must be a finite number",
+                        target=f"{target}.weight",
+                    )
+                )
             resolved = _resolve_component(
                 component,
                 section=section,
@@ -93,7 +130,13 @@ def validate_task_against_model(
                 continue
 
             params = dict(component.params)
-            _validate_params(resolved, params, target=target, diagnostics=diagnostics)
+            _validate_params(
+                resolved,
+                params,
+                reward_names=reward_names,
+                target=target,
+                diagnostics=diagnostics,
+            )
             resolved_refs = _resolve_and_check_refs(
                 resolved,
                 params,
@@ -449,10 +492,87 @@ def _resolve_component(
     return builtin
 
 
+def _validate_task_timing(
+    task: TaskRevision,
+    *,
+    diagnostics: list[ValidationItem],
+) -> None:
+    scene = task.scene
+    if isinstance(scene, dict):
+        physics = scene.get("physics")
+        raw_timestep = physics.get("timestep", 0.005) if isinstance(physics, dict) else 0.005
+    else:
+        raw_timestep = scene.physics.timestep
+
+    control_dt_ok = (
+        not isinstance(task.control_dt, bool)
+        and isinstance(task.control_dt, (int, float))
+        and math.isfinite(float(task.control_dt))
+        and float(task.control_dt) > 0.0
+    )
+    if not control_dt_ok:
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code="invalid_control_dt",
+                message=f"control_dt must be a positive finite number (got {task.control_dt!r})",
+                target="control_dt",
+            )
+        )
+
+    timestep_ok = (
+        not isinstance(raw_timestep, bool)
+        and isinstance(raw_timestep, (int, float))
+        and math.isfinite(float(raw_timestep))
+        and float(raw_timestep) > 0.0
+    )
+    if not timestep_ok:
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code="invalid_timestep",
+                message=f"scene.physics.timestep must be a positive finite number (got {raw_timestep!r})",
+                target="scene.physics.timestep",
+            )
+        )
+
+    decimation_ok = (
+        not isinstance(task.decimation, bool)
+        and isinstance(task.decimation, int)
+        and task.decimation >= 1
+    )
+    if not decimation_ok:
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code="invalid_decimation",
+                message=f"decimation must be a positive integer (got {task.decimation!r})",
+                target="decimation",
+            )
+        )
+
+    if control_dt_ok and timestep_ok and decimation_ok:
+        expected = float(raw_timestep) * float(task.decimation)
+        actual = float(task.control_dt)
+        if not math.isfinite(expected) or abs(actual - expected) > _DT_TOL:
+            diagnostics.append(
+                ValidationItem(
+                    level="ERROR",
+                    code="control_dt_mismatch",
+                    message=(
+                        f"control_dt ({actual}) must equal scene.physics.timestep * decimation "
+                        f"({float(raw_timestep)} * {task.decimation} = {expected})"
+                    ),
+                    target="control_dt",
+                )
+            )
+
+
 def _validate_params(
     component: BuiltinComponent,
     params: dict[str, Any],
     *,
+    reward_names: set[str],
     target: str,
     diagnostics: list[ValidationItem],
 ) -> None:
@@ -467,6 +587,7 @@ def _validate_params(
                     target=f"{target}.params.{key}",
                 )
             )
+    valid_keys: set[str] = set()
     for key, spec in schema.items():
         if key not in params:
             if spec.required and spec.default is None:
@@ -479,7 +600,17 @@ def _validate_params(
                     )
                 )
             continue
-        _check_param_type(spec, params[key], target=f"{target}.params.{key}", diagnostics=diagnostics)
+        if _check_param_type(spec, params[key], target=f"{target}.params.{key}", diagnostics=diagnostics):
+            valid_keys.add(key)
+
+    _validate_param_constraints(
+        component,
+        params,
+        valid_keys=valid_keys,
+        reward_names=reward_names,
+        target=target,
+        diagnostics=diagnostics,
+    )
 
 
 def _check_param_type(
@@ -488,7 +619,7 @@ def _check_param_type(
     *,
     target: str,
     diagnostics: list[ValidationItem],
-) -> None:
+) -> bool:
     expected = spec.type
     ok = False
     if expected == "float":
@@ -514,7 +645,27 @@ def _check_param_type(
                 target=target,
             )
         )
-        return
+        return False
+    if expected == "float" and not math.isfinite(float(value)):
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code="non_finite_param",
+                message=f"parameter must be a finite number (got {value!r})",
+                target=target,
+            )
+        )
+        return False
+    if expected == "float_list" and not all(math.isfinite(float(item)) for item in value):
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code="non_finite_param",
+                message="parameter list must contain only finite numbers",
+                target=target,
+            )
+        )
+        return False
     if expected == "string_list" and value == ["*"] and not spec.allow_star:
         diagnostics.append(
             ValidationItem(
@@ -524,6 +675,130 @@ def _check_param_type(
                 target=target,
             )
         )
+        return False
+    return True
+
+
+def _validate_param_constraints(
+    component: BuiltinComponent,
+    params: dict[str, Any],
+    *,
+    valid_keys: set[str],
+    reward_names: set[str],
+    target: str,
+    diagnostics: list[ValidationItem],
+) -> None:
+    ctype = component.component_type
+
+    for key in valid_keys:
+        param_target = f"{target}.params.{key}"
+        val = params[key]
+
+        if (ctype, key) in _RANGE_PAIR_PARAMS:
+            non_negative = _RANGE_PAIR_PARAMS[(ctype, key)]
+            if len(val) != 2:
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code="invalid_range",
+                        message=f"{key} must be a [low, high] pair of length 2",
+                        target=param_target,
+                    )
+                )
+            else:
+                low, high = float(val[0]), float(val[1])
+                if low > high:
+                    diagnostics.append(
+                        ValidationItem(
+                            level="ERROR",
+                            code="invalid_range",
+                            message=f"{key} low ({low}) must be <= high ({high})",
+                            target=param_target,
+                        )
+                    )
+                elif non_negative and low < 0.0:
+                    diagnostics.append(
+                        ValidationItem(
+                            level="ERROR",
+                            code="invalid_range",
+                            message=f"{key} low ({low}) must be >= 0.0",
+                            target=param_target,
+                        )
+                    )
+
+        if (ctype, key) in _POSITIVE_FLOAT_PARAMS and float(val) <= 0.0:
+            diagnostics.append(
+                ValidationItem(
+                    level="ERROR",
+                    code="param_out_of_range",
+                    message=f"{key} must be > 0 (got {val})",
+                    target=param_target,
+                )
+            )
+
+        if ctype == "bad_orientation" and key == "limit_angle":
+            angle = float(val)
+            if not (0.0 < angle <= math.pi):
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code="param_out_of_range",
+                        message=f"limit_angle must be in (0, pi] (got {angle})",
+                        target=param_target,
+                    )
+                )
+
+        if ctype == "time_out" and key == "max_episode_steps" and val < 1:
+            diagnostics.append(
+                ValidationItem(
+                    level="ERROR",
+                    code="param_out_of_range",
+                    message=f"max_episode_steps must be >= 1 (got {val})",
+                    target=param_target,
+                )
+            )
+
+    if ctype == "reward_weight_curriculum":
+        if "target_name" in valid_keys:
+            target_name = params["target_name"]
+            if target_name not in reward_names:
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code="unknown_reward_target",
+                        message=(
+                            f"reward_weight_curriculum target_name {target_name!r} "
+                            "does not match any reward in task.rewards"
+                        ),
+                        target=f"{target}.params.target_name",
+                    )
+                )
+        start_iter = 0
+        if "start_iteration" in valid_keys:
+            start_iter = int(params["start_iteration"])
+            if start_iter < 0:
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code="param_out_of_range",
+                        message=f"start_iteration must be >= 0 (got {start_iter})",
+                        target=f"{target}.params.start_iteration",
+                    )
+                )
+                start_iter = 0
+        if "end_iteration" in valid_keys:
+            end_iter = int(params["end_iteration"])
+            if end_iter < start_iter:
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code="param_out_of_range",
+                        message=(
+                            f"end_iteration ({end_iter}) must be >= start_iteration ({start_iter})"
+                        ),
+                        target=f"{target}.params.end_iteration",
+                    )
+                )
 
 
 def _resolve_and_check_refs(
