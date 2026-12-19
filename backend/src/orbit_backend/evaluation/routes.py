@@ -20,6 +20,8 @@ router = APIRouter(prefix="/api/v1", tags=["evaluation"])
 class EvaluationCreateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    record_video: bool = True
+    realtime: bool = False
     num_episodes: int = Field(default=1, ge=1, le=16)
     seed: int = 42
     max_steps: int = Field(default=250, ge=1, le=10_000)
@@ -70,6 +72,8 @@ def create_evaluation(
         evl = _service(request, session).start_evaluation(
             checkpoint_id=checkpoint_id,
             num_episodes=body.num_episodes,
+            record_video=body.record_video,
+            realtime=body.realtime,
             seed=body.seed,
             max_steps=body.max_steps,
             prefer_gpu=body.prefer_gpu,

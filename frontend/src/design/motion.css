@@ -26,6 +26,16 @@
     from { opacity: .65; }
     to { opacity: 1; }
   }
+  @keyframes task-loading {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  .task-context + main > .orbit-feedback[data-kind="loading"] {
+    animation: task-loading 100ms 150ms backwards;
+  }
+  .task-context + main {
+    animation: none;
+  }
 
   /* Animate only newly mounted content. The studio bar and canvas stay anchored. */
   :where(.ws > main, .ms-main, .hub-content > :not([hidden]), .training-studio-layout > section,

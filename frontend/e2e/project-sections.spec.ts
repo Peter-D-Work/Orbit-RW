@@ -48,9 +48,21 @@ for (const chinese of [true, false]) {
     };
     await page.goto("/projects/" + id);
     await expect(nav.locator("strong")).toHaveText(["1","6","6","1","0"]);
-    await expect(page.locator(".project-browser > .hub-entries a.hub-row")).toHaveCount(6);
+    await expect(nav.locator(".deck-mark")).toHaveCount(5);
+    await expect(page.locator(".feature-link")).toHaveAttribute("href", "/models/mdl_01/revisions/mr_1");
     await expect(page.locator(".studio-bar .project-nav")).toHaveCount(0);
     await capture("project");
+    // A document navigation would remount the bar and briefly reset the counts.
+    const bar = await nav.elementHandle();
+    for (let index = 0; index < 4; index++) {
+      await nav.getByRole("link").nth(index).click();
+      await nav.getByRole("link").nth(4).click();
+      await expect(page.getByTestId("policy-library")).toBeVisible();
+      await expect(page).toHaveURL(/\/policies$/);
+      expect(await bar!.evaluate(node => node.isConnected)).toBe(true);
+      await page.goBack();
+      await expect(nav.getByRole("link").nth(index)).toHaveAttribute("aria-current", "page");
+    }
     for (const [index, section] of ["models","tasks","experiments","training","policies"].entries()) {
       const tab = nav.getByRole("link").nth(index);
       await tab.click();
@@ -84,17 +96,24 @@ for (const chinese of [true, false]) {
       }
       if (section === "tasks") {
         await nav.getByRole("link").first().click();
+        const openImport = page.locator("#project-models [aria-haspopup=dialog]");
+        await openImport.click();
         await page.locator(".ws-import-form input:not([type=file])").fill("draft");
+        await page.keyboard.press("Escape");
         await nav.getByRole("link").nth(1).click();
         await nav.getByRole("link").first().click();
+        await openImport.click();
         await expect(page.locator(".ws-import-form input:not([type=file])")).toHaveValue("draft");
+        await page.keyboard.press("Escape");
       }
     }
     await page.emulateMedia({ reducedMotion: "reduce" });
     await page.setViewportSize({ width: 390, height: 844 });
     await nav.getByRole("link").nth(1).click();
     await expect(page.locator(".ws-task")).toHaveCount(6);
-    await page.locator(".ws-task a").first().focus();
+    await page.locator(".ws-tasks .hub-heading a").focus();
+    await page.keyboard.press("Tab");
+    await expect(page.locator(".ws-task a").first()).toBeFocused();
     await expect(page.locator(".ws-task a").first()).toHaveCSS("outline-style","solid");
     expect(await page.evaluate(() => document.getAnimations().length)).toBe(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);

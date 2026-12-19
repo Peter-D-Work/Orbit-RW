@@ -193,7 +193,7 @@ export function BindingStudioPage(props: Props) {
   }
 
   return (
-    <div className="ws binding-studio" data-testid="binding-studio">
+    <>
       <TaskContext {...props} current="Role Binding" training={training} revisionId={currentRevisionId} name={taskName} revisionNumber={revisionNumber}>
         {contentHash && <RevisionHistory {...props} revisionId={currentRevisionId} href={bindingStudioHref} />}
       </TaskContext>
@@ -298,6 +298,6 @@ export function BindingStudioPage(props: Props) {
           </div>
         ) : null}
       </main>
-    </div>
+    </>
   );
 }

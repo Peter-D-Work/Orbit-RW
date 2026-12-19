@@ -296,7 +296,7 @@ export function TrainingStudioPage(props: Props) {
   const createButton = (
     <Button variant="primary" disabled={busy || loading}
       onClick={() => { setCreating(true); setError(null); }}>
-      <span aria-hidden="true">+</span> <ActionLabel name="New experiment" />
+      <ActionLabel name="New experiment" />
     </Button>
   );
 
@@ -319,7 +319,7 @@ export function TrainingStudioPage(props: Props) {
   const kind = (run: ExperimentRun) => t(run.kind === "smoke" ? "Smoke" : "Training");
 
   return (
-    <div className="ws training-studio" data-testid="training-studio">
+    <>
       <TaskContext {...props} current="Training" training={training}>
         {creating && (
           <Button disabled={busy} onClick={() => { setCreating(false); selectExperiment(""); }}>
@@ -422,7 +422,12 @@ export function TrainingStudioPage(props: Props) {
                 <ActionLabel name="Runs" /> <Badge tone="violet">{runs.length}</Badge>
               </Button>
               <div>
-                <strong title={experiment.id}>{model ? `${t("Model")} · ${model.name}` : experiment.model_revision_id || experiment.id}</strong>
+                <strong title={experiment.id}>
+                  <svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.7" fill="none" strokeLinejoin="round" aria-label={t("Model")} role="img">
+                    <path d="M12 2 2 7v10l10 5 10-5V7L12 2Zm0 20V12L2 7m10 5 10-5"/>
+                  </svg>
+                  {model?.name || experiment.model_revision_id || experiment.id}
+                </strong>
                 <p className="ws-muted">{t("{0} envs · {1} iters", experiment.num_envs, experiment.max_iterations)}</p>
               </div>
               <div className="training-actions">
@@ -472,16 +477,18 @@ export function TrainingStudioPage(props: Props) {
                           <option key={run.id} value={run.id}>{t("Compare")} · …{run.id.slice(-10)}</option>)}
                       </select>
                     )}
+                    {(active || canResume || status === "pending_approval") && <>
                     <Button disabled={busy || status !== "running"} onClick={() => void onPause()}><ActionLabel name="Pause" /></Button>
                     <Button disabled={busy || !canResume} onClick={() => void onResume()}><ActionLabel name="Resume" /></Button>
                     <Button disabled={busy || !active} className="training-stop" onClick={() => void onStop()}><ActionLabel name="Stop" /></Button>
+                    </>}
                   </div>
                 </>}
               </div>
               {loadingRuns && <Feedback kind="loading">{t("Loading…")}</Feedback>}
               {!selected && !loadingRuns && !error && <Feedback kind="empty">{t("Start a run to collect metrics.")}</Feedback>}
               {selected && <>
-                <p className="ws-muted">{kind(selected)} · {selected.id} · {date(selected.created_at)}</p>
+                <p className="ws-muted run-stamp" title={selected.id}>{kind(selected)} · {date(selected.created_at)}</p>
                 {stale && <Feedback kind="error">{t("Metrics unavailable. Retrying…")}</Feedback>}
                 {pauseWarning && <p className="training-note" role="status">{t("Pause keeps GPU VRAM allocated (SIGSTOP).")}</p>}
                 {(status === "pending_approval" || approval?.status) && (
@@ -536,7 +543,7 @@ export function TrainingStudioPage(props: Props) {
           </>
         )}
       </main>
-    </div>
+    </>
   );
 }
 

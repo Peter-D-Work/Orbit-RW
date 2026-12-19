@@ -149,7 +149,7 @@ export function SceneStudioPage(props: Props) {
   }
 
   return (
-    <div className="ws scene-studio">
+    <>
       <TaskContext {...props} current="Scene" training={training} name={taskName} revisionNumber={revisionNumber}>
         {contentHash && <RevisionHistory {...props} href={sceneStudioHref} />}
       </TaskContext>
@@ -175,6 +175,7 @@ export function SceneStudioPage(props: Props) {
                 noValidate
                 data-testid="scene-form"
               >
+                <h3 className="scene-group">{t("Ground")}</h3>
                 <label className="scene-field scene-full">
                   <span>{t("Ground friction")}</span>
                   <NumericInput
@@ -185,9 +186,7 @@ export function SceneStudioPage(props: Props) {
                   />
                 </label>
                 <p className="scene-note" data-testid="ground-friction-notice">
-                  {t(
-                    "mjlab_warp (mjlab 1.3.0) only supports static ground.friction = 1.0. Use randomization.friction_range to vary ground friction.",
-                  )}
+                  {t("MJLab requires ground.friction = 1.0. Vary friction in domain randomization.")}
                 </p>
                 {frictionUnsupported ? (
                   <p
@@ -220,6 +219,7 @@ export function SceneStudioPage(props: Props) {
                     onChange={(event) => updateField("groundSizeY", event.target.value)}
                   />
                 </label>
+                <h3 className="scene-group">{t("Physics")}</h3>
                 <label className="scene-field">
                   <span>{t("Initial height (z)")}</span>
                   <NumericInput
@@ -248,22 +248,22 @@ export function SceneStudioPage(props: Props) {
                   />
                 </label>
 
-                <div className="scene-obstacles-header">
+                <div className="scene-obstacles-header scene-group">
                   <span>
                     {t("Obstacles ({0}/{1})", draft.obstacles.length, MAX_BOX_OBSTACLES)}
                   </span>
+                  <Button
+                    data-testid="add-obstacle"
+                    disabled={draft.obstacles.length >= MAX_BOX_OBSTACLES}
+                    onClick={() => {
+                      setValidationError(null);
+                      setDraft((current) => addObstacleDraft(current));
+                      reveal(draft.obstacles.length);
+                    }}
+                  >
+                    <span aria-hidden="true">＋</span>{t("Add obstacle")}
+                  </Button>
                 </div>
-                <Button
-                  data-testid="add-obstacle"
-                  disabled={draft.obstacles.length >= MAX_BOX_OBSTACLES}
-                  onClick={() => {
-                    setValidationError(null);
-                    setDraft((current) => addObstacleDraft(current));
-                    reveal(draft.obstacles.length);
-                  }}
-                >
-                  {t("Add obstacle")}
-                </Button>
 
                 {draft.obstacles.length === 0 ? (
                   <p className="scene-note">{t("No obstacles configured.")}</p>
@@ -388,11 +388,8 @@ export function SceneStudioPage(props: Props) {
                   </label>
                 </fieldset>
 
-                <fieldset
-                  className="scene-obstacle orbit-stack"
-                  data-testid="scene-preserved-fields"
-                >
-                  <legend>{t("Preserved task fields")}</legend>
+                <details className="scene-preserved" data-testid="scene-preserved-fields">
+                  <summary>{t("Preserved task fields")}</summary>
                   <dl className="scene-preserved-list">
                     <div>
                       <dt>{t("Initial position X / Y")}</dt>
@@ -430,7 +427,7 @@ export function SceneStudioPage(props: Props) {
                       <dd>{baseScene.reset.max_episode_steps ?? t("Default")}</dd>
                     </div>
                   </dl>
-                </fieldset>
+                </details>
 
                 <p className="ws-muted">
                   {t("Content hash:")} <code>{contentHash.slice(0, 12)}…</code>
@@ -454,6 +451,6 @@ export function SceneStudioPage(props: Props) {
           </div>
         ) : null}
       </main>
-    </div>
+    </>
   );
 }

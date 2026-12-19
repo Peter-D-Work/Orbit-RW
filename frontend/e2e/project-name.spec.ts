@@ -23,7 +23,7 @@ test("both project names stay stable through a delayed overview request", async 
   await expect.poll(() => requests).toBe(1);
   await expect(titles).toHaveText([project.name, project.name]);
   release();
-  await expect(page.locator(".hub-content")).toBeVisible();
+  await expect(page.locator(".feature-panel")).toBeVisible();
   expect(requests).toBe(1);
 
   await page.evaluate(() => sessionStorage.clear());

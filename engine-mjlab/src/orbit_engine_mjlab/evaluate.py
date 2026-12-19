@@ -1,4 +1,4 @@
-"""Single-env evaluation entry: trajectory.npz + rollout.mp4.
+"""Single-env evaluation entry: trajectory.npz + optional rollout.mp4.
 
 ``python -m orbit_engine_mjlab.evaluate --spec SPEC --output-dir OUT``
 """
@@ -9,6 +9,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import traceback
 from pathlib import Path
 from typing import Any
@@ -93,19 +94,21 @@ def run_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -
     env_cfg.viewer.width = 640
     env_cfg.viewer.height = 360
 
-    render_mode = "rgb_array"
+    record_video = raw.get("record_video", True)
+    render_mode = "rgb_array" if record_video else None
     env = ManagerBasedRlEnv(cfg=env_cfg, device=device, render_mode=render_mode)
     raw_env = env
     try:
-        video_folder = output_dir / "videos"
-        video_folder.mkdir(parents=True, exist_ok=True)
-        env = VideoRecorder(
-            env,
-            video_folder=video_folder,
-            step_trigger=lambda step: step == 0,
-            video_length=max_steps * num_episodes,
-            disable_logger=True,
-        )
+        if record_video:
+            video_folder = output_dir / "videos"
+            video_folder.mkdir(parents=True, exist_ok=True)
+            env = VideoRecorder(
+                env,
+                video_folder=video_folder,
+                step_trigger=lambda step: step == 0,
+                video_length=max_steps * num_episodes,
+                disable_logger=True,
+            )
         agent_cfg = build_ppo_runner_cfg(max_iterations=1, seed=seed)
         env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
         runner = MjlabOnPolicyRunner(env, _agent_cfg_dict(agent_cfg), str(output_dir / "rsl_rl"), device)
@@ -123,12 +126,15 @@ def run_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -
         reward_total = 0.0
         terminated = 0
         steps = 0
+        last_publish = 0.0
+        dt = float(raw_env.step_dt)
 
         with torch.inference_mode():
             for episode in range(num_episodes):
                 raw_env.reset(seed=(seed + episode) % 2147483648)
                 obs = env.get_observations()
                 for _ in range(max_steps):
+                    started = time.monotonic()
                     actions = policy(obs)
                     obs, reward, dones, extras = env.step(actions)
                     measured = _scalar(reward)
@@ -174,7 +180,20 @@ def run_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -
                             )
                     reward_rows.append(term_vec)
 
-                    if _scalar(dones, "sum"):
+                    done = bool(_scalar(dones, "sum"))
+                    now = time.monotonic()
+                    if body_names and (now - last_publish >= 1 / 30 or done or steps == max_steps * num_episodes):
+                        # Overwrite a single snapshot; slow viewers never stall the rollout.
+                        _atomic_write_json(output_dir / "live.json", {
+                            "step": steps, "episode": episode + 1, "dt": dt,
+                            "reward": measured, "terminations": terminated,
+                            "body_names": body_names, "body_pos": body_pos_rows[-1].tolist(),
+                            "body_quat": body_quat_rows[-1].tolist(), "joint_pos": jp.tolist(),
+                        })
+                        last_publish = now
+                    if raw.get("realtime"):
+                        time.sleep(max(0.0, dt - (time.monotonic() - started)))
+                    if done:
                         break
     finally:
         env.close()
@@ -195,7 +214,9 @@ def run_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -
 
     videos = sorted((output_dir / "videos").rglob("*.mp4")) if (output_dir / "videos").is_dir() else []
     video_out = output_dir / "rollout.mp4"
-    if videos:
+    if not record_video:
+        video_out = None
+    elif videos:
         video_out.write_bytes(videos[0].read_bytes())
     elif os.environ.get("ORBIT_EVAL_ALLOW_PLACEHOLDER_MP4") == "1":
         _write_minimal_mp4(video_out)
@@ -215,7 +236,7 @@ def run_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -
         "mujoco_gl": gl,
     }
     _atomic_write_json(output_dir / "summary.json", summary)
-    return {"ok": True, **summary, "trajectory_path": str(traj_path), "video_path": str(video_out)}
+    return {"ok": True, **summary, "trajectory_path": str(traj_path), "video_path": str(video_out) if video_out else None}
 
 
 def main(argv: list[str] | None = None) -> int:

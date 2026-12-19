@@ -1,8 +1,10 @@
 import { useT } from "../i18n";
 import { useEffect, useState } from "react";
-import { getProjectOverview, projectNameHint, type ApiError, type ProjectOverview } from "./api";
+import { ModelPortrait, featuredModel } from "./ModelPortrait";
+import { type ModelLibraryItem, getProjectOverview, projectNameHint, type ApiError, type ProjectOverview } from "./api";
 import { ProjectSections, projectSection } from "./ProjectSections";
 import { ProjectExperiments, useActiveRuns } from "./ProjectExperiments";
+import { PolicyLibraryPage } from "../policyLibrary/PolicyLibraryPage";
 import { listPolicies } from "../policyLibrary/api";
 import { listExperiments } from "../trainingStudio/api";
 import type { ExperimentSpec } from "../trainingStudio/types";
@@ -30,26 +32,30 @@ export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
   const [experimentError, setExperimentError] = useState(false);
   const [policies, setPolicies] = useState<number>();
   const active = section === "training";
-  const { entries, failed } = useActiveRuns(experiments, active);
+  const { entries, failed, latest } = useActiveRuns(experiments, active, section === "overview");
+  function sync() {
+    setSection(projectSection());
+    window.scrollTo(0, 0);
+  }
   useEffect(() => {
-    const sync = () => {
-      setSection(projectSection());
-      window.scrollTo(0, 0);
-    };
     window.addEventListener("hashchange", sync);
-    return () => window.removeEventListener("hashchange", sync);
+    window.addEventListener("popstate", sync);
+    return () => {
+      window.removeEventListener("popstate", sync);
+      window.removeEventListener("hashchange", sync);
+    };
   }, []);
 
-  const [modelCount, setModelCount] = useState<number>();
+  const [library, setLibrary] = useState<ModelLibraryItem[]>();
 
   useEffect(() => {
     let cancelled = false;
     setOverview(null);
-    setModelCount(undefined);
+    setLibrary(undefined);
     setTasks(null);
     setTaskError(false);
     setError(null);
-    void listPolicies(projectId).then(rows => {
+    if (projectSection() !== "policies") void listPolicies(projectId).then(rows => {
       if (!cancelled) setPolicies(rows.length);
     }).catch(() => { /* Leave the count unknown. The library can still be opened. */ });
     void listExperiments(projectId).then(rows => {
@@ -119,42 +125,38 @@ export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
     );
   }
 
-  const { counts } = overview;
-  const onboarding = home && counts.tasks === 0;
-  const showTasks = section === "tasks" || home;
-  const compact = home && !onboarding;
-  const models = section === "models" || onboarding;
-
+  const featured = library && featuredModel(library, latest);
   return (
-    <main className="ws-shell project-hub">
+    <main className="ws-shell project-hub" data-home={home}>
       {heading}
+      {home && <section className="feature-panel">
+        {featured ? <a className="feature-link" title={t(featured.trained ? "Latest training" : "Latest import") + " · r" + featured.revision.revision_number} href={`/models/${featured.model.id}/revisions/${featured.revision.id}`}>
+          <div className="portrait"><ModelPortrait ascii model={featured.model.id} revision={featured.revision.id}/></div>
+          <div className="feature-foot"><strong>{featured.model.name}</strong><ActionLabel name="Open Model Studio"/></div>
+        </a> : <a className="empty-feature" href="#models">
+          <h2>{t("Model library")}</h2>
+          <p>{!library ? t("Loading models…") : library.length ? t("Preview unavailable") : t("No models yet. Choose an XML or ZIP above to import.")}</p>
+          <ActionLabel name="Import model"/>
+        </a>}
+      </section>}
 
       <ProjectSections projectId={projectId} overview={overview} current={section}
-        policies={policies} models={modelCount} active={failed ? undefined : entries?.length} />
+        onNavigate={sync} policies={policies} models={library?.length} active={failed ? undefined : entries?.length} />
 
-      <div className="hub-content" data-view={section} data-split={compact || onboarding}>
-        {showTasks && <section className="ws-tasks" aria-label={t("Tasks")}>
+      <div className="hub-content" data-view={section} hidden={home}>
+        {section === "policies" && <PolicyLibraryPage projectId={projectId} onCount={setPolicies} />}
+        {section === "tasks" && <section className="ws-tasks" aria-label={t("Tasks")}>
           <div className="hub-heading">
             <h2>{t("Tasks")}</h2>
             <a className="orbit-button" href={taskCreateHref(projectId)}><ActionLabel name="Create from template" /></a>
           </div>
-          {!compact && !!tasks?.length && <p className="hub-scope">
+          {!!tasks?.length && <p className="hub-scope">
             {t("Each task opens its latest revision. Setup, scene and binding changes create new revisions.")}
           </p>}
           {taskError && <Feedback kind="error">{t("Could not load tasks. Reload to retry.")}</Feedback>}
           {!taskError && !tasks && <Feedback kind="loading">{t("Loading tasks…")}</Feedback>}
           {tasks?.length === 0 && <Feedback kind="empty">{t("No tasks yet. Start with a template.")}</Feedback>}
-          {tasks && compact && <ul className="hub-entries">
-            {tasks.slice(0, 6).map(task => <li key={task.task_id}>
-              <a className="hub-row" href={taskStudioHref(projectId, task.task_id, task.latest_revision_id)}>
-                <strong>{task.name}</strong>
-                <small>r{task.latest_revision_number}</small>
-                <span aria-hidden="true">↗</span>
-              </a>
-            </li>)}
-          </ul>}
-          {compact && <a className="hub-all" href="#tasks">{t("View all tasks and scenes")} ↗</a>}
-          {tasks && !compact && tasks.length > 0 && (
+          {tasks && tasks.length > 0 && (
             <ul className="task-cards">
               {tasks.map((task) => (
                 <li className="ws-task" key={task.task_id}>
@@ -169,12 +171,12 @@ export function ProjectOverviewPage({ projectId, serviceLabel }: Props) {
         </section>}
 
         {/* Keep the file picker and import draft alive across section changes. */}
-        <div hidden={!models}>
-          <ModelLibraryPanel projectId={projectId} onCount={setModelCount} />
+        <div hidden={section !== "models"}>
+          <ModelLibraryPanel projectId={projectId} visible={section === "models"} onModels={setLibrary} />
         </div>
-        {(compact || section === "experiments" || active) &&
+        {(section === "experiments" || active) &&
           <ProjectExperiments projectId={projectId} tasks={tasks} experiments={experiments}
-            error={experimentError || taskError} runs={entries} partial={failed} active={active} compact={compact} />}
+            error={experimentError || taskError} runs={entries} partial={failed} active={active} />}
       </div>
     </main>
   );

@@ -19,6 +19,11 @@ const destinations = [
 
 export type TaskTool = typeof destinations[number][0];
 
+export function taskToolPath(tool: TaskTool, projectId: string, taskId: string, revisionId: string) {
+  const [, href] = destinations.find(([name]) => name === tool)!;
+  return href(projectId, taskId, revisionId);
+}
+
 export function TaskNav({ projectId, taskId, revisionId, training, current }: {
   projectId: string;
   taskId: string;

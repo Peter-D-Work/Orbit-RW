@@ -31,6 +31,7 @@ class LiveJob:
     job_id: str
     kind: JobKind
     status: str
+    live_path: Path | None = None
     pid: int | None = None
     last_error: str | None = None
     result: dict[str, Any] = field(default_factory=dict)
@@ -66,6 +67,7 @@ class EvaluationOrchestrator:
                 kind=job.kind,
                 status=job.status,
                 pid=job.pid,
+                live_path=job.live_path,
                 last_error=job.last_error,
                 result=dict(job.result),
             )
@@ -110,7 +112,10 @@ class EvaluationOrchestrator:
                     self._gpu_lock.release(job_id)
                 raise
 
-            job = LiveJob(job_id=job_id, kind=kind, status="running", pid=pid)
+            job = LiveJob(
+                job_id=job_id, kind=kind, status="running", pid=pid,
+                live_path=output_dir / "live.json" if kind == "evaluation" else None,
+            )
             self._processes[job_id] = proc
             self._jobs[job_id] = job
             stop_flag = threading.Event()
@@ -215,7 +220,8 @@ class EvaluationOrchestrator:
         summary_path = output_dir / "summary.json"
         if not trajectory_src.is_file():
             raise RuntimeError("evaluation did not produce trajectory.npz")
-        if not video_src.is_file():
+        record_video = meta.get("record_video", True)
+        if record_video and not video_src.is_file():
             raise RuntimeError("evaluation did not produce rollout.mp4")
 
         summary: dict[str, Any] = {}
@@ -225,7 +231,10 @@ class EvaluationOrchestrator:
         traj_rel = f"{project_id}/evaluations/{evaluation_id}/trajectory.npz"
         video_rel = f"{project_id}/evaluations/{evaluation_id}/rollout.mp4"
         traj_stored = self._artifact_store.write_bytes_atomic(traj_rel, trajectory_src.read_bytes())
-        video_stored = self._artifact_store.write_bytes_atomic(video_rel, video_src.read_bytes())
+        video_stored = (
+            self._artifact_store.write_bytes_atomic(video_rel, video_src.read_bytes())
+            if record_video else None
+        )
 
         with session_scope(self._session_factory) as session:
             traj_art = Artifact(
@@ -236,16 +245,18 @@ class EvaluationOrchestrator:
                 owner_type="evaluation",
                 owner_id=evaluation_id,
             )
-            video_art = Artifact(
-                kind="eval_video",
-                relative_path=video_stored.relative_path,
-                size_bytes=video_stored.size_bytes,
-                sha256=video_stored.sha256,
-                owner_type="evaluation",
-                owner_id=evaluation_id,
-            )
+            video_art = None
+            if video_stored:
+                video_art = Artifact(
+                    kind="eval_video",
+                    relative_path=video_stored.relative_path,
+                    size_bytes=video_stored.size_bytes,
+                    sha256=video_stored.sha256,
+                    owner_type="evaluation",
+                    owner_id=evaluation_id,
+                )
+                Repository(session, Artifact).add(video_art)
             Repository(session, Artifact).add(traj_art)
-            Repository(session, Artifact).add(video_art)
             metrics = {
                 "mean_reward": float(summary.get("mean_reward", 0.0)),
                 "steps": float(summary.get("steps", 0)),
@@ -258,7 +269,7 @@ class EvaluationOrchestrator:
                 status="completed",
                 summary_metrics=metrics,
                 trajectory_artifact_id=traj_art.id,
-                video_artifact_id=video_art.id,
+                video_artifact_id=video_art.id if video_art else None,
             )
 
     def _finalize_export(

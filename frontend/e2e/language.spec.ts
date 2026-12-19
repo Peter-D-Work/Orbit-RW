@@ -64,7 +64,7 @@ test("Chinese studio workflow keeps the revision across scene, binding and debug
       }
       await page.evaluate(async () => { await document.fonts.ready; });
       await page.evaluate(async () => {
-        await Promise.all(document.getAnimations().map(anim => anim.finished.catch(() => {})));
+        await Promise.all(document.getAnimations().filter(a => a.effect?.getTiming().iterations !== Infinity).map(anim => anim.finished.catch(() => {})));
       });
       await page.screenshot({ path: "test-results/" + name + (locale === "en" ? "-en" : "") + ".png" });
       return page.locator([
@@ -101,6 +101,8 @@ test("Chinese studio workflow keeps the revision across scene, binding and debug
   await expect(link(project)).toBeVisible();
   await checkLayout("projects");
   await link(project).click();
+  await link("模型").click();
+  await button("导入模型").click();
   await page.getByLabel("MJCF 文件").setInputFiles("e2e/fixtures/q4.xml");
   await page.getByLabel("模型名称").fill("Atlas Q4");
   await button("导入").click();
@@ -120,6 +122,7 @@ test("Chinese studio workflow keeps the revision across scene, binding and debug
   await expect(button("播放")).toBeEnabled();
   await checkLayout("physics");
   await link("返回项目").click();
+  await link("任务").click();
   await link("从模板创建").click();
   await page.getByLabel("基座刚体").fill("trunk");
   await checkLayout("create");
@@ -133,17 +136,25 @@ test("Chinese studio workflow keeps the revision across scene, binding and debug
   const header = await page.locator(".task-context").boundingBox();
   await observations.click();
   expect(await page.locator(".task-context").boundingBox()).toEqual(header);
-  expect(await page.locator("#task-edit").evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+  await expect(page.locator("#task-edit #observations")).toBeVisible();
+  await expect(page.locator("#task-edit #timing")).toHaveCount(0);
   await expect(observations).toHaveAttribute("aria-current", "location");
   await page.mouse.move(0, 0);
   await page.screenshot({ path: "test-results/index.png" });
   await page.locator('.task-index a[href="#timing"]').click();
+  await expect(page.locator("#task-edit #observations")).toHaveCount(0);
+  await page.locator('.task-index a[href="#all"]').click();
+  await expect(page.locator("#task-edit #timing")).toBeVisible();
+  await expect(page.locator("#task-edit #observations")).toBeVisible();
   const first = page.locator('input[name="component.name"]').first();
   await first.fill("renamed");
   await expect(first).toBeFocused();
   await expect(page.getByText("✓ 通过")).toHaveCount(0);
   await first.fill("velocity");
+  const taskNav = await page.locator(".task-nav").elementHandle();
   await link("场景").click();
+  await expect(page.locator(".task-nav [aria-current]")).toHaveText("场景");
+  expect(await taskNav?.evaluate(nav => nav.isConnected)).toBe(true);
   await expect(page.getByTestId("scene-preview")).toBeVisible();
   await expect(page.getByTestId("ground-friction-notice")).toBeVisible();
   await button("添加障碍物").click();
@@ -185,7 +196,7 @@ test("Chinese studio workflow keeps the revision across scene, binding and debug
   await page.locator(".task-steps").getByRole("link", { name: "配置" }).click();
   await expect(page.locator(".task-identity .orbit-badge")).toHaveText("r4");
   await link("返回项目").click();
-  await expect(page.locator(".ws-tasks .hub-row")).toBeVisible();
+  await expect(page.locator(".feature-link")).toBeVisible();
   await checkLayout("library");
   await button("设置").click();
   await link("环境诊断").click();

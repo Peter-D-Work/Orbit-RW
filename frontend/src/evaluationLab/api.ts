@@ -23,17 +23,18 @@ export async function listProjectCheckpoints(projectId: string): Promise<Checkpo
 export async function listEvaluations(checkpointId: string): Promise<Evaluation[]> {
   const response = await fetch(`/api/v1/checkpoints/${checkpointId}/evaluations`);
   if (!response.ok) throw new Error(await readError(response, "Failed to list evaluations"));
-  return (await response.json()) as Evaluation[];
+  const items = (await response.json()) as Evaluation[];
+  return items.sort((a, b) => b.created_at.localeCompare(a.created_at));
 }
 
 export async function startEvaluation(
   checkpointId: string,
-  body: { num_episodes: number; seed: number; max_steps: number },
+  body: { record_video?: boolean; num_episodes: number; seed: number; max_steps: number },
 ): Promise<Evaluation> {
   const response = await fetch(`/api/v1/checkpoints/${checkpointId}/evaluations`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ...body, prefer_gpu: true }),
+    body: JSON.stringify({ ...body, prefer_gpu: true, realtime: true }),
   });
   if (!response.ok) throw new Error(await readError(response, "Failed to start evaluation"));
   return (await response.json()) as Evaluation;

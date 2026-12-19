@@ -29,7 +29,7 @@
 .training-actions { margin-left: auto; }
 .training-actions .training-stop:not(:disabled,:hover) { color: var(--danger); }
 .experiment-index, .experiment-heading { grid-column: 1 / -1; }
-.experiment-heading { background: var(--stage); padding: 12px; border-radius: var(--panel-radius); }
+.experiment-heading { background: var(--stage); padding: 9px 12px; border-radius: var(--panel-radius); }
 .experiment-heading > div:first-of-type { flex: 1 1 290px; min-width: 0; }
 .experiment-heading > div:first-of-type strong {
   display: block;
@@ -59,6 +59,9 @@
 .run-index code { grid-column: 1/-1; font-size: var(--caption); }
 .run-index.orbit-settings { width: min(460px, 94vw); background: var(--ink); }
 .ws .run-index p { margin: 12px 0; color: var(--muted); }
+.experiment-heading strong svg { color: var(--mint); vertical-align: -3px; margin-right: 7px; }
+.run-dashboard .training-actions:empty { display: none; }
+.run-dashboard .run-stamp { font-variant-numeric: tabular-nums; }
 .experiment-index > .training-line { justify-content: space-between; }
 .run-dashboard[data-empty=true] { grid-column: 1 / -1; }
 .run-dashboard .training-actions select {
@@ -78,7 +81,7 @@
   gap: 24px;
 }
 .first-experiment div { flex: 1 1 250px; }
-.first-experiment svg { width: 96px; height: 72px; color: var(--lime); }
+.first-experiment > svg { width: 96px; height: 72px; color: var(--lime); }
 .first-experiment .orbit-button { min-height: var(--submit-height); }
 .ws .first-experiment p { margin-top: 8px; color: var(--muted); font-size: var(--control); }
 .training-tiles > *, .metric-chart, .resource-card, .training-checkpoints {
@@ -99,7 +102,7 @@
 }
 .training-tiles button:hover { background: var(--key); }
 .training-tiles button[aria-pressed=true] { box-shadow: inset 0 -3px var(--tone); color: var(--paper); }
-.training-tiles strong { display: block; font-size: clamp(18px,1.7vw,30px); color: var(--paper); font-variant-numeric: tabular-nums; }
+.training-tiles strong { display: block; font-size: clamp(18px,1.5vw,26px); color: var(--paper); font-variant-numeric: tabular-nums; }
 .training-tiles small { color: var(--muted); font-size: var(--caption); }
 .training-tiles progress::-webkit-progress-bar { background: var(--line); }
 .training-tiles progress::-webkit-progress-value { background: var(--lime); }
@@ -157,14 +160,13 @@
 .ws .resources h2 { min-height: 37px; font-size: 14px; }
 .ws .resources h2:lang(zh) { font-size: var(--section); }
 .resources .resource-note { color: var(--yellow); font-size: var(--caption); }
-.resources .resource-card { padding: 16px 18px; color: var(--muted); font-size: var(--caption); }
+.resources .resource-card { padding: 11px 14px; color: var(--muted); font-size: var(--caption); }
 .resources .resource-card h3 {
   color: var(--paper); display: flex; gap: 8px; align-items: center;
   font-size: var(--section); text-transform: uppercase;
 }
-.resource-card h3::before { content: ""; width: 8px; height: 14px; background: var(--tone); }
 .resource-value { display: flex; align-items: baseline; gap: 10px; margin: 4px 0; flex-wrap: wrap; }
-.resource-value strong { font-size: 28px; color: var(--paper); font-variant-numeric: tabular-nums; }
+.resource-value strong { font-size: 22px; color: var(--paper); font-variant-numeric: tabular-nums; }
 .resource-card progress { appearance: none; display: block; width: 100%; border: 0; height: 5px; margin: 2px 0 10px; background: var(--line); }
 .resource-card progress::-webkit-progress-bar { background: var(--line); }
 .resource-card progress::-webkit-progress-value { background: var(--tone); }

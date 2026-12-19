@@ -132,7 +132,7 @@ export function TaskDebuggerPage(props: Props) {
   }
 
   return (
-    <div className="ws task-debugger" data-testid="task-debugger">
+    <>
       <TaskContext {...props} current="Debugger" training={training} detail={t("Single-environment CPU session")} />
       <main className="ws-shell task-debugger-layout">
 
@@ -318,6 +318,6 @@ export function TaskDebuggerPage(props: Props) {
           </div>
         ) : null}
       </main>
-    </div>
+    </>
   );
 }

@@ -612,6 +612,53 @@ def _box_obstacle_entity(obstacle: dict[str, Any]) -> EntityCfg:
     return EntityCfg(spec_fn=spec_fn)
 
 
+class _WarpMujocoCfg(MujocoCfg):
+    def apply(self, model: mujoco.MjModel) -> None:
+        super().apply(model)
+        # Warp rejects nonzero margins for box/mesh CCD. Inspect the assembled
+        # scene (including inherited defaults) and keep the MJCF margins intact.
+        box = model.geom_type == mujoco.mjtGeom.mjGEOM_BOX
+        convex = box | (model.geom_type == mujoco.mjtGeom.mjGEOM_MESH)
+        flags = mujoco.mjtDisableBit
+        explicit = {
+            (min(i, j), max(i, j)): margin
+            for i, j, margin in zip(model.pair_geom1, model.pair_geom2, model.pair_margin, strict=True)
+        }
+        if not explicit and not (convex & (model.geom_margin != 0)).any():
+            return
+        weld = model.body_weldid[model.geom_bodyid]
+        parent = model.body_weldid[model.body_parentid[weld]]
+        filter_parent = not (model.opt.disableflags & flags.mjDSBL_FILTERPARENT)
+        excluded = set(model.exclude_signature)
+        candidates = convex & ((model.geom_contype | model.geom_conaffinity) != 0)
+        for i, j in explicit:
+            candidates[i], candidates[j] = convex[i], convex[j]
+        indices = candidates.nonzero()[0]
+        for offset, i in enumerate(indices):
+            for j in indices[offset + 1:]:
+                # Explicit pairs override both automatic filtering and geom margins.
+                if (i, j) in explicit:
+                    if not explicit[i, j]:
+                        continue
+                else:
+                    if not (model.geom_margin[i] or model.geom_margin[j]):
+                        continue
+                    if weld[i] == weld[j] or (
+                        filter_parent and weld[i] and weld[j]
+                        and (weld[i] == parent[j] or weld[j] == parent[i])
+                    ):
+                        continue
+                    if not ((model.geom_contype[i] & model.geom_conaffinity[j])
+                            or (model.geom_contype[j] & model.geom_conaffinity[i])):
+                        continue
+                    if (int(model.geom_bodyid[i]) << 16) + model.geom_bodyid[j] in excluded:
+                        continue
+                model.opt.disableflags |= flags.mjDSBL_MULTICCD
+                if box[i] and box[j]:
+                    model.opt.disableflags |= flags.mjDSBL_NATIVECCD
+                    return
+
+
 def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
     """Build a ManagerBasedRlEnvCfg for the smoke / train entrypoint."""
     task = spec.task_revision
@@ -1303,7 +1350,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
         sim=SimulationCfg(
             nconmax=64,
             njmax=128,
-            mujoco=MujocoCfg(
+            mujoco=_WarpMujocoCfg(
                 timestep=timestep,
                 gravity=gravity,
             ),

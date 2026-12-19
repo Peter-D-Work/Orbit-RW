@@ -29,6 +29,38 @@ FIXTURE_ARM = (
 )
 
 
+@pytest.mark.parametrize(
+    ("margin", "contact", "disable"),
+    [
+        (0, "", False),
+        (0.001, "", True),
+        (0.001, '<exclude body1="a" body2="b"/>', False),
+        (0.001, '<pair geom1="a" geom2="b" margin="0"/>', False),
+        (0, '<pair geom1="a" geom2="b" margin="0.001"/>', True),
+    ],
+)
+def test_warp_box_margins(margin, contact, disable):
+    import mujoco
+    import mujoco_warp
+    from orbit_engine_mjlab.translate import _WarpMujocoCfg
+
+    model = mujoco.MjModel.from_xml_string(f"""
+        <mujoco>
+          <default><geom type="box" size=".1 .1 .1" margin="{margin}"/></default>
+          <worldbody>
+            <body name="a"><freejoint/><geom name="a"/></body>
+            <body name="b"><freejoint/><geom name="b"/></body>
+          </worldbody>
+          <contact>{contact}</contact>
+        </mujoco>
+    """)
+    _WarpMujocoCfg().apply(model)
+    assert (model.geom_margin == margin).all()
+    for flag in (mujoco.mjtDisableBit.mjDSBL_MULTICCD, mujoco.mjtDisableBit.mjDSBL_NATIVECCD):
+        assert bool(model.opt.disableflags & flag) == disable
+    mujoco_warp.put_model(model)
+
+
 def _locomotion_task_revision(**overrides: object) -> dict:
     task = {
         "control_dt": 0.02,

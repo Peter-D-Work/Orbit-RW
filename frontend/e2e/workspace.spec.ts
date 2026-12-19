@@ -35,10 +35,12 @@ test("workspace retains projects and supports project management on narrow scree
   await expect(nav.getByRole("link", { name: "Tasks", exact: true })).toHaveAttribute("aria-current", "page");
   await page.locator(".project-link").click();
   await expect(page).toHaveURL(overviewUrl);
-  await expect(page.getByText(/No models yet/)).toBeVisible();
-  await expect(page.getByRole("button", { name: "Import" })).toBeDisabled();
+  await expect(page.locator(".empty-feature")).toBeVisible();
+  await nav.getByRole("link", {name:"Models",exact:true}).click();
+  await page.getByRole("button", {name:"Import model"}).click();
+  await expect(page.getByRole("button", { name: "Import", exact:true })).toBeDisabled();
   await page.getByLabel("MJCF file").setInputFiles("../backend/tests/fixtures/mjcf/arm/robot.xml");
-  await page.getByRole("button", { name: "Import" }).click();
+  await page.getByRole("button", { name: "Import", exact: true }).click();
   await expect(page.getByText("Open Model Studio")).toBeVisible();
   await expect(page.locator(".ws-counts strong").first()).toHaveText("1");
   await page.screenshot({ path: "test-results/overview.png", fullPage: true });
@@ -60,9 +62,10 @@ test("workspace retains projects and supports project management on narrow scree
   await expect(damping).toHaveValue("0.15");
   await page.getByRole("link", { name: "Back to project", exact: true }).click();
   await expect(page).toHaveURL(overviewUrl);
+  await nav.getByRole("link", {name:"Models",exact:true}).click();
   await expect(page.getByRole("table").getByText("Open Model Studio")).toHaveCount(2);
   await page.setViewportSize({ width: 360, height: 800 });
-  await expect(page.getByRole("heading", { name })).toBeVisible();
+  await expect(page.locator(".project-link")).toContainText(name);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(360);
   await page.screenshot({ path: "test-results/overview-mobile.png", fullPage: true });
   page.once("dialog", dialog => dialog.accept());

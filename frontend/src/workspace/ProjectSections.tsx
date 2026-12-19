@@ -1,9 +1,11 @@
+import { parsePolicyLibraryRoute } from "../policyLibrary/route";
 import { MetricRow } from "../design";
 import { useT } from "../i18n";
 import { policyLibraryHref } from "../policyLibrary/api";
 import type { ProjectOverview } from "./api";
 
 export function projectSection() {
+  if (parsePolicyLibraryRoute(location.pathname)) return "policies";
   switch (location.hash) {
     case "#models": return "models";
     case "#scenes": // Scene settings belong to a task revision.
@@ -14,18 +16,30 @@ export function projectSection() {
   }
 }
 
-export function ProjectSections({ projectId, current, overview, policies, models, active }: {
+export function ProjectSections({ projectId, current, overview, policies, models, active, onNavigate }: {
   projectId: string;
-  current: ReturnType<typeof projectSection> | "policies";
+  current: ReturnType<typeof projectSection>;
   overview?: ProjectOverview;
   policies?: number;
   models?: number;
   active?: number;
+  onNavigate?: () => void;
 }) {
   const t = useT();
   const base = "/projects/" + projectId;
   return (
-    <nav aria-label={t("Project overview")} className="project-sections">
+    <nav aria-label={t("Project overview")} className="project-sections" onClick={event => {
+      if (!onNavigate || event.defaultPrevented || event.button !== 0 ||
+          event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      const link = (event.target as Element).closest("a");
+      if (!link) return;
+      if (link.href === location.href) { event.preventDefault(); return; }
+      if (link.pathname === location.pathname) return;
+      // The policy library has a shareable path. Keep the project shell mounted.
+      event.preventDefault();
+      history.pushState(null, "", link.href);
+      onNavigate();
+    }}>
       <ul className="ws-counts">
         <MetricRow icon="models" label={t("Models")} value={models ?? overview?.counts?.models} tone="mint"
           href={base + "#models"} current={current === "models"} />

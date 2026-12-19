@@ -9,7 +9,6 @@ import {
   Button,
   Feedback,
   Form,
-  StudioHeader,
 } from "../design";
 import { evaluationLabHref } from "../evaluationLab/api";
 import { useT, type Message } from "../i18n";
@@ -20,12 +19,12 @@ import {
   createPolicy,
   listPolicies,
   listProjectCheckpoints,
-  policyLibraryHref,
 } from "./api";
 import type { CheckpointOption, PolicyCompare, PolicyLifecycleStatus, PolicyRow } from "./types";
 
 type Props = {
   projectId: string;
+  onCount: (count: number) => void;
 };
 
 const STATUS_MESSAGE: Record<PolicyLifecycleStatus, Message> = {
@@ -44,7 +43,6 @@ const STATUS_TONE: Record<PolicyLifecycleStatus, "neutral" | "violet" | "lime" |
 
 export function PolicyLibraryPage(props: Props) {
   const t = useT();
-  const [overview, setOverview] = useState<ProjectOverview>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -70,7 +68,6 @@ export function PolicyLibraryPage(props: Props) {
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
-    void getProjectOverview(props.projectId).then(data => { if (!cancelled) setOverview(data); }).catch(() => {});
     reload()
       .catch((err: unknown) => {
         if (!cancelled) setError(err instanceof Error ? err.message : "Failed to load policies");
@@ -85,8 +82,8 @@ export function PolicyLibraryPage(props: Props) {
   }, [props.projectId]);
 
   useEffect(() => {
-    window.history.replaceState({}, "", policyLibraryHref(props.projectId));
-  }, [props.projectId]);
+    if (!loading && !error) props.onCount(rows.length);
+  }, [loading, error, rows, props.onCount]);
 
   const selectedRows = useMemo(
     () => rows.filter((row) => selected.includes(row.policy.id)),
@@ -148,13 +145,7 @@ export function PolicyLibraryPage(props: Props) {
   }
 
   return (
-    <div className="ws policy-library" data-testid="policy-library">
-      <StudioHeader projectId={props.projectId} />
-      <main className="ws-shell experiment-layout project-hub">
-        <ProjectSections projectId={props.projectId} current="policies" overview={overview}
-          policies={loading || (error && !rows.length) ? undefined : rows.length} />
-
-        {loading ? <Feedback kind="loading">{t("Loading policies…")}</Feedback> : null}
+    <div className="policy-library experiment-layout" data-testid="policy-library">
         {error ? (
           <Feedback kind="error" request>
             {error}
@@ -196,6 +187,7 @@ export function PolicyLibraryPage(props: Props) {
         </section>
 
         <div className="experiment-results">
+          {loading && <Feedback kind="loading">{t("Loading policies…")}</Feedback>}
           <section className="ws-panel" aria-label={t("Policies")}>
             <div className="policy-toolbar">
               <h2>{t("Policies")} <Badge tone="neutral">{rows.length}</Badge></h2>
@@ -295,7 +287,6 @@ export function PolicyLibraryPage(props: Props) {
           </section>
 
         </div>
-      </main>
     </div>
   );
 }

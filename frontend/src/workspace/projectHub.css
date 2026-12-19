@@ -96,16 +96,6 @@ a.hub-row:is(:hover,:focus-visible) :is(small,span:not(.orbit-badge)) { color: v
 }
 .task-steps a:lang(zh) { font-size: var(--control); }
 .task-steps a:is(:hover,:focus-visible) { background: var(--paper); color: var(--ink); }
-.hub-content[data-view=models] #project-models {
-  display: grid;
-  grid-template-columns: minmax(280px, 28%) minmax(0,1fr);
-  column-gap: 3vw;
-  align-items: start;
-  grid-template-rows: repeat(3, max-content) 1fr;
-}
-.hub-content[data-view=models] #project-models > :is(h2, .ws-import-form, .orbit-feedback) { grid-column: 1; }
-.hub-content[data-view=models] #project-models .ws-import-form { display: grid; grid-template-columns: minmax(0,1fr); }
-.hub-content[data-view=models] #project-models > .ws-list { grid-area: 1 / 2 / span 6; }
 @media (max-width: 1100px) {
   .ws-counts .orbit-metric { gap: 6px; padding-right: 8px; font-size: 13px; }
   .ws-counts .orbit-metric > span { flex-basis: 32px; }
@@ -114,7 +104,7 @@ a.hub-row:is(:hover,:focus-visible) :is(small,span:not(.orbit-badge)) { color: v
 }
 @media (max-width: 900px) {
   .ws-counts { grid-template-columns: repeat(3,minmax(0,1fr)); }
-  .hub-content[data-view=models] #project-models { display: block; }
+
 }
 @media (max-width: 600px) {
   .ws-counts { grid-template-columns: repeat(2,minmax(0,1fr)); }
