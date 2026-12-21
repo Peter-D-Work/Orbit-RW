@@ -32,7 +32,7 @@ for (const chinese of [true, false]) {
          {id:"run_2",status:"completed",kind:"smoke",created_at:"2026-12-17T10:00:00Z"}] : []);
       if (path.endsWith("/rev_previous")) return ok({revision_number:3, name:tasks[0].name});
       if (path.endsWith("/rev_0")) return ok({parent_revision_id:"rev_previous"});
-      if (path.endsWith("/policies") || path.endsWith("/checkpoints")) return ok([]);
+      if (path.endsWith("/policies") || path.endsWith("/checkpoints") || path.endsWith("/teachers")) return ok([]);
       if (path.endsWith("/" + id)) return ok(overview);
       return ok({});
     });

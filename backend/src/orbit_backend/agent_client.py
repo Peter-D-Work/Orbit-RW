@@ -6,6 +6,7 @@ ORM, or backend service modules directly — every operation goes through FastAP
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any, Literal
@@ -44,7 +45,7 @@ class OrbitApiError(Exception):
 
 
 class OrbitApiClient:
-    """Thin REST client wrapping all 17 Agent-Native tools + approval/audit queries."""
+    """Thin REST client wrapping Agent-Native tools + approval/audit queries."""
 
     def __init__(
         self,
@@ -130,7 +131,7 @@ class OrbitApiClient:
             return {}
         return response.json()
 
-    # ── 17 Core Agent-Native Tools (docs/architecture/agent-api-design.md) ──
+    # ── Agent-Native Tools (docs/architecture/agent-api-design.md) ──
 
     def import_model(
         self,
@@ -371,6 +372,72 @@ class OrbitApiClient:
             "POST",
             f"/api/v1/checkpoints/{checkpoint_id}/exports",
             json_body={"prefer_gpu": prefer_gpu},
+        )
+
+    def import_teacher(
+        self,
+        *,
+        project_id: str,
+        payload: dict[str, Any],
+        file_path: str | None = None,
+    ) -> dict[str, Any]:
+        if file_path:
+            path = Path(file_path)
+            return self._request(
+                "POST",
+                f"/api/v1/projects/{project_id}/teachers/import",
+                data={"payload": json.dumps(payload)},
+                files={"file": (path.name, path.read_bytes(), "application/octet-stream")},
+            )
+        return self._request(
+            "POST",
+            f"/api/v1/projects/{project_id}/teachers/import",
+            json_body=payload,
+        )
+
+    def list_teachers(self, *, project_id: str) -> list[dict[str, Any]]:
+        return self._request("GET", f"/api/v1/projects/{project_id}/teachers")
+
+    def get_teacher(self, *, teacher_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/api/v1/teachers/{teacher_id}")
+
+    def freeze_teacher(self, *, teacher_id: str) -> dict[str, Any]:
+        return self._request("POST", f"/api/v1/teachers/{teacher_id}/freeze")
+
+    def map_teacher_student(
+        self,
+        *,
+        project_id: str,
+        teacher_artifact_id: str,
+        student_observation_contract: dict[str, Any],
+        student_action_contract: dict[str, Any],
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/api/v1/teachers/mappings",
+            json_body={
+                "project_id": project_id,
+                "teacher_artifact_id": teacher_artifact_id,
+                "student_observation_contract": student_observation_contract,
+                "student_action_contract": student_action_contract,
+            },
+        )
+
+    def record_student_initialization(
+        self,
+        *,
+        project_id: str,
+        student_experiment_id: str,
+        policy_artifact_id: str,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/api/v1/teachers/student-initializations",
+            json_body={
+                "project_id": project_id,
+                "student_experiment_id": student_experiment_id,
+                "policy_artifact_id": policy_artifact_id,
+            },
         )
 
     # ── Human approval & audit endpoints (used by GUI / CLI, never MCP self-approval) ──

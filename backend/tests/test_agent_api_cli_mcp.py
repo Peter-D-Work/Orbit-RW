@@ -125,7 +125,7 @@ def test_adr006_thin_clients_never_import_db_or_services() -> None:
                 assert not node.module.startswith(forbidden_prefixes), (filename, node.module)
 
 
-def test_mcp_exposes_exact_17_whitelisted_tools_and_blocks_shell_or_self_approve(client) -> None:  # type: ignore[no-untyped-def]
+def test_mcp_exposes_whitelisted_tools_and_blocks_shell_or_self_approve(client) -> None:  # type: ignore[no-untyped-def]
     mcp_client = OrbitApiClient(actor="mcp", http_client=client)
     server = McpServer(mcp_client)
 
@@ -153,6 +153,12 @@ def test_mcp_exposes_exact_17_whitelisted_tools_and_blocks_shell_or_self_approve
         "compare_experiments",
         "evaluate_checkpoint",
         "export_policy",
+        "import_teacher",
+        "list_teachers",
+        "get_teacher",
+        "freeze_teacher",
+        "map_teacher_student",
+        "record_student_initialization",
     }
     assert names == expected
     assert TOOL_NAMES == expected

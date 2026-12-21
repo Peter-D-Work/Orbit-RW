@@ -17,8 +17,12 @@ import {
   archivePolicy,
   comparePolicies,
   createPolicy,
+  freezeTeacher,
+  importTeacher,
   listPolicies,
   listProjectCheckpoints,
+  listTeachers,
+  type TeacherArtifact,
 } from "./api";
 import type { CheckpointOption, PolicyCompare, PolicyLifecycleStatus, PolicyRow } from "./types";
 
@@ -52,6 +56,9 @@ export function PolicyLibraryPage(props: Props) {
   const [checkpointId, setCheckpointId] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
   const [compare, setCompare] = useState<PolicyCompare | null>(null);
+  const [teachers, setTeachers] = useState<TeacherArtifact[]>([]);
+  const [teacherName, setTeacherName] = useState("teacher");
+  const [teacherPayload, setTeacherPayload] = useState("");
 
   async function reload() {
     const [policyRows, ckpts] = await Promise.all([
@@ -62,6 +69,12 @@ export function PolicyLibraryPage(props: Props) {
     setCheckpoints(ckpts);
     if (!checkpointId && ckpts[0]) {
       setCheckpointId(ckpts[0].checkpoint.id);
+    }
+    try {
+      setTeachers(await listTeachers(props.projectId));
+    } catch (err) {
+      setTeachers([]);
+      throw err;
     }
   }
 
@@ -125,6 +138,37 @@ export function PolicyLibraryPage(props: Props) {
       await reload();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to archive policy");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onImportTeacher(event: FormEvent) {
+    event.preventDefault();
+    if (!checkpointId || !teacherPayload.trim()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const payload = JSON.parse(teacherPayload) as Record<string, unknown>;
+      payload.checkpoint_id = checkpointId;
+      payload.name = teacherName.trim() || "teacher";
+      await importTeacher(props.projectId, payload);
+      await reload();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to import teacher");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onFreezeTeacher(teacherId: string) {
+    setBusy(true);
+    setError(null);
+    try {
+      await freezeTeacher(teacherId);
+      await reload();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to freeze teacher");
     } finally {
       setBusy(false);
     }
@@ -287,6 +331,56 @@ export function PolicyLibraryPage(props: Props) {
           </section>
 
         </div>
+
+        <section className="ws-panel" aria-label={t("Teacher registry")}>
+          <h2>{t("Teacher registry")} <Badge tone="neutral">{teachers.length}</Badge></h2>
+          <p className="ws-muted">{t("Teachers are frozen Policy Artifacts with contracts, hashes, and versions. They are not resume checkpoints.")}</p>
+          <Form className="orbit-stack" onSubmit={(event) => void onImportTeacher(event)}>
+            <label>
+              {t("Name")}
+              <input
+                className="orbit-number"
+                value={teacherName}
+                onChange={(event) => setTeacherName(event.target.value)}
+                aria-label={t("Teacher name")}
+              />
+            </label>
+            <label>
+              {t("Teacher import payload")}
+              <textarea
+                className="orbit-number"
+                value={teacherPayload}
+                onChange={(event) => setTeacherPayload(event.target.value)}
+                aria-label={t("Teacher import payload")}
+                rows={8}
+              />
+            </label>
+            <Button type="submit" variant="primary" disabled={busy || !checkpointId || !teacherPayload.trim()}>
+              <ActionLabel name="Import teacher" />
+            </Button>
+          </Form>
+          {teachers.length === 0 ? (
+            <Feedback kind="empty">{t("No frozen teachers registered.")}</Feedback>
+          ) : (
+            <ul className="policy-cards">
+              {teachers.map((teacher) => (
+                <li key={teacher.id}>
+                  <strong>{teacher.name}</strong>
+                  <Badge tone={teacher.frozen ? "lime" : "yellow"}>{teacher.frozen ? t("Frozen") : t("Unfrozen")}</Badge>
+                  <dl>
+                    <div><dt>{t("Version")}</dt><dd>{teacher.version}</dd></div>
+                    <div><dt>{t("File Hash")}</dt><dd><code>{teacher.file_hash}</code></dd></div>
+                    <div><dt>{t("Compatibility")}</dt><dd>{teacher.compatibility_status}</dd></div>
+                    <div><dt>{t("Observation dimension")}</dt><dd>{teacher.observation_contract?.declared_dimension}</dd></div>
+                  </dl>
+                  <Button disabled={busy || teacher.frozen} onClick={() => void onFreezeTeacher(teacher.id)}>
+                    <ActionLabel name="Freeze teacher" />
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
     </div>
   );
 }

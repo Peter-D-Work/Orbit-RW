@@ -124,7 +124,7 @@ class ExperimentService:
         self._settings = settings
         self._store = artifact_store
         self._orchestrator = orchestrator
-        self._teachers = TeacherStore(settings.workspace)
+        self._teachers = TeacherStore(session)
 
     def list_experiments(self, project_id: str) -> list[ExperimentSpec]:
         self._require_project(project_id)
@@ -270,8 +270,12 @@ class ExperimentService:
             raise InvalidRunTransition("teacher artifacts cannot be resumed")
         return data
 
-    def import_teacher(self, checkpoint_id: str) -> dict[str, Any]:
-        """Teacher Import entry: mark a checkpoint as a frozen teacher artifact."""
+    def import_teacher(self, checkpoint_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Teacher Import is owned by the Policy Artifact registry (PET-111)."""
+        from orbit_backend.teachers.service import TeacherRegistryService
+
+        body = dict(payload or {})
+        body["checkpoint_id"] = checkpoint_id
         checkpoint = Repository(self._session, Checkpoint).get(checkpoint_id)
         if checkpoint is None:
             raise CheckpointNotFound(f"checkpoint not found: {checkpoint_id}")
@@ -279,13 +283,15 @@ class ExperimentService:
         if source is None:
             raise InvalidRunTransition("checkpoint source run missing")
         experiment = self.get_experiment(source.experiment_spec_id)
-        artifact = Repository(self._session, Artifact).get(checkpoint.artifact_id)
-        if artifact is None or artifact.kind != "checkpoint_pt":
-            raise InvalidRunTransition("invalid checkpoint artifact")
-        return self._teachers.import_checkpoint(
-            checkpoint_id=checkpoint.id,
-            sha256=artifact.sha256,
+        registry = TeacherRegistryService(
+            self._session,
+            settings=self._settings,
+            artifact_store=self._store,
+        )
+        return registry.import_teacher(
             project_id=experiment.project_id,
+            payload=body,
+            created_by="gui",
         )
 
     def start_run(

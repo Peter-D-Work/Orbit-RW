@@ -131,6 +131,32 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--checkpoint-id", required=True)
     p.add_argument("--prefer-gpu", action="store_true")
 
+    p = sub.add_parser("import-teacher", aliases=["import_teacher"])
+    p.add_argument("--project-id", required=True)
+    p.add_argument("--payload-json", required=True, help="JSON object or @file.json")
+    p.add_argument("--file", default=None, help="External checkpoint path")
+    p.add_argument("--confirm-external", action="store_true")
+
+    p = sub.add_parser("list-teachers", aliases=["list_teachers"])
+    p.add_argument("--project-id", required=True)
+
+    p = sub.add_parser("get-teacher", aliases=["get_teacher"])
+    p.add_argument("--teacher-id", required=True)
+
+    p = sub.add_parser("freeze-teacher", aliases=["freeze_teacher"])
+    p.add_argument("--teacher-id", required=True)
+
+    p = sub.add_parser("map-teacher-student", aliases=["map_teacher_student"])
+    p.add_argument("--project-id", required=True)
+    p.add_argument("--teacher-artifact-id", required=True)
+    p.add_argument("--student-observation-json", required=True)
+    p.add_argument("--student-action-json", required=True)
+
+    p = sub.add_parser("record-student-initialization", aliases=["record_student_initialization"])
+    p.add_argument("--project-id", required=True)
+    p.add_argument("--student-experiment-id", required=True)
+    p.add_argument("--policy-artifact-id", required=True)
+
     # Human approval & audit commands
     approvals = sub.add_parser("approvals")
     ap_sub = approvals.add_subparsers(dest="approvals_action", required=True)
@@ -239,6 +265,34 @@ def dispatch(args: argparse.Namespace, client: OrbitApiClient) -> Any:
         return client.export_policy(
             checkpoint_id=args.checkpoint_id,
             prefer_gpu=bool(args.prefer_gpu),
+        )
+    if cmd == "import-teacher":
+        payload = dict(_load_json_arg(args.payload_json))
+        if args.confirm_external:
+            payload["confirm_external"] = True
+        return client.import_teacher(
+            project_id=args.project_id,
+            payload=payload,
+            file_path=args.file,
+        )
+    if cmd == "list-teachers":
+        return client.list_teachers(project_id=args.project_id)
+    if cmd == "get-teacher":
+        return client.get_teacher(teacher_id=args.teacher_id)
+    if cmd == "freeze-teacher":
+        return client.freeze_teacher(teacher_id=args.teacher_id)
+    if cmd == "map-teacher-student":
+        return client.map_teacher_student(
+            project_id=args.project_id,
+            teacher_artifact_id=args.teacher_artifact_id,
+            student_observation_contract=dict(_load_json_arg(args.student_observation_json)),
+            student_action_contract=dict(_load_json_arg(args.student_action_json)),
+        )
+    if cmd == "record-student-initialization":
+        return client.record_student_initialization(
+            project_id=args.project_id,
+            student_experiment_id=args.student_experiment_id,
+            policy_artifact_id=args.policy_artifact_id,
         )
     if cmd == "approvals":
         if args.approvals_action == "list":

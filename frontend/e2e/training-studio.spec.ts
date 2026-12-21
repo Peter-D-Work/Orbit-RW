@@ -210,6 +210,7 @@ test("policy links preserve the exact checkpoint and experiment", async ({ page 
       checkpoint_id: "ckpt_B", experiment_id: "exp_B", experiment_name: "Experiment B",
       latest_evaluation_id: "ev_1", status: "evaluated", downloads: {},
     }]);
+    if (path.endsWith("/teachers")) return ok([]);
     if (path.endsWith("/checkpoints")) return ok(["A","B"].map((key,i) => ({
       experiment_name: "Experiment " + key, task_revision_id: "rev_3", checkpoint: { id: "ckpt_" + key, iteration: 100+i },
     })));

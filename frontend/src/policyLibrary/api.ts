@@ -49,6 +49,45 @@ export async function comparePolicies(policyIds: [string, string]): Promise<Poli
   return (await response.json()) as PolicyCompare;
 }
 
+export type TeacherArtifact = {
+  id: string;
+  name: string;
+  version: number;
+  file_hash: string;
+  frozen: boolean;
+  compatibility_status: string;
+  observation_contract: { declared_dimension?: number };
+  normalization: { mean?: number[] };
+  checkpoint_relative_path: string;
+};
+
+export async function listTeachers(projectId: string): Promise<TeacherArtifact[]> {
+  const response = await fetch(`/api/v1/projects/${projectId}/teachers`);
+  if (!response.ok) throw new Error(await readError(response, "Failed to list teachers"));
+  const payload = (await response.json()) as unknown;
+  if (!Array.isArray(payload)) throw new Error("Failed to list teachers");
+  return payload as TeacherArtifact[];
+}
+
+export async function importTeacher(
+  projectId: string,
+  payload: Record<string, unknown>,
+): Promise<TeacherArtifact> {
+  const response = await fetch(`/api/v1/projects/${projectId}/teachers/import`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw new Error(await readError(response, "Failed to import teacher"));
+  return (await response.json()) as TeacherArtifact;
+}
+
+export async function freezeTeacher(teacherId: string): Promise<TeacherArtifact> {
+  const response = await fetch(`/api/v1/teachers/${teacherId}/freeze`, { method: "POST" });
+  if (!response.ok) throw new Error(await readError(response, "Failed to freeze teacher"));
+  return (await response.json()) as TeacherArtifact;
+}
+
 export async function listProjectCheckpoints(projectId: string): Promise<CheckpointOption[]> {
   const response = await fetch(`/api/v1/projects/${projectId}/checkpoints`);
   if (!response.ok) throw new Error(await readError(response, "Failed to list checkpoints"));

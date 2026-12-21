@@ -637,5 +637,21 @@ export const zh = {
   "Model updated in the background ({0}). Your unsaved inspector input was preserved.": "模型已在后台更新为新修订（{0}），你的未保存检查器输入已保留。",
   "Unsaved local edits:": "未保存的本地修改：",
   "Reload latest revision": "加载最新修订",
-  "Keep local edits": "保留本地修改"
+  "Keep local edits": "保留本地修改",
+  "Teacher registry": "教师登记",
+  "Teachers are frozen Policy Artifacts with contracts, hashes, and versions. They are not resume checkpoints.": "教师是带契约、哈希和版本的冻结 Policy Artifact，不是可续训的 checkpoint。",
+  "Teacher name": "教师名称",
+  "Teacher import payload": "教师导入契约",
+  "Import teacher": "导入教师",
+  "No frozen teachers registered.": "尚未登记冻结教师。",
+  "Frozen": "已冻结",
+  "Unfrozen": "未冻结",
+  "Version": "版本",
+  "File Hash": "文件哈希",
+  "Compatibility": "兼容性",
+  "Observation dimension": "观测维度",
+  "Freeze teacher": "冻结教师",
+  "Failed to list teachers": "无法列出教师",
+  "Failed to import teacher": "导入教师失败",
+  "Failed to freeze teacher": "冻结教师失败"
 } as const;

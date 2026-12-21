@@ -251,6 +251,59 @@ policies = Table(
     ),
 )
 
+policy_artifacts = Table(
+    "policy_artifacts",
+    metadata,
+    _id(),
+    Column("project_id", ID, ForeignKey("projects.id"), nullable=False),
+    Column("name", String(200), nullable=False),
+    Column("model_identity", ID, ForeignKey("robot_models.id"), nullable=False),
+    Column("model_revision_id", ID, ForeignKey("model_revisions.id"), nullable=False),
+    Column("observation_contract", JSON, nullable=False),
+    Column("action_contract", JSON, nullable=False),
+    Column("normalization", JSON, nullable=False),
+    Column("network_architecture", JSON, nullable=False),
+    Column("checkpoint_artifact_id", ID, ForeignKey("artifacts.id"), nullable=False),
+    Column("checkpoint_relative_path", String(512), nullable=False),
+    Column("source_experiment_id", ID, ForeignKey("experiment_specs.id"), nullable=True),
+    Column("source_checkpoint_id", ID, ForeignKey("checkpoints.id"), nullable=True),
+    Column("source_kind", String(32), nullable=False),
+    Column("version", Integer, nullable=False),
+    Column("file_hash", String(64), nullable=False),
+    Column("compatibility_status", String(16), nullable=False),
+    Column("frozen", Boolean, nullable=False),
+    Column("parent_artifact_id", ID, ForeignKey("policy_artifacts.id"), nullable=True),
+    Column("lineage", JSON, nullable=False),
+    Column("role", String(16), nullable=False),
+    _ts("created_at"),
+    _ts("updated_at"),
+    UniqueConstraint("project_id", "file_hash", "version", name="uq_policy_artifacts_project_hash_version"),
+)
+
+teacher_student_mappings = Table(
+    "teacher_student_mappings",
+    metadata,
+    _id(),
+    Column("project_id", ID, ForeignKey("projects.id"), nullable=False),
+    Column("teacher_artifact_id", ID, ForeignKey("policy_artifacts.id"), nullable=False),
+    Column("teacher_observation_contract", JSON, nullable=False),
+    Column("student_observation_contract", JSON, nullable=False),
+    Column("teacher_action_contract", JSON, nullable=False),
+    Column("student_action_contract", JSON, nullable=False),
+    Column("compatibility_status", String(16), nullable=False),
+    _ts("created_at"),
+)
+
+student_initializations = Table(
+    "student_initializations",
+    metadata,
+    _id(),
+    Column("project_id", ID, ForeignKey("projects.id"), nullable=False),
+    Column("student_experiment_id", ID, ForeignKey("experiment_specs.id"), nullable=False),
+    Column("policy_artifact_id", ID, ForeignKey("policy_artifacts.id"), nullable=False),
+    _ts("created_at"),
+)
+
 audit_logs = Table(
     "audit_logs",
     metadata,

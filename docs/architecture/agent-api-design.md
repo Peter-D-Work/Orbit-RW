@@ -33,6 +33,12 @@
 | **Training** | `compare_experiments` | `POST /api/v1/runs/compare` | Read | 对比多组实验的配置 Diff 与关键指标曲线。 |
 | **Eval/Export** | `evaluate_checkpoint` | `POST /api/v1/checkpoints/{cid}/evaluations` | Compute | 启动独立单环境评估，生成轨迹、Reward 分解与视频。 |
 | **Eval/Export** | `export_policy` | `POST /api/v1/checkpoints/{cid}/exports` | Compute | 导出 ONNX/PT 与 Manifest，并校验 PT/ONNX 数值一致性。 |
+| **Teacher** | `import_teacher` | `POST /api/v1/projects/{pid}/teachers/import` | Write（外部权重需确认） | 导入本仓库或外部 checkpoint，校验契约后登记为冻结 Policy Artifact。 |
+| **Teacher** | `list_teachers` | `GET /api/v1/projects/{pid}/teachers` | Read | 列出项目中的教师 Policy Artifact。 |
+| **Teacher** | `get_teacher` | `GET /api/v1/teachers/{id}` | Read | 读取单个教师 Policy Artifact。 |
+| **Teacher** | `freeze_teacher` | `POST /api/v1/teachers/{id}/freeze` | Write | 标记教师为冻结。 |
+| **Teacher** | `map_teacher_student` | `POST /api/v1/teachers/mappings` | Write | 记录 Teacher-Student 观测与动作契约。动作不一致时拒绝。 |
+| **Teacher** | `record_student_initialization` | `POST /api/v1/teachers/student-initializations` | Write | 记录学生可以从哪个 Policy Artifact warm start。不启动蒸馏。 |
 
 ---
 

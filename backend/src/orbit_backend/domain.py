@@ -35,6 +35,9 @@ CheckpointId = _id_type("ckpt")
 EvaluationId = _id_type("evl")
 ArtifactId = _id_type("art")
 PolicyId = _id_type("pol")
+PolicyArtifactId = _id_type("par")
+TeacherMappingId = _id_type("tmap")
+StudentInitId = _id_type("sini")
 AuditId = _id_type("aud")
 
 Sha256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
@@ -58,6 +61,8 @@ RunStatus = Literal[
 EvaluationStatus = Literal["running", "completed", "failed"]
 # Derived display states for named policies. Never includes hardware verification.
 PolicyLifecycleStatus = Literal["unevaluated", "evaluated", "sim_accepted", "exported"]
+CompatibilityStatus = Literal["compatible", "incompatible", "unknown"]
+PolicyArtifactSource = Literal["workspace_checkpoint", "external_file"]
 ArtifactKind = Literal[
     "mjcf_bundle",
     "compiled_mjcf",
@@ -366,6 +371,75 @@ class Policy(DomainModel):
     archived_at: datetime | None = None
 
 
+class NetworkArchitecture(DomainModel):
+    """Actor/critic widths recorded on a Policy Artifact."""
+
+    actor_hidden_dims: list[int] = Field(min_length=1)
+    critic_hidden_dims: list[int] = Field(default_factory=list)
+    activation: str = "elu"
+
+
+class PolicyArtifact(DomainModel):
+    """Frozen teacher or deployable policy with contracts, hash, and lineage.
+
+    Distinct from ``Policy`` (a named checkpoint pointer) and from run-bound
+    ``Checkpoint`` files used for Resume.
+    """
+
+    id: PolicyArtifactId = Field(default_factory=partial(new_id, "par"))
+    project_id: ProjectId
+    name: Name
+    model_identity: ModelId
+    model_revision_id: ModelRevisionId
+    observation_contract: dict[str, Any]
+    action_contract: dict[str, Any]
+    normalization: dict[str, Any]
+    network_architecture: dict[str, Any]
+    checkpoint_artifact_id: ArtifactId
+    checkpoint_relative_path: str
+    source_experiment_id: ExperimentId | None = None
+    source_checkpoint_id: CheckpointId | None = None
+    source_kind: PolicyArtifactSource
+    version: int = Field(ge=1)
+    file_hash: Sha256
+    compatibility_status: CompatibilityStatus
+    frozen: bool = True
+    parent_artifact_id: PolicyArtifactId | None = None
+    lineage: list[str] = Field(default_factory=list)
+    role: Literal["teacher"] = "teacher"
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
+
+    @field_validator("checkpoint_relative_path")
+    @classmethod
+    def _path_must_be_contained(cls, value: str) -> str:
+        return validate_relative_path(value).as_posix()
+
+
+class TeacherStudentMapping(ImmutableDomainModel):
+    """Declared teacher/student observation and action contracts. No silent conversion."""
+
+    id: TeacherMappingId = Field(default_factory=partial(new_id, "tmap"))
+    project_id: ProjectId
+    teacher_artifact_id: PolicyArtifactId
+    teacher_observation_contract: dict[str, Any]
+    student_observation_contract: dict[str, Any]
+    teacher_action_contract: dict[str, Any]
+    student_action_contract: dict[str, Any]
+    compatibility_status: CompatibilityStatus
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class StudentInitialization(ImmutableDomainModel):
+    """Records that a student may warm-start from a Policy Artifact. Does not train."""
+
+    id: StudentInitId = Field(default_factory=partial(new_id, "sini"))
+    project_id: ProjectId
+    student_experiment_id: ExperimentId
+    policy_artifact_id: PolicyArtifactId
+    created_at: datetime = Field(default_factory=utcnow)
+
+
 class AuditLog(DomainModel):
     id: AuditId = Field(default_factory=partial(new_id, "aud"))
     actor: CreatedBy
@@ -398,5 +472,9 @@ DOMAIN_MODELS: tuple[type[BaseModel], ...] = (
     Evaluation,
     Artifact,
     Policy,
+    NetworkArchitecture,
+    PolicyArtifact,
+    TeacherStudentMapping,
+    StudentInitialization,
     AuditLog,
 )
