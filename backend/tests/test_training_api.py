@@ -116,6 +116,11 @@ out = Path(sys.argv[1])
 out.mkdir(parents=True, exist_ok=True)
 metrics = out / "metrics.jsonl"
 log = out / "train.log"
+import hashlib
+model = out / "rsl_rl" / "model_7.pt"
+model.parent.mkdir(exist_ok=True)
+model.write_bytes(b"finite")
+model.with_suffix(".finite.json").write_text(json.dumps({"sha256": hashlib.sha256(b"finite").hexdigest()}))
 progress = 0
 while True:
     progress += 1
@@ -279,6 +284,40 @@ def test_smoke_then_train_pause_resume_stop_compare(client, tmp_path, settings):
         stopped = client.post(f"/api/v1/runs/{train_run['id']}/stop")
         assert stopped.status_code == 200
         assert stopped.json()["status"] == "stopped"
+
+        ckpt = client.get(f"/api/v1/runs/{train_run['id']}/checkpoints").json()[0]
+        assert ckpt["iteration"] == 7 and ckpt["verified_finite"]
+        assert client.post(f"/api/v1/runs/{smoke_run['id']}/resume").status_code == 409
+        endpoint = f"/api/v1/experiments/{exp['id']}/runs"
+        payload = {"kind": "train", "resume_checkpoint_id": ckpt["id"]}
+        assert client.post(endpoint, json={**payload, "parent_run_id": smoke_run["id"]}).status_code == 409
+        _install_fake_worker(tmp_path, hold=False)
+        restarted = client.post(f"/api/v1/runs/{train_run['id']}/resume")
+        assert restarted.status_code == 200, restarted.text
+        assert restarted.json()["resume_checkpoint_id"] == ckpt["id"]
+        for _ in range(100):
+            if client.get(f"/api/v1/runs/{restarted.json()['id']}").json()["status"] == "completed":
+                break
+            time.sleep(0.05)
+        artifact = next((settings.workspace / "artifacts").rglob(f"{train_run['id']}/checkpoints/model_7.pt"))
+        other = client.post(f"/api/v1/projects/{ids['project_id']}/experiments", json={
+            "name": "compatible", "model_revision_id": ids["model_revision_id"],
+            "task_revision_id": ids["task_revision_id"], "num_envs": 128, "max_iterations": 50,
+        }).json()
+        runs = f"/api/v1/experiments/{other['id']}/runs"
+        smoke_id = client.post(runs, json={"kind": "smoke"}).json()["id"]
+        for _ in range(100):
+            if client.get(f"/api/v1/runs/{smoke_id}").json()["status"] == "completed":
+                break
+            time.sleep(0.05)
+        pending = client.post(runs, json={**payload, "created_by": "mcp"}).json()
+        assert pending["status"] == "pending_approval"
+        token = client.get("/api/v1/approvals").json()[0]["approval_token"]
+        artifact.write_bytes(b"tampered")
+        approval = client.post(f"/api/v1/runs/{pending['id']}/approve", json={"approval_token": token})
+        assert approval.status_code == 409
+        assert client.get(f"/api/v1/runs/{pending['id']}").json()["status"] == "pending_approval"
+        assert client.post(endpoint, json=payload).status_code == 409
 
         compared = client.post(
             "/api/v1/runs/compare",
