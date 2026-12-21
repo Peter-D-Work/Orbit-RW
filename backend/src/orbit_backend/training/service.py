@@ -222,9 +222,11 @@ class ExperimentService:
 
         def architecture(profile: dict[str, Any]) -> tuple[Any, ...]:
             params = profile.get("hyperparameters", {})
-            return (profile.get("algorithm"), *(params.get(k) for k in (
-                "hidden_dims", "actor_hidden_dims", "critic_hidden_dims", "activation", "obs_normalization",
-            )))
+            return (
+                profile.get("algorithm"), params.get("actor_hidden_dims", [64, 64]),
+                params.get("critic_hidden_dims", [64, 64]), params.get("activation", "elu"),
+                params.get("obs_normalization", False),
+            )
 
         if not prior.get("algorithm") or architecture(prior["algorithm"]) != architecture(snapshot["algorithm"]):
             raise InvalidRunTransition("incompatible checkpoint network")

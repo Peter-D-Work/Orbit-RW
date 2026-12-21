@@ -322,7 +322,7 @@ class TrainingOrchestrator:
             return
         with state.scan_lock:
             paths = [p for p in (root / "rsl_rl").glob("model_*.pt") if p.stem[6:].isdigit()]
-            if not paths and (root / "checkpoint.pt").is_file():
+            if (root / "checkpoint.pt").is_file() and not paths:
                 paths.append(root / "checkpoint.pt")
             for path in paths:
                 for _ in range(3 if final else 1):
@@ -345,21 +345,27 @@ class TrainingOrchestrator:
         if iteration in state.registered_checkpoint_iterations:
             return True
         marker = _read_result_json(checkpoint_path.with_suffix(".finite.json"))
-        verified = verify_checkpoint(checkpoint_path, stable_window_s=0.0 if marker else 0.1)
-        if verified is None:
-            return None
-        if verified.finite_checked and not verified.verified_finite:
-            state.last_error = "checkpoint contains non-finite tensors"
-            return False
-
-        relative = self._checkpoint_relative_path(run_id, iteration)
-        try:
-            # Prefer hardlink/copy into artifact store via bytes write.
+        if marker is not None:
+            # The engine publishes checked saves atomically. Validate the exact
+            # bytes we persist without sleeping for a second stability sample.
+            data = checkpoint_path.read_bytes()
+            if not data or marker.get("sha256") != hashlib.sha256(data).hexdigest():
+                return None
+            finite = True
+        else:
+            verified = verify_checkpoint(checkpoint_path, stable_window_s=0.1)
+            if verified is None:
+                return None
+            if verified.finite_checked and not verified.verified_finite:
+                state.last_error = "checkpoint contains non-finite tensors"
+                return False
             data = checkpoint_path.read_bytes()
             if hashlib.sha256(data).hexdigest() != verified.sha256:
                 return None
-            if marker and marker.get("sha256") != verified.sha256:
-                return None
+            finite = verified.verified_finite
+
+        relative = self._checkpoint_relative_path(run_id, iteration)
+        try:
             stored = self._artifact_store.write_bytes_atomic(relative, data)
         except Exception as exc:
             # Already registered path or write race — skip quietly.
@@ -388,7 +394,7 @@ class TrainingOrchestrator:
                     iteration=iteration,
                     artifact_id=artifact.id,
                     metrics_snapshot=metrics_snapshot,
-                    verified_finite=verified.verified_finite or bool(marker),
+                    verified_finite=finite,
                 )
             )
         state.registered_checkpoint_iterations.add(iteration)

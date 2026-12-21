@@ -1089,6 +1089,8 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                     ctype,
                 )
             _validate_names_present(body_names, allowed=catalog.bodies, kind="body")
+            import logging
+            logging.getLogger(__name__).info("illegal_contact %s monitors terrain contacts only", name)
             sensor_name = _unique_sensor_name(used_sensor_names, f"illegal_contact__{name}")
             sensors.append(
                 ContactSensorCfg(

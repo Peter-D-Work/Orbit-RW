@@ -434,6 +434,7 @@ def load_smoke_spec(spec_path: str | Path) -> SmokeSpec:
             "learning_rate": profile.learning_rate,
             "num_steps_per_env": profile.num_steps_per_env,
             "clip_param": profile.clip_param,
+            **profile.network,
         },
     }
 

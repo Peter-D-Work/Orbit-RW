@@ -399,8 +399,9 @@ def test_multidim_sensor_and_star_binding_export_manifest_consistency_gpu(tmp_pa
     assert manifest["action_dim"] == 2
 
 
-def test_joint_effort_full_mdp_smoke_train_eval_export_gpu(tmp_path: Path) -> None:
-    """Generic multi-body full-MDP GPU E2E: joint_effort + contact + sensor_reading + DR + curriculum."""
+@pytest.mark.parametrize("action", ["joint_effort", "joint_position"])
+def test_full_mdp_smoke_train_eval_export_gpu(tmp_path: Path, action: str) -> None:
+    """Generic multi-body full-MDP GPU E2E: effort or position + terrain contact + sensor_reading + DR + curriculum."""
     os.environ["MUJOCO_GL"] = "egl"
 
     import onnxruntime as ort
@@ -418,6 +419,15 @@ def test_joint_effort_full_mdp_smoke_train_eval_export_gpu(tmp_path: Path) -> No
     mjcf = artifacts / "robot.xml"
     mjcf.write_text(MULTI_BODY_MULTI_SENSOR_XML, encoding="utf-8")
 
+    algorithm = None
+    if action == "joint_position":
+        algorithm = {
+            "id": "ppo_custom", "algorithm": "rsl_rl_ppo",
+            "hyperparameters": {
+                "actor_hidden_dims": [128, 64], "critic_hidden_dims": [96, 64],
+                "activation": "relu", "obs_normalization": False,
+            },
+        }
     task_revision = {
         "id": "trev_gpu_joint_effort_full_mdp",
         "task_id": "tsk_gpu_joint_effort_full_mdp",
@@ -478,7 +488,7 @@ def test_joint_effort_full_mdp_smoke_train_eval_export_gpu(tmp_path: Path) -> No
         "actions": [
             {
                 "name": "effort",
-                "component_type": "joint_effort",
+                "component_type": action,
                 "params": {"actuator_names": ["*"], "scale": 1.0},
             }
         ],
@@ -584,6 +594,7 @@ def test_joint_effort_full_mdp_smoke_train_eval_export_gpu(tmp_path: Path) -> No
         "workspace_root": str(workspace.resolve()),
         "compiled_mjcf_path": str(mjcf.resolve()),
         "task_revision": task_revision,
+        "algorithm": algorithm,
         "num_envs": 16,
         "max_iterations": 1,
         "save_interval": 1,
@@ -618,6 +629,7 @@ def test_joint_effort_full_mdp_smoke_train_eval_export_gpu(tmp_path: Path) -> No
         plugin_hashes={},
         raw={},
         save_interval=1,
+        algorithm=algorithm,
     )
     env_cfg = build_env_cfg(train_spec)
     train_result = run_ppo(
@@ -627,6 +639,7 @@ def test_joint_effort_full_mdp_smoke_train_eval_export_gpu(tmp_path: Path) -> No
         output_dir=train_out,
         resume_checkpoint=None,
         save_interval=1,
+        algorithm=algorithm,
         device="cuda:0",
     )
     checkpoint = Path(train_result["checkpoint_path"])
@@ -638,6 +651,7 @@ def test_joint_effort_full_mdp_smoke_train_eval_export_gpu(tmp_path: Path) -> No
         for k, v in actor_sd.items()
         if ("actor.0.weight" in k or "mlp.0.weight" in k) and hasattr(v, "shape") and len(v.shape) == 2
     )
+    assert first_weight.shape[0] == (128 if algorithm else 64)
     assert int(first_weight.shape[1]) == expected_obs_dim
 
     # 3. Evaluate stage (trajectory.npz + rollout.mp4)
@@ -649,6 +663,7 @@ def test_joint_effort_full_mdp_smoke_train_eval_export_gpu(tmp_path: Path) -> No
         "workspace_root": str(workspace.resolve()),
         "compiled_mjcf_path": str(mjcf.resolve()),
         "task_revision": task_revision,
+        "algorithm": algorithm,
         "checkpoint_path": str(ckpt_eval.resolve()),
         "output_dir": str(eval_out.resolve()),
         "num_episodes": 1,
@@ -686,6 +701,7 @@ def test_joint_effort_full_mdp_smoke_train_eval_export_gpu(tmp_path: Path) -> No
         "workspace_root": str(workspace.resolve()),
         "compiled_mjcf_path": str(mjcf.resolve()),
         "task_revision": task_revision,
+        "algorithm": algorithm,
         "checkpoint_path": str(ckpt_export.resolve()),
         "checkpoint_id": "ckpt_gpu_joint_effort",
         "checkpoint_sha256": "f" * 64,

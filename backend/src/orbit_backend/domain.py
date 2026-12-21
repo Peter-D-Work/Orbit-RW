@@ -258,7 +258,7 @@ class Evaluation(DomainModel):
     num_episodes: int = Field(ge=1)
     seed: int
     status: EvaluationStatus
-    summary_metrics: dict[str, float] = Field(default_factory=dict)
+    summary_metrics: dict[str, float | str] = Field(default_factory=dict)
     trajectory_artifact_id: ArtifactId | None = None
     video_artifact_id: ArtifactId | None = None
     created_at: datetime = Field(default_factory=utcnow)

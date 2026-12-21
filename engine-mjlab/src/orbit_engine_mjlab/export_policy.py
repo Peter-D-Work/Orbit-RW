@@ -236,7 +236,7 @@ def run_export(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -> di
     env_cfg.scene.num_envs = 1
     env = ManagerBasedRlEnv(cfg=env_cfg, device=device)
     try:
-        agent_cfg = build_ppo_runner_cfg(max_iterations=1, seed=int(raw.get("seed") or 0))
+        agent_cfg = build_ppo_runner_cfg(max_iterations=1, algorithm=smoke.algorithm, seed=int(raw.get("seed") or 0))
         env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
         runner = MjlabOnPolicyRunner(env, _agent_cfg_dict(agent_cfg), str(output_dir / "rsl_rl"), device)
         runner.load(str(checkpoint), map_location=device)

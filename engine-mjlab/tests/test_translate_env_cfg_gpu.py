@@ -487,6 +487,8 @@ def test_build_env_cfg_and_step_all_remaining_components_motor_and_scene_rand(tm
     sensor_names = [s.name for s in cfg.scene.sensors]
     assert len(sensor_names) == 3
     assert len(set(sensor_names)) == 3
+    illegal = next(s for s in cfg.scene.sensors if s.name.startswith("illegal_contact__"))
+    assert illegal.secondary.pattern == "terrain"
 
     env = ManagerBasedRlEnv(cfg, device="cuda:0")
     try:

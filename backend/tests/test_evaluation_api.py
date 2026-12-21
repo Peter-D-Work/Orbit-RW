@@ -29,6 +29,12 @@ SHA = "e" * 64
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="process control tests need Linux")
 
 
+CUSTOM_PROFILE = {
+    "id": "ppo_custom", "algorithm": "rsl_rl_ppo",
+    "hyperparameters": {"actor_hidden_dims": [128, 64], "activation": "relu"},
+}
+
+
 def _seed_checkpoint(client, workspace: Path) -> dict[str, str]:  # type: ignore[no-untyped-def]
     project = client.post("/api/v1/projects", json={"name": "eval-proj"}).json()
     project_id = project["id"]
@@ -108,7 +114,7 @@ def _seed_checkpoint(client, workspace: Path) -> dict[str, str]:  # type: ignore
                 experiment_spec_id=spec.id,
                 kind="smoke",
                 status="completed",
-                spec_snapshot={"project_id": project_id},
+                spec_snapshot={"project_id": project_id, "algorithm": CUSTOM_PROFILE},
                 dependency_versions={},
                 created_by="gui",
             )
@@ -234,6 +240,7 @@ def test_evaluation_subprocess_produces_artifacts(client, tmp_path: Path, record
     from orbit_backend.evaluation import service as service_mod
 
     def _argv(self, *, module: str, spec_path: Path, output_dir: Path) -> list[str]:  # noqa: ANN001
+        assert json.loads(spec_path.read_text())["algorithm"] == CUSTOM_PROFILE
         return [sys.executable, str(script), "--spec", str(spec_path), "--output-dir", str(output_dir)]
 
     original = service_mod.EvaluationService._build_engine_argv
@@ -288,6 +295,7 @@ def test_export_bundle_manifest_and_path_containment(client, tmp_path: Path) -> 
     from orbit_backend.evaluation import service as service_mod
 
     def _argv(self, *, module: str, spec_path: Path, output_dir: Path) -> list[str]:  # noqa: ANN001
+        assert json.loads(spec_path.read_text())["algorithm"] == CUSTOM_PROFILE
         return [sys.executable, str(script), "--spec", str(spec_path), "--output-dir", str(output_dir)]
 
     original = service_mod.EvaluationService._build_engine_argv
@@ -380,3 +388,57 @@ sys.exit(1)
         assert Path(data["model_assets_dir"]).is_dir()
     finally:
         service_mod.EvaluationService._build_engine_argv = original  # type: ignore[method-assign]
+
+
+
+def test_restart_recovers_running_evaluations(client):
+    from orbit_backend.domain import Evaluation
+
+    state = client.app.state
+    ids = _seed_checkpoint(client, state.settings.workspace)
+    with session_scope(state.session_factory) as session:
+        ev = Repository(session, Evaluation).add(Evaluation(
+            checkpoint_id=ids["checkpoint_id"], num_episodes=1, seed=0,
+            status="running", summary_metrics={"reward": 1.5},
+        ))
+    assert state.evaluation_orchestrator.mark_interrupted_on_startup() == 1
+    assert state.evaluation_orchestrator.mark_interrupted_on_startup() == 0
+    with session_scope(state.session_factory) as session:
+        row = Repository(session, Evaluation).get(ev.id)
+        assert row.status == "failed"
+        assert row.summary_metrics == {"reward": 1.5, "error": "interrupted by server restart"}
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_gpu_export_owns_lock_or_uses_cpu(client, monkeypatch, busy):
+    from orbit_backend.evaluation.service import EvaluationService
+    from orbit_backend.evaluation import orchestrator
+
+    state = client.app.state
+    ids = _seed_checkpoint(client, state.settings.workspace)
+    lock = state.training_orchestrator.gpu_lock
+    if busy:
+        assert lock.try_acquire("train", kind="train")
+
+    def argv(self, *, module, spec_path, output_dir):
+        spec = json.loads(spec_path.read_text())
+        assert spec["algorithm"] == CUSTOM_PROFILE
+        assert spec["device"] == ("cpu" if busy else "cuda:0")
+        return [sys.executable, "-c", "raise SystemExit(1)"]
+
+    start = orchestrator.ManagedProcess.start
+
+    def checked_start(proc):
+        assert lock.holder.kind == ("train" if busy else "export")
+        return start(proc)
+
+    monkeypatch.setattr(EvaluationService, "_build_engine_argv", argv)
+    monkeypatch.setattr(orchestrator.ManagedProcess, "start", checked_start)
+    response = client.post(f"/api/v1/checkpoints/{ids['checkpoint_id']}/exports", json={"prefer_gpu": True})
+    assert response.status_code == 201
+    export_id = response.json()["id"]
+    _wait_status(lambda: client.get(f"/api/v1/exports/{export_id}").json(), want="failed")
+    if busy:
+        assert lock.holder.run_id == "train"
+        lock.release("train")
+    assert lock.holder is None
