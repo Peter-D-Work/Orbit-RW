@@ -109,7 +109,7 @@ def run_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -
                 video_length=max_steps * num_episodes,
                 disable_logger=True,
             )
-        agent_cfg = build_ppo_runner_cfg(max_iterations=1, seed=seed)
+        agent_cfg = build_ppo_runner_cfg(max_iterations=1, algorithm=smoke.algorithm, seed=seed)
         env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
         runner = MjlabOnPolicyRunner(env, _agent_cfg_dict(agent_cfg), str(output_dir / "rsl_rl"), device)
         runner.load(str(checkpoint), map_location=device)

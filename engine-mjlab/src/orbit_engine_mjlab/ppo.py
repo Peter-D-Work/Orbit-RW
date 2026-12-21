@@ -52,15 +52,15 @@ def build_ppo_runner_cfg(
     return RslRlOnPolicyRunnerCfg(
         seed=params.seed,
         actor=RslRlModelCfg(
-            hidden_dims=params.hidden_dims,
-            activation=params.activation,
-            obs_normalization=params.obs_normalization,
+            hidden_dims=tuple(params.network.get("actor_hidden_dims", params.hidden_dims)),
+            activation=params.network.get("activation", params.activation),
+            obs_normalization=params.network.get("obs_normalization", params.obs_normalization),
             distribution_cfg=dict(params.distribution_cfg),
         ),
         critic=RslRlModelCfg(
-            hidden_dims=params.hidden_dims,
-            activation=params.activation,
-            obs_normalization=params.obs_normalization,
+            hidden_dims=tuple(params.network.get("critic_hidden_dims", params.hidden_dims)),
+            activation=params.network.get("activation", params.activation),
+            obs_normalization=params.network.get("obs_normalization", params.obs_normalization),
         ),
         algorithm=RslRlPpoAlgorithmCfg(
             value_loss_coef=params.value_loss_coef,

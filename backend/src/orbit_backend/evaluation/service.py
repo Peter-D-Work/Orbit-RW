@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from orbit_backend.config import Settings
 from orbit_backend.db.repository import Repository
 from orbit_backend.domain import (
+    AlgorithmProfile,
     Artifact,
     Checkpoint,
     Evaluation,
@@ -123,6 +124,7 @@ class EvaluationService:
                 str(ctx["model_assets_dir"]) if ctx["model_assets_dir"] is not None else None
             ),
             "task_revision": ctx["task_revision"],
+            "algorithm": ctx["algorithm"],
             "checkpoint_path": str(ckpt_local),
             "output_dir": str(output_dir),
             "num_episodes": num_episodes,
@@ -204,6 +206,7 @@ class EvaluationService:
                 str(ctx["model_assets_dir"]) if ctx["model_assets_dir"] is not None else None
             ),
             "task_revision": ctx["task_revision"],
+            "algorithm": ctx["algorithm"],
             "checkpoint_path": str(ckpt_local),
             "checkpoint_id": checkpoint_id,
             "checkpoint_sha256": ctx["checkpoint_sha256"],
@@ -244,7 +247,7 @@ class EvaluationService:
                 argv=argv,
                 output_dir=output_dir,
                 env=env,
-                use_gpu=False,
+                use_gpu=use_gpu,
                 meta={
                     "project_id": ctx["project_id"],
                     "checkpoint_id": checkpoint_id,
@@ -257,6 +260,8 @@ class EvaluationService:
                 "status": "failed",
                 "error": f"{type(exc).__name__}: {exc}",
             }
+            if "GPU locked" in str(exc):
+                raise EvaluationConflict(str(exc)) from exc
             raise
         return pending
 
@@ -407,7 +412,13 @@ class EvaluationService:
                 bundle_dir = self._store.resolve(bundle.relative_path).parent
                 if bundle_dir.is_dir():
                     model_assets_dir = bundle_dir
+        algorithm = run.spec_snapshot.get("algorithm")
+        if algorithm is None:
+            profile = Repository(self._session, AlgorithmProfile).get(spec.algorithm_profile_id)
+            if profile is not None:
+                algorithm = profile.model_dump(mode="json")
         return {
+            "algorithm": algorithm,
             "checkpoint": ckpt,
             "checkpoint_path": checkpoint_path,
             "checkpoint_sha256": art.sha256,
@@ -420,7 +431,7 @@ class EvaluationService:
 
     def _gpu_available_for_eval(self) -> bool:
         if self._training_gpu_lock is None:
-            return True
+            return False
         holder = self._training_gpu_lock.holder
         return holder is None
 

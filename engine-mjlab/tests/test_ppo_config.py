@@ -380,3 +380,16 @@ def test_ppo_config_and_smoke_spec_do_not_import_gpu_stack() -> None:
         check=False,
     )
     assert completed.returncode == 0, completed.stderr
+
+
+
+@pytest.mark.parametrize("key,value", [
+    ("actor_hidden_dims", []), ("critic_hidden_dims", [True]),
+    ("activation", "invalid"), ("obs_normalization", "false"),
+])
+def test_invalid_network_settings_are_rejected(key, value):
+    with pytest.raises(SpecRejected) as exc:
+        resolve_ppo_runner_params(max_iterations=1, seed=0, algorithm={
+            "id": "ppo_custom", "algorithm": "rsl_rl_ppo", "hyperparameters": {key: value},
+        })
+    assert exc.value.target == f"algorithm.hyperparameters.{key}"

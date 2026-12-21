@@ -48,6 +48,7 @@ SUPPORTED_PPO_HYPERPARAMETERS: frozenset[str] = frozenset(
         "learning_rate",
         "num_steps_per_env",
         "clip_param",
+        "actor_hidden_dims", "critic_hidden_dims", "activation", "obs_normalization",
     }
 )
 _ALLOWED_ALGORITHM_TOP_KEYS: frozenset[str] = frozenset(
@@ -777,6 +778,22 @@ def check_algorithm_profile(
             ),
             target=f"algorithm.hyperparameters.{key}",
         )
+
+    for key in ("actor_hidden_dims", "critic_hidden_dims", "activation", "obs_normalization"):
+        if key not in hparams:
+            continue
+        value = hparams[key]
+        if key.endswith("_dims"):
+            valid = isinstance(value, list) and bool(value) and all(type(v) is int and v > 0 for v in value)
+        elif key == "activation":
+            valid = value in ("elu", "relu", "tanh", "selu", "sigmoid")
+        else:
+            valid = isinstance(value, bool)
+        if not valid:
+            return CapabilityRejection(
+                code="UNSUPPORTED_BY_ENGINE", message=f"invalid PPO network setting {key}",
+                target=f"algorithm.hyperparameters.{key}",
+            )
 
     if "learning_rate" in hparams and not _is_positive_finite_number(hparams["learning_rate"]):
         return CapabilityRejection(

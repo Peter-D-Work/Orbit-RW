@@ -100,7 +100,7 @@ time.sleep(30)
         os.kill(pid, 0)
 
 
-def test_orchestrator_pause_freezes_fake_worker(tmp_path: Path, settings) -> None:  # type: ignore[no-untyped-def]
+def test_orchestrator_pause_freezes_fake_worker(tmp_path: Path, settings, monkeypatch) -> None:  # type: ignore[no-untyped-def]
     settings.workspace.mkdir(parents=True, exist_ok=True)
     upgrade_to_head(settings.db_url)
     engine = make_engine(settings.db_url)
@@ -174,6 +174,18 @@ def test_orchestrator_pause_freezes_fake_worker(tmp_path: Path, settings) -> Non
     script = tmp_path / "worker.py"
     script.write_text(_progress_script(progress), encoding="utf-8")
     orch = TrainingOrchestrator(session_factory=factory, artifact_store=store)
+    import threading
+    from orbit_backend.training import orchestrator as module
+
+    sampling = threading.Event()
+    release = threading.Event()
+
+    def slow_sample():
+        sampling.set()
+        release.wait(10)
+        return {}
+
+    monkeypatch.setattr(module, "sample_resources", slow_sample)
     orch.start_process(
         run_id=run_id,
         kind="smoke",
@@ -181,6 +193,10 @@ def test_orchestrator_pause_freezes_fake_worker(tmp_path: Path, settings) -> Non
         output_dir=out,
     )
     try:
+        assert sampling.wait(3)
+        start = time.monotonic()
+        assert orch.get_live_state(run_id) is not None
+        assert time.monotonic() - start < 2
         before = _read_progress(progress)
         time.sleep(0.15)
         assert _read_progress(progress) > before
@@ -192,8 +208,13 @@ def test_orchestrator_pause_freezes_fake_worker(tmp_path: Path, settings) -> Non
         time.sleep(0.2)
         assert _read_progress(progress) > frozen
     finally:
-        orch.stop(run_id)
-        engine.dispose()
+        started = time.monotonic()
+        try:
+            orch.stop(run_id)
+            assert time.monotonic() - started < 3
+        finally:
+            release.set()
+            engine.dispose()
 
 
 def test_service_restart_marks_active_runs_interrupted(tmp_path: Path, settings) -> None:  # type: ignore[no-untyped-def]

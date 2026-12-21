@@ -21,6 +21,7 @@ SUPPORTED_PPO_HYPERPARAMETERS: frozenset[str] = frozenset(
         "learning_rate",
         "num_steps_per_env",
         "clip_param",
+        "actor_hidden_dims", "critic_hidden_dims", "activation", "obs_normalization",
     }
 )
 _ALLOWED_ALGORITHM_TOP_KEYS: frozenset[str] = frozenset(
@@ -77,6 +78,7 @@ class ValidatedAlgorithmProfile:
     learning_rate: float
     num_steps_per_env: int
     clip_param: float
+    network: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -92,6 +94,7 @@ class PpoRunnerParams:
     learning_rate: float
     num_steps_per_env: int
     clip_param: float
+    network: dict[str, Any] = field(default_factory=dict)
 
     # Fixed engine default constants (not user-configurable in AlgorithmProfile).
     hidden_dims: tuple[int, ...] = ENGINE_DEFAULT_HIDDEN_DIMS
@@ -252,12 +255,31 @@ def validate_algorithm_profile(
         else DEFAULT_NUM_STEPS_PER_ENV
     )
 
+    for key in ("actor_hidden_dims", "critic_hidden_dims", "activation", "obs_normalization"):
+        if key not in hparams:
+            continue
+        value = hparams[key]
+        if key.endswith("_dims"):
+            valid = isinstance(value, list) and bool(value) and all(type(v) is int and v > 0 for v in value)
+        elif key == "activation":
+            valid = value in ("elu", "relu", "tanh", "selu", "sigmoid")
+        else:
+            valid = isinstance(value, bool)
+        if not valid:
+            raise SpecRejected(
+                code="UNSUPPORTED_BY_ENGINE", message=f"invalid PPO network setting {key}",
+                target=f"algorithm.hyperparameters.{key}",
+            )
+
     return ValidatedAlgorithmProfile(
         profile_id=profile_id,
         algorithm=algo_kind,
         learning_rate=learning_rate,
         num_steps_per_env=num_steps_per_env,
         clip_param=clip_param,
+        network={k: hparams[k] for k in (
+            "actor_hidden_dims", "critic_hidden_dims", "activation", "obs_normalization"
+        ) if k in hparams},
     )
 
 
@@ -297,6 +319,7 @@ def resolve_ppo_runner_params(
         learning_rate=profile.learning_rate,
         num_steps_per_env=profile.num_steps_per_env,
         clip_param=profile.clip_param,
+        network=profile.network,
     )
 
 
@@ -339,6 +362,7 @@ def build_run_manifest(params: PpoRunnerParams) -> dict[str, Any]:
                 "learning_rate": params.learning_rate,
                 "num_steps_per_env": params.num_steps_per_env,
                 "clip_param": params.clip_param,
+                **params.network,
             },
         },
         "experiment": {

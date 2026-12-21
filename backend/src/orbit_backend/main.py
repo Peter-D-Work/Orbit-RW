@@ -77,6 +77,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with session_scope(session_factory) as session:
             seed_reference_data(session)
         orchestrator.mark_interrupted_on_startup()
+        evaluation_orchestrator.mark_interrupted_on_startup()
         try:
             yield
         finally:

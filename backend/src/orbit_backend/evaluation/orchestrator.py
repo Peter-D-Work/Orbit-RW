@@ -57,6 +57,18 @@ class EvaluationOrchestrator:
         self._stop_flags: dict[str, threading.Event] = {}
         self._export_results: dict[str, dict[str, Any]] = {}
 
+    def mark_interrupted_on_startup(self) -> int:
+        count = 0
+        with session_scope(self._session_factory) as session:
+            repo = Repository(session, Evaluation)
+            while pending := repo.find(status="running", limit=100):
+                for item in pending:
+                    repo.update(item.id, status="failed", summary_metrics={
+                        **item.summary_metrics, "error": "interrupted by server restart",
+                    })
+                    count += 1
+        return count
+
     def get_job(self, job_id: str) -> LiveJob | None:
         with self._lock:
             job = self._jobs.get(job_id)
@@ -92,6 +104,8 @@ class EvaluationOrchestrator:
             if job_id in self._processes:
                 raise RuntimeError(f"job already active: {job_id}")
             acquired = False
+            if use_gpu and self._gpu_lock is None:
+                raise RuntimeError("GPU locked or unavailable")
             if use_gpu and self._gpu_lock is not None:
                 acquired = self._gpu_lock.try_acquire(job_id, kind=kind)
                 if not acquired:
