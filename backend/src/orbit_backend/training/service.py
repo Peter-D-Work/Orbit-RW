@@ -66,6 +66,7 @@ from orbit_backend.training.errors import (
     TrainingConfigError,
 )
 from orbit_backend.training.orchestrator import PAUSE_VRAM_WARNING_KEY, TrainingOrchestrator
+from orbit_backend.training.teachers import TeacherStore
 
 SMOKE_NUM_ENVS = 64
 SMOKE_MAX_ITERATIONS = 5
@@ -122,6 +123,7 @@ class ExperimentService:
         self._settings = settings
         self._store = artifact_store
         self._orchestrator = orchestrator
+        self._teachers = TeacherStore(settings.workspace)
 
     def list_experiments(self, project_id: str) -> list[ExperimentSpec]:
         self._require_project(project_id)
@@ -244,9 +246,30 @@ class ExperimentService:
             data = self._store.resolve(artifact.relative_path).read_bytes()
         except (OSError, InvalidArtifactPath, PathContainmentViolation) as exc:
             raise InvalidRunTransition("checkpoint file unavailable") from exc
-        if not data or hashlib.sha256(data).hexdigest() != artifact.sha256:
+        digest = hashlib.sha256(data).hexdigest() if data else ""
+        if not data or digest != artifact.sha256:
             raise InvalidRunTransition("checkpoint digest mismatch")
+        if self._teachers.is_teacher(checkpoint_id=checkpoint.id, sha256=artifact.sha256):
+            raise InvalidRunTransition("teacher artifacts cannot be resumed")
         return data
+
+    def import_teacher(self, checkpoint_id: str) -> dict[str, Any]:
+        """Teacher Import entry: mark a checkpoint as a frozen teacher artifact."""
+        checkpoint = Repository(self._session, Checkpoint).get(checkpoint_id)
+        if checkpoint is None:
+            raise CheckpointNotFound(f"checkpoint not found: {checkpoint_id}")
+        source = Repository(self._session, ExperimentRun).get(checkpoint.run_id)
+        if source is None:
+            raise InvalidRunTransition("checkpoint source run missing")
+        experiment = self.get_experiment(source.experiment_spec_id)
+        artifact = Repository(self._session, Artifact).get(checkpoint.artifact_id)
+        if artifact is None or artifact.kind != "checkpoint_pt":
+            raise InvalidRunTransition("invalid checkpoint artifact")
+        return self._teachers.import_checkpoint(
+            checkpoint_id=checkpoint.id,
+            sha256=artifact.sha256,
+            project_id=experiment.project_id,
+        )
 
     def start_run(
         self,
@@ -255,10 +278,13 @@ class ExperimentService:
         kind: RunKind,
         created_by: CreatedBy = "gui",
         resume_checkpoint_id: str | None = None,
+        warm_start_checkpoint_id: str | None = None,
         parent_run_id: str | None = None,
         approve: bool = False,
         argv_override: list[str] | None = None,
     ) -> ExperimentRun:
+        if resume_checkpoint_id and warm_start_checkpoint_id:
+            raise TrainingConfigError("resume and warm start cannot be requested together")
         spec = self.get_experiment(experiment_id)
         num_envs = SMOKE_NUM_ENVS if kind == "smoke" else spec.num_envs
         max_iterations = SMOKE_MAX_ITERATIONS if kind == "smoke" else spec.max_iterations
@@ -292,6 +318,10 @@ class ExperimentService:
             "max_iterations": max_iterations,
             "save_interval": spec.save_interval,
             "seed": spec.seed,
+            "load_mode": (
+                "warm_start" if warm_start_checkpoint_id else "resume" if resume_checkpoint_id else "train"
+            ),
+            "warm_start_checkpoint_id": warm_start_checkpoint_id,
             "task_revision": task_snap,
             "scene": task_snap["scene"],
             "compiled_mjcf_relative_path": compiled.relative_path if compiled is not None else None,
@@ -333,7 +363,8 @@ class ExperimentService:
         else:
             needs_approval = created_by == "cli" and is_high_cost and not approve
 
-        resume_data = self._validate_resume_checkpoint(spec, snapshot, resume_checkpoint_id, parent_run_id)
+        load_checkpoint_id = resume_checkpoint_id or warm_start_checkpoint_id
+        resume_data = self._validate_resume_checkpoint(spec, snapshot, load_checkpoint_id, parent_run_id)
 
         if needs_approval:
             approval_token = secrets.token_urlsafe(24)
@@ -386,12 +417,18 @@ class ExperimentService:
             updated_at=utcnow(),
         )
 
-        # Engine requires resume_checkpoint inside output_dir.
+        # Engine requires resume/warm-start checkpoints inside output_dir.
         resume_in_output: Path | None = None
+        warm_in_output: Path | None = None
         if resume_data is not None:
-            resume_in_output = output_dir / "resume_checkpoint.pt"
-            resume_in_output.write_bytes(resume_data)
-            snapshot["resume_checkpoint_path"] = str(resume_in_output)
+            if warm_start_checkpoint_id:
+                warm_in_output = output_dir / "warm_start_checkpoint.pt"
+                warm_in_output.write_bytes(resume_data)
+                snapshot["warm_start_checkpoint_path"] = str(warm_in_output)
+            else:
+                resume_in_output = output_dir / "resume_checkpoint.pt"
+                resume_in_output.write_bytes(resume_data)
+                snapshot["resume_checkpoint_path"] = str(resume_in_output)
             Repository(self._session, ExperimentRun).update(
                 run.id,
                 spec_snapshot=snapshot,
@@ -410,6 +447,8 @@ class ExperimentService:
             "save_interval": spec.save_interval,
             "seed": spec.seed,
             "resume_checkpoint": str(resume_in_output) if resume_in_output else None,
+            "warm_start_checkpoint": str(warm_in_output) if warm_in_output else None,
+            "load_mode": snapshot["load_mode"],
             "output_dir": str(output_dir),
             "plugin_hashes": {},
         }
@@ -515,7 +554,8 @@ class ExperimentService:
             self._apply_rejection_payload(snapshot=snapshot, output_dir=output_dir, rejection=rejection)
             return Repository(self._session, ExperimentRun).update(run.id, spec_snapshot=snapshot)
 
-        resume_data = self._validate_resume_checkpoint(spec, snapshot, run.resume_checkpoint_id, run.parent_run_id)
+        load_checkpoint_id = run.resume_checkpoint_id or snapshot.get("warm_start_checkpoint_id")
+        resume_data = self._validate_resume_checkpoint(spec, snapshot, load_checkpoint_id, run.parent_run_id)
         approval.update(
             {
                 "status": "approved",
@@ -528,11 +568,18 @@ class ExperimentService:
 
         self._decide_pending(run.id, "starting", snapshot)
         resume_raw = None
+        warm_raw = None
         if resume_data is not None:
-            resume_in_output = output_dir / "resume_checkpoint.pt"
-            resume_in_output.write_bytes(resume_data)
-            resume_raw = str(resume_in_output)
-            snapshot["resume_checkpoint_path"] = resume_raw
+            if snapshot.get("load_mode") == "warm_start":
+                warm_in_output = output_dir / "warm_start_checkpoint.pt"
+                warm_in_output.write_bytes(resume_data)
+                warm_raw = str(warm_in_output)
+                snapshot["warm_start_checkpoint_path"] = warm_raw
+            else:
+                resume_in_output = output_dir / "resume_checkpoint.pt"
+                resume_in_output.write_bytes(resume_data)
+                resume_raw = str(resume_in_output)
+                snapshot["resume_checkpoint_path"] = resume_raw
 
         Repository(self._session, ExperimentRun).update(
             run.id,
@@ -554,6 +601,8 @@ class ExperimentService:
             "save_interval": int(save_interval),
             "seed": snapshot["seed"],
             "resume_checkpoint": resume_raw,
+            "warm_start_checkpoint": warm_raw,
+            "load_mode": snapshot.get("load_mode") or ("resume" if resume_raw else "train"),
             "output_dir": str(output_dir),
             "plugin_hashes": {},
         }

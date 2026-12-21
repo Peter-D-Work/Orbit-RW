@@ -151,6 +151,8 @@ def main(argv: list[str] | None = None) -> int:
                 algorithm=spec.algorithm,
                 save_interval=spec.save_interval,
                 device="cuda:0",
+                load_mode=spec.load_mode,
+                warm_start_checkpoint=spec.warm_start_checkpoint,
             )
         except NonFiniteError as exc:
             manifest_path = output_dir / "run_manifest.json"
@@ -182,6 +184,8 @@ def main(argv: list[str] | None = None) -> int:
             "checkpoint_sha256": train_result["checkpoint_sha256"],
             "finite": True,
             "iterations": int(train_result["iterations"]),
+            "final_iteration": train_result.get("final_iteration"),
+            "load_mode": train_result.get("load_mode"),
             "metrics_path": train_result["metrics_path"],
             "run_manifest_path": train_result["run_manifest_path"],
             "engine_defaults": train_result["engine_defaults"],
