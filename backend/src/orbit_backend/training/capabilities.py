@@ -306,6 +306,31 @@ def check_task_capabilities(
         return exc.rejection
 
     timeout_steps: int | None = None
+    extra_observation_fields: list[dict[str, Any]] = []
+    raw_contracts = task_snapshot.get("observation_contracts") or []
+    if raw_contracts and not isinstance(raw_contracts, list):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message="observation_contracts must be a list",
+            target="observation_contracts",
+        )
+    if isinstance(raw_contracts, list):
+        for contract in raw_contracts:
+            if not isinstance(contract, dict):
+                return CapabilityRejection(
+                    code="UNSUPPORTED_BY_ENGINE",
+                    message="observation contract must be an object",
+                    target="observation_contracts",
+                )
+            fields = contract.get("fields") or []
+            if not isinstance(fields, list):
+                return CapabilityRejection(
+                    code="UNSUPPORTED_BY_ENGINE",
+                    message="observation contract fields must be a list",
+                    target="observation_contracts",
+                )
+            extra_observation_fields.extend(item for item in fields if isinstance(item, dict))
+
     for section in TASK_SECTIONS:
         items = task_snapshot.get(section) or []
         if not isinstance(items, list):
@@ -314,6 +339,8 @@ def check_task_capabilities(
                 message=f"task section '{section}' must be a list",
                 target=section,
             )
+        if section == "observations":
+            items = list(items) + extra_observation_fields
         for item in items:
             if not isinstance(item, dict):
                 return CapabilityRejection(

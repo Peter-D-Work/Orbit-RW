@@ -30,6 +30,10 @@ export type TaskRevision = {
   decimation: number;
   commands: Array<Omit<TaskComponent, "enabled">>;
   observations: Array<Omit<TaskComponent, "enabled">>;
+  observation_contracts?: Array<Record<string, unknown>>;
+  observation_mappings?: Array<Record<string, unknown>>;
+  action_contracts?: Array<Record<string, unknown>>;
+  resolved_observation_contracts?: Array<Record<string, unknown>>;
   actions: Array<Omit<TaskComponent, "enabled">>;
   rewards: Array<Omit<TaskComponent, "enabled">>;
   terminations: Array<Omit<TaskComponent, "enabled">>;
@@ -81,6 +85,7 @@ export type ValidationReport = {
   observation_dim: number | null;
   action_dim: number | null;
   plugin_hashes: Record<string, string>;
+  observation_contracts?: Array<Record<string, unknown>>;
 };
 
 export type SmokeReport = {

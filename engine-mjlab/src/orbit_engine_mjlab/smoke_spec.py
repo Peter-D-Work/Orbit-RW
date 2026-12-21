@@ -258,6 +258,43 @@ def _iter_components(task_revision: dict[str, Any]) -> list[tuple[str, dict[str,
                     section,
                 )
             found.append((section, item))
+    contracts = task_revision.get("observation_contracts") or []
+    if contracts:
+        if not isinstance(contracts, list):
+            raise SpecRejected(
+                "UNKNOWN_COMPONENT",
+                "task_revision.observation_contracts must be a list",
+                "observation_contracts",
+            )
+        for contract in contracts:
+            if not isinstance(contract, dict):
+                raise SpecRejected(
+                    "UNKNOWN_COMPONENT",
+                    "observation contract must be an object",
+                    "observation_contracts",
+                )
+            fields = contract.get("fields") or []
+            if not isinstance(fields, list):
+                raise SpecRejected(
+                    "UNKNOWN_COMPONENT",
+                    "observation contract fields must be a list",
+                    "observation_contracts",
+                )
+            for item in fields:
+                if not isinstance(item, dict):
+                    raise SpecRejected(
+                        "UNKNOWN_COMPONENT",
+                        "component in observation contract must be an object",
+                        "observation_contracts",
+                    )
+                ctype = item.get("component_type")
+                if not isinstance(ctype, str) or not ctype.strip():
+                    raise SpecRejected(
+                        "UNKNOWN_COMPONENT",
+                        "component in observation contract missing component_type",
+                        "observation_contracts",
+                    )
+                found.append(("observations", item))
     return found
 
 

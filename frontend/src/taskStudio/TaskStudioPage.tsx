@@ -108,6 +108,11 @@ export function TaskStudioPage(props: Props) {
   const [controlDt, setControlDt] = useState(0.02);
   const [decimation, setDecimation] = useState(4);
   const [sections, setSections] = useState<SectionState>(emptySections);
+  const [observationContracts, setObservationContracts] = useState<Array<Record<string, unknown>>>([]);
+  const [observationMappings, setObservationMappings] = useState<Array<Record<string, unknown>>>([]);
+  const [actionContracts, setActionContracts] = useState<Array<Record<string, unknown>>>([]);
+  const [resolvedContracts, setResolvedContracts] = useState<Array<Record<string, unknown>>>([]);
+  const [contractDraft, setContractDraft] = useState("");
   const [catalog, setCatalog] = useState<BuiltinComponent[]>([]);
   const [models, setModels] = useState<ModelOption[]>([]);
   const [modelRevisionId, setModelRevisionId] = useState("");
@@ -138,6 +143,19 @@ export function TaskStudioPage(props: Props) {
           next[section] = componentsFromRevision(revision, section);
         }
         setSections(next);
+        const storedContracts = revision.observation_contracts ?? [];
+        const storedMappings = revision.observation_mappings ?? [];
+        const storedActions = revision.action_contracts ?? [];
+        const resolved = revision.resolved_observation_contracts ?? storedContracts;
+        setObservationContracts(storedContracts);
+        setObservationMappings(storedMappings);
+        setActionContracts(storedActions);
+        setResolvedContracts(resolved);
+        setContractDraft(JSON.stringify({
+          observation_contracts: storedContracts,
+          observation_mappings: storedMappings,
+          action_contracts: storedActions,
+        }, null, 2));
         setCatalog(components);
         const options: ModelOption[] = [];
         for (const model of modelItems) {
@@ -200,10 +218,26 @@ export function TaskStudioPage(props: Props) {
   }
 
   async function persistDraft() {
+    let parsedContracts = observationContracts;
+    let parsedMappings = observationMappings;
+    let parsedActions = actionContracts;
+    if (contractDraft.trim()) {
+      const parsed = JSON.parse(contractDraft) as {
+        observation_contracts?: Array<Record<string, unknown>>;
+        observation_mappings?: Array<Record<string, unknown>>;
+        action_contracts?: Array<Record<string, unknown>>;
+      };
+      parsedContracts = parsed.observation_contracts ?? [];
+      parsedMappings = parsed.observation_mappings ?? [];
+      parsedActions = parsed.action_contracts ?? [];
+    }
     const saved = await saveTaskRevision(props.taskId, currentRevisionId, {
       control_dt: controlDt,
       decimation,
       sections,
+      observation_contracts: parsedContracts,
+      observation_mappings: parsedMappings,
+      action_contracts: parsedActions,
     });
     setCurrentRevisionId(saved.revision_id);
     setRevisionNumber(saved.revision_number);
@@ -310,6 +344,36 @@ export function TaskStudioPage(props: Props) {
                     onChange={(items) => setSection(section, items)}
                   />
                 ))}
+
+                {(active === "all" || active === "observations") && (
+                  <section id="observation-contracts" className="ws-panel" aria-label={t("Observation contracts")}>
+                    <h2>{t("Observation contracts")}</h2>
+                    <p className="ws-muted">
+                      {t("Student, critic, teacher, privileged, and evaluation observations use independent contracts.")}
+                    </p>
+                    <ul className="orbit-stack">
+                      {resolvedContracts.map((contract) => (
+                        <li key={String(contract.contract_id ?? contract.role)}>
+                          <strong>{String(contract.role)}</strong>
+                          {" · "}
+                          {String(contract.policy_id ?? contract.contract_id)}
+                          {" · "}
+                          {Array.isArray(contract.fields) ? contract.fields.length : 0} {t("fields")}
+                        </li>
+                      ))}
+                    </ul>
+                    <label className="task-field">
+                      <span>{t("Contract JSON")}</span>
+                      <textarea
+                        name="observation_contracts"
+                        aria-label={t("Contract JSON")}
+                        rows={12}
+                        value={contractDraft}
+                        onChange={(event) => { clearReport(); setContractDraft(event.target.value); }}
+                      />
+                    </label>
+                  </section>
+                )}
               </fieldset>
             </Form>
 

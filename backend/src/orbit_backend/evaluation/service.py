@@ -124,6 +124,7 @@ class EvaluationService:
                 str(ctx["model_assets_dir"]) if ctx["model_assets_dir"] is not None else None
             ),
             "task_revision": ctx["task_revision"],
+            "policy_id": "student",
             "algorithm": ctx["algorithm"],
             "checkpoint_path": str(ckpt_local),
             "output_dir": str(output_dir),
@@ -206,6 +207,7 @@ class EvaluationService:
                 str(ctx["model_assets_dir"]) if ctx["model_assets_dir"] is not None else None
             ),
             "task_revision": ctx["task_revision"],
+            "policy_id": "student",
             "algorithm": ctx["algorithm"],
             "checkpoint_path": str(ckpt_local),
             "checkpoint_id": checkpoint_id,

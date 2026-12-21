@@ -70,6 +70,7 @@ class TaskValidationResult:
     observation_dim: int | None
     action_dim: int | None
     plugin_hashes: dict[str, str]
+    observation_contracts: list[dict[str, Any]] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -78,6 +79,7 @@ class TaskValidationResult:
             "observation_dim": self.observation_dim,
             "action_dim": self.action_dim,
             "plugin_hashes": dict(self.plugin_hashes),
+            "observation_contracts": list(self.observation_contracts or []),
         }
 
 
@@ -101,8 +103,12 @@ def validate_task_against_model(
 
     _validate_task_timing(task, diagnostics=diagnostics)
 
+    from orbit_backend.tasks.observations import student_observation_fields
+
     for section in TASK_SECTIONS:
-        components: list[TaskComponentRef] = getattr(task, section)
+        components: list[TaskComponentRef] = (
+            student_observation_fields(task) if section == "observations" else getattr(task, section)
+        )
         for index, component in enumerate(components):
             target = f"{section}[{index}].{component.name}"
             if component.weight is not None and (
@@ -174,6 +180,17 @@ def validate_task_against_model(
         else:
             obs_dim += action_dim
 
+    contract_summaries_payload = _validate_heterogeneous_observations(
+        task,
+        catalog=catalog,
+        action_dim=action_dim,
+        diagnostics=diagnostics,
+        plugins_root=plugins_root,
+        plugin_hashes=plugin_hashes,
+        reward_names=reward_names,
+        student_dim=obs_dim,
+    )
+
     if (
         action_dim > 0
         and catalog.expected_actuator_count > 0
@@ -204,6 +221,7 @@ def validate_task_against_model(
         observation_dim=obs_dim if status == "valid" else None,
         action_dim=action_dim if action_dim > 0 else (0 if status == "valid" else None),
         plugin_hashes=plugin_hashes,
+        observation_contracts=contract_summaries_payload if status == "valid" else None,
     )
 
 
@@ -337,6 +355,9 @@ def bind_walking_template(task: TaskRevision, *, base_body: str) -> TaskRevision
         decimation=task.decimation,
         commands=_bind_list(task.commands),
         observations=_bind_list(task.observations),
+        observation_contracts=list(task.observation_contracts),
+        observation_mappings=list(task.observation_mappings),
+        action_contracts=list(task.action_contracts),
         actions=_bind_list(task.actions),
         rewards=_bind_list(task.rewards),
         terminations=_bind_list(task.terminations),
@@ -908,6 +929,161 @@ def _compute_dim(
             return total if valid else None
         return len(names) * component.dim_per_ref
     return None
+
+
+def _validate_heterogeneous_observations(
+    task: TaskRevision,
+    *,
+    catalog: _ModelCatalog,
+    action_dim: int,
+    diagnostics: list[ValidationItem],
+    plugins_root: Path | None,
+    plugin_hashes: dict[str, str],
+    reward_names: set[str],
+    student_dim: int,
+) -> list[dict[str, Any]]:
+    from orbit_backend.tasks.observations import (
+        check_normalization_independence,
+        contract_summaries,
+        resolve_observation_contracts,
+        validate_action_contracts,
+        validate_observation_contracts,
+    )
+
+    contracts = resolve_observation_contracts(task)
+    if not contracts:
+        if task.observation_mappings or task.action_contracts:
+            validate_action_contracts(list(task.action_contracts), diagnostics=diagnostics)
+        return []
+    validate_observation_contracts(
+        contracts,
+        list(task.observation_mappings),
+        diagnostics=diagnostics,
+    )
+    try:
+        check_normalization_independence(contracts)
+    except Exception as exc:  # ObservationContractError
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code=getattr(exc, "code", "OBS_NORMALIZATION_SHARED"),
+                message=str(exc),
+                target=getattr(exc, "target", "observation_contracts"),
+            )
+        )
+
+    if task.observation_contracts and task.observations:
+        student_fields = next((item.fields for item in contracts if item.role == "student"), [])
+        legacy = [(item.name, item.component_type) for item in task.observations]
+        student = [(item.name, item.component_type) for item in student_fields]
+        if legacy != student:
+            diagnostics.append(
+                ValidationItem(
+                    level="ERROR",
+                    code="OBS_CONTRACT_STUDENT_MISMATCH",
+                    message="task.observations must match the student observation contract",
+                    target="observations",
+                )
+            )
+
+    dimensions: dict[str, int] = {}
+    for contract in contracts:
+        dim = 0
+        last_action_slots: list[str] = []
+        for index, component in enumerate(contract.fields):
+            target = f"observation_contracts.{contract.contract_id}.fields[{index}].{component.name}"
+            resolved = _resolve_component(
+                component,
+                section="observations",
+                target=target,
+                diagnostics=diagnostics,
+                plugins_root=plugins_root,
+                plugin_hashes=plugin_hashes,
+            )
+            if resolved is None:
+                continue
+            params = dict(component.params)
+            _validate_params(
+                resolved,
+                params,
+                reward_names=reward_names,
+                target=target,
+                diagnostics=diagnostics,
+            )
+            resolved_refs = _resolve_and_check_refs(
+                resolved,
+                params,
+                catalog=catalog,
+                target=target,
+                diagnostics=diagnostics,
+            )
+            field_dim = _compute_dim(
+                resolved,
+                params,
+                resolved_refs,
+                catalog=catalog,
+                target=target,
+                diagnostics=diagnostics,
+            )
+            if resolved.component_type == "last_action":
+                last_action_slots.append(target)
+            elif field_dim is not None:
+                dim += field_dim
+        if last_action_slots:
+            if action_dim <= 0:
+                for slot in last_action_slots:
+                    diagnostics.append(
+                        ValidationItem(
+                            level="ERROR",
+                            code="last_action_requires_actions",
+                            message="last_action observation requires a resolvable action dimension",
+                            target=slot,
+                        )
+                    )
+            else:
+                dim += action_dim * len(last_action_slots)
+        dimensions[contract.contract_id] = dim
+        stats = contract.normalization
+        for label, values in (("mean", stats.mean), ("std", stats.std)):
+            if values and len(values) != dim:
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code="OBS_NORMALIZATION_DIM_MISMATCH",
+                        message=(
+                            f"normalization {label} length {len(values)} does not match "
+                            f"contract dimension {dim}"
+                        ),
+                        target=f"observation_contracts.{contract.contract_id}.normalization.{label}",
+                    )
+                )
+        if contract.declared_dimension is not None and contract.declared_dimension != dim:
+            diagnostics.append(
+                ValidationItem(
+                    level="ERROR",
+                    code="OBS_DIMENSION_MISMATCH",
+                    message=(
+                        f"declared dimension {contract.declared_dimension} does not match "
+                        f"computed dimension {dim}"
+                    ),
+                    target=f"observation_contracts.{contract.contract_id}.declared_dimension",
+                )
+            )
+        if contract.role == "student" and dim != student_dim:
+            diagnostics.append(
+                ValidationItem(
+                    level="ERROR",
+                    code="OBS_DIMENSION_MISMATCH",
+                    message=(
+                        f"student observation dimension {dim} does not match actor dimension {student_dim}"
+                    ),
+                    target="observation_contracts.student",
+                )
+            )
+
+    if task.action_contracts:
+        validate_action_contracts(list(task.action_contracts), diagnostics=diagnostics)
+    return contract_summaries(contracts, dimensions)
 
 
 def diagnostics_as_structure_items(items: list[ValidationItem]) -> list[Diagnostic]:

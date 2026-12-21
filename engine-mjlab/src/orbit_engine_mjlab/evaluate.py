@@ -16,6 +16,10 @@ from typing import Any
 
 import numpy as np
 
+from orbit_engine_mjlab.observation_contracts import (
+    observation_group_name,
+    policy_input_contract,
+)
 from orbit_engine_mjlab.smoke_spec import SmokeSpec, SpecRejected, ensure_within_root, load_smoke_spec
 
 EXIT_OK = 0
@@ -226,6 +230,24 @@ def run_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -
             "set ORBIT_EVAL_ALLOW_PLACEHOLDER_MP4=1 only for non-AC local stubs"
         )
 
+    policy_id = str(raw.get("policy_id") or "student")
+    contract = policy_input_contract(smoke.task_revision, policy_id=policy_id)
+    group_name = observation_group_name(contract)
+    observation_dim = None
+    sample_obs = None
+    if hasattr(raw_env, "observation_manager"):
+        sample_obs = raw_env.observation_manager.compute(update_history=True)
+    elif hasattr(raw_env, "get_observations"):
+        sample_obs = raw_env.get_observations()
+    if isinstance(sample_obs, dict) or (hasattr(sample_obs, "keys") and hasattr(sample_obs, "__getitem__")):
+        keys = list(sample_obs.keys())
+        if group_name not in keys:
+            raise RuntimeError(
+                f"evaluation observation group {group_name!r} is missing for policy {policy_id!r}"
+            )
+        group = sample_obs[group_name]
+        shape = tuple(int(dim) for dim in group.shape)
+        observation_dim = int(shape[-1]) if shape else None
     summary = {
         "steps": steps,
         "episodes": num_episodes,
@@ -234,6 +256,10 @@ def run_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -
         "seed": seed,
         "device": device,
         "mujoco_gl": gl,
+        "policy_id": policy_id,
+        "observation_contract": contract,
+        "observation_dim": observation_dim,
+        "observation_group": group_name,
     }
     _atomic_write_json(output_dir / "summary.json", summary)
     return {"ok": True, **summary, "trajectory_path": str(traj_path), "video_path": str(video_out) if video_out else None}

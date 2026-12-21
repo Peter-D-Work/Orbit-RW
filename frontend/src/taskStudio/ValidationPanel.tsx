@@ -82,6 +82,18 @@ export function ValidationPanel({
               <Badge tone="mint">{validation.action_dim ?? "—"}</Badge>
             </dd>
           </div>
+          {(validation.observation_contracts ?? []).length > 0 ? (
+            <div className="orbit-check">
+              <dt>{t("Policy observation dims")}</dt>
+              <dd>
+                {(validation.observation_contracts ?? []).map((contract) => (
+                  <Badge key={String(contract.contract_id)} tone="blue">
+                    {String(contract.role)} {String(contract.dimension ?? "—")}
+                  </Badge>
+                ))}
+              </dd>
+            </div>
+          ) : null}
         </dl>
       ) : null}
 

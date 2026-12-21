@@ -9,7 +9,13 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from orbit_backend.agent.audit import record_audit, resolve_actor
 from orbit_backend.db.engine import session_scope
-from orbit_backend.domain import TaskComponentRef
+from orbit_backend.domain import (
+    ActionContract,
+    ObservationContract,
+    ObservationMapping,
+    TaskComponentRef,
+)
+from orbit_backend.tasks.observations import resolve_observation_contracts
 from orbit_backend.tasks.binding import BindingValidationError, TaskRoleBinding
 from orbit_backend.tasks.debug import MAX_DEBUG_STEPS, TaskDebugError
 from orbit_backend.tasks.registry import TASK_SECTIONS, TaskSection, list_components
@@ -60,6 +66,9 @@ class TaskCreateIn(BaseModel):
     decimation: int = Field(ge=1)
     commands: list[TaskComponentIn] = Field(default_factory=list)
     observations: list[TaskComponentIn] = Field(default_factory=list)
+    observation_contracts: list[dict[str, Any]] = Field(default_factory=list)
+    observation_mappings: list[dict[str, Any]] = Field(default_factory=list)
+    action_contracts: list[dict[str, Any]] = Field(default_factory=list)
     actions: list[TaskComponentIn] = Field(default_factory=list)
     rewards: list[TaskComponentIn] = Field(default_factory=list)
     terminations: list[TaskComponentIn] = Field(default_factory=list)
@@ -82,6 +91,9 @@ class TaskRevisionCreateIn(BaseModel):
     decimation: int | None = Field(default=None, ge=1)
     commands: list[TaskComponentIn] | None = None
     observations: list[TaskComponentIn] | None = None
+    observation_contracts: list[dict[str, Any]] | None = None
+    observation_mappings: list[dict[str, Any]] | None = None
+    action_contracts: list[dict[str, Any]] | None = None
     actions: list[TaskComponentIn] | None = None
     rewards: list[TaskComponentIn] | None = None
     terminations: list[TaskComponentIn] | None = None
@@ -104,6 +116,10 @@ class TaskRevisionOut(BaseModel):
     decimation: int
     commands: list[dict[str, Any]]
     observations: list[dict[str, Any]]
+    observation_contracts: list[dict[str, Any]] = Field(default_factory=list)
+    observation_mappings: list[dict[str, Any]] = Field(default_factory=list)
+    action_contracts: list[dict[str, Any]] = Field(default_factory=list)
+    resolved_observation_contracts: list[dict[str, Any]] = Field(default_factory=list)
     actions: list[dict[str, Any]]
     rewards: list[dict[str, Any]]
     terminations: list[dict[str, Any]]
@@ -142,6 +158,7 @@ class ValidateTaskOut(BaseModel):
     observation_dim: int | None = None
     action_dim: int | None = None
     plugin_hashes: dict[str, str] = Field(default_factory=dict)
+    observation_contracts: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class TaskTemplateOut(BaseModel):
@@ -351,6 +368,9 @@ def create_task(project_id: str, body: TaskCreateIn, request: Request) -> TaskRe
                 decimation=body.decimation,
                 commands=_to_refs(body.commands),
                 observations=_to_refs(body.observations),
+                observation_contracts=_to_observation_contracts(body.observation_contracts),
+                observation_mappings=_to_observation_mappings(body.observation_mappings),
+                action_contracts=_to_action_contracts(body.action_contracts),
                 actions=_to_refs(body.actions),
                 rewards=_to_refs(body.rewards),
                 terminations=_to_refs(body.terminations),
@@ -453,6 +473,21 @@ def create_task_revision(
                 decimation=body.decimation,
                 commands=_to_refs(body.commands) if body.commands is not None else None,
                 observations=_to_refs(body.observations) if body.observations is not None else None,
+                observation_contracts=(
+                    _to_observation_contracts(body.observation_contracts)
+                    if body.observation_contracts is not None
+                    else None
+                ),
+                observation_mappings=(
+                    _to_observation_mappings(body.observation_mappings)
+                    if body.observation_mappings is not None
+                    else None
+                ),
+                action_contracts=(
+                    _to_action_contracts(body.action_contracts)
+                    if body.action_contracts is not None
+                    else None
+                ),
                 actions=_to_refs(body.actions) if body.actions is not None else None,
                 rewards=_to_refs(body.rewards) if body.rewards is not None else None,
                 terminations=_to_refs(body.terminations) if body.terminations is not None else None,
@@ -536,6 +571,7 @@ def validate_task(
             observation_dim=result.observation_dim,
             action_dim=result.action_dim,
             plugin_hashes=result.plugin_hashes,
+            observation_contracts=list(result.observation_contracts or []),
         )
 
 
@@ -714,6 +750,18 @@ def _parse_binding(payload: dict[str, Any] | None) -> TaskRoleBinding | None:
     return TaskRoleBinding.model_validate(payload)
 
 
+def _to_observation_contracts(items: list[dict[str, Any]]) -> list[ObservationContract]:
+    return [ObservationContract.model_validate(item) for item in items]
+
+
+def _to_observation_mappings(items: list[dict[str, Any]]) -> list[ObservationMapping]:
+    return [ObservationMapping.model_validate(item) for item in items]
+
+
+def _to_action_contracts(items: list[dict[str, Any]]) -> list[ActionContract]:
+    return [ActionContract.model_validate(item) for item in items]
+
+
 def _to_refs(items: list[TaskComponentIn]) -> list[TaskComponentRef]:
     return [
         TaskComponentRef(
@@ -745,6 +793,9 @@ def _task_revision_diff(parent: Any, revision: Any) -> dict[str, Any]:
         "decimation",
         "commands",
         "observations",
+        "observation_contracts",
+        "observation_mappings",
+        "action_contracts",
         "actions",
         "rewards",
         "terminations",
@@ -788,6 +839,12 @@ def _to_task_response(
         decimation=revision.decimation,
         commands=[item.model_dump() for item in revision.commands],
         observations=[item.model_dump() for item in revision.observations],
+        observation_contracts=[item.model_dump(mode="json") for item in revision.observation_contracts],
+        observation_mappings=[item.model_dump(mode="json") for item in revision.observation_mappings],
+        action_contracts=[item.model_dump(mode="json") for item in revision.action_contracts],
+        resolved_observation_contracts=[
+            item.model_dump(mode="json") for item in resolve_observation_contracts(revision)
+        ],
         actions=[item.model_dump() for item in revision.actions],
         rewards=[item.model_dump() for item in revision.rewards],
         terminations=[item.model_dump() for item in revision.terminations],
