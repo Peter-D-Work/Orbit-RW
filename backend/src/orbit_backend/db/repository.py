@@ -28,6 +28,9 @@ TABLE_BY_MODEL: dict[type[BaseModel], Table] = {
     domain.Evaluation: schema.evaluations,
     domain.Artifact: schema.artifacts,
     domain.Policy: schema.policies,
+    domain.PolicyArtifact: schema.policy_artifacts,
+    domain.TeacherStudentMapping: schema.teacher_student_mappings,
+    domain.StudentInitialization: schema.student_initializations,
     domain.AuditLog: schema.audit_logs,
 }
 

@@ -109,7 +109,32 @@ def test_resume_rejects_teacher_marked_checkpoint(client, settings, tmp_path):  
 
     _ids, exp, train, ckpt, original = _complete_smoke_and_train(client, settings, tmp_path)
     try:
-        imported = client.post("/api/v1/teachers/import", json={"checkpoint_id": ckpt["id"]})
+        imported = client.post(
+            "/api/v1/teachers/import",
+            json={
+                "checkpoint_id": ckpt["id"],
+                "observation_contract": {
+                    "contract_id": "teacher_obs",
+                    "role": "teacher",
+                    "policy_id": "teacher",
+                    "fields": [{"name": "q", "component_type": "joint_pos", "params": {"joint_names": ["hip"]}}],
+                    "source": "robot_state",
+                    "timestep": "control_step",
+                    "units": {"q": "rad"},
+                    "frames": {"q": "joint"},
+                    "declared_dimension": 1,
+                    "normalization": {"mode": "none", "mean": [], "std": [], "count": 0},
+                },
+                "action_contract": {
+                    "policy_id": "teacher",
+                    "dimension": 1,
+                    "semantic": "joint_position",
+                    "joint_actuator_mapping": [{"joint": "hip", "actuator": "hip_motor"}],
+                },
+                "normalization": {"mode": "none", "mean": [], "std": [], "count": 0},
+                "network_architecture": {"actor_hidden_dims": [64, 64], "activation": "elu"},
+            },
+        )
         assert imported.status_code == 201, imported.text
         assert imported.json()["frozen"] is True
         assert imported.json()["role"] == "teacher"

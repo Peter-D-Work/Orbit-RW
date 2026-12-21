@@ -1,6 +1,6 @@
 """Stateless ``orw-mcp`` MCP Server over JSON-RPC 2.0 stdio (ADR-006).
 
-Exposes ONLY the 17 whitelisted ORBIT tools from docs/architecture/agent-api-design.md.
+Exposes ONLY the whitelisted ORBIT tools from docs/architecture/agent-api-design.md.
 Never exposes arbitrary shell execution, direct filesystem writes, or self-approval.
 All operations call the FastAPI REST API via ``OrbitApiClient(actor="mcp")``.
 """
@@ -259,6 +259,84 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "import_teacher",
+        "description": "[Write] Register a frozen teacher Policy Artifact. External files require user confirmation and cannot be confirmed by MCP.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string"},
+                "payload": {"type": "object"},
+                "file_path": {"type": "string"},
+            },
+            "required": ["project_id", "payload"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_teachers",
+        "description": "[Read] List frozen teacher Policy Artifacts in a project.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"project_id": {"type": "string"}},
+            "required": ["project_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_teacher",
+        "description": "[Read] Read one teacher Policy Artifact.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"teacher_id": {"type": "string"}},
+            "required": ["teacher_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "freeze_teacher",
+        "description": "[Write] Mark a teacher Policy Artifact as frozen.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"teacher_id": {"type": "string"}},
+            "required": ["teacher_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "map_teacher_student",
+        "description": "[Write] Record a teacher-student mapping. Action contract mismatch is rejected.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string"},
+                "teacher_artifact_id": {"type": "string"},
+                "student_observation_contract": {"type": "object"},
+                "student_action_contract": {"type": "object"},
+            },
+            "required": [
+                "project_id",
+                "teacher_artifact_id",
+                "student_observation_contract",
+                "student_action_contract",
+            ],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "record_student_initialization",
+        "description": "[Write] Record that a student experiment may warm-start from a Policy Artifact. Does not start distillation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string"},
+                "student_experiment_id": {"type": "string"},
+                "policy_artifact_id": {"type": "string"},
+            },
+            "required": ["project_id", "student_experiment_id", "policy_artifact_id"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 TOOL_NAMES: frozenset[str] = frozenset(item["name"] for item in TOOL_DEFINITIONS)
@@ -280,6 +358,10 @@ class McpServer:
         if name == "start_training":
             # Never allow MCP agent to pass approve=True.
             args.pop("approve", None)
+        if name == "import_teacher":
+            payload = dict(args.get("payload") or {})
+            payload.pop("confirm_external", None)
+            args["payload"] = payload
         method = getattr(self._client, name)
         return method(**args)
 

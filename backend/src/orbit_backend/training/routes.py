@@ -45,6 +45,13 @@ class TeacherImportIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     checkpoint_id: str
+    name: str | None = None
+    observation_contract: dict | None = None
+    action_contract: dict | None = None
+    normalization: dict | None = None
+    network_architecture: dict | None = None
+    student_action_contract: dict | None = None
+    file_hash: str | None = None
 
 
 class ApproveRunIn(BaseModel):
@@ -421,7 +428,10 @@ def import_teacher(body: TeacherImportIn, request: Request) -> dict[str, Any]:
     actor = resolve_actor(request, fallback="gui")
     bus = getattr(request.app.state, "event_bus", None)
     with session_scope(request.app.state.session_factory) as session:
-        record = _service(request, session).import_teacher(body.checkpoint_id)
+        record = _service(request, session).import_teacher(
+            body.checkpoint_id,
+            payload=body.model_dump(mode="json"),
+        )
         record_audit(
             session,
             actor=actor,
@@ -429,7 +439,7 @@ def import_teacher(body: TeacherImportIn, request: Request) -> dict[str, Any]:
             request_payload=body.model_dump(mode="json"),
             diff_summary={
                 "teacher_id": record["id"],
-                "checkpoint_id": record["checkpoint_id"],
+                "checkpoint_id": record.get("source_checkpoint_id"),
                 "frozen": True,
             },
             status="ok",

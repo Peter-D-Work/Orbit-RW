@@ -31,6 +31,9 @@
 | `Checkpoint` | 训练产出的权重快照（`.pt`），含迭代数、指标与完整性哈希 | `run_id`, `artifact_id` |
 | `Evaluation` | 独立于训练的策略评估记录（单环境/小批量推理结果与指标） | `checkpoint_id`, `model_revision_id`, `task_revision_id` |
 | `Artifact` | 大文件索引（MJCF/Mesh/PT/ONNX/MP4/Trajectory/Export ZIP） | `owner_type`, `owner_id`, `relative_path`, `sha256` |
+| `PolicyArtifact` | 冻结教师或可部署策略。含模型身份、修订、观测/动作契约、归一化、网络、checkpoint、来源、版本、哈希和兼容性状态 | `project_id`, `model_identity`, `file_hash`, `version`, `frozen` |
+| `TeacherStudentMapping` | 教师与学生的 Observation / Action Contract 对照。动作不一致时拒绝 | `teacher_artifact_id` |
+| `StudentInitialization` | 记录学生可以从哪个 Policy Artifact warm start。本阶段不启动蒸馏 | `student_experiment_id`, `policy_artifact_id` |
 
 ---
 
@@ -212,6 +215,8 @@ RNG 状态不在本契约内保存。
         ├── evaluations/<evl_id>/
         │   ├── trajectory.npz
         │   └── rollout.mp4
+        ├── teachers/<policy_artifact_id>/v<version>/
+        │   └── checkpoint.pt          # 冻结教师权重，导入时复制，不改写源 checkpoint
         └── exports/<export_id>/
             ├── policy.onnx
             ├── manifest.json
