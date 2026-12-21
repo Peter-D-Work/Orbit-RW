@@ -64,7 +64,9 @@ export type TeacherArtifact = {
 export async function listTeachers(projectId: string): Promise<TeacherArtifact[]> {
   const response = await fetch(`/api/v1/projects/${projectId}/teachers`);
   if (!response.ok) throw new Error(await readError(response, "Failed to list teachers"));
-  return (await response.json()) as TeacherArtifact[];
+  const payload = (await response.json()) as unknown;
+  if (!Array.isArray(payload)) throw new Error("Failed to list teachers");
+  return payload as TeacherArtifact[];
 }
 
 export async function importTeacher(

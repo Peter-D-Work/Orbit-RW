@@ -61,16 +61,20 @@ export function PolicyLibraryPage(props: Props) {
   const [teacherPayload, setTeacherPayload] = useState("");
 
   async function reload() {
-    const [policyRows, ckpts, teacherRows] = await Promise.all([
+    const [policyRows, ckpts] = await Promise.all([
       listPolicies(props.projectId),
       listProjectCheckpoints(props.projectId),
-      listTeachers(props.projectId),
     ]);
     setRows(policyRows);
     setCheckpoints(ckpts);
-    setTeachers(teacherRows);
     if (!checkpointId && ckpts[0]) {
       setCheckpointId(ckpts[0].checkpoint.id);
+    }
+    try {
+      setTeachers(await listTeachers(props.projectId));
+    } catch (err) {
+      setTeachers([]);
+      throw err;
     }
   }
 
@@ -367,7 +371,7 @@ export function PolicyLibraryPage(props: Props) {
                     <div><dt>{t("Version")}</dt><dd>{teacher.version}</dd></div>
                     <div><dt>{t("File Hash")}</dt><dd><code>{teacher.file_hash}</code></dd></div>
                     <div><dt>{t("Compatibility")}</dt><dd>{teacher.compatibility_status}</dd></div>
-                    <div><dt>{t("Observation dimension")}</dt><dd>{teacher.observation_contract.declared_dimension}</dd></div>
+                    <div><dt>{t("Observation dimension")}</dt><dd>{teacher.observation_contract?.declared_dimension}</dd></div>
                   </dl>
                   <Button disabled={busy || teacher.frozen} onClick={() => void onFreezeTeacher(teacher.id)}>
                     <ActionLabel name="Freeze teacher" />
