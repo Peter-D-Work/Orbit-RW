@@ -342,6 +342,59 @@ class OrbitApiClient:
     def compare_experiments(self, *, run_ids: list[str]) -> dict[str, Any]:
         return self._request("POST", "/api/v1/runs/compare", json_body={"run_ids": run_ids})
 
+    def create_evaluation_protocol(
+        self,
+        *,
+        project_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/api/v1/projects/{project_id}/evaluation-protocols",
+            json_body=payload,
+        )
+
+    def get_evaluation_protocol(self, *, protocol_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/api/v1/evaluation-protocols/{protocol_id}")
+
+    def evaluate_protocol(
+        self,
+        *,
+        protocol_id: str,
+        checkpoint_id: str | None = None,
+        policy_artifact_id: str | None = None,
+        prefer_gpu: bool = True,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"prefer_gpu": prefer_gpu}
+        if checkpoint_id is not None:
+            body["checkpoint_id"] = checkpoint_id
+        if policy_artifact_id is not None:
+            body["policy_artifact_id"] = policy_artifact_id
+        return self._request(
+            "POST",
+            f"/api/v1/evaluation-protocols/{protocol_id}/evaluations",
+            json_body=body,
+        )
+
+    def get_evaluation(self, *, evaluation_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/api/v1/evaluations/{evaluation_id}")
+
+    def compare_protocol_regression(
+        self,
+        *,
+        protocol_id: str,
+        left_evaluation_id: str,
+        right_evaluation_id: str,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/api/v1/evaluation-protocols/{protocol_id}/regressions",
+            json_body={
+                "left_evaluation_id": left_evaluation_id,
+                "right_evaluation_id": right_evaluation_id,
+            },
+        )
+
     def evaluate_checkpoint(
         self,
         *,

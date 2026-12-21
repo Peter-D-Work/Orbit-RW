@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -18,9 +19,11 @@ from orbit_backend.domain import (
     Artifact,
     Checkpoint,
     Evaluation,
+    EvaluationProtocol,
     ExperimentRun,
     ExperimentSpec,
     ModelRevision,
+    Project,
     RobotModel,
     TaskRevision,
 )
@@ -30,10 +33,21 @@ from orbit_backend.evaluation.errors import (
     EvaluationConfigError,
     EvaluationConflict,
     EvaluationNotFound,
+    EvaluationProtocolNotFound,
     ExportNotFound,
     PathContainmentError,
 )
 from orbit_backend.evaluation.orchestrator import EvaluationOrchestrator
+from orbit_backend.evaluation.protocol import (
+    compare_protocol_results,
+    overlay_scene,
+    validate_protocol_payload,
+)
+from orbit_backend.evaluation.snapshots import (
+    check_protocol_snapshots,
+    resolve_checkpoint_target,
+    resolve_policy_artifact_target,
+)
 from orbit_backend.ids import new_id
 from orbit_backend.storage.artifacts import ArtifactStore
 from orbit_backend.training.capabilities import check_algorithm_profile
@@ -72,6 +86,52 @@ class EvaluationService:
         if evl is None:
             raise EvaluationNotFound(f"evaluation not found: {evaluation_id}")
         return evl
+
+    def create_protocol(self, project_id: str, payload: dict[str, Any]) -> EvaluationProtocol:
+        project = Repository(self._session, Project).get(project_id)
+        if project is None:
+            raise EvaluationConfigError(f"project not found: {project_id}")
+        task = Repository(self._session, TaskRevision).get(str(payload.get("task_revision_id") or ""))
+        if task is None:
+            raise EvaluationConfigError("task revision missing")
+        model = Repository(self._session, ModelRevision).get(str(payload.get("model_revision_id") or ""))
+        if model is None:
+            raise EvaluationConfigError("model revision missing")
+        body = validate_protocol_payload(payload, task=task)
+        protocol = EvaluationProtocol(project_id=project_id, **body)
+        Repository(self._session, EvaluationProtocol).add(protocol)
+        return protocol
+
+    def get_protocol(self, protocol_id: str) -> EvaluationProtocol:
+        protocol = Repository(self._session, EvaluationProtocol).get(protocol_id)
+        if protocol is None:
+            raise EvaluationProtocolNotFound(f"evaluation protocol not found: {protocol_id}")
+        return protocol
+
+    def resolve_protocol_target(
+        self,
+        *,
+        checkpoint_id: str | None,
+        policy_artifact_id: str | None,
+    ) -> dict[str, Any]:
+        if bool(checkpoint_id) == bool(policy_artifact_id):
+            raise EvaluationConfigError("provide exactly one of checkpoint_id or policy_artifact_id")
+        if checkpoint_id:
+            return resolve_checkpoint_target(self._session, checkpoint_id)
+        assert policy_artifact_id is not None
+        return resolve_policy_artifact_target(self._session, policy_artifact_id)
+
+    def compare_protocol_regression(
+        self,
+        protocol_id: str,
+        *,
+        left_evaluation_id: str,
+        right_evaluation_id: str,
+    ) -> dict[str, Any]:
+        protocol = self.get_protocol(protocol_id)
+        left = self.get_evaluation(left_evaluation_id)
+        right = self.get_evaluation(right_evaluation_id)
+        return compare_protocol_results(protocol=protocol, left=left, right=right)
 
     def start_evaluation(
         self,
@@ -181,6 +241,177 @@ class EvaluationService:
         assert refreshed is not None
         return refreshed
 
+    def start_protocol_evaluation(
+        self,
+        *,
+        protocol_id: str,
+        checkpoint_id: str | None = None,
+        policy_artifact_id: str | None = None,
+        prefer_gpu: bool = True,
+        argv_override: list[str] | None = None,
+    ) -> Evaluation:
+        protocol = self.get_protocol(protocol_id)
+        target = self.resolve_protocol_target(
+            checkpoint_id=checkpoint_id,
+            policy_artifact_id=policy_artifact_id,
+        )
+        checked = check_protocol_snapshots(self._session, protocol=protocol, target=target)
+        self._require_snapshot_algorithm(checked["algorithm"])
+
+        ctx = self._target_runtime_context(protocol, target)
+        weight_path = ctx["weight_path"]
+        sha_before = hashlib.sha256(weight_path.read_bytes()).hexdigest()
+
+        evaluation = Evaluation(
+            checkpoint_id=checkpoint_id,
+            policy_artifact_id=policy_artifact_id,
+            protocol_id=protocol.id,
+            num_episodes=protocol.num_episodes,
+            seed=protocol.seeds[0],
+            status="running",
+            summary_metrics={},
+        )
+        Repository(self._session, Evaluation).add(evaluation)
+        self._session.flush()
+
+        output_dir = (
+            self._settings.artifacts_root
+            / ctx["project_id"]
+            / "evaluations"
+            / evaluation.id
+            / "work"
+        )
+        output_dir.mkdir(parents=True, exist_ok=True)
+        weight_local = output_dir / "checkpoint.pt"
+        shutil.copy2(weight_path, weight_local)
+
+        use_gpu = prefer_gpu and self._gpu_available_for_eval()
+        gl = "egl" if use_gpu else "osmesa"
+        device = "cuda:0" if use_gpu else "cpu"
+        first_scene = protocol.scenes[0].scene
+        spec = {
+            "workspace_root": str(self._settings.workspace),
+            "compiled_mjcf_path": str(ctx["compiled_mjcf_path"]),
+            "model_assets_dir": (
+                str(ctx["model_assets_dir"]) if ctx["model_assets_dir"] is not None else None
+            ),
+            "task_revision": overlay_scene(checked["task_revision"], first_scene),
+            "policy_id": target["policy_id"],
+            "observation_contract": checked["observation_contract"],
+            "observation_group": checked["observation_group"],
+            "algorithm": checked["algorithm"],
+            "checkpoint_path": str(weight_local),
+            "output_dir": str(output_dir),
+            "num_episodes": protocol.num_episodes,
+            "seed": protocol.seeds[0],
+            "max_steps": protocol.max_steps,
+            "realtime": False,
+            "record_video": False,
+            "device": device,
+            "mujoco_gl": gl,
+            "protocol": {
+                "id": protocol.id,
+                "content_sha256": protocol.content_sha256,
+                "seeds": protocol.seeds,
+                "scenes": [item.model_dump(mode="json") for item in protocol.scenes],
+                "metrics": [item.model_dump(mode="json") for item in protocol.metrics],
+                "pass_criteria": (
+                    [item.model_dump(mode="json") for item in protocol.pass_criteria]
+                    if protocol.pass_criteria
+                    else None
+                ),
+                "num_episodes": protocol.num_episodes,
+                "max_steps": protocol.max_steps,
+            },
+            "target": {"kind": target["kind"], "id": target["id"]},
+        }
+        spec_path = output_dir / "eval_spec.json"
+        spec_path.write_text(json.dumps(spec, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+
+        argv = argv_override if argv_override is not None else self._build_engine_argv(
+            module="orbit_engine_mjlab.evaluate",
+            spec_path=spec_path,
+            output_dir=output_dir,
+        )
+        env = os.environ.copy()
+        env["MUJOCO_GL"] = gl
+        env["ORBIT_WORKSPACE"] = str(self._settings.workspace)
+
+        self._session.commit()
+        try:
+            self._orchestrator.start_job(
+                job_id=evaluation.id,
+                kind="evaluation",
+                argv=argv,
+                output_dir=output_dir,
+                env=env,
+                use_gpu=use_gpu,
+                meta={
+                    "project_id": ctx["project_id"],
+                    "num_episodes": protocol.num_episodes,
+                    "record_video": False,
+                    "checkpoint_id": checkpoint_id,
+                    "policy_artifact_id": policy_artifact_id,
+                    "protocol_id": protocol.id,
+                    "protocol_content_sha256": protocol.content_sha256,
+                    "target": {"kind": target["kind"], "id": target["id"]},
+                    "model_revision_id": protocol.model_revision_id,
+                    "task_revision_id": protocol.task_revision_id,
+                    "observation_contract": checked["observation_contract"],
+                    "algorithm": checked["algorithm"],
+                    "seeds": protocol.seeds,
+                    "scenes": [item.model_dump(mode="json") for item in protocol.scenes],
+                    "max_steps": protocol.max_steps,
+                    "weight_path": str(weight_path),
+                    "weight_sha256_before": sha_before,
+                },
+            )
+        except Exception as exc:
+            Repository(self._session, Evaluation).update(
+                evaluation.id,
+                status="failed",
+                summary_metrics={"error": f"{type(exc).__name__}: {exc}"},
+            )
+            self._session.commit()
+            if "GPU locked" in str(exc):
+                raise EvaluationConflict(str(exc)) from exc
+            raise
+
+        refreshed = Repository(self._session, Evaluation).get(evaluation.id)
+        assert refreshed is not None
+        return refreshed
+
+    def _target_runtime_context(
+        self,
+        protocol: EvaluationProtocol,
+        target: dict[str, Any],
+    ) -> dict[str, Any]:
+        model_rev = Repository(self._session, ModelRevision).get(protocol.model_revision_id)
+        if model_rev is None:
+            raise EvaluationConfigError("model revision missing")
+        if model_rev.compiled_mjcf_artifact_id is None:
+            raise EvaluationConfigError("model revision has no compiled MJCF")
+        compiled = Repository(self._session, Artifact).get(model_rev.compiled_mjcf_artifact_id)
+        if compiled is None:
+            raise EvaluationConfigError("compiled MJCF artifact missing")
+        compiled_path = self._store.resolve(compiled.relative_path)
+        model_assets_dir: Path | None = None
+        robot = Repository(self._session, RobotModel).get(model_rev.model_id)
+        if robot is not None and robot.base_asset_bundle_id is not None:
+            bundle = Repository(self._session, Artifact).get(robot.base_asset_bundle_id)
+            if bundle is not None:
+                bundle_dir = self._store.resolve(bundle.relative_path).parent
+                if bundle_dir.is_dir():
+                    model_assets_dir = bundle_dir
+        weight_artifact: Artifact = target["weight_artifact"]
+        weight_path = self._store.resolve(weight_artifact.relative_path)
+        return {
+            "project_id": protocol.project_id,
+            "compiled_mjcf_path": compiled_path,
+            "model_assets_dir": model_assets_dir,
+            "weight_path": weight_path,
+        }
+
     def start_export(
         self,
         *,
@@ -287,16 +518,20 @@ class EvaluationService:
                 pass  # The first pose is published after engine initialization.
         trajectory_url = None
         video_url = None
+        forensics_url = None
         if evl.trajectory_artifact_id:
             trajectory_url = f"/api/v1/artifacts/{evl.trajectory_artifact_id}/content"
         if evl.video_artifact_id:
             video_url = f"/api/v1/artifacts/{evl.video_artifact_id}/content"
+        if evl.forensics_artifact_id:
+            forensics_url = f"/api/v1/artifacts/{evl.forensics_artifact_id}/content"
         return {
             "evaluation": evl,
             "live_frame": frame,
             "live_status": None if live is None else live.status,
             "trajectory_url": trajectory_url,
             "video_url": video_url,
+            "forensics_url": forensics_url,
             "trajectory_json_url": f"/api/v1/evaluations/{evaluation_id}/trajectory",
         }
 

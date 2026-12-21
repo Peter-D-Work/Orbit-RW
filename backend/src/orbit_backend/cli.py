@@ -131,6 +131,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--checkpoint-id", required=True)
     p.add_argument("--prefer-gpu", action="store_true")
 
+    p = sub.add_parser("create-evaluation-protocol", aliases=["create_evaluation_protocol"])
+    p.add_argument("--project-id", required=True)
+    p.add_argument("--payload-json", required=True, help="JSON object or @file.json")
+
+    p = sub.add_parser("get-evaluation-protocol", aliases=["get_evaluation_protocol"])
+    p.add_argument("--protocol-id", required=True)
+
+    p = sub.add_parser("evaluate-protocol", aliases=["evaluate_protocol"])
+    p.add_argument("--protocol-id", required=True)
+    p.add_argument("--checkpoint-id", default=None)
+    p.add_argument("--policy-artifact-id", default=None)
+    p.add_argument("--cpu", action="store_true")
+
+    p = sub.add_parser("get-evaluation", aliases=["get_evaluation"])
+    p.add_argument("--evaluation-id", required=True)
+
+    p = sub.add_parser("compare-protocol-regression", aliases=["compare_protocol_regression"])
+    p.add_argument("--protocol-id", required=True)
+    p.add_argument("--left-evaluation-id", required=True)
+    p.add_argument("--right-evaluation-id", required=True)
+
     p = sub.add_parser("import-teacher", aliases=["import_teacher"])
     p.add_argument("--project-id", required=True)
     p.add_argument("--payload-json", required=True, help="JSON object or @file.json")
@@ -265,6 +286,28 @@ def dispatch(args: argparse.Namespace, client: OrbitApiClient) -> Any:
         return client.export_policy(
             checkpoint_id=args.checkpoint_id,
             prefer_gpu=bool(args.prefer_gpu),
+        )
+    if cmd == "create-evaluation-protocol":
+        return client.create_evaluation_protocol(
+            project_id=args.project_id,
+            payload=dict(_load_json_arg(args.payload_json)),
+        )
+    if cmd == "get-evaluation-protocol":
+        return client.get_evaluation_protocol(protocol_id=args.protocol_id)
+    if cmd == "evaluate-protocol":
+        return client.evaluate_protocol(
+            protocol_id=args.protocol_id,
+            checkpoint_id=args.checkpoint_id,
+            policy_artifact_id=args.policy_artifact_id,
+            prefer_gpu=not bool(args.cpu),
+        )
+    if cmd == "get-evaluation":
+        return client.get_evaluation(evaluation_id=args.evaluation_id)
+    if cmd == "compare-protocol-regression":
+        return client.compare_protocol_regression(
+            protocol_id=args.protocol_id,
+            left_evaluation_id=args.left_evaluation_id,
+            right_evaluation_id=args.right_evaluation_id,
         )
     if cmd == "import-teacher":
         payload = dict(_load_json_arg(args.payload_json))

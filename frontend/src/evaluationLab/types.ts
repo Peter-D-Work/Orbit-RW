@@ -20,14 +20,58 @@ export type CheckpointRow = {
 
 export type Evaluation = {
   id: string;
-  checkpoint_id: string;
+  checkpoint_id: string | null;
+  policy_artifact_id?: string | null;
+  protocol_id?: string | null;
   num_episodes: number;
   seed: number;
   status: "running" | "completed" | "failed";
   summary_metrics: Record<string, number>;
+  protocol_result?: {
+    protocol_id: string;
+    target: { kind: string; id: string };
+    status: string;
+    cells: Array<{ seed: number; scene_id: string; metrics: Record<string, number> }>;
+    aggregates: Record<string, number>;
+    pass?: Record<string, boolean> | null;
+  } | null;
   trajectory_artifact_id: string | null;
   video_artifact_id: string | null;
+  forensics_artifact_id?: string | null;
   created_at: string;
+};
+
+export type EvaluationProtocol = {
+  id: string;
+  project_id: string;
+  name: string;
+  model_revision_id: string;
+  task_revision_id: string;
+  seeds: number[];
+  scenes: Array<{ scene_id: string; scene: Record<string, unknown> }>;
+  num_episodes: number;
+  max_steps: number;
+  metrics: Array<Record<string, unknown>>;
+  regression_thresholds: Record<string, number>;
+  pass_criteria?: Array<Record<string, unknown>> | null;
+  content_sha256: string;
+  created_at: string;
+};
+
+export type ProtocolRegression = {
+  protocol_id: string;
+  left_evaluation_id: string;
+  right_evaluation_id: string;
+  comparable: boolean;
+  reason: string | null;
+  items: Array<{
+    metric_id: string;
+    left: number;
+    right: number;
+    delta: number;
+    threshold: number;
+    exceeded: boolean;
+  }>;
 };
 
 export type EvaluationDetail = {
@@ -44,6 +88,7 @@ export type EvaluationDetail = {
   live_status: string | null;
   trajectory_url: string | null;
   video_url: string | null;
+  forensics_url?: string | null;
 };
 
 export type PolicyExport = {

@@ -31,7 +31,12 @@
 | **Training** | `stop_training` | `POST /api/v1/runs/{rid}/stop` | Write | 终止进程组并保留已落盘 Checkpoint。 |
 | **Training** | `get_training_metrics` | `GET /api/v1/runs/{rid}/metrics` | Read | 获取结构化训练曲线、资源读数与日志尾部。 |
 | **Training** | `compare_experiments` | `POST /api/v1/runs/compare` | Read | 对比多组实验的配置 Diff 与关键指标曲线。 |
-| **Eval/Export** | `evaluate_checkpoint` | `POST /api/v1/checkpoints/{cid}/evaluations` | Compute | 启动独立单环境评估，生成轨迹、Reward 分解与视频。 |
+| **Eval/Export** | `evaluate_checkpoint` | `POST /api/v1/checkpoints/{cid}/evaluations` | Compute | 旧入口：单 seed、单场景和 `mean_reward`。不走 Evaluation Protocol。 |
+| **Eval/Export** | `create_evaluation_protocol` | `POST /api/v1/projects/{pid}/evaluation-protocols` | Write | 创建不可变 Evaluation Protocol。字段为 `name`、`model_revision_id`、`task_revision_id`、`seeds`、`scenes`、`num_episodes`、`max_steps`、`metrics`、`regression_thresholds`、可选 `pass_criteria`。 |
+| **Eval/Export** | `get_evaluation_protocol` | `GET /api/v1/evaluation-protocols/{id}` | Read | 读取协议。修改必须新建 protocol id。 |
+| **Eval/Export** | `evaluate_protocol` | `POST /api/v1/evaluation-protocols/{id}/evaluations` | Compute | body 含 `checkpoint_id` 或 `policy_artifact_id`，二选一。启动前核对 Model、Task、Observation Contract、Algorithm Snapshot。 |
+| **Eval/Export** | `get_evaluation` | `GET /api/v1/evaluations/{id}` | Read | 读取评估详情。协议评估包含分项 cells、aggregates 和 forensics。 |
+| **Eval/Export** | `compare_protocol_regression` | `POST /api/v1/evaluation-protocols/{id}/regressions` | Read | 比较同一协议下两次结果，标出超出阈值的分项。 |
 | **Eval/Export** | `export_policy` | `POST /api/v1/checkpoints/{cid}/exports` | Compute | 导出 ONNX/PT 与 Manifest，并校验 PT/ONNX 数值一致性。 |
 | **Teacher** | `import_teacher` | `POST /api/v1/projects/{pid}/teachers/import` | Write（外部权重需确认） | 导入本仓库或外部 checkpoint，校验契约后登记为冻结 Policy Artifact。 |
 | **Teacher** | `list_teachers` | `GET /api/v1/projects/{pid}/teachers` | Read | 列出项目中的教师 Policy Artifact。 |

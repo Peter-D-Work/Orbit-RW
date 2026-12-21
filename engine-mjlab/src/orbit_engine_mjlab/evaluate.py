@@ -16,6 +16,11 @@ from typing import Any
 
 import numpy as np
 
+from orbit_engine_mjlab.eval_metrics import (
+    aggregate_cells,
+    compute_cell_metrics,
+    evaluate_pass_criteria,
+)
 from orbit_engine_mjlab.observation_contracts import (
     observation_group_name,
     policy_input_contract,
@@ -71,7 +76,200 @@ def _write_minimal_mp4(path: Path) -> None:
     )
 
 
+def _overlay_scene(task_revision: dict[str, Any], scene: dict[str, Any]) -> dict[str, Any]:
+    copied = json.loads(json.dumps(task_revision))
+    copied["scene"] = dict(scene)
+    return copied
+
+
+def _resolve_eval_contract(smoke: SmokeSpec, raw: dict[str, Any]) -> tuple[str, dict[str, Any], str]:
+    policy_id = str(raw.get("policy_id") or "student")
+    raw_contract = raw.get("observation_contract")
+    if isinstance(raw_contract, dict) and raw_contract:
+        contract = dict(raw_contract)
+    else:
+        contract = policy_input_contract(smoke.task_revision, policy_id=policy_id)
+    group_name = str(raw.get("observation_group") or observation_group_name(contract))
+    return policy_id, contract, group_name
+
+
+def _sample_observations(env: Any) -> Any:
+    if hasattr(env, "get_observations"):
+        return env.get_observations()
+    manager = getattr(env, "observation_manager", None)
+    if manager is not None and hasattr(manager, "compute"):
+        try:
+            return manager.compute(update_history=True)
+        except TypeError:
+            return manager.compute()
+    unwrapped = getattr(env, "unwrapped", None)
+    if unwrapped is not None and unwrapped is not env:
+        return _sample_observations(unwrapped)
+    raise RuntimeError("evaluation environment does not expose observations")
+
+
+def _obs_keys(sample_obs: Any) -> list[str]:
+    if isinstance(sample_obs, dict) or (hasattr(sample_obs, "keys") and hasattr(sample_obs, "__getitem__")):
+        return [str(key) for key in sample_obs.keys()]
+    return []
+
+
+def _require_group(sample_obs: Any, *, group_name: str, policy_id: str) -> Any:
+    keys = _obs_keys(sample_obs)
+    if keys and group_name not in keys:
+        raise RuntimeError(
+            f"evaluation observation group {group_name!r} is missing for policy {policy_id!r}"
+        )
+    if keys:
+        return sample_obs[group_name]
+    return sample_obs
+
+
+def _eval_obs_groups(group_name: str) -> dict[str, tuple[str, ...]]:
+    """Bind the PPO actor input to this policy's observation group for evaluation only."""
+    if group_name == "actor":
+        return {"actor": ("actor",), "critic": ("critic",)}
+    # Teacher checkpoints were trained with matching actor/critic widths.
+    return {"actor": (group_name,), "critic": (group_name,)}
+
+
+def _adapt_policy(policy: Any, group_name: str) -> Any:
+    if group_name == "actor":
+        return policy
+
+    def _wrapped(obs: Any) -> Any:
+        if isinstance(obs, dict) or (hasattr(obs, "keys") and hasattr(obs, "__getitem__")):
+            if group_name not in list(obs.keys()):
+                raise RuntimeError(f"evaluation observation group {group_name!r} is missing")
+            adapted = dict(obs)
+            adapted["actor"] = obs[group_name]
+            return policy(adapted)
+        return policy(obs)
+
+    return _wrapped
+
+
+def _group_for_field(task_revision: dict[str, Any], *, contract_id: str | None, field_name: str, fallback: str) -> str:
+    from orbit_engine_mjlab.observation_contracts import resolve_observation_contracts
+
+    contracts = resolve_observation_contracts(task_revision)
+    if contract_id:
+        for contract in contracts:
+            if str(contract.get("contract_id") or "") == contract_id:
+                return observation_group_name(contract)
+        raise RuntimeError(f"observation contract {contract_id!r} is missing for field {field_name!r}")
+    for contract in contracts:
+        names = [str(item.get("name") or "") for item in (contract.get("fields") or []) if isinstance(item, dict)]
+        if field_name in names:
+            return observation_group_name(contract)
+    return fallback
+
+
+def _field_values_from_obs(raw_env: Any, *, group_name: str, field_name: str) -> float:
+    manager = getattr(raw_env, "observation_manager", None)
+    if manager is None:
+        raise RuntimeError("evaluation environment does not expose an observation manager")
+    active = getattr(manager, "active_terms", {}) or {}
+    names = list(active.get(group_name) or [])
+    if field_name not in names:
+        raise RuntimeError(
+            f"observation field {field_name!r} is missing from group {group_name!r}"
+        )
+    term_cfg = manager.get_term_cfg(group_name, field_name)
+    obs = term_cfg.func(raw_env, **term_cfg.params)
+    if hasattr(obs, "detach"):
+        values = obs[0].detach().cpu().reshape(-1).tolist()
+    else:
+        values = list(obs[0])
+    if not values:
+        raise RuntimeError(f"observation field {field_name!r} produced no values")
+    return float(sum(float(item) for item in values) / len(values))
+
+
 def run_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -> dict[str, Any]:
+    protocol = raw.get("protocol")
+    if isinstance(protocol, dict) and protocol:
+        return _run_protocol_evaluation(smoke=smoke, raw=raw, output_dir=output_dir)
+    return _run_single_evaluation(smoke=smoke, raw=raw, output_dir=output_dir)
+
+
+def _run_protocol_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -> dict[str, Any]:
+    protocol = dict(raw["protocol"])
+    seeds = [int(item) for item in protocol.get("seeds") or []]
+    scenes = list(protocol.get("scenes") or [])
+    metrics = list(protocol.get("metrics") or [])
+    if not seeds or not scenes or not metrics:
+        raise RuntimeError("protocol evaluation requires seeds, scenes and metrics")
+    cells: list[dict[str, Any]] = []
+    last_summary: dict[str, Any] = {}
+    base_task = dict(smoke.task_revision)
+    for seed in seeds:
+        for scene_item in scenes:
+            scene_id = str(scene_item.get("scene_id") or "")
+            scene = dict(scene_item.get("scene") or {})
+            cell_raw = dict(raw)
+            cell_raw["seed"] = seed
+            cell_raw["record_video"] = False
+            cell_raw["task_revision"] = _overlay_scene(base_task, scene)
+            from dataclasses import replace
+
+            cell_smoke = replace(smoke, task_revision=cell_raw["task_revision"], seed=seed)
+            cell_dir = output_dir / f"cell_{seed}_{scene_id}"
+            cell_dir.mkdir(parents=True, exist_ok=True)
+            last_summary = _run_single_evaluation(
+                smoke=cell_smoke,
+                raw=cell_raw,
+                output_dir=cell_dir,
+                collect_protocol=True,
+                protocol_metrics=metrics,
+            )
+            cells.append(
+                {
+                    "seed": seed,
+                    "scene_id": scene_id,
+                    "metrics": dict(last_summary.get("cell_metrics") or {}),
+                }
+            )
+            # Keep a trajectory at the evaluation root for artifact registration.
+            traj_src = cell_dir / "trajectory.npz"
+            if traj_src.is_file():
+                (output_dir / "trajectory.npz").write_bytes(traj_src.read_bytes())
+
+    metric_ids = [str(item["metric_id"]) for item in metrics]
+    aggregates = aggregate_cells(cells, metric_ids)
+    passed = evaluate_pass_criteria(aggregates, protocol.get("pass_criteria"))
+    protocol_result = {
+        "protocol_id": protocol.get("id"),
+        "target": raw.get("target"),
+        "status": "completed",
+        "cells": cells,
+        "aggregates": aggregates,
+        "pass": passed,
+    }
+    summary = {
+        **{key: last_summary.get(key) for key in (
+            "steps", "episodes", "mean_reward", "terminated_episodes", "device",
+            "mujoco_gl", "policy_id", "observation_contract", "observation_dim",
+            "observation_group",
+        )},
+        "cells": cells,
+        "aggregates": aggregates,
+        "pass": passed,
+        "protocol_result": protocol_result,
+        "seeds": seeds,
+    }
+    _atomic_write_json(output_dir / "summary.json", summary)
+    return {"ok": True, **summary, "trajectory_path": str(output_dir / "trajectory.npz"), "video_path": None}
+
+
+def _run_single_evaluation(
+    *,
+    smoke: SmokeSpec,
+    raw: dict[str, Any],
+    output_dir: Path,
+    collect_protocol: bool = False,
+    protocol_metrics: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     import torch
     from mjlab.envs import ManagerBasedRlEnv
     from mjlab.rl import MjlabOnPolicyRunner, RslRlVecEnvWrapper
@@ -91,6 +289,7 @@ def run_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -
     seed = int(raw.get("seed") or smoke.seed)
     checkpoint = Path(str(raw["checkpoint_path"])).resolve()
     checkpoint = ensure_within_root(checkpoint, smoke.output_dir, field_name="checkpoint_path")
+    policy_id, contract, group_name = _resolve_eval_contract(smoke, raw)
 
     env_cfg = build_env_cfg(smoke)
     env_cfg.seed = seed
@@ -103,6 +302,13 @@ def run_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -
     env = ManagerBasedRlEnv(cfg=env_cfg, device=device, render_mode=render_mode)
     raw_env = env
     try:
+        raw_env.reset(seed=seed)
+        sample_obs = _sample_observations(env)
+        group = _require_group(sample_obs, group_name=group_name, policy_id=policy_id)
+        observation_dim = None
+        if hasattr(group, "shape"):
+            shape = tuple(int(dim) for dim in group.shape)
+            observation_dim = int(shape[-1]) if shape else None
         if record_video:
             video_folder = output_dir / "videos"
             video_folder.mkdir(parents=True, exist_ok=True)
@@ -115,9 +321,11 @@ def run_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -
             )
         agent_cfg = build_ppo_runner_cfg(max_iterations=1, algorithm=smoke.algorithm, seed=seed)
         env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
-        runner = MjlabOnPolicyRunner(env, _agent_cfg_dict(agent_cfg), str(output_dir / "rsl_rl"), device)
+        runner_cfg = _agent_cfg_dict(agent_cfg)
+        runner_cfg["obs_groups"] = _eval_obs_groups(group_name)
+        runner = MjlabOnPolicyRunner(env, runner_cfg, str(output_dir / "rsl_rl"), device)
         runner.load(str(checkpoint), map_location=device)
-        policy = runner.get_inference_policy(device=device)
+        policy = _adapt_policy(runner.get_inference_policy(device=device), group_name)
 
         joint_pos_rows: list[np.ndarray] = []
         joint_vel_rows: list[np.ndarray] = []
@@ -132,19 +340,49 @@ def run_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -
         steps = 0
         last_publish = 0.0
         dt = float(raw_env.step_dt)
+        step_rewards: list[float] = []
+        episode_returns: list[float] = []
+        terminated_flags: list[bool] = []
+        field_values: dict[str, list[float]] = {}
+        reward_term_steps: dict[str, list[float]] = {}
+        needed_fields = [
+            item
+            for item in (protocol_metrics or [])
+            if item.get("kind") == "field_threshold_rate" and item.get("field_name")
+        ]
 
         with torch.inference_mode():
             for episode in range(num_episodes):
                 raw_env.reset(seed=(seed + episode) % 2147483648)
-                obs = env.get_observations()
+                obs = _sample_observations(env)
+                _require_group(obs, group_name=group_name, policy_id=policy_id)
+                episode_return = 0.0
+                episode_terminated = False
                 for _ in range(max_steps):
                     started = time.monotonic()
                     actions = policy(obs)
                     obs, reward, dones, extras = env.step(actions)
                     measured = _scalar(reward)
                     reward_total += measured
+                    episode_return += measured
+                    step_rewards.append(measured)
                     steps += 1
-                    terminated += int(_scalar(dones, "sum"))
+                    done_flag = bool(_scalar(dones, "sum"))
+                    terminated += int(done_flag)
+                    if done_flag:
+                        episode_terminated = True
+                    for metric in needed_fields:
+                        field_name = str(metric.get("field_name"))
+                        group = _group_for_field(
+                            smoke.task_revision,
+                            contract_id=str(metric.get("observation_contract_id") or "") or None,
+                            field_name=field_name,
+                            fallback=group_name,
+                        )
+                        sampled = _field_values_from_obs(
+                            raw_env, group_name=group, field_name=field_name
+                        )
+                        field_values.setdefault(field_name, []).append(float(sampled))
 
                     robot = raw_env.scene["robot"]
                     jp = robot.data.joint_pos[0].detach().cpu().numpy()
@@ -182,6 +420,8 @@ def run_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -
                                 [_scalar(log[k]) for k in keys],
                                 dtype=np.float32,
                             )
+                            for key in keys:
+                                reward_term_steps.setdefault(str(key), []).append(_scalar(log[key]))
                     reward_rows.append(term_vec)
 
                     done = bool(_scalar(dones, "sum"))
@@ -199,6 +439,8 @@ def run_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -
                         time.sleep(max(0.0, dt - (time.monotonic() - started)))
                     if done:
                         break
+                episode_returns.append(episode_return)
+                terminated_flags.append(episode_terminated)
     finally:
         env.close()
 
@@ -230,29 +472,11 @@ def run_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -
             "set ORBIT_EVAL_ALLOW_PLACEHOLDER_MP4=1 only for non-AC local stubs"
         )
 
-    policy_id = str(raw.get("policy_id") or "student")
-    contract = policy_input_contract(smoke.task_revision, policy_id=policy_id)
-    group_name = observation_group_name(contract)
-    observation_dim = None
-    sample_obs = None
-    if hasattr(raw_env, "observation_manager"):
-        sample_obs = raw_env.observation_manager.compute(update_history=True)
-    elif hasattr(raw_env, "get_observations"):
-        sample_obs = raw_env.get_observations()
-    if isinstance(sample_obs, dict) or (hasattr(sample_obs, "keys") and hasattr(sample_obs, "__getitem__")):
-        keys = list(sample_obs.keys())
-        if group_name not in keys:
-            raise RuntimeError(
-                f"evaluation observation group {group_name!r} is missing for policy {policy_id!r}"
-            )
-        group = sample_obs[group_name]
-        shape = tuple(int(dim) for dim in group.shape)
-        observation_dim = int(shape[-1]) if shape else None
     summary = {
         "steps": steps,
         "episodes": num_episodes,
         "mean_reward": reward_total / max(steps, 1),
-        "terminated_episodes": terminated,
+        "terminated_episodes": terminated if not collect_protocol else sum(1 for flag in terminated_flags if flag),
         "seed": seed,
         "device": device,
         "mujoco_gl": gl,
@@ -261,6 +485,15 @@ def run_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -
         "observation_dim": observation_dim,
         "observation_group": group_name,
     }
+    if collect_protocol:
+        summary["cell_metrics"] = compute_cell_metrics(
+            protocol_metrics or [],
+            step_rewards=step_rewards,
+            episode_returns=episode_returns,
+            terminated_flags=terminated_flags,
+            field_values=field_values,
+            reward_term_steps=reward_term_steps,
+        )
     _atomic_write_json(output_dir / "summary.json", summary)
     return {"ok": True, **summary, "trajectory_path": str(traj_path), "video_path": str(video_out) if video_out else None}
 

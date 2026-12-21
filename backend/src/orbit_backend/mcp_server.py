@@ -261,6 +261,68 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "create_evaluation_protocol",
+        "description": "[Write] Create an immutable Evaluation Protocol with seeds, scenes, metrics and regression thresholds.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string"},
+                "payload": {"type": "object"},
+            },
+            "required": ["project_id", "payload"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_evaluation_protocol",
+        "description": "[Read] Read one Evaluation Protocol.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"protocol_id": {"type": "string"}},
+            "required": ["protocol_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "evaluate_protocol",
+        "description": "[Compute] Evaluate a checkpoint or policy artifact against an Evaluation Protocol.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "protocol_id": {"type": "string"},
+                "checkpoint_id": {"type": "string"},
+                "policy_artifact_id": {"type": "string"},
+                "prefer_gpu": {"type": "boolean", "default": True},
+            },
+            "required": ["protocol_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_evaluation",
+        "description": "[Read] Read one evaluation, including protocol cells and forensics links.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"evaluation_id": {"type": "string"}},
+            "required": ["evaluation_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "compare_protocol_regression",
+        "description": "[Read] Compare two protocol evaluations and mark metrics that exceed regression thresholds.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "protocol_id": {"type": "string"},
+                "left_evaluation_id": {"type": "string"},
+                "right_evaluation_id": {"type": "string"},
+            },
+            "required": ["protocol_id", "left_evaluation_id", "right_evaluation_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "import_teacher",
         "description": "[Write] Register a frozen teacher Policy Artifact. External files require user confirmation and cannot be confirmed by MCP.",
         "inputSchema": {

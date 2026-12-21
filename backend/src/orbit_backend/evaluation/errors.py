@@ -18,6 +18,11 @@ class EvaluationNotFound(EvaluationError):
     http_status = 404
 
 
+class EvaluationProtocolNotFound(EvaluationError):
+    code = "EVALUATION_PROTOCOL_NOT_FOUND"
+    http_status = 404
+
+
 class ExportNotFound(EvaluationError):
     code = "EXPORT_NOT_FOUND"
     http_status = 404
@@ -28,6 +33,11 @@ class CheckpointNotFound(EvaluationError):
     http_status = 404
 
 
+class PolicyArtifactNotFound(EvaluationError):
+    code = "POLICY_ARTIFACT_NOT_FOUND"
+    http_status = 404
+
+
 class EvaluationConfigError(EvaluationError):
     code = "EVALUATION_CONFIG"
     http_status = 400
@@ -35,6 +45,11 @@ class EvaluationConfigError(EvaluationError):
 
 class EvaluationConflict(EvaluationError):
     code = "EVALUATION_CONFLICT"
+    http_status = 409
+
+
+class EvaluationSnapshotMismatch(EvaluationError):
+    code = "EVALUATION_SNAPSHOT_MISMATCH"
     http_status = 409
 
 
