@@ -22,7 +22,13 @@ stateDiagram-v2
     paused --> interrupted: 服务重启
     stopping --> interrupted: 服务重启
 
-    stopped --> [*]: 可选 Checkpoint 创建续训 Run
+    stopped --> [*]: Resume 补完目标 iteration，或 Warm Start 只继承权重
     completed --> [*]: 进入 Evaluation Lab / Export
     interrupted --> [*]: 可选已校验 Checkpoint 续训
     failed --> [*]
+
+    %% Checkpoint 操作
+    %% Resume: 权重 + optimizer + 自适应学习率 + normalization + iteration + lineage；只跑到声明目标
+    %% Warm Start: 只继承权重；iteration 从 0 开始；optimizer 为新状态
+    %% Teacher Import: 登记冻结教师，不启动训练；Resume / Warm Start 拒绝教师产物
+    %% Student Distillation: 不复用 Resume 状态恢复

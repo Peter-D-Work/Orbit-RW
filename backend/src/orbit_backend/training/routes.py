@@ -36,8 +36,15 @@ class RunCreateIn(BaseModel):
     kind: RunKind
     created_by: CreatedBy = "gui"
     resume_checkpoint_id: str | None = None
+    warm_start_checkpoint_id: str | None = None
     parent_run_id: str | None = None
     approve: bool = False
+
+
+class TeacherImportIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    checkpoint_id: str
 
 
 class ApproveRunIn(BaseModel):
@@ -165,6 +172,7 @@ def create_run(experiment_id: str, body: RunCreateIn, request: Request) -> Exper
             kind=body.kind,
             created_by=actor,
             resume_checkpoint_id=body.resume_checkpoint_id,
+            warm_start_checkpoint_id=body.warm_start_checkpoint_id,
             parent_run_id=body.parent_run_id,
             approve=body.approve,
         )
@@ -406,6 +414,29 @@ def get_run_metrics(run_id: str, request: Request) -> dict[str, Any]:
 def list_checkpoints(run_id: str, request: Request) -> list[Checkpoint]:
     with session_scope(request.app.state.session_factory) as session:
         return _service(request, session).list_checkpoints(run_id)
+
+
+@router.post("/teachers/import", status_code=201)
+def import_teacher(body: TeacherImportIn, request: Request) -> dict[str, Any]:
+    actor = resolve_actor(request, fallback="gui")
+    bus = getattr(request.app.state, "event_bus", None)
+    with session_scope(request.app.state.session_factory) as session:
+        record = _service(request, session).import_teacher(body.checkpoint_id)
+        record_audit(
+            session,
+            actor=actor,
+            tool="import_teacher",
+            request_payload=body.model_dump(mode="json"),
+            diff_summary={
+                "teacher_id": record["id"],
+                "checkpoint_id": record["checkpoint_id"],
+                "frozen": True,
+            },
+            status="ok",
+            event_bus=bus,
+            request=request,
+        )
+        return record
 
 
 @router.post("/runs/compare")

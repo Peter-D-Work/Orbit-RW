@@ -294,6 +294,49 @@ def validate_save_interval(value: Any, *, max_iterations: int) -> int:
     )
 
 
+CHECKPOINT_LOAD_MODES: frozenset[str] = frozenset({"train", "resume", "warm_start"})
+TEACHER_ROLE = "teacher"
+STUDENT_ROLE = "student"
+
+
+def remaining_resume_iterations(*, checkpoint_iteration: int, target_iterations: int) -> int:
+    """Return how many learning iterations Resume still owes toward the declared target.
+
+    ``max_iterations`` is the target iteration budget of the experiment. A checkpoint
+    saved at rsl_rl ``iter`` 7 has completed the loop index 7; resuming toward target
+    10 therefore runs 3 further iterations.
+    """
+    if isinstance(checkpoint_iteration, bool) or not isinstance(checkpoint_iteration, int):
+        raise SpecRejected(
+            "INVALID_CHECKPOINT",
+            "checkpoint iteration must be an integer",
+            "checkpoint.iter",
+        )
+    if isinstance(target_iterations, bool) or not isinstance(target_iterations, int) or target_iterations < 1:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            "max_iterations must be a positive integer",
+            "max_iterations",
+        )
+    return max(0, int(target_iterations) - int(checkpoint_iteration))
+
+
+def checkpoint_role(payload: dict[str, Any] | None) -> str:
+    """Return the Orbit role recorded on a checkpoint payload or sidecar mapping."""
+    if not isinstance(payload, dict):
+        return STUDENT_ROLE
+    infos = payload.get("infos") if isinstance(payload.get("infos"), dict) else {}
+    orbit = infos.get("orbit") if isinstance(infos.get("orbit"), dict) else {}
+    role = payload.get("role") or orbit.get("role") or payload.get("orbit_role")
+    if isinstance(role, str) and role.strip():
+        return role.strip()
+    return STUDENT_ROLE
+
+
+def is_teacher_artifact(payload: dict[str, Any] | None) -> bool:
+    return checkpoint_role(payload) == TEACHER_ROLE
+
+
 def resolve_ppo_runner_params(
     *,
     max_iterations: int,
@@ -323,19 +366,31 @@ def resolve_ppo_runner_params(
     )
 
 
+def resolved_network_dims(params: PpoRunnerParams) -> tuple[list[int], list[int], str, bool]:
+    """Return the actor/critic widths and flags that the runner actually uses."""
+    actor = list(params.network.get("actor_hidden_dims", params.hidden_dims))
+    critic = list(params.network.get("critic_hidden_dims", params.hidden_dims))
+    activation = str(params.network.get("activation", params.activation))
+    obs_normalization = bool(params.network.get("obs_normalization", params.obs_normalization))
+    return actor, critic, activation, obs_normalization
+
+
 def build_engine_defaults(params: PpoRunnerParams) -> dict[str, Any]:
     """Return non-user-configurable PPO runner constants explicitly tagged as engine defaults."""
+    actor_dims, critic_dims, activation, obs_normalization = resolved_network_dims(params)
     return {
         "source": "engine_default",
         "user_configurable": False,
         "gamma": params.gamma,
         "lam": params.lam,
         "entropy_coef": params.entropy_coef,
-        "hidden_dims": list(params.hidden_dims),
+        "hidden_dims": list(actor_dims),
+        "actor_hidden_dims": list(actor_dims),
+        "critic_hidden_dims": list(critic_dims),
         "num_learning_epochs": params.num_learning_epochs,
         "num_mini_batches": params.num_mini_batches,
-        "activation": params.activation,
-        "obs_normalization": params.obs_normalization,
+        "activation": activation,
+        "obs_normalization": obs_normalization,
         "value_loss_coef": params.value_loss_coef,
         "use_clipped_value_loss": params.use_clipped_value_loss,
         "schedule": params.schedule,

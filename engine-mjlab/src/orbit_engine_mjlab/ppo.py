@@ -24,6 +24,9 @@ from mjlab.rl import (
 from mjlab.utils.torch import configure_torch_backends
 
 from orbit_engine_mjlab.ppo_config import (
+    STUDENT_ROLE,
+    is_teacher_artifact,
+    remaining_resume_iterations,
     resolve_ppo_runner_params,
     write_run_manifest,
 )
@@ -104,6 +107,75 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _load_checkpoint_payload(path: Path) -> dict[str, Any]:
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    if not isinstance(payload, dict):
+        raise ValueError("checkpoint payload must be a mapping")
+    return payload
+
+
+def _sidecar_role(path: Path) -> dict[str, Any] | None:
+    sidecar = path.with_suffix(path.suffix + ".role.json")
+    if not sidecar.is_file():
+        sidecar = path.with_name(path.name + ".role.json")
+    if not sidecar.is_file():
+        return None
+    try:
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"checkpoint role sidecar is unreadable: {exc}") from exc
+    return data if isinstance(data, dict) else None
+
+
+def _reject_teacher_artifact(path: Path, payload: dict[str, Any]) -> None:
+    sidecar = _sidecar_role(path)
+    if is_teacher_artifact(payload) or is_teacher_artifact(sidecar):
+        raise ValueError("teacher artifacts cannot be loaded through resume or warm start")
+
+
+def _saved_learning_rate(payload: dict[str, Any], runner: Any) -> float:
+    infos = payload.get("infos") if isinstance(payload.get("infos"), dict) else {}
+    orbit = infos.get("orbit") if isinstance(infos.get("orbit"), dict) else {}
+    for candidate in (payload.get("learning_rate"), orbit.get("learning_rate")):
+        if isinstance(candidate, (int, float)) and not isinstance(candidate, bool):
+            value = float(candidate)
+            if math.isfinite(value) and value > 0.0:
+                return value
+    optimizer_state = payload.get("optimizer_state_dict")
+    if isinstance(optimizer_state, dict):
+        groups = optimizer_state.get("param_groups") or []
+        if groups and isinstance(groups[0], dict) and "lr" in groups[0]:
+            value = float(groups[0]["lr"])
+            if math.isfinite(value) and value > 0.0:
+                return value
+    return float(runner.alg.optimizer.param_groups[0]["lr"])
+
+
+def _restore_learning_rate(runner: Any, learning_rate: float) -> None:
+    runner.alg.learning_rate = float(learning_rate)
+    for param_group in runner.alg.optimizer.param_groups:
+        param_group["lr"] = float(learning_rate)
+
+
+def _annotate_checkpoint(path: Path, *, learning_rate: float, role: str = STUDENT_ROLE) -> None:
+    payload = _load_checkpoint_payload(path)
+    infos = dict(payload.get("infos") or {})
+    orbit = dict(infos.get("orbit") or {})
+    orbit["learning_rate"] = float(learning_rate)
+    orbit["role"] = role
+    infos["orbit"] = orbit
+    payload["infos"] = infos
+    payload["learning_rate"] = float(learning_rate)
+    torch.save(payload, path)
+
+
+def _reset_warm_start_progress(runner: Any, env: Any) -> None:
+    runner.current_learning_iteration = 0
+    unwrapped = getattr(env, "unwrapped", env)
+    if hasattr(unwrapped, "common_step_counter"):
+        unwrapped.common_step_counter = 0
+
+
 def _checkpoint_tensors_finite(path: Path) -> bool:
     payload = torch.load(path, map_location="cpu", weights_only=False)
     stack: list[Any] = [payload]
@@ -142,8 +214,10 @@ def run_ppo(
     algorithm: dict[str, Any] | None = None,
     save_interval: int | None = None,
     device: str = "cuda:0",
+    load_mode: str | None = None,
+    warm_start_checkpoint: Path | None = None,
 ) -> dict[str, Any]:
-    """Train (or resume) PPO and write checkpoint + metrics + run_manifest under output_dir."""
+    """Train, resume, or warm-start PPO and write checkpoint + metrics + run_manifest."""
     configure_torch_backends()
     output_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = output_dir / "metrics.jsonl"
@@ -175,14 +249,55 @@ def run_ppo(
     env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
     runner = MjlabOnPolicyRunner(env, _agent_cfg_dict(agent_cfg), str(log_dir), device)
 
-    if resume_checkpoint is not None:
+    if resume_checkpoint is not None and warm_start_checkpoint is not None:
+        env.close()
+        raise SpecRejected(
+            "INVALID_CHECKPOINT",
+            "resume and warm start cannot be requested together",
+            "load_mode",
+        )
+    resolved_mode = load_mode or (
+        "warm_start" if warm_start_checkpoint is not None else "resume" if resume_checkpoint is not None else "train"
+    )
+    source_checkpoint = warm_start_checkpoint if resolved_mode == "warm_start" else resume_checkpoint
+    loaded_iteration = 0
+    remaining_iterations = int(max_iterations)
+    if source_checkpoint is not None:
         try:
-            if not _checkpoint_tensors_finite(resume_checkpoint):
+            if resolved_mode not in {"resume", "warm_start"}:
+                raise ValueError(f"unsupported load_mode {resolved_mode}")
+            if not _checkpoint_tensors_finite(source_checkpoint):
                 raise ValueError("non-finite weights")
-            runner.load(str(resume_checkpoint))
+            payload = _load_checkpoint_payload(source_checkpoint)
+            _reject_teacher_artifact(source_checkpoint, payload)
+            if resolved_mode == "resume":
+                runner.load(str(source_checkpoint))
+                loaded_iteration = int(payload.get("iter", runner.current_learning_iteration))
+                _restore_learning_rate(runner, _saved_learning_rate(payload, runner))
+                remaining_iterations = remaining_resume_iterations(
+                    checkpoint_iteration=loaded_iteration,
+                    target_iterations=int(max_iterations),
+                )
+            else:
+                runner.load(
+                    str(source_checkpoint),
+                    load_cfg={
+                        "actor": True,
+                        "critic": True,
+                        "optimizer": False,
+                        "iteration": False,
+                        "rnd": False,
+                    },
+                )
+                _reset_warm_start_progress(runner, env)
+                remaining_iterations = int(max_iterations)
+        except SpecRejected:
+            env.close()
+            raise
         except Exception as exc:
             env.close()
-            raise SpecRejected("INVALID_CHECKPOINT", str(exc), "resume_checkpoint") from exc
+            target = "warm_start_checkpoint" if resolved_mode == "warm_start" else "resume_checkpoint"
+            raise SpecRejected("INVALID_CHECKPOINT", str(exc), target) from exc
 
     save = runner.save
 
@@ -190,6 +305,7 @@ def run_ppo(
         target = Path(path)
         staged = target.with_name("." + target.name)
         save(str(staged), *args, **kwargs)
+        _annotate_checkpoint(staged, learning_rate=float(runner.alg.learning_rate), role=STUDENT_ROLE)
         if not _checkpoint_tensors_finite(staged):
             raise NonFiniteError("checkpoint contains non-finite tensors")
         digest = _sha256_file(staged)
@@ -200,6 +316,7 @@ def run_ppo(
 
     finite = True
     recorded_iters = 0
+    learn_loops = 0
     original_log = runner.logger.log
     last_log_at = time.monotonic()
     steps_per_env = int(getattr(agent_cfg, "num_steps_per_env", 24) or 24)
@@ -209,7 +326,7 @@ def run_ppo(
         envs = 1
 
     def _log_hook(**kwargs: Any) -> None:
-        nonlocal finite, recorded_iters, last_log_at
+        nonlocal finite, recorded_iters, last_log_at, learn_loops
         original_log(**kwargs)
         it = int(kwargs["it"])
         reward = 0.0
@@ -237,35 +354,48 @@ def run_ppo(
             },
         )
         recorded_iters = it + 1
+        learn_loops += 1
 
     runner.logger.log = _log_hook  # type: ignore[method-assign]
     try:
-        runner.learn(num_learning_iterations=max_iterations, init_at_random_ep_len=True)
+        if remaining_iterations > 0:
+            runner.learn(num_learning_iterations=remaining_iterations, init_at_random_ep_len=True)
     finally:
         env.close()
 
     # Prefer the final model_*.pt written by the runner.
     candidates = sorted(log_dir.glob("model_*.pt"), key=lambda p: p.stat().st_mtime)
     if not candidates:
-        raise RuntimeError("PPO runner did not write a checkpoint")
-    src = candidates[-1]
+        if source_checkpoint is None:
+            raise RuntimeError("PPO runner did not write a checkpoint")
+        src = source_checkpoint
+    else:
+        src = candidates[-1]
     checkpoint_path = output_dir / "checkpoint.pt"
     tmp_ckpt = output_dir / "checkpoint.pt.tmp"
     tmp_ckpt.write_bytes(src.read_bytes())
     os.replace(tmp_ckpt, checkpoint_path)
+    if checkpoint_path.is_file() and remaining_iterations > 0:
+        _annotate_checkpoint(
+            checkpoint_path,
+            learning_rate=float(runner.alg.learning_rate),
+            role=STUDENT_ROLE,
+        )
 
     if not _checkpoint_tensors_finite(checkpoint_path):
         finite = False
 
-    if recorded_iters < max_iterations:
-        # learn() uses inclusive iteration indices; tolerate off-by-one from resume.
-        recorded_iters = max(recorded_iters, max_iterations)
+    executed_iterations = int(learn_loops) if remaining_iterations > 0 else 0
+    if remaining_iterations > 0 and executed_iterations <= 0:
+        executed_iterations = int(remaining_iterations)
 
     result = {
         "checkpoint_path": str(checkpoint_path.resolve()),
         "checkpoint_sha256": _sha256_file(checkpoint_path),
         "finite": finite,
-        "iterations": int(max_iterations),
+        "iterations": executed_iterations if resolved_mode == "resume" else int(max_iterations),
+        "final_iteration": int(runner.current_learning_iteration),
+        "load_mode": resolved_mode,
         "metrics_path": str(metrics_path.resolve()),
         "run_manifest_path": str(run_manifest_path.resolve()),
         "engine_defaults": manifest["engine_defaults"],

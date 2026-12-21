@@ -84,6 +84,8 @@ class SmokeSpec:
     algorithm: dict[str, Any] | None = None
     save_interval: int | None = None
     model_assets_dir: Path | None = None
+    load_mode: str = "train"
+    warm_start_checkpoint: Path | None = None
 
 
 def build_launch_argv(
@@ -408,6 +410,43 @@ def load_smoke_spec(spec_path: str | Path) -> SmokeSpec:
         if resume.suffix != ".pt":
             raise SpecRejected("PATH_ESCAPE", "resume_checkpoint must be a .pt file", str(resume))
 
+    warm_raw = raw.get("warm_start_checkpoint")
+    warm_start: Path | None
+    if warm_raw is None:
+        warm_start = None
+    else:
+        warm_path = _resolve_absolute(warm_raw, field_name="warm_start_checkpoint")
+        warm_start = ensure_within_root(warm_path, output_dir, field_name="warm_start_checkpoint")
+        if warm_start.suffix != ".pt":
+            raise SpecRejected(
+                "PATH_ESCAPE",
+                "warm_start_checkpoint must be a .pt file",
+                str(warm_start),
+            )
+    if resume is not None and warm_start is not None:
+        raise SpecRejected(
+            "INVALID_CHECKPOINT",
+            "resume_checkpoint and warm_start_checkpoint cannot both be set",
+            "load_mode",
+        )
+    load_mode_raw = raw.get("load_mode")
+    if load_mode_raw is None:
+        load_mode = "warm_start" if warm_start is not None else "resume" if resume is not None else "train"
+    elif load_mode_raw in {"train", "resume", "warm_start"}:
+        load_mode = str(load_mode_raw)
+    else:
+        raise SpecRejected("INVALID_CHECKPOINT", "load_mode must be train, resume, or warm_start", "load_mode")
+    if load_mode == "resume" and resume is None:
+        raise SpecRejected("INVALID_CHECKPOINT", "resume load_mode requires resume_checkpoint", "resume_checkpoint")
+    if load_mode == "warm_start" and warm_start is None:
+        raise SpecRejected(
+            "INVALID_CHECKPOINT",
+            "warm_start load_mode requires warm_start_checkpoint",
+            "warm_start_checkpoint",
+        )
+    if load_mode == "train" and (resume is not None or warm_start is not None):
+        raise SpecRejected("INVALID_CHECKPOINT", "train load_mode cannot include a checkpoint", "load_mode")
+
     assets_dir_raw = raw.get("model_assets_dir")
     model_assets_dir: Path | None
     if assets_dir_raw is None:
@@ -489,6 +528,8 @@ def load_smoke_spec(spec_path: str | Path) -> SmokeSpec:
         algorithm=resolved_algorithm,
         save_interval=save_interval,
         model_assets_dir=model_assets_dir,
+        load_mode=load_mode,
+        warm_start_checkpoint=warm_start,
     )
 
 

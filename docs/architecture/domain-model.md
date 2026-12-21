@@ -178,7 +178,22 @@ class Artifact(BaseModel):
 
 ---
 
-## 4. Artifact 存储路径约定
+## 4. Training Lifecycle：Checkpoint 操作
+
+`max_iterations` 表示该次实验声明的目标 iteration 预算。Resume 只补完尚未完成的训练，不再额外跑满额次数。
+
+| 操作 | 恢复什么 | 不恢复什么 |
+|---|---|---|
+| Resume | 模型权重、optimizer、可用的 scheduler / 自适应学习率、observation normalization 统计、iteration、训练 lineage。从 checkpoint 的 `iter` 继续跑到目标 `max_iterations` | 不把标记为教师的产物当作可续训对象 |
+| Warm Start | 仅模型权重（含开启时的网络内 normalization 统计） | optimizer、旧 iteration、旧学习率。新实验从 iteration 0 和新 optimizer 开始 |
+| Teacher Import | 把 checkpoint 登记为冻结教师产物 | 不启动学生训练。教师产物不能被 Resume 或 Warm Start 入口加载 |
+| Student Distillation | 后续实现；学生初始化走 Warm Start 语义，教师保持冻结 | 不复用 Resume 的完整状态恢复 |
+
+Resume 迭代语义：checkpoint 停在 rsl_rl `iter = 7`、目标 `max_iterations = 10` 时，只再运行 3 次。结果中的 `iterations` 等于本次实际运行次数。
+
+RNG 状态不在本契约内保存。
+
+## 5. Artifact 存储路径约定
 
 所有大文件统一存放于 `<ORBIT_WORKSPACE>/artifacts/` 下，按项目与实体分层，严禁出现 `..` 或绝对路径越界：
 
