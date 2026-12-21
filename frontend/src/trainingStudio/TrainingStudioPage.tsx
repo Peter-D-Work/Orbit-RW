@@ -19,6 +19,7 @@ import {
   compareRuns,
   createExperiment,
   getRunMetrics,
+  listAlgorithmProfiles,
   listExperiments,
   listRuns,
   pauseRun,
@@ -26,7 +27,7 @@ import {
   startRun,
   stopRun,
 } from "./api";
-import type { CompareResult, ExperimentRun, ExperimentSpec, RunMetrics } from "./types";
+import type { AlgorithmProfile, CompareResult, ExperimentRun, ExperimentSpec, RunMetrics } from "./types";
 
 type Props = {
   projectId: string;
@@ -60,6 +61,8 @@ export function TrainingStudioPage(props: Props) {
   const [maxIterations, setMaxIterations] = useState(1000);
   const [saveInterval, setSaveInterval] = useState(50);
   const [seed, setSeed] = useState(42);
+  const [algorithmProfiles, setAlgorithmProfiles] = useState<AlgorithmProfile[]>([]);
+  const [algorithmProfileId, setAlgorithmProfileId] = useState("ppo_default");
 
   function selectRun(id: string) {
     const url = new URL(location.href);
@@ -90,11 +93,18 @@ export function TrainingStudioPage(props: Props) {
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
-    Promise.all([listExperiments(props.projectId), listProjectModels(props.projectId)])
-      .then(([exps, models]) => {
+    Promise.all([listExperiments(props.projectId), listProjectModels(props.projectId), listAlgorithmProfiles()])
+      .then(([exps, models, algorithms]) => {
         if (cancelled) return;
         const matching = exps.filter(item => item.task_revision_id === props.revisionId);
         setExperiments(matching);
+        const profiles = Array.isArray(algorithms.profiles) ? algorithms.profiles : [];
+        setAlgorithmProfiles(profiles);
+        if (profiles.some(item => item.id === "ppo_default")) {
+          setAlgorithmProfileId("ppo_default");
+        } else if (profiles[0]) {
+          setAlgorithmProfileId(profiles[0].id);
+        }
         const params = new URLSearchParams(location.search);
         const requested = params.get("experiment");
         if (!requested && params.get("new") === "1") setCreating(true);
@@ -196,6 +206,8 @@ export function TrainingStudioPage(props: Props) {
         max_iterations: maxIterations,
         save_interval: saveInterval,
         seed,
+        algorithm_profile_id: algorithmProfileId,
+        algorithm: algorithmProfiles.find(item => item.id === algorithmProfileId)?.algorithm,
       });
       setExperiments(prev => [created, ...prev]);
       setName("");
@@ -356,6 +368,20 @@ export function TrainingStudioPage(props: Props) {
               {!revisionOptions.length && <Feedback kind="empty">
                 <a href={`/projects/${props.projectId}#models`}>{t("Import a model first")}</a>
               </Feedback>}
+              <label>
+                {t("Algorithm")}
+                <select
+                  value={algorithmProfileId}
+                  onChange={event => setAlgorithmProfileId(event.target.value)}
+                  aria-label={t("Algorithm")}
+                >
+                  {algorithmProfiles.map(profile => (
+                    <option key={profile.id} value={profile.id}>
+                      {profile.algorithm} · {profile.id}
+                    </option>
+                  ))}
+                </select>
+              </label>
               <div className="training-param-row">
                 <label>{t("Num envs")}<NumericInput min={1} step={1} required label={t("Num envs")} value={numEnvs} onChange={(e) => setNumEnvs(Number(e.target.value))} /></label>
                 <label>{t("Max iterations")}<NumericInput min={1} step={1} required
@@ -429,6 +455,12 @@ export function TrainingStudioPage(props: Props) {
                   {model?.name || experiment.model_revision_id || experiment.id}
                 </strong>
                 <p className="ws-muted">{t("{0} envs · {1} iters", experiment.num_envs, experiment.max_iterations)}</p>
+                <p className="ws-muted">
+                  {t("Algorithm")}: {(algorithmProfiles.find(item => item.id === experiment.algorithm_profile_id)?.algorithm)
+                    ?? (typeof snapshot?.algorithm === "object" && snapshot?.algorithm && "algorithm" in (snapshot.algorithm as Record<string, unknown>)
+                      ? String((snapshot.algorithm as { algorithm?: string }).algorithm ?? "")
+                      : experiment.algorithm_profile_id)}
+                </p>
               </div>
               <div className="training-actions">
                 <Button disabled={busy || loadingRuns} onClick={() => void onStart("smoke")}>

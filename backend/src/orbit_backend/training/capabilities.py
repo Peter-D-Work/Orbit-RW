@@ -14,6 +14,14 @@ from typing import Any
 from orbit_backend.envdiag.service import resolve_engine_root
 from orbit_backend.tasks.registry import BUILTIN_COMPONENTS, TASK_SECTIONS
 from orbit_backend.tasks.scene import default_task_scene
+from orbit_backend.training.algorithms import (
+    DISTILLATION_ALGORITHM_KIND,
+    DISTILLATION_HYPERPARAMETER_KEYS,
+    PPO_ALGORITHM_KIND,
+    PPO_HYPERPARAMETER_KEYS,
+    REGISTERED_ALGORITHM_KINDS,
+    get_algorithm_kind,
+)
 
 _RANDOMIZATION_FIELDS: tuple[str, ...] = (
     "friction_range",
@@ -22,7 +30,7 @@ _RANDOMIZATION_FIELDS: tuple[str, ...] = (
 )
 
 SUPPORTED_TRAINING_BACKENDS: frozenset[str] = frozenset({"mjlab_warp"})
-SUPPORTED_ALGORITHM_KINDS: frozenset[str] = frozenset({"rsl_rl_ppo"})
+SUPPORTED_ALGORITHM_KINDS: frozenset[str] = REGISTERED_ALGORITHM_KINDS
 _DT_TOL = 1e-6
 _QUAT_NORM_SQ_MIN = 1e-12
 _RANGE_PARAM_RULES: dict[tuple[str, str], bool] = {
@@ -43,14 +51,7 @@ _SCALE_PARAM_COMPONENTS: frozenset[str] = frozenset(
         "joint_effort",
     }
 )
-SUPPORTED_PPO_HYPERPARAMETERS: frozenset[str] = frozenset(
-    {
-        "learning_rate",
-        "num_steps_per_env",
-        "clip_param",
-        "actor_hidden_dims", "critic_hidden_dims", "activation", "obs_normalization",
-    }
-)
+SUPPORTED_PPO_HYPERPARAMETERS: frozenset[str] = PPO_HYPERPARAMETER_KEYS
 _ALLOWED_ALGORITHM_TOP_KEYS: frozenset[str] = frozenset(
     {
         "id",
@@ -775,9 +776,10 @@ def check_algorithm_profile(
         )
 
     algo_kind = algorithm_payload.get("algorithm")
-    if algo_kind is not None and (
-        not isinstance(algo_kind, str) or algo_kind not in SUPPORTED_ALGORITHM_KINDS
-    ):
+    if algo_kind is None:
+        algo_kind = PPO_ALGORITHM_KIND
+    registered = get_algorithm_kind(algo_kind if isinstance(algo_kind, str) else None)
+    if not isinstance(algo_kind, str) or registered is None or algo_kind not in SUPPORTED_ALGORITHM_KINDS:
         return CapabilityRejection(
             code="UNSUPPORTED_BY_ENGINE",
             message=f"mjlab engine does not support algorithm '{algo_kind}'",
@@ -794,14 +796,20 @@ def check_algorithm_profile(
             target="algorithm.hyperparameters",
         )
 
-    unknown_keys = sorted(key for key in hparams if key not in SUPPORTED_PPO_HYPERPARAMETERS)
+    allowed_keys = (
+        DISTILLATION_HYPERPARAMETER_KEYS
+        if algo_kind == DISTILLATION_ALGORITHM_KIND
+        else SUPPORTED_PPO_HYPERPARAMETERS
+    )
+    unknown_keys = sorted(key for key in hparams if key not in allowed_keys)
     if unknown_keys:
         key = unknown_keys[0]
+        runner_name = "distillation adapter" if algo_kind == DISTILLATION_ALGORITHM_KIND else "mjlab PPO runner"
         return CapabilityRejection(
             code="UNSUPPORTED_BY_ENGINE",
             message=(
-                f"mjlab PPO runner does not support algorithm hyperparameter '{key}' "
-                f"(supported: {', '.join(sorted(SUPPORTED_PPO_HYPERPARAMETERS))})"
+                f"{runner_name} does not support algorithm hyperparameter '{key}' "
+                f"(supported: {', '.join(sorted(allowed_keys))})"
             ),
             target=f"algorithm.hyperparameters.{key}",
         )
@@ -848,6 +856,13 @@ def check_algorithm_profile(
             code="UNSUPPORTED_BY_ENGINE",
             message="save_interval must be a positive integer",
             target="save_interval",
+        )
+
+    if not registered.implemented:
+        return CapabilityRejection(
+            code="ALGORITHM_NOT_IMPLEMENTED",
+            message=f"algorithm '{algo_kind}' is registered but not implemented",
+            target="algorithm.algorithm",
         )
 
     return None

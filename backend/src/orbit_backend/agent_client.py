@@ -264,6 +264,9 @@ class OrbitApiClient:
             json_body={"kind": "smoke", "created_by": self._actor},
         )
 
+    def list_algorithm_profiles(self) -> dict[str, Any]:
+        return self._request("GET", "/api/v1/algorithm-profiles")
+
     def create_experiment(
         self,
         *,
@@ -273,6 +276,7 @@ class OrbitApiClient:
         task_revision_id: str,
         backend_id: str = "mjlab_warp",
         algorithm_profile_id: str = "ppo_default",
+        algorithm: str | None = None,
         num_envs: int = 512,
         max_iterations: int = 1000,
         save_interval: int = 50,
@@ -287,6 +291,7 @@ class OrbitApiClient:
                 "task_revision_id": task_revision_id,
                 "backend_id": backend_id,
                 "algorithm_profile_id": algorithm_profile_id,
+                "algorithm": algorithm,
                 "num_envs": num_envs,
                 "max_iterations": max_iterations,
                 "save_interval": save_interval,

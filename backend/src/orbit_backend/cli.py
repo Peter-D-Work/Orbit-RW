@@ -73,6 +73,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("run-smoke-test", aliases=["run_smoke_test"])
     p.add_argument("--experiment-id", required=True)
 
+    # 9. list_algorithm_profiles
+    sub.add_parser("list-algorithm-profiles", aliases=["list_algorithm_profiles"])
+
     # 9. create_experiment
     p = sub.add_parser("create-experiment", aliases=["create_experiment"])
     p.add_argument("--project-id", required=True)
@@ -81,6 +84,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--task-revision-id", required=True)
     p.add_argument("--backend-id", default="mjlab_warp")
     p.add_argument("--algorithm-profile-id", default="ppo_default")
+    p.add_argument("--algorithm", default=None)
     p.add_argument("--num-envs", type=int, default=512)
     p.add_argument("--max-iterations", type=int, default=1000)
     p.add_argument("--save-interval", type=int, default=50)
@@ -190,6 +194,8 @@ def dispatch(args: argparse.Namespace, client: OrbitApiClient) -> Any:
         )
     if cmd == "run-smoke-test":
         return client.run_smoke_test(experiment_id=args.experiment_id)
+    if cmd == "list-algorithm-profiles":
+        return client.list_algorithm_profiles()
     if cmd == "create-experiment":
         return client.create_experiment(
             project_id=args.project_id,
@@ -198,6 +204,7 @@ def dispatch(args: argparse.Namespace, client: OrbitApiClient) -> Any:
             task_revision_id=args.task_revision_id,
             backend_id=args.backend_id,
             algorithm_profile_id=args.algorithm_profile_id,
+            algorithm=args.algorithm,
             num_envs=args.num_envs,
             max_iterations=args.max_iterations,
             save_interval=args.save_interval,
