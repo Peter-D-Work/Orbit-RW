@@ -22,6 +22,7 @@ from typing import Any
 
 import numpy as np
 
+from orbit_engine_mjlab.observation_contracts import student_input_contract
 from orbit_engine_mjlab.smoke_spec import SmokeSpec, SpecRejected, ensure_within_root, load_smoke_spec
 
 EXIT_OK = 0
@@ -81,6 +82,12 @@ def _task_contract(task_revision: dict[str, Any]) -> dict[str, Any]:
     }
     for section in sections:
         contract[section] = task_revision.get(section) or []
+    student = student_input_contract(task_revision)
+    contract["observation_contracts"] = task_revision.get("observation_contracts") or []
+    contract["observation_mappings"] = task_revision.get("observation_mappings") or []
+    contract["action_contracts"] = task_revision.get("action_contracts") or []
+    contract["observation_input"] = student
+    contract["observations"] = list(student.get("fields") or contract["observations"])
     return contract
 
 
@@ -274,6 +281,7 @@ def run_export(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -> di
             "task_revision_id": smoke.task_revision.get("id"),
             "task_revision": _task_contract(smoke.task_revision),
             "observation_dim": observation_dim,
+            "observation_contract": student_input_contract(smoke.task_revision),
             "action_dim": action_dim,
             "files": {
                 "policy.onnx": _file_entry(onnx_path),

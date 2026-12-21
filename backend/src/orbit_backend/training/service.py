@@ -90,6 +90,13 @@ def task_revision_snapshot(revision: TaskRevision) -> dict[str, Any]:
         "decimation": revision.decimation,
         "commands": [item.model_dump(mode="json") for item in revision.commands],
         "observations": [item.model_dump(mode="json") for item in revision.observations],
+        "observation_contracts": [
+            item.model_dump(mode="json") for item in revision.observation_contracts
+        ],
+        "observation_mappings": [
+            item.model_dump(mode="json") for item in revision.observation_mappings
+        ],
+        "action_contracts": [item.model_dump(mode="json") for item in revision.action_contracts],
         "actions": [item.model_dump(mode="json") for item in revision.actions],
         "rewards": [item.model_dump(mode="json") for item in revision.rewards],
         "terminations": [item.model_dump(mode="json") for item in revision.terminations],

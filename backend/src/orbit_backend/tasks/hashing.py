@@ -6,7 +6,12 @@ import hashlib
 import json
 from typing import Any
 
-from orbit_backend.domain import TaskComponentRef
+from orbit_backend.domain import (
+    ActionContract,
+    ObservationContract,
+    ObservationMapping,
+    TaskComponentRef,
+)
 from orbit_backend.tasks.binding import (
     TaskRoleBinding,
     binding_to_hash_dict,
@@ -29,6 +34,9 @@ def task_content_sha256(
     curriculum: list[TaskComponentRef],
     scene: TaskScene | None = None,
     role_binding: TaskRoleBinding | None = None,
+    observation_contracts: list[ObservationContract] | None = None,
+    observation_mappings: list[ObservationMapping] | None = None,
+    action_contracts: list[ActionContract] | None = None,
 ) -> str:
     payload = {
         "control_dt": control_dt,
@@ -46,6 +54,17 @@ def task_content_sha256(
             role_binding if role_binding is not None else default_task_role_binding()
         ),
     }
+    # Empty heterogeneous fields stay out of the digest so legacy revisions keep their hashes.
+    if observation_contracts:
+        payload["observation_contracts"] = [
+            item.model_dump(mode="json") for item in observation_contracts
+        ]
+    if observation_mappings:
+        payload["observation_mappings"] = [
+            item.model_dump(mode="json") for item in observation_mappings
+        ]
+    if action_contracts:
+        payload["action_contracts"] = [item.model_dump(mode="json") for item in action_contracts]
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 

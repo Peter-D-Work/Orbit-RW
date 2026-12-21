@@ -135,6 +135,69 @@ class TaskComponentRef(DomainModel):
     weight: float | None = None
 
 
+ObservationRole = Literal["student", "critic", "teacher", "privileged", "evaluation"]
+MissingValuePolicy = Literal["reject"]
+NormalizationMode = Literal["none", "independent"]
+
+
+class ObservationNormalization(DomainModel):
+    """Per-policy normalization statistics. Never shared across contracts."""
+
+    mode: NormalizationMode = "none"
+    mean: list[float] = Field(default_factory=list)
+    std: list[float] = Field(default_factory=list)
+    count: int = Field(default=0, ge=0)
+
+
+class ObservationContract(DomainModel):
+    """One policy input: fields, units, frames, timestep, and normalization."""
+
+    contract_id: str
+    role: ObservationRole
+    policy_id: str
+    fields: list[TaskComponentRef] = Field(default_factory=list)
+    source: str = ""
+    timestep: str = ""
+    units: dict[str, str] = Field(default_factory=dict)
+    frames: dict[str, str] = Field(default_factory=dict)
+    normalization: ObservationNormalization = Field(default_factory=ObservationNormalization)
+    declared_dimension: int | None = None
+
+
+class ObservationFieldMap(DomainModel):
+    source_field: str
+    target_field: str
+
+
+class ObservationMapping(DomainModel):
+    """Declared correspondence between two observation contracts."""
+
+    mapping_id: str
+    source_contract_id: str
+    target_contract_id: str
+    source: str = ""
+    timestep: str = ""
+    unit: str = ""
+    frame: str = ""
+    field_map: list[ObservationFieldMap] = Field(default_factory=list)
+    normalization: str = "independent"
+    missing: MissingValuePolicy = "reject"
+
+
+class ActionJointActuatorMap(DomainModel):
+    joint: str
+    actuator: str
+
+
+class ActionContract(DomainModel):
+    """Action dimension, semantic, and joint/actuator mapping for one policy."""
+
+    policy_id: str
+    dimension: int = Field(ge=0)
+    semantic: str
+    joint_actuator_mapping: list[ActionJointActuatorMap] = Field(default_factory=list)
+
+
 def _default_task_scene() -> Any:
     from orbit_backend.tasks.scene import default_task_scene
 
@@ -176,6 +239,9 @@ class TaskRevision(ImmutableDomainModel):
     decimation: int = Field(ge=1)
     commands: list[TaskComponentRef] = Field(default_factory=list)
     observations: list[TaskComponentRef] = Field(default_factory=list)
+    observation_contracts: list[ObservationContract] = Field(default_factory=list)
+    observation_mappings: list[ObservationMapping] = Field(default_factory=list)
+    action_contracts: list[ActionContract] = Field(default_factory=list)
     actions: list[TaskComponentRef] = Field(default_factory=list)
     rewards: list[TaskComponentRef] = Field(default_factory=list)
     terminations: list[TaskComponentRef] = Field(default_factory=list)
@@ -317,6 +383,12 @@ DOMAIN_MODELS: tuple[type[BaseModel], ...] = (
     ModelRevision,
     TaskDefinition,
     TaskComponentRef,
+    ObservationNormalization,
+    ObservationContract,
+    ObservationFieldMap,
+    ObservationMapping,
+    ActionJointActuatorMap,
+    ActionContract,
     TaskRevision,
     SimulationBackend,
     AlgorithmProfile,

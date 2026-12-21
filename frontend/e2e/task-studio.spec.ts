@@ -63,7 +63,7 @@ test("Task Studio creates from template, edits reward weight, validates and smok
   const validation = page.getByTestId("task-validation");
   await page.getByRole("button", { name: "Run validation" }).click();
   await expect(validation.getByText("✓ Valid")).toBeVisible({ timeout: 45_000 });
-  await expect(validation.getByText("Observation dim")).toBeVisible();
+  await expect(validation.getByText("Observation dim", { exact: true })).toBeVisible();
 
   await page.getByRole("button", { name: "Run CPU smoke" }).click();
   await expect(validation.getByText(/Passed ·/)).toBeVisible({ timeout: 45_000 });

@@ -32,6 +32,7 @@
     "reward_weight_curriculum"
   ],
   "plugins": false,
+  "observation_contracts": true,
   "scene": {
     "supported": [
       "physics.timestep",

@@ -54,6 +54,10 @@ from orbit_engine_mjlab.capabilities import (
     load_engine_capabilities,
     require_supported_component,
 )
+from orbit_engine_mjlab.observation_contracts import (
+    observation_group_name,
+    validate_observation_bundle,
+)
 from orbit_engine_mjlab.ppo_config import validate_algorithm_profile
 from orbit_engine_mjlab.smoke_spec import (
     SmokeSpec,
@@ -705,6 +709,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
 
     sensors: list[ContactSensorCfg] = []
     used_sensor_names: set[str] = set()
+    contact_sensor_by_bodies: dict[tuple[str, ...], str] = {}
 
     # Commands
     commands: dict[str, Any] = {}
@@ -733,124 +738,151 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
 
     velocity_command_name = _first_velocity_command_name(commands)
 
-    # Observations
-    obs_terms: dict[str, ObservationTermCfg] = {}
-    for item in _component_items(task, "observations"):
-        ctype = str(item["component_type"])
-        _require_supported(ctype)
-        params = item.get("params") or {}
-        name = str(item.get("name") or ctype)
-        scale = parse_finite_float(
-            params.get("scale"),
-            default=1.0,
-            field_name=f"observations.{name}.scale",
+    # Observations — each policy contract becomes its own mjlab group.
+    contracts = validate_observation_bundle(task)
+
+    def _build_obs_terms(items: list[dict[str, Any]], *, group_name: str) -> dict[str, ObservationTermCfg]:
+        obs_terms: dict[str, ObservationTermCfg] = {}
+        for item in items:
+            ctype = str(item["component_type"])
+            _require_supported(ctype)
+            params = item.get("params") or {}
+            name = str(item.get("name") or ctype)
+            scale = parse_finite_float(
+                params.get("scale"),
+                default=1.0,
+                field_name=f"observations.{group_name}.{name}.scale",
+            )
+            if ctype == "joint_pos":
+                joint_names = _string_list(params.get("joint_names"), default=controlled_joints)
+                obs_terms[name] = ObservationTermCfg(
+                    func=joint_pos,
+                    params={"asset_cfg": _robot_asset_cfg(joint_names=joint_names)},
+                    scale=scale,
+                )
+            elif ctype == "joint_vel":
+                joint_names = _string_list(params.get("joint_names"), default=controlled_joints)
+                obs_terms[name] = ObservationTermCfg(
+                    func=joint_vel,
+                    params={"asset_cfg": _robot_asset_cfg(joint_names=joint_names)},
+                    scale=scale,
+                )
+            elif ctype == "base_lin_vel":
+                is_root, asset_cfg = _resolve_body_binding(params, component_type=ctype)
+                obs_terms[name] = ObservationTermCfg(
+                    func=base_lin_vel if is_root else body_lin_vel,
+                    params={"asset_cfg": asset_cfg},
+                    scale=scale,
+                )
+            elif ctype == "base_ang_vel":
+                is_root, asset_cfg = _resolve_body_binding(params, component_type=ctype)
+                obs_terms[name] = ObservationTermCfg(
+                    func=base_ang_vel if is_root else body_ang_vel,
+                    params={"asset_cfg": asset_cfg},
+                    scale=scale,
+                )
+            elif ctype == "projected_gravity":
+                is_root, asset_cfg = _resolve_body_binding(params, component_type=ctype)
+                obs_terms[name] = ObservationTermCfg(
+                    func=projected_gravity if is_root else body_projected_gravity,
+                    params={"asset_cfg": asset_cfg},
+                    scale=scale,
+                )
+            elif ctype == "last_action":
+                obs_terms[name] = ObservationTermCfg(func=last_action, scale=scale)
+            elif ctype == "velocity_commands":
+                if velocity_command_name is None:
+                    raise SpecRejected(
+                        "UNSUPPORTED_BY_ENGINE",
+                        "velocity_commands requires a uniform_velocity command",
+                        ctype,
+                    )
+                obs_terms[name] = ObservationTermCfg(
+                    func=generated_commands,
+                    params={"command_name": velocity_command_name},
+                    scale=scale,
+                )
+            elif ctype == "contact":
+                default_bodies = list(binding.get("contact_bodies") or []) or sorted(catalog.bodies)
+                body_names = _string_list(params.get("body_names"), default=default_bodies)
+                if not body_names:
+                    raise SpecRejected(
+                        "BINDING_INCOMPLETE",
+                        "contact observation requires body_names or model bodies",
+                        ctype,
+                    )
+                _validate_names_present(body_names, allowed=catalog.bodies, kind="body")
+                body_key = tuple(body_names)
+                sensor_name = contact_sensor_by_bodies.get(body_key)
+                if sensor_name is None:
+                    preferred = (
+                        f"obs_contact__{name}"
+                        if group_name == "actor"
+                        else f"obs_contact__{group_name}__{name}"
+                    )
+                    sensor_name = _unique_sensor_name(used_sensor_names, preferred)
+                    sensors.append(
+                        ContactSensorCfg(
+                            name=sensor_name,
+                            primary=ContactMatch(
+                                mode="body",
+                                pattern=body_key,
+                                entity=_ROBOT_ENTITY,
+                            ),
+                            secondary=None,
+                            fields=("found",),
+                            reduce="maxforce",
+                            num_slots=1,
+                        )
+                    )
+                    contact_sensor_by_bodies[body_key] = sensor_name
+                obs_terms[name] = ObservationTermCfg(
+                    func=contact_obs,
+                    params={"sensor_name": sensor_name},
+                    scale=scale,
+                )
+            elif ctype == "sensor_reading":
+                default_sensors = list(binding.get("pose_sensors") or []) or sorted(catalog.sensors)
+                sensor_names = _string_list(params.get("sensor_names"), default=default_sensors)
+                if not sensor_names:
+                    raise SpecRejected(
+                        "BINDING_INCOMPLETE",
+                        "sensor_reading requires sensor_names or compiled model sensors",
+                        ctype,
+                    )
+                _validate_names_present(sensor_names, allowed=catalog.sensors, kind="sensor")
+                obs_terms[name] = ObservationTermCfg(
+                    func=sensor_reading,
+                    params={"sensor_names": tuple(sensor_names), "entity_name": _ROBOT_ENTITY},
+                    scale=scale,
+                )
+            else:
+                raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported observation: {ctype}", ctype)
+        return obs_terms
+
+    observations: dict[str, ObservationGroupCfg] = {}
+    for contract in contracts:
+        group_name = observation_group_name(contract)
+        fields = [item for item in (contract.get("fields") or []) if isinstance(item, dict)]
+        terms = _build_obs_terms(fields, group_name=group_name)
+        if not terms:
+            raise SpecRejected(
+                "UNKNOWN_COMPONENT",
+                f"observation contract {contract.get('contract_id')!r} must not be empty",
+                "observation_contracts",
+            )
+        observations[group_name] = ObservationGroupCfg(
+            terms=terms, concatenate_terms=True, enable_corruption=False
         )
-        if ctype == "joint_pos":
-            joint_names = _string_list(params.get("joint_names"), default=controlled_joints)
-            obs_terms[name] = ObservationTermCfg(
-                func=joint_pos,
-                params={"asset_cfg": _robot_asset_cfg(joint_names=joint_names)},
-                scale=scale,
-            )
-        elif ctype == "joint_vel":
-            joint_names = _string_list(params.get("joint_names"), default=controlled_joints)
-            obs_terms[name] = ObservationTermCfg(
-                func=joint_vel,
-                params={"asset_cfg": _robot_asset_cfg(joint_names=joint_names)},
-                scale=scale,
-            )
-        elif ctype == "base_lin_vel":
-            is_root, asset_cfg = _resolve_body_binding(params, component_type=ctype)
-            obs_terms[name] = ObservationTermCfg(
-                func=base_lin_vel if is_root else body_lin_vel,
-                params={"asset_cfg": asset_cfg},
-                scale=scale,
-            )
-        elif ctype == "base_ang_vel":
-            is_root, asset_cfg = _resolve_body_binding(params, component_type=ctype)
-            obs_terms[name] = ObservationTermCfg(
-                func=base_ang_vel if is_root else body_ang_vel,
-                params={"asset_cfg": asset_cfg},
-                scale=scale,
-            )
-        elif ctype == "projected_gravity":
-            is_root, asset_cfg = _resolve_body_binding(params, component_type=ctype)
-            obs_terms[name] = ObservationTermCfg(
-                func=projected_gravity if is_root else body_projected_gravity,
-                params={"asset_cfg": asset_cfg},
-                scale=scale,
-            )
-        elif ctype == "last_action":
-            obs_terms[name] = ObservationTermCfg(func=last_action, scale=scale)
-        elif ctype == "velocity_commands":
-            if velocity_command_name is None:
-                raise SpecRejected(
-                    "UNSUPPORTED_BY_ENGINE",
-                    "velocity_commands requires a uniform_velocity command",
-                    ctype,
-                )
-            obs_terms[name] = ObservationTermCfg(
-                func=generated_commands,
-                params={"command_name": velocity_command_name},
-                scale=scale,
-            )
-        elif ctype == "contact":
-            default_bodies = list(binding.get("contact_bodies") or []) or sorted(catalog.bodies)
-            body_names = _string_list(params.get("body_names"), default=default_bodies)
-            if not body_names:
-                raise SpecRejected(
-                    "BINDING_INCOMPLETE",
-                    "contact observation requires body_names or model bodies",
-                    ctype,
-                )
-            _validate_names_present(body_names, allowed=catalog.bodies, kind="body")
-            sensor_name = _unique_sensor_name(used_sensor_names, f"obs_contact__{name}")
-            sensors.append(
-                ContactSensorCfg(
-                    name=sensor_name,
-                    primary=ContactMatch(
-                        mode="body",
-                        pattern=tuple(body_names),
-                        entity=_ROBOT_ENTITY,
-                    ),
-                    secondary=None,
-                    fields=("found",),
-                    reduce="maxforce",
-                    num_slots=1,
-                )
-            )
-            obs_terms[name] = ObservationTermCfg(
-                func=contact_obs,
-                params={"sensor_name": sensor_name},
-                scale=scale,
-            )
-        elif ctype == "sensor_reading":
-            default_sensors = list(binding.get("pose_sensors") or []) or sorted(catalog.sensors)
-            sensor_names = _string_list(params.get("sensor_names"), default=default_sensors)
-            if not sensor_names:
-                raise SpecRejected(
-                    "BINDING_INCOMPLETE",
-                    "sensor_reading requires sensor_names or compiled model sensors",
-                    ctype,
-                )
-            _validate_names_present(sensor_names, allowed=catalog.sensors, kind="sensor")
-            obs_terms[name] = ObservationTermCfg(
-                func=sensor_reading,
-                params={"sensor_names": tuple(sensor_names), "entity_name": _ROBOT_ENTITY},
-                scale=scale,
-            )
-        else:
-            raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported observation: {ctype}", ctype)
 
-    if not obs_terms:
+    if "actor" not in observations:
         raise SpecRejected("UNKNOWN_COMPONENT", "observations must not be empty", "observations")
-
-    observations = {
-        "actor": ObservationGroupCfg(terms=obs_terms, concatenate_terms=True, enable_corruption=False),
-        "critic": ObservationGroupCfg(
-            terms=dict(obs_terms), concatenate_terms=True, enable_corruption=False
-        ),
-    }
+    if "critic" not in observations:
+        observations["critic"] = ObservationGroupCfg(
+            terms=dict(observations["actor"].terms),
+            concatenate_terms=True,
+            enable_corruption=False,
+        )
 
     # Actions — mjlab JointPositionActionCfg / JointEffortActionCfg actuator_names match joint names.
     actions: dict[str, ActionTermCfg] = {}

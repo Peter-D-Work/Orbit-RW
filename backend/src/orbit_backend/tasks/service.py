@@ -10,7 +10,10 @@ from sqlalchemy.orm import Session
 
 from orbit_backend.db.repository import Repository
 from orbit_backend.domain import (
+    ActionContract,
     ModelRevision,
+    ObservationContract,
+    ObservationMapping,
     Project,
     TaskComponentRef,
     TaskDefinition,
@@ -84,6 +87,9 @@ class TaskService:
         decimation: int,
         commands: list[TaskComponentRef] | None = None,
         observations: list[TaskComponentRef] | None = None,
+        observation_contracts: list[ObservationContract] | None = None,
+        observation_mappings: list[ObservationMapping] | None = None,
+        action_contracts: list[ActionContract] | None = None,
         actions: list[TaskComponentRef] | None = None,
         rewards: list[TaskComponentRef] | None = None,
         terminations: list[TaskComponentRef] | None = None,
@@ -100,6 +106,13 @@ class TaskService:
 
         commands = commands or []
         observations = observations or []
+        observation_contracts = observation_contracts or []
+        observation_mappings = observation_mappings or []
+        action_contracts = action_contracts or []
+        if observation_contracts and not observations:
+            student = next((item for item in observation_contracts if item.role == "student"), None)
+            if student is not None:
+                observations = list(student.fields)
         actions = actions or []
         rewards = rewards or []
         terminations = terminations or []
@@ -113,6 +126,9 @@ class TaskService:
             decimation=decimation,
             commands=commands,
             observations=observations,
+            observation_contracts=observation_contracts,
+            observation_mappings=observation_mappings,
+            action_contracts=action_contracts,
             actions=actions,
             rewards=rewards,
             terminations=terminations,
@@ -132,6 +148,9 @@ class TaskService:
                 decimation=decimation,
                 commands=commands,
                 observations=observations,
+                observation_contracts=observation_contracts,
+                observation_mappings=observation_mappings,
+                action_contracts=action_contracts,
                 actions=actions,
                 rewards=rewards,
                 terminations=terminations,
@@ -155,6 +174,9 @@ class TaskService:
                 decimation=decimation,
                 commands=commands,
                 observations=observations,
+                observation_contracts=observation_contracts,
+                observation_mappings=observation_mappings,
+                action_contracts=action_contracts,
                 actions=actions,
                 rewards=rewards,
                 terminations=terminations,
@@ -211,6 +233,9 @@ class TaskService:
         decimation: int | None = None,
         commands: list[TaskComponentRef] | None = None,
         observations: list[TaskComponentRef] | None = None,
+        observation_contracts: list[ObservationContract] | None = None,
+        observation_mappings: list[ObservationMapping] | None = None,
+        action_contracts: list[ActionContract] | None = None,
         actions: list[TaskComponentRef] | None = None,
         rewards: list[TaskComponentRef] | None = None,
         terminations: list[TaskComponentRef] | None = None,
@@ -229,6 +254,26 @@ class TaskService:
         next_decimation = decimation if decimation is not None else parent.decimation
         next_commands = commands if commands is not None else list(parent.commands)
         next_observations = observations if observations is not None else list(parent.observations)
+        next_observation_contracts = (
+            observation_contracts
+            if observation_contracts is not None
+            else list(parent.observation_contracts)
+        )
+        next_observation_mappings = (
+            observation_mappings
+            if observation_mappings is not None
+            else list(parent.observation_mappings)
+        )
+        next_action_contracts = (
+            action_contracts if action_contracts is not None else list(parent.action_contracts)
+        )
+        if observations is not None and observation_contracts is None and next_observation_contracts:
+            next_observation_contracts = [
+                item.model_copy(update={"fields": list(next_observations)})
+                if item.role == "student"
+                else item
+                for item in next_observation_contracts
+            ]
         next_actions = actions if actions is not None else list(parent.actions)
         next_rewards = rewards if rewards is not None else list(parent.rewards)
         next_terminations = terminations if terminations is not None else list(parent.terminations)
@@ -252,6 +297,9 @@ class TaskService:
                 decimation=next_decimation,
                 commands=next_commands,
                 observations=next_observations,
+                observation_contracts=next_observation_contracts,
+                observation_mappings=next_observation_mappings,
+                action_contracts=next_action_contracts,
                 actions=next_actions,
                 rewards=next_rewards,
                 terminations=next_terminations,
@@ -282,6 +330,9 @@ class TaskService:
             decimation=next_decimation,
             commands=next_commands,
             observations=next_observations,
+            observation_contracts=next_observation_contracts,
+            observation_mappings=next_observation_mappings,
+            action_contracts=next_action_contracts,
             actions=next_actions,
             rewards=next_rewards,
             terminations=next_terminations,
@@ -299,6 +350,9 @@ class TaskService:
             decimation=next_decimation,
             commands=next_commands,
             observations=next_observations,
+            observation_contracts=next_observation_contracts,
+            observation_mappings=next_observation_mappings,
+            action_contracts=next_action_contracts,
             actions=next_actions,
             rewards=next_rewards,
             terminations=next_terminations,

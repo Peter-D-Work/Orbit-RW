@@ -41,6 +41,9 @@ def task_revision_contract(task_revision: dict[str, Any]) -> dict[str, Any]:
     sections = (
         "commands",
         "observations",
+        "observation_contracts",
+        "observation_mappings",
+        "action_contracts",
         "actions",
         "rewards",
         "terminations",
@@ -60,6 +63,11 @@ def task_revision_contract(task_revision: dict[str, Any]) -> dict[str, Any]:
     }
     for section in sections:
         contract[section] = task_revision.get(section) or []
+    from orbit_backend.tasks.observations import policy_input_contract
+
+    student = policy_input_contract(task_revision, policy_id="student")
+    contract["observation_input"] = student
+    contract["observations"] = list(student.get("fields") or contract["observations"])
     return contract
 
 
@@ -91,6 +99,7 @@ def build_manifest(
         "task_revision_id": task_revision.get("id"),
         "task_revision": task_revision_contract(task_revision),
         "observation_dim": int(observation_dim),
+        "observation_contract": task_revision_contract(task_revision).get("observation_input"),
         "action_dim": int(action_dim),
         "files": files,
         "consistency": {

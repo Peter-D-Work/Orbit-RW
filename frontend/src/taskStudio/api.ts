@@ -66,6 +66,9 @@ export async function saveTaskRevision(
     control_dt: number;
     decimation: number;
     sections: Record<TaskSection, TaskComponent[]>;
+    observation_contracts?: Array<Record<string, unknown>>;
+    observation_mappings?: Array<Record<string, unknown>>;
+    action_contracts?: Array<Record<string, unknown>>;
   },
 ): Promise<TaskRevision> {
   const response = await fetch(`/api/v1/tasks/${taskId}/revisions`, {
@@ -77,6 +80,9 @@ export async function saveTaskRevision(
       decimation: draft.decimation,
       commands: toApiComponents(draft.sections.commands),
       observations: toApiComponents(draft.sections.observations),
+      observation_contracts: draft.observation_contracts ?? [],
+      observation_mappings: draft.observation_mappings ?? [],
+      action_contracts: draft.action_contracts ?? [],
       actions: toApiComponents(draft.sections.actions),
       rewards: toApiComponents(draft.sections.rewards),
       terminations: toApiComponents(draft.sections.terminations),
