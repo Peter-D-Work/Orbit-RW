@@ -39,11 +39,11 @@ for (const chinese of [true, false]) {
     const nav = page.locator(".project-sections");
     const capture = async (name: string) => {
       await page.mouse.move(0,0);
-      await page.evaluate(async () => {
-        await document.fonts.ready;
-        await Promise.all(document.getAnimations().map(animation => animation.finished.catch(() => {})));
+      // The model portrait's signal animation loops indefinitely.
+      await page.screenshot({
+        path: "test-results/" + name + (chinese ? "" : "-en") + ".png",
+        animations: "disabled",
       });
-      await page.screenshot({ path: "test-results/" + name + (chinese ? "" : "-en") + ".png" });
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(1440);
     };
     await page.goto("/projects/" + id);
