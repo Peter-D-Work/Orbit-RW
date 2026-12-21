@@ -137,12 +137,14 @@ def main(argv: list[str] | None = None) -> int:
             _emit_result(payload, output_dir=output_dir)
             return EXIT_ENV_NOT_READY
 
-        from orbit_engine_mjlab.ppo import NonFiniteError, run_ppo
+        from orbit_engine_mjlab.algorithms.registry import get_adapter_for_payload
+        from orbit_engine_mjlab.ppo import NonFiniteError
         from orbit_engine_mjlab.translate import build_env_cfg
 
         env_cfg = build_env_cfg(spec)
+        adapter = get_adapter_for_payload(spec.algorithm)
         try:
-            train_result = run_ppo(
+            train_result = adapter.train(
                 env_cfg=env_cfg,
                 max_iterations=spec.max_iterations,
                 seed=spec.seed,

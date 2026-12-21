@@ -36,6 +36,7 @@ from orbit_backend.evaluation.errors import (
 from orbit_backend.evaluation.orchestrator import EvaluationOrchestrator
 from orbit_backend.ids import new_id
 from orbit_backend.storage.artifacts import ArtifactStore
+from orbit_backend.training.capabilities import check_algorithm_profile
 from orbit_backend.training.service import task_revision_snapshot
 
 
@@ -90,6 +91,7 @@ class EvaluationService:
             raise EvaluationConfigError("max_steps must be in 1..10000")
 
         ctx = self._checkpoint_context(checkpoint_id)
+        self._require_snapshot_algorithm(ctx.get("algorithm"))
         evaluation = Evaluation(
             checkpoint_id=checkpoint_id,
             num_episodes=num_episodes,
@@ -187,6 +189,7 @@ class EvaluationService:
         argv_override: list[str] | None = None,
     ) -> dict[str, Any]:
         ctx = self._checkpoint_context(checkpoint_id)
+        self._require_snapshot_algorithm(ctx.get("algorithm"))
         export_id = new_id("xprt")
         created_at = _utcnow_iso()
 
@@ -414,6 +417,7 @@ class EvaluationService:
                 bundle_dir = self._store.resolve(bundle.relative_path).parent
                 if bundle_dir.is_dir():
                     model_assets_dir = bundle_dir
+        # Prefer the frozen run snapshot so eval/export rebuild the trained network.
         algorithm = run.spec_snapshot.get("algorithm")
         if algorithm is None:
             profile = Repository(self._session, AlgorithmProfile).get(spec.algorithm_profile_id)
@@ -430,6 +434,13 @@ class EvaluationService:
             "compiled_mjcf_path": compiled_path,
             "model_assets_dir": model_assets_dir,
         }
+
+    def _require_snapshot_algorithm(self, algorithm: Any) -> None:
+        if algorithm is None:
+            return
+        rejection = check_algorithm_profile(algorithm if isinstance(algorithm, dict) else None)
+        if rejection is not None:
+            raise EvaluationConfigError(f"{rejection.code}: {rejection.message}")
 
     def _gpu_available_for_eval(self) -> bool:
         if self._training_gpu_lock is None:

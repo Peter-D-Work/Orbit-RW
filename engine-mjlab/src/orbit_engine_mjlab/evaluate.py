@@ -279,7 +279,10 @@ def main(argv: list[str] | None = None) -> int:
         output_dir.mkdir(parents=True, exist_ok=True)
         gl = str(raw.get("mujoco_gl") or "osmesa")
         os.environ["MUJOCO_GL"] = gl
-        result = run_evaluation(smoke=smoke, raw=raw, output_dir=output_dir)
+        from orbit_engine_mjlab.algorithms.registry import get_adapter_for_payload
+
+        adapter = get_adapter_for_payload(smoke.algorithm)
+        result = adapter.evaluate(smoke=smoke, raw=raw, output_dir=output_dir)
         _atomic_write_json(output_dir / "result.json", result)
         print(json.dumps(result, ensure_ascii=True), flush=True)
         return EXIT_OK

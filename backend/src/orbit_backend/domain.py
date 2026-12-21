@@ -275,7 +275,7 @@ class SimulationBackend(DomainModel):
 
 class AlgorithmProfile(DomainModel):
     id: AlgorithmId
-    algorithm: Literal["rsl_rl_ppo"]
+    algorithm: str
     hyperparameters: dict[str, Any]
 
 

@@ -1,3 +1,22 @@
+export type AlgorithmProfile = {
+  id: string;
+  algorithm: string;
+  hyperparameters: Record<string, unknown>;
+  implemented?: boolean;
+};
+
+export type AlgorithmProfileList = {
+  algorithm: string[];
+  registry: Array<{
+    algorithm: string;
+    implemented: boolean;
+    hyperparameter_keys: string[];
+    observation_roles: string[];
+    description: string;
+  }>;
+  profiles: AlgorithmProfile[];
+};
+
 export type ExperimentSpec = {
   id: string;
   project_id: string;
