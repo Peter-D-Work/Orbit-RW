@@ -445,13 +445,13 @@ export function EvaluationLabPage(props: Props) {
             </label>
             <div className="evaluation-controls">
               <Button type="button" disabled={busy || !selectedRow} onClick={() => void onCreateProtocol()}>
-                {t("Create protocol")}
+                <ActionLabel name="Create protocol" />
               </Button>
               <Button type="button" disabled={busy || !protocol || !selectedCkptId} onClick={() => void onProtocolEvaluate()}>
-                {t("Run protocol evaluation")}
+                <ActionLabel name="Run protocol evaluation" />
               </Button>
               <Button type="button" disabled={busy || protocolEvalIds.length < 2} onClick={() => void onCompareProtocol()}>
-                {t("Compare protocol results")}
+                <ActionLabel name="Compare protocol results" />
               </Button>
             </div>
             {protocol ? <p>{protocol.id} · {protocol.seeds.join(", ")}</p> : null}
