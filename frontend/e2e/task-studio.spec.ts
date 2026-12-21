@@ -51,7 +51,7 @@ test("Task Studio creates from template, edits reward weight, validates and smok
   await page.getByRole("button", { name: "Create TaskRevision" }).click();
 
   await expect(page).toHaveURL(/\/task$/);
-  await expect(page.getByRole("heading", { name: "Task Studio" })).toBeVisible();
+  await expect(page.locator('.task-nav [aria-current="page"]')).toHaveText("Setup");
   await expect(page.getByTestId("task-validation")).toBeVisible();
   await expect(page.getByRole("heading", { name: "rewards" })).toBeVisible();
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import PurePosixPath
 from typing import Any
 
 import mujoco
@@ -19,9 +20,13 @@ _GEOM_TYPE_NAMES = {
 }
 
 
-def extract_scene(spec: mujoco.MjSpec) -> dict[str, Any]:
+def extract_scene(spec: mujoco.MjSpec, *, root_mjcf: str = "robot.xml") -> dict[str, Any]:
     """Return body/geom pose data for the viewer. Does not mutate ``structure``."""
-    mesh_files = {mesh.name: (mesh.file or None) for mesh in spec.meshes}
+    mesh_dir = PurePosixPath(root_mjcf).parent / spec.meshdir
+    mesh_files = {
+        mesh.name: (mesh_dir / mesh.file).as_posix() for mesh in spec.meshes if mesh.file
+    }
+    materials = {material.name: material.rgba for material in spec.materials}
 
     bodies: list[dict[str, Any]] = []
     for body in spec.bodies:
@@ -40,8 +45,9 @@ def extract_scene(spec: mujoco.MjSpec) -> dict[str, Any]:
         visual = int(geom.contype) == 0 and int(geom.conaffinity) == 0
         mesh_name = geom.meshname or ""
         mesh_path = mesh_files.get(mesh_name) if mesh_name else None
-        if mesh_path == "":
-            mesh_path = None
+        rgba = _vec4(geom.rgba)
+        if rgba == [0.5, 0.5, 0.5, 1.0] and geom.material in materials:
+            rgba = _vec4(materials[geom.material])
         parent_body = geom.parent
         body_name = parent_body.name if parent_body is not None else ""
         geoms.append(
@@ -53,7 +59,7 @@ def extract_scene(spec: mujoco.MjSpec) -> dict[str, Any]:
                 "size": _vec3(geom.size),
                 "pos": _vec3(geom.pos),
                 "quat": _vec4(geom.quat),
-                "rgba": _vec4(geom.rgba),
+                "rgba": rgba,
                 "mesh": mesh_path,
             }
         )

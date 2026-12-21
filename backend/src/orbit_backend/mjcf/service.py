@@ -250,7 +250,7 @@ class ModelImportService:
         if outcome.spec is None or outcome.compile_error is not None:
             scene = empty_scene()
         else:
-            scene = extract_scene(outcome.spec)
+            scene = extract_scene(outcome.spec, root_mjcf=root_mjcf)
         return SceneResult(
             model=robot,
             revision=revision,

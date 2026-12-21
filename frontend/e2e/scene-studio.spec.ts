@@ -123,6 +123,13 @@ test("Scene Studio preserves multi-obstacle rotations, independent ground X/Y, a
   await expect(page.getByRole("alert")).toBeVisible();
   await expect(page).toHaveURL(beforeUrl);
 
+  await page.locator(".scene-picker button").nth(3).hover();
+  await expect(page.getByTestId("scene-obstacle-3")).toHaveAttribute("data-hover", "true");
+  await page.locator(".scene-picker button").nth(3).click();
+  await expect(page.getByTestId("scene-obstacle-3")).toHaveAttribute("data-selected", "true");
+  await page.locator('input[name="obstacle.1.name"]').focus();
+  await expect(page.locator(".scene-picker button").nth(1)).toHaveAttribute("aria-pressed", "true");
+
   // Valid edit to timestep saves cleanly while preserving all 5 obstacles, rotations, ground X/Y, and extra fields.
   await timestepInput.fill("0.002");
   await page.getByRole("button", { name: "Save scene revision" }).click();

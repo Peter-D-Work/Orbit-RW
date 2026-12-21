@@ -6,6 +6,7 @@ import { OBJLoader } from "three/addons/loaders/OBJLoader.js";
 import { fetchRevisionFile } from "./api";
 import {
   entryMatchesHighlight,
+  makeSelectionId,
   selectionFromGeomName,
   selectionHighlightTarget,
   type HighlightTarget,
@@ -53,7 +54,7 @@ export function Viewport(props: ViewportProps) {
     camera: THREE.PerspectiveCamera;
     controls: OrbitControls;
     root: THREE.Group;
-    entries: Map<string, GeomEntry>;
+    entries: Map<SceneGeom, GeomEntry>;
     raycaster: THREE.Raycaster;
     pointer: THREE.Vector2;
     requestRender: () => void;
@@ -118,7 +119,7 @@ export function Viewport(props: ViewportProps) {
 
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
-    const entries = new Map<string, GeomEntry>();
+    const entries = new Map<SceneGeom, GeomEntry>();
 
     const onPointerDown = (event: PointerEvent) => {
       const rect = renderer.domElement.getBoundingClientRect();
@@ -131,9 +132,10 @@ export function Viewport(props: ViewportProps) {
         return;
       }
       let obj: THREE.Object3D | null = hits[0].object;
-      while (obj && !obj.userData.geomName) obj = obj.parent;
+      while (obj && obj.userData.geomName === undefined) obj = obj.parent;
       const name = obj?.userData.geomName as string | undefined;
       if (name) onSelectRef.current(selectionFromGeomName(name));
+      else if (obj?.userData.bodyName) onSelectRef.current(makeSelectionId('bodies', obj.userData.bodyName));
     };
     renderer.domElement.addEventListener("pointerdown", onPointerDown);
 
@@ -163,6 +165,7 @@ export function Viewport(props: ViewportProps) {
         resizeObserver.disconnect();
         renderer.domElement.removeEventListener("pointerdown", onPointerDown);
         controls.dispose();
+        clearGroup(root, entries);
         grid.dispose();
         renderer.dispose();
         if (renderer.domElement.parentElement === container) {
@@ -211,7 +214,7 @@ export function Viewport(props: ViewportProps) {
           }
         });
         engine.root.add(object);
-        engine.entries.set(geom.name, {
+        engine.entries.set(geom, {
           name: geom.name,
           body: geom.body,
           localPos: geom.pos,
@@ -223,7 +226,7 @@ export function Viewport(props: ViewportProps) {
       applyBodyPoses(engine.entries, props.scene, liveBodiesRef.current);
       applyHighlight(engine.entries, selectionHighlightTarget(selectedIdRef.current));
       if (framedRevision.current !== props.revisionId && engine.entries.size) {
-        fitCamera(engine.camera, engine.controls, modelObjects(engine.entries, props.scene));
+        fitCamera(engine.camera, engine.controls, modelObjects(engine.entries));
         framedRevision.current = props.revisionId;
       }
       engine.requestRender();
@@ -260,7 +263,7 @@ export function Viewport(props: ViewportProps) {
       .filter(entry => entryMatchesHighlight(entry, target))
       .map(entry => entry.object) : [];
     if (props.scene) {
-      fitCamera(engine.camera, engine.controls, objects.length ? objects : modelObjects(engine.entries, props.scene));
+      fitCamera(engine.camera, engine.controls, objects.length ? objects : modelObjects(engine.entries));
       engine.requestRender();
     }
   }, [props.frameToken]);
@@ -268,9 +271,8 @@ export function Viewport(props: ViewportProps) {
   return <div ref={containerRef} className="ms-viewport-canvas" data-testid="model-viewport" />;
 }
 
-function modelObjects(entries: Map<string, GeomEntry>, scene: ModelScene) {
-  const planes = new Set(scene.geoms.filter(geom => geom.type === "plane").map(geom => geom.name));
-  return [...entries.values()].filter(entry => !planes.has(entry.name)).map(entry => entry.object);
+function modelObjects(entries: Map<SceneGeom, GeomEntry>) {
+  return [...entries].filter(([geom]) => geom.type !== "plane").map(([, entry]) => entry.object);
 }
 
 // Fit each visible box into the central area between the two floating tools.
@@ -298,7 +300,7 @@ function fitCamera(camera: THREE.PerspectiveCamera, controls: OrbitControls, obj
   controls.update();
 }
 
-function applyBodyPoses(entries: Map<string, GeomEntry>, scene: ModelScene, liveBodies: LiveBodies) {
+function applyBodyPoses(entries: Map<SceneGeom, GeomEntry>, scene: ModelScene, liveBodies: LiveBodies) {
   const poses = liveBodies
     ? new Map(
         liveBodies.map((body) => [
@@ -321,7 +323,7 @@ function applyBodyPoses(entries: Map<string, GeomEntry>, scene: ModelScene, live
   }
 }
 
-function applyHighlight(entries: Map<string, GeomEntry>, target: HighlightTarget | null) {
+function applyHighlight(entries: Map<SceneGeom, GeomEntry>, target: HighlightTarget | null) {
   for (const entry of entries.values()) {
     const selected = entryMatchesHighlight(entry, target);
     for (const material of entry.materials) {
@@ -331,7 +333,7 @@ function applyHighlight(entries: Map<string, GeomEntry>, target: HighlightTarget
   }
 }
 
-async function createGeomObject(
+export async function createGeomObject(
   geom: SceneGeom,
   modelId: string,
   revisionId: string,
@@ -407,7 +409,7 @@ async function loadMeshBuffer(
   return new THREE.Mesh(new THREE.SphereGeometry(0.03, 12, 8), material);
 }
 
-function clearGroup(root: THREE.Group, entries: Map<string, GeomEntry>) {
+function clearGroup(root: THREE.Group, entries: Map<SceneGeom, GeomEntry>) {
   for (const entry of entries.values()) {
     root.remove(entry.object);
     disposeObject(entry.object);
@@ -415,7 +417,7 @@ function clearGroup(root: THREE.Group, entries: Map<string, GeomEntry>) {
   entries.clear();
 }
 
-function disposeObject(object: THREE.Object3D) {
+export function disposeObject(object: THREE.Object3D) {
   object.traverse((child) => {
     if (child instanceof THREE.Mesh) {
       child.geometry?.dispose();

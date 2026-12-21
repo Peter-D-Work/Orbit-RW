@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { TaskShell } from "./design/TaskContext";
 import "./design/orbit.css";
 import { useT } from "./i18n";
 import { BindingStudioPage } from "./bindingStudio/BindingStudioPage";
@@ -22,7 +24,6 @@ import "./trainingStudio/trainingStudio.css";
 import { EvaluationLabPage } from "./evaluationLab/EvaluationLabPage";
 import { parseEvaluationLabRoute } from "./evaluationLab/route";
 import "./evaluationLab/evaluationLab.css";
-import { PolicyLibraryPage } from "./policyLibrary/PolicyLibraryPage";
 import { parsePolicyLibraryRoute } from "./policyLibrary/route";
 import { ActivityCenterPage } from "./activityCenter/ActivityCenterPage";
 import { parseActivityCenterRoute } from "./activityCenter/route";
@@ -34,6 +35,10 @@ import { ProjectOverviewPage } from "./workspace/ProjectOverviewPage";
 import { parseWorkspaceRoute } from "./workspace/route";
 import { ActionLabel, AppFrame, Feedback } from "./design";
 import "./workspace/workspace.css";
+import "./design/studio.css";
+import "./workspace/projectHub.css";
+import "./design/motion.css";
+import "./workspace/console.css";
 
 export function getServiceLabel(): string {
   return "ORBIT Robot Training Workbench";
@@ -41,7 +46,7 @@ export function getServiceLabel(): string {
 
 export default function App() {
   const t = useT();
-  const pathname = window.location.pathname;
+  const [pathname, setPathname] = useState(location.pathname);
   const modelStudioRoute = parseModelStudioRoute(pathname);
   if (modelStudioRoute) {
     return <ModelStudioPage modelId={modelStudioRoute.modelId} revisionId={modelStudioRoute.revisionId} />;
@@ -50,11 +55,9 @@ export default function App() {
   const taskStudioRoute = parseTaskStudioRoute(pathname);
   if (taskStudioRoute?.kind === "editor") {
     return (
-      <TaskStudioPage
-        projectId={taskStudioRoute.projectId}
-        taskId={taskStudioRoute.taskId}
-        revisionId={taskStudioRoute.revisionId}
-      />
+      <TaskShell toolClass="task-studio" onNavigate={setPathname}>
+        <TaskStudioPage {...taskStudioRoute} />
+      </TaskShell>
     );
   }
   if (taskStudioRoute?.kind === "create") {
@@ -64,62 +67,50 @@ export default function App() {
   const sceneStudioRoute = parseSceneStudioRoute(pathname);
   if (sceneStudioRoute) {
     return (
-      <SceneStudioPage
-        projectId={sceneStudioRoute.projectId}
-        taskId={sceneStudioRoute.taskId}
-        revisionId={sceneStudioRoute.revisionId}
-      />
+      <TaskShell toolClass="scene-studio" onNavigate={setPathname}>
+        <SceneStudioPage {...sceneStudioRoute} />
+      </TaskShell>
     );
   }
 
   const bindingStudioRoute = parseBindingStudioRoute(pathname);
   if (bindingStudioRoute) {
     return (
-      <BindingStudioPage
-        projectId={bindingStudioRoute.projectId}
-        taskId={bindingStudioRoute.taskId}
-        revisionId={bindingStudioRoute.revisionId}
-      />
+      <TaskShell toolClass="binding-studio" onNavigate={setPathname}>
+        <BindingStudioPage {...bindingStudioRoute} />
+      </TaskShell>
     );
   }
 
   const taskDebuggerRoute = parseTaskDebuggerRoute(pathname);
   if (taskDebuggerRoute) {
     return (
-      <TaskDebuggerPage
-        projectId={taskDebuggerRoute.projectId}
-        taskId={taskDebuggerRoute.taskId}
-        revisionId={taskDebuggerRoute.revisionId}
-      />
+      <TaskShell toolClass="task-debugger" onNavigate={setPathname}>
+        <TaskDebuggerPage {...taskDebuggerRoute} />
+      </TaskShell>
     );
   }
 
   const trainingStudioRoute = parseTrainingStudioRoute(pathname);
   if (trainingStudioRoute) {
     return (
-      <TrainingStudioPage
-        projectId={trainingStudioRoute.projectId}
-        taskId={trainingStudioRoute.taskId}
-        revisionId={trainingStudioRoute.revisionId}
-      />
+      <TaskShell toolClass="training-studio" onNavigate={setPathname}>
+        <TrainingStudioPage {...trainingStudioRoute} />
+      </TaskShell>
     );
   }
 
   const evaluationLabRoute = parseEvaluationLabRoute(pathname);
   if (evaluationLabRoute) {
     return (
-      <EvaluationLabPage
-        projectId={evaluationLabRoute.projectId}
-        taskId={evaluationLabRoute.taskId}
-        revisionId={evaluationLabRoute.revisionId}
-      />
+      <TaskShell toolClass="evaluation-lab" onNavigate={setPathname}>
+        <EvaluationLabPage {...evaluationLabRoute} />
+      </TaskShell>
     );
   }
 
   const policyLibraryRoute = parsePolicyLibraryRoute(pathname);
-  if (policyLibraryRoute) {
-    return <PolicyLibraryPage projectId={policyLibraryRoute.projectId} />;
-  }
+
 
   const activityCenterRoute = parseActivityCenterRoute(pathname);
   if (activityCenterRoute) {
@@ -145,10 +136,11 @@ export default function App() {
       </AppFrame>
     );
   }
-  if (workspaceRoute?.kind === "overview") {
+  const projectId = policyLibraryRoute?.projectId ?? (workspaceRoute?.kind === "overview" ? workspaceRoute.projectId : null);
+  if (projectId) {
     return (
-      <AppFrame home={false}>
-        <ProjectOverviewPage projectId={workspaceRoute.projectId} serviceLabel={t("ORBIT Robot Training Workbench")} />
+      <AppFrame projectId={projectId}>
+        <ProjectOverviewPage projectId={projectId} serviceLabel={t("ORBIT Robot Training Workbench")} />
       </AppFrame>
     );
   }

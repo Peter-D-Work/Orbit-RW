@@ -76,6 +76,8 @@ class EvaluationService:
         *,
         checkpoint_id: str,
         num_episodes: int = 1,
+        record_video: bool = True,
+        realtime: bool = False,
         seed: int = 42,
         max_steps: int = 250,
         prefer_gpu: bool = True,
@@ -126,6 +128,8 @@ class EvaluationService:
             "num_episodes": num_episodes,
             "seed": seed,
             "max_steps": max_steps,
+            "realtime": realtime,
+            "record_video": record_video,
             "device": device,
             "mujoco_gl": gl,
         }
@@ -153,6 +157,7 @@ class EvaluationService:
                 meta={
                     "project_id": ctx["project_id"],
                     "num_episodes": num_episodes,
+                    "record_video": record_video,
                     "checkpoint_id": checkpoint_id,
                 },
             )
@@ -264,6 +269,12 @@ class EvaluationService:
     def evaluation_detail(self, evaluation_id: str) -> dict[str, Any]:
         evl = self.get_evaluation(evaluation_id)
         live = self._orchestrator.get_job(evaluation_id)
+        frame = None
+        if live and live.status == "running" and live.live_path:
+            try:
+                frame = json.loads(live.live_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass  # The first pose is published after engine initialization.
         trajectory_url = None
         video_url = None
         if evl.trajectory_artifact_id:
@@ -272,6 +283,7 @@ class EvaluationService:
             video_url = f"/api/v1/artifacts/{evl.video_artifact_id}/content"
         return {
             "evaluation": evl,
+            "live_frame": frame,
             "live_status": None if live is None else live.status,
             "trajectory_url": trajectory_url,
             "video_url": video_url,
@@ -337,6 +349,7 @@ class EvaluationService:
         specs = Repository(self._session, ExperimentSpec).find(project_id=project_id, limit=10_000)
         rows: list[dict[str, Any]] = []
         for spec in specs:
+            revision = Repository(self._session, ModelRevision).get(spec.model_revision_id)
             runs = Repository(self._session, ExperimentRun).find(
                 experiment_spec_id=spec.id, limit=10_000
             )
@@ -351,6 +364,7 @@ class EvaluationService:
                             "experiment_name": spec.name,
                             "task_revision_id": spec.task_revision_id,
                             "model_revision_id": spec.model_revision_id,
+                            "model_id": revision.model_id if revision else None,
                         }
                     )
         rows.sort(key=lambda item: item["checkpoint"].created_at, reverse=True)

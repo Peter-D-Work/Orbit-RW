@@ -1,6 +1,9 @@
+import { useTrainingContext } from "../design/useTrainingContext";
+import { TaskContext } from "../design/TaskContext";
+import { RevisionHistory } from "../design/RevisionHistory";
 import { useT } from "../i18n";
-import { useEffect, useState, type FormEvent } from "react";
-import { TaskNav, StudioHeader, Button, Feedback, Form, NumericInput } from "../design";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { Button, Feedback, Form, NumericInput } from "../design";
 import { fetchTaskRevision, saveTaskScene, sceneStudioHref } from "./api";
 import { ScenePreview } from "./ScenePreview";
 import {
@@ -45,6 +48,7 @@ function formatTarget(target: TaskScene["target"], emptyLabel: string): string {
 
 export function SceneStudioPage(props: Props) {
   const t = useT();
+  const training = useTrainingContext(props.projectId, props.revisionId);
   const [loading, setLoading] = useState(true);
   const [requestError, setRequestError] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<SceneDraftValidationError | null>(null);
@@ -53,6 +57,19 @@ export function SceneStudioPage(props: Props) {
   const [revisionNumber, setRevisionNumber] = useState(1);
   const [contentHash, setContentHash] = useState("");
   const [baseScene, setBaseScene] = useState<TaskScene>(() => defaultScene());
+  const [selected, setSelected] = useState(-1);
+
+  const [hovered, setHovered] = useState(-1);
+
+  function reveal(index: number) {
+    setSelected(index);
+    requestAnimationFrame(() => {
+      const field = document.getElementById(`box-${index}`);
+      field?.scrollIntoView({ block: "nearest" });
+      field?.focus({ preventScroll: true });
+    });
+  }
+
   const [draft, setDraft] = useState<SceneDraft>(() => draftFromScene(defaultScene()));
 
   useEffect(() => {
@@ -81,7 +98,7 @@ export function SceneStudioPage(props: Props) {
     };
   }, [props.taskId, props.revisionId]);
 
-  const previewScene = previewSceneFromDraft(baseScene, draft);
+  const previewScene = useMemo(() => previewSceneFromDraft(baseScene, draft), [baseScene, draft]);
   const frictionUnsupported = hasUnsupportedStaticFriction(draft.friction);
 
   function updateField<K extends Exclude<keyof SceneDraft, "obstacles">>(
@@ -132,19 +149,11 @@ export function SceneStudioPage(props: Props) {
   }
 
   return (
-    <div className="ws scene-studio">
-      <StudioHeader projectId={props.projectId} />
-
+    <>
+      <TaskContext {...props} current="Scene" training={training} name={taskName} revisionNumber={revisionNumber}>
+        {contentHash && <RevisionHistory {...props} href={sceneStudioHref} />}
+      </TaskContext>
       <main className="ws-shell scene-studio-layout">
-        <header className="ws-header">
-          <div>
-            <h1>{t("Scene")}</h1>
-            <p>
-              {taskName || t("Task")} {t("· revision #")}{revisionNumber} · <code>{props.revisionId}</code>
-            </p>
-          </div>
-          <TaskNav {...props} current="Scene" />
-        </header>
 
         {loading ? <Feedback kind="loading">{t("Loading scene…")}</Feedback> : null}
         {validationError ? (
@@ -166,6 +175,7 @@ export function SceneStudioPage(props: Props) {
                 noValidate
                 data-testid="scene-form"
               >
+                <h3 className="scene-group">{t("Ground")}</h3>
                 <label className="scene-field scene-full">
                   <span>{t("Ground friction")}</span>
                   <NumericInput
@@ -176,9 +186,7 @@ export function SceneStudioPage(props: Props) {
                   />
                 </label>
                 <p className="scene-note" data-testid="ground-friction-notice">
-                  {t(
-                    "mjlab_warp (mjlab 1.3.0) only supports static ground.friction = 1.0. Use randomization.friction_range to vary ground friction.",
-                  )}
+                  {t("MJLab requires ground.friction = 1.0. Vary friction in domain randomization.")}
                 </p>
                 {frictionUnsupported ? (
                   <p
@@ -211,6 +219,7 @@ export function SceneStudioPage(props: Props) {
                     onChange={(event) => updateField("groundSizeY", event.target.value)}
                   />
                 </label>
+                <h3 className="scene-group">{t("Physics")}</h3>
                 <label className="scene-field">
                   <span>{t("Initial height (z)")}</span>
                   <NumericInput
@@ -239,29 +248,41 @@ export function SceneStudioPage(props: Props) {
                   />
                 </label>
 
-                <div className="scene-obstacles-header">
+                <div className="scene-obstacles-header scene-group">
                   <span>
                     {t("Obstacles ({0}/{1})", draft.obstacles.length, MAX_BOX_OBSTACLES)}
                   </span>
+                  <Button
+                    data-testid="add-obstacle"
+                    disabled={draft.obstacles.length >= MAX_BOX_OBSTACLES}
+                    onClick={() => {
+                      setValidationError(null);
+                      setDraft((current) => addObstacleDraft(current));
+                      reveal(draft.obstacles.length);
+                    }}
+                  >
+                    <span aria-hidden="true">＋</span>{t("Add obstacle")}
+                  </Button>
                 </div>
-                <Button
-                  data-testid="add-obstacle"
-                  disabled={draft.obstacles.length >= MAX_BOX_OBSTACLES}
-                  onClick={() => {
-                    setValidationError(null);
-                    setDraft((current) => addObstacleDraft(current));
-                  }}
-                >
-                  {t("Add obstacle")}
-                </Button>
 
                 {draft.obstacles.length === 0 ? (
                   <p className="scene-note">{t("No obstacles configured.")}</p>
                 ) : null}
 
+                {draft.obstacles.length > 0 && (
+                  <div className="scene-picker scene-full">
+                    {draft.obstacles.map((box, i) => (
+                      <Button key={i} data-hover={hovered === i} onPointerEnter={() => setHovered(i)} onPointerLeave={() => setHovered(-1)} aria-pressed={selected === i} onClick={() => reveal(i)}
+                        title={box.name} aria-label={t("Obstacle {0}", i + 1) + " · " + box.name}>{i + 1}</Button>
+                    ))}
+                  </div>
+                )}
                 {draft.obstacles.map((obstacle, index) => (
                   <fieldset
                     key={`obstacle-${index}`}
+                    id={`box-${index}`} tabIndex={-1} data-selected={selected === index} data-hover={hovered === index}
+                    onPointerEnter={() => setHovered(index)} onPointerLeave={() => setHovered(-1)}
+                    onFocusCapture={() => setSelected(index)}
                     className="scene-obstacle scene-box orbit-stack"
                     data-testid={`scene-obstacle-${index}`}
                   >
@@ -336,6 +357,8 @@ export function SceneStudioPage(props: Props) {
                       onClick={() => {
                         setValidationError(null);
                         setDraft((current) => removeObstacleDraft(current, index));
+                        setSelected(-1);
+                        setHovered(-1);
                       }}
                     >
                       {t("Remove obstacle")}
@@ -365,12 +388,24 @@ export function SceneStudioPage(props: Props) {
                   </label>
                 </fieldset>
 
-                <fieldset
-                  className="scene-obstacle orbit-stack"
-                  data-testid="scene-preserved-fields"
-                >
-                  <legend>{t("Preserved task fields")}</legend>
+                <details className="scene-preserved" data-testid="scene-preserved-fields">
+                  <summary>{t("Preserved task fields")}</summary>
                   <dl className="scene-preserved-list">
+                    <div>
+                      <dt>{t("Initial position X / Y")}</dt>
+                      <dd>{baseScene.robot_init.position.x}, {baseScene.robot_init.position.y}</dd>
+                    </div>
+                    <div>
+                      <dt>{t("Initial orientation")}</dt>
+                      <dd>{(["w", "x", "y", "z"] as const).map(axis => baseScene.robot_init.orientation[axis]).join(", ")}</dd>
+                    </div>
+                    <div>
+                      <dt>{t("Gravity X / Y")}</dt>
+                      <dd>{baseScene.physics.gravity.x}, {baseScene.physics.gravity.y}</dd>
+                    </div>
+                    {Object.entries(baseScene.robot_init.joint_positions).map(([joint, position]) => (
+                      <div key={joint}><dt>{joint}</dt><dd>{position}</dd></div>
+                    ))}
                     <div>
                       <dt>{t("Gravity z range")}</dt>
                       <dd>{formatRange(baseScene.randomization.gravity_z_range, t("None"))}</dd>
@@ -392,7 +427,7 @@ export function SceneStudioPage(props: Props) {
                       <dd>{baseScene.reset.max_episode_steps ?? t("Default")}</dd>
                     </div>
                   </dl>
-                </fieldset>
+                </details>
 
                 <p className="ws-muted">
                   {t("Content hash:")} <code>{contentHash.slice(0, 12)}…</code>
@@ -402,10 +437,10 @@ export function SceneStudioPage(props: Props) {
 
             <section className="ws-panel scene-preview-panel" aria-label={t("Scene preview")}>
               <h2>{t("Preview")}</h2>
-              <ScenePreview scene={previewScene} />
+              <ScenePreview scene={previewScene} selected={selected} onSelect={reveal} hovered={hovered} onHover={setHovered} />
               <div className="scene-legend">
                 <span>{t("Initial pose")}</span>
-                {draft.obstacles.length > 0 && <span>{t("Obstacle")}</span>}
+                {draft.obstacles.length > 0 && <span>{draft.obstacles[selected]?.name || t("Obstacle")}</span>}
               </div>
               <div className="scene-save">
                 <Button form="scene-edit" type="submit" variant="primary" disabled={saving}>
@@ -416,6 +451,6 @@ export function SceneStudioPage(props: Props) {
           </div>
         ) : null}
       </main>
-    </div>
+    </>
   );
 }

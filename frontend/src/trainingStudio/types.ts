@@ -38,12 +38,13 @@ export type RunMetrics = {
   metrics: MetricPoint[];
   log_tail: string[];
   resources: {
-    cpu?: { load1?: number | null; cores?: number | null; error?: string | null };
+    cpu?: { load1?: number | null; load5?: number | null; load15?: number | null; cores?: number | null; error?: string | null };
     memory?: { total_kib?: number | null; available_kib?: number | null; error?: string | null };
     gpu?: {
       devices?: Array<{
         index?: number | null;
         name?: string | null;
+        temperature_c?: number | null;
         utilization_pct?: number | null;
         memory_used_mib?: number | null;
         memory_total_mib?: number | null;

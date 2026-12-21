@@ -46,8 +46,23 @@ async function request<T>(input: string, init?: RequestInit): Promise<T> {
   return (await response.json()) as T;
 }
 
-export function listProjects(): Promise<Project[]> {
-  return request<Project[]>("/api/v1/projects");
+// Pages are separate documents. Keep only a display hint for the current tab,
+// always revalidating it against the project API.
+export function projectNameHint(id: string) {
+  try { return sessionStorage.getItem("orbit.project.name." + id) ?? ""; }
+  catch { return ""; }
+}
+
+function rememberName(id: string, name: string) {
+  if (!name) return;
+  try { sessionStorage.setItem("orbit.project.name." + id, name); }
+  catch { /* Storage can be unavailable in private windows. */ }
+}
+
+export async function listProjects(): Promise<Project[]> {
+  const projects = await request<Project[]>("/api/v1/projects");
+  for (const project of projects) rememberName(project.id, project.name);
+  return projects;
 }
 
 export function createProject(name: string, description = ""): Promise<Project> {
@@ -57,8 +72,20 @@ export function createProject(name: string, description = ""): Promise<Project> 
   });
 }
 
+// The header and the project pages mount together. Share only in-flight reads.
+const pending = new Map<string, Promise<ProjectOverview>>();
+
 export function getProjectOverview(projectId: string): Promise<ProjectOverview> {
-  return request<ProjectOverview>(`/api/v1/projects/${projectId}`);
+  const existing = pending.get(projectId);
+  if (existing) return existing;
+  const result = request<ProjectOverview>(`/api/v1/projects/${projectId}`)
+    .then(overview => {
+      rememberName(projectId, overview.project.name);
+      return overview;
+    })
+    .finally(() => pending.delete(projectId));
+  pending.set(projectId, result);
+  return result;
 }
 
 export function renameProject(projectId: string, name: string): Promise<Project> {

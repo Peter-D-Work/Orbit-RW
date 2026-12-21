@@ -1,6 +1,7 @@
 import { useT, type Message } from "../i18n";
 import { ActionLabel, CheckRow, Button, Feedback, Form, DataTable } from "../design";
-import { useEffect, useState, type FormEvent } from "react";
+import { ModelPortrait } from "./ModelPortrait";
+import { useRef, useEffect, useState, type FormEvent } from "react";
 import {
   archiveProjectModel,
   importProjectModel,
@@ -13,7 +14,8 @@ import {
 
 type Props = {
   projectId: string;
-  onCount: (count: number) => void;
+  visible: boolean;
+  onModels: (items: ModelLibraryItem[]) => void;
 };
 
 const READINESS_LABELS: Array<{ key: keyof ModelReadiness; label: Message }> = [
@@ -31,12 +33,14 @@ function readinessValue(t: ReturnType<typeof useT>, value: boolean, key: keyof M
   return value ? t("Yes") : t("No");
 }
 
-export function ModelLibraryPanel({ projectId, onCount }: Props) {
+export function ModelLibraryPanel({ projectId, onModels, visible }: Props) {
   const t = useT();
+  const picker = useRef<HTMLDialogElement>(null);
   const [models, setModels] = useState<ModelLibraryItem[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [file, setFile] = useState<File | null>(null);
   const [name, setName] = useState("");
+  const [importError, setImportError] = useState<string | null>(null);
   const [progress, setProgress] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -45,11 +49,12 @@ export function ModelLibraryPanel({ projectId, onCount }: Props) {
     try {
       const items = await listProjectModels(projectId);
       setModels(items);
-      onCount(items.length);
+      onModels(items);
     } catch (err) {
       const apiError = err as ApiError;
       setError(apiError.message || "Failed to load models");
       setModels([]);
+      onModels([]);
     }
   }
 
@@ -63,12 +68,14 @@ export function ModelLibraryPanel({ projectId, onCount }: Props) {
       return;
     }
     const form = event.currentTarget;
+    setImportError(null);
     setBusy(true);
     setError(null);
 
     try {
       setProgress(file.name);
       await importProjectModel(projectId, file, name);
+      picker.current?.close();
       form.reset();
       setFile(null);
       setName("");
@@ -76,7 +83,7 @@ export function ModelLibraryPanel({ projectId, onCount }: Props) {
       await refresh();
     } catch (err) {
       const apiError = err as ApiError;
-      setError(apiError.message || "Import failed");
+      setImportError(apiError.message || "Import failed");
       setProgress(null);
     } finally {
       setBusy(false);
@@ -123,15 +130,20 @@ export function ModelLibraryPanel({ projectId, onCount }: Props) {
   }
 
   return (
-    <section id="models" className="ws-panel">
-      <h2>{t("Model library")}</h2>
-
-
-      {error ? (
-        <Feedback kind="error" request>
-          {error}
-        </Feedback>
-      ) : null}
+    <section id="project-models" className="ws-panel">
+      <div className="hub-heading">
+        <h2>{t("Model library")}</h2>
+        <Button variant="primary" aria-haspopup="dialog" onClick={() => picker.current?.showModal()}>
+          <ActionLabel name="Import model" />
+        </Button>
+      </div>
+      {error && <Feedback kind="error" request>{error}</Feedback>}
+      <dialog className="orbit-settings import-picker" ref={picker} aria-labelledby="import-title"
+        onCancel={event => { if (busy) event.preventDefault(); }}>
+        <header><h2 id="import-title">{t("Import model")}</h2>
+          <Button disabled={busy} onClick={() => picker.current?.close()}><ActionLabel name="Close" /></Button>
+        </header>
+      {importError && <Feedback kind="error" request>{importError}</Feedback>}
       {progress ? <Feedback kind="loading">{t("Importing {0}…", progress)}</Feedback> : null}
 
       <Form className="ws-import-form" onSubmit={onImport}>
@@ -149,23 +161,29 @@ export function ModelLibraryPanel({ projectId, onCount }: Props) {
             type="file"
             accept=".xml,.zip,application/zip,text/xml,application/xml"
             disabled={busy}
-            onChange={(event) => setFile(event.target.files?.[0] ?? null)}
+            onChange={(event) => { setImportError(null); setFile(event.target.files?.[0] ?? null); }}
           />
         </label>
         <Button variant="primary" type="submit" disabled={busy || !file}>
           <ActionLabel name="Import" />
         </Button>
       </Form>
+      </dialog>
 
       {models === null ? <Feedback kind="loading">{t("Loading models…")}</Feedback> : null}
       {!error && models && models.length === 0 ? (
         <Feedback kind="empty">{t("No models yet. Choose an XML or ZIP above to import.")}</Feedback>
       ) : null}
 
-      {models && models.length > 0 ? (
+      {visible && models && models.length > 0 ? (
         <ul className="ws-list">
           {models.map((model) => (
             <li key={model.id} className="ws-model-item">
+              {model.revisions[0] && <a className="model-shot" aria-label={model.name}
+                href={`/models/${model.id}/revisions/${model.revisions[0].id}`}>
+                <ModelPortrait model={model.id} revision={model.revisions[0].id} />
+              </a>}
+              <div className="model-info">
               <div className="ws-model-heading">
                 <div>
                   <strong>{model.name}</strong>
@@ -201,8 +219,8 @@ export function ModelLibraryPanel({ projectId, onCount }: Props) {
                 ))}
               </DataTable>
 
-              <details open>
-                <summary>{t("Readiness")}</summary>
+              <details>
+                <summary>{t("Readiness")} · {READINESS_LABELS.filter(({key}) => model.readiness[key]).length}/{READINESS_LABELS.length}</summary>
                 <dl className="ws-status-grid orbit-stack">
                   {READINESS_LABELS.map(({ key, label }) => (
                     <CheckRow
@@ -214,6 +232,7 @@ export function ModelLibraryPanel({ projectId, onCount }: Props) {
                   ))}
                 </dl>
               </details>
+              </div>
             </li>
           ))}
         </ul>

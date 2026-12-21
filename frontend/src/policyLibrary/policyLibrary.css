@@ -49,3 +49,13 @@
 .policy-downloads:empty { display: none; }
 .policy-archive { align-self: end; }
 .policy-library .experiment-results section section { padding: var(--space-4); background: var(--plate); }
+
+.policy-library {
+  display: grid;
+  grid-template-columns: minmax(320px,28%) minmax(0,1fr);
+  gap: 24px clamp(24px,3vw,56px);
+}
+.policy-library > .orbit-feedback { grid-column: 1/-1; }
+@media (max-width: 900px) {
+  .policy-library { grid-template-columns: minmax(0,1fr); }
+}

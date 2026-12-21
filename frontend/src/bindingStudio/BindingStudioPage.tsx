@@ -1,6 +1,9 @@
+import { useTrainingContext } from "../design/useTrainingContext";
+import { TaskContext } from "../design/TaskContext";
+import { RevisionHistory } from "../design/RevisionHistory";
 import { useT } from "../i18n";
 import { useEffect, useState, type FormEvent } from "react";
-import { TaskNav, StudioHeader, Button, Feedback, Form } from "../design";
+import { Button, Feedback, Form } from "../design";
 import { listProjectModels } from "../workspace/api";
 import {
   bindingStudioHref,
@@ -48,6 +51,7 @@ export function BindingStudioPage(props: Props) {
   const [taskName, setTaskName] = useState("");
   const [revisionNumber, setRevisionNumber] = useState(1);
   const [currentRevisionId, setCurrentRevisionId] = useState(props.revisionId);
+  const training = useTrainingContext(props.projectId, currentRevisionId);
   const [contentHash, setContentHash] = useState("");
   // Preserve delimiters and the caret until the user submits the draft.
   const [drafts, setDrafts] = useState<Record<string, string>>({});
@@ -189,20 +193,11 @@ export function BindingStudioPage(props: Props) {
   }
 
   return (
-    <div className="ws binding-studio" data-testid="binding-studio">
-      <StudioHeader projectId={props.projectId} />
-
+    <>
+      <TaskContext {...props} current="Role Binding" training={training} revisionId={currentRevisionId} name={taskName} revisionNumber={revisionNumber}>
+        {contentHash && <RevisionHistory {...props} revisionId={currentRevisionId} href={bindingStudioHref} />}
+      </TaskContext>
       <main className="ws-shell binding-studio-layout">
-        <header className="ws-header">
-          <div>
-            <h1>{t("Role Binding")}</h1>
-            <p>
-              {taskName || t("Task")} {t("· revision #")}{revisionNumber} ·{" "}
-              <code>{currentRevisionId}</code>
-            </p>
-          </div>
-          <TaskNav {...props} revisionId={currentRevisionId} current="Role Binding" />
-        </header>
 
         {loading ? <Feedback kind="loading">{t("Loading binding…")}</Feedback> : null}
         {error ? <Feedback kind="error" request>{error}</Feedback> : null}
@@ -282,7 +277,7 @@ export function BindingStudioPage(props: Props) {
               {status ? (
                 <>
                   <p className="binding-status" data-status={status.status} data-testid="binding-status">
-                    <span>{t("Status:")}</span><strong>{status.status}</strong>
+                    <span>{t("Status:")}</span><strong>{status.status === "valid" ? t("Valid") : status.status === "invalid" ? t("Invalid") : status.status === "unbound" ? t("Unbound") : status.status}</strong>
                   </p>
                   {status.diagnostics.length > 0 ? (
                     <ul className="binding-diagnostics">
@@ -303,6 +298,6 @@ export function BindingStudioPage(props: Props) {
           </div>
         ) : null}
       </main>
-    </div>
+    </>
   );
 }

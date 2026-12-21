@@ -48,3 +48,25 @@
 .evaluation-spark-value { font-size: 21px; }
 .evaluation-lab video { width: 100%; max-height: 50vh; }
 .evaluation-lab .orbit-stack > a { color: var(--lime); }
+
+.evaluation-viewer .ms-viewport-canvas { width: 100%; height: 100%; }
+.evaluation-tools, .evaluation-switch, .evaluation-summary {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+}
+.evaluation-tools { position: absolute; inset: 12px 12px auto auto; justify-content: end; }
+.evaluation-tools code { background: var(--overlay); padding: 6px; }
+.evaluation-stage .evaluation-tools button { width: auto; --button-height: 30px; font-size: var(--caption); }
+.evaluation-lab :is(.evaluation-tools,.evaluation-switch) button[aria-pressed=true] {
+  background: var(--inverse-key); color: var(--ink);
+}
+.evaluation-switch { margin-bottom: 12px; }
+.evaluation-switch button { width: 180px; max-width: 100%; }
+.evaluation-switch button:last-child { width: 150px; }
+.monitor-idle,.monitor-active { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.monitor-active { background: #00b887; }
+.live-readout b, .evaluation-summary b { color: var(--lime); }
+.evaluation-summary { gap: 18px; font-size: var(--caption); padding-top: 12px; }
+
+.evaluation-lab form.evaluation-controls label.evaluation-record { display: flex; flex-direction: row; align-items: center; grid-column: 1/-1; font-size: var(--caption); flex-wrap: wrap; }
+.evaluation-record input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--lime); }
+.evaluation-record small { color: var(--muted); }

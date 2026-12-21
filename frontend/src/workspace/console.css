@@ -1,0 +1,195 @@
+/* Project overview and model library */
+:root { --radius: 6px; --panel-radius: 11px; }
+.action-svg { flex: none; }
+.orbit-label:has(.action-svg)::after { padding-left: 24px; }
+.orbit-button:focus-visible:not(:disabled) { box-shadow: inset 0 0 0 1px currentColor; }
+.deck-mark,.deck-caption svg,.hub-content[hidden] { display: none; }
+.deck-caption { font-weight: inherit; }
+.ws:has(.project-hub) {
+  background: radial-gradient(ellipse at 22% 42%, #20222866, transparent 55%),var(--ink);
+}
+.ws .project-hub[data-home=true] {
+  grid-template-columns: minmax(0, 39fr) minmax(0, 61fr);
+  column-gap: 3.2vw;
+  align-items: stretch;
+  margin-block: auto;
+  padding-block: clamp(24px,5vh,70px);
+}
+.project-hub[data-home=true] .project-title { margin: 0; }
+.project-hub[data-home=true] .project-sections { grid-column: 2; }
+[data-home=true] .ws-counts {
+  grid-template-columns: repeat(6,minmax(0,1fr));
+  grid-template-rows: repeat(2,1fr);
+  gap: clamp(9px,1vw,18px);
+  height: 100%;
+}
+[data-home=true] .ws-counts li { grid-column: span 2; }
+[data-home=true] .ws-counts li:nth-child(n+4) { grid-column: span 3; }
+[data-home=true] .orbit-metric {
+  padding: 12px;
+  position: relative;
+  display: grid;
+  grid-template-rows: 1fr auto;
+  justify-items: center;
+  gap: 0;
+  border-radius: var(--panel-radius);
+  background: linear-gradient(125deg,#ffffff05,transparent),var(--plate);
+  box-shadow: inset 0 0 0 1px #ffffff08;
+  color: #b3b6c3;
+  min-height: clamp(192px,28vh,320px);
+}
+[data-home=true] .ws-counts .orbit-metric > span { display: none; }
+[data-home=true] .orbit-metric::before {
+  content: "";
+  position: absolute;
+  left: 16px;
+  top: 15px;
+  width: 25px;
+  height: 8px;
+  background: repeating-linear-gradient(110deg,var(--tone) 0 3px,transparent 3px 6px);
+}
+[data-home=true] .orbit-metric strong {
+  position: absolute;
+  right: 12px;
+  top: 12px;
+  padding: 0 7px;
+  font: 600 16px/25px var(--mono);
+  color: var(--ink);
+  background: var(--tone);
+  border-radius: 2px;
+}
+[data-home=true] .deck-mark { display: block; width: clamp(54px,5.5vw,100px); margin-top: 14px; }
+[data-home=true] .deck-caption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  align-self: end;
+  padding: 0 14px;
+  width: 100%;
+  min-height: clamp(42px,5.2vh,60px);
+  background: var(--key);
+  color: var(--paper);
+  font-size: clamp(14px,1.12vw,20px);
+  border-radius: var(--radius);
+}
+[data-home=true] .deck-caption svg { display: block; flex: none; color: var(--tone); }
+[data-home=true] .ws-counts .orbit-metric:is(:hover,:focus-visible) {
+  box-shadow: inset 0 0 0 1px var(--tone);
+  color: var(--paper);
+  background-color: #303138;
+}
+[data-home=true] .orbit-metric:is(:hover,:focus-visible) .deck-caption {
+  background: var(--tone);
+  color: var(--ink);
+}
+[data-home=true] .orbit-metric:is(:hover,:focus-visible) .deck-caption svg { color: inherit; }
+.model-shot {
+  position: relative;
+  display: grid;
+  border-radius: var(--panel-radius);
+  background: radial-gradient(#ffffff10 1px, transparent 1px) center / 18px 18px, #121317;
+  box-shadow: inset 0 0 0 1px #ffffff14;
+}
+.feature-panel { display: grid; min-height: clamp(430px,56vh,660px); }
+.feature-link { display: grid; grid-template-rows: 1fr auto; padding: 0 6px 8px; gap: 10px; }
+.feature-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.feature-foot { padding-top: 6px; }
+.feature-foot strong { font: 600 clamp(16px,1.5vw,24px) var(--mono); }
+.feature-foot .orbit-label,.empty-feature .orbit-label { color: var(--lime); font-size: 13px; }
+.feature-link:hover .feature-foot strong { color: var(--lime); }
+.portrait { display: grid; place-items: center; container-type: size; min-width: 0; }
+.ascii {
+  position: relative;
+  margin: 0;
+  font: 600 min(1.60cqw,1.91cqh)/1.008 "IBM Plex Mono", monospace;
+  letter-spacing: 0;
+  background: linear-gradient(110deg,#fff 32%,#c3ceda 42%,#65ddff 46%,#bcff42 49%,#fff 52%,#dbe5ee 65%);
+  background-size: 350% 100%;
+  background-clip: text;
+  color: transparent;
+  user-select: none;
+}
+.empty-feature { padding: 9%; align-self: center; }
+@media (width > 1000px) {
+  .project-hub[data-home=true] :is(.project-title, .project-sections, .feature-foot) {
+    position: relative;
+    z-index: 1;
+  }
+  .portrait { position: relative; }
+  .portrait .ascii {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    translate: -50% -50%;
+    font-size: min(1.88784cqw, 2.08656cqh, 1.0764dvh);
+    letter-spacing: .055em;
+    /* Keep the fades aligned with the title and model link as the grid resizes. */
+    mask-image: linear-gradient(
+      transparent, #00000012 calc(50% - 51cqh),
+      #000 calc(50% - 36cqh) calc(50% + 38cqh),
+      #0000001c calc(50% + 51cqh), transparent
+    );
+  }
+  .feature-foot { text-shadow: 0 0 5px var(--ink), 0 0 12px var(--ink); }
+}
+.empty-feature p { color: var(--muted); padding-bottom: 16px; }
+.ws .ws-model-item {
+  display: grid;
+  grid-template-columns: minmax(0,38fr) minmax(0,62fr);
+  gap: clamp(18px,3vw,54px);
+  padding: 16px;
+  border-radius: var(--panel-radius);
+  background: #202126;
+}
+.model-shot { place-items: center; min-height: 260px; overflow: hidden; }
+.model-shot img { width: 100%; height: clamp(270px,39vh,470px); object-fit: contain; }
+.model-shot:hover { box-shadow: inset 0 0 0 1px var(--mint); }
+.model-info { min-width: 0; padding: 14px 16px 14px 0; }
+.ws .ws-model-heading strong { font-size: clamp(22px,2vw,34px); }
+.ws .ws-model-heading { margin-bottom: 22px; }
+.ws-model-item details { margin-top: 16px; border-top: var(--rule); font-size: 13px; }
+.ws-model-item summary:hover { color: var(--paper); }
+.ws-model-item .orbit-check { min-height: 32px; padding-block: 3px; }
+.ws .import-picker { width: min(500px,94vw); }
+.ws .import-picker .ws-import-form { display: grid; grid-template-columns: 1fr; gap: 14px; margin: 24px 0 0; }
+.ws .import-picker .ws-file { position: relative; margin: 0; min-height: 118px; border: 1px dashed var(--muted); justify-content: center; }
+.ws .import-picker .ws-file:hover { background: var(--paper); color: var(--ink); }
+@media (prefers-reduced-motion:no-preference) {
+  :root { --quick: 155ms; --reveal: 240ms; }
+  @keyframes signal { 0%,35% { background-position: 100% 50%; } 92%,100% { background-position: 0% 50%; } }
+  @keyframes resolve-model { from { opacity: .1; clip-path: inset(0 0 100%); } to { opacity: 1; clip-path: inset(0); } }
+  .ascii { animation: resolve-model 650ms var(--ease-out),signal 8s linear infinite; }
+  [data-home=true] .ws-counts li { animation: orbit-enter 320ms var(--ease-out) backwards; }
+  [data-home=true] .ws-counts li:nth-child(2) { animation-delay: 45ms; }
+  [data-home=true] .ws-counts li:nth-child(3) { animation-delay: 90ms; }
+  [data-home=true] .ws-counts li:nth-child(4) { animation-delay: 135ms; }
+  [data-home=true] .ws-counts li:nth-child(5) { animation-delay: 180ms; }
+  .action-svg,.deck-caption,.deck-mark,.deck-caption svg,.model-shot img { transition: transform .28s var(--ease-out), color .18s, background-color .18s; }
+  @media (hover:hover) {
+    .ascii.scanning { background: none; animation-play-state: running, paused; }
+    .ascii canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  }
+  .orbit-metric:hover .deck-mark,.model-shot:hover img { transform: scale(1.06); }
+  .orbit-metric:hover .deck-caption svg { transform: translate(2px,-2px); }
+  .orbit-button:enabled:hover .action-svg, a:hover > .orbit-label .action-svg { transform: translateY(-1px); }
+}
+@media (max-width:1000px) {
+  .ws .project-hub[data-home=true] { grid-template-columns: 1fr; }
+  .project-hub[data-home=true] .project-sections { grid-column: auto; }
+  .feature-panel { min-height: 370px; }
+  [data-home=true] .ws-counts .orbit-metric { min-height: 168px; }
+}
+@media (max-width:800px) {
+  .ws .ws-model-item { grid-template-columns: minmax(0,1fr); padding: 10px; }
+  .model-info { padding: 0; }
+  .ws-model-heading .orbit-label::after,.ws-model-item .orbit-table .orbit-label::after { display:none; }
+}
+@media (max-width:600px) {
+  [data-home=true] .ws-counts { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  [data-home=true] .ws-counts li:nth-child(n) { grid-column: auto; }
+  [data-home=true] .ws-counts li:last-child { grid-column: 1/-1; }
+  [data-home=true] .deck-caption { padding: 0 7px; font-size: 13px; }
+  .feature-link { padding: 4px; }
+  .feature-panel { min-height: 330px; }
+  .feature-foot .orbit-label::after { display: none; }
+}

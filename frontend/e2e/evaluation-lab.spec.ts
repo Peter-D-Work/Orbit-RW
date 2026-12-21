@@ -46,7 +46,7 @@ test("Evaluation Lab is reachable from Task nav", async ({ page, request }) => {
   await expect(page).toHaveURL(/\/task$/);
 
   await page.getByRole("link", { name: "Evaluation" }).click();
-  await expect(page.getByRole("heading", { name: "Evaluation Lab" })).toBeVisible();
+  await expect(page.locator('.task-nav [aria-current="page"]')).toHaveText("Evaluation");
   await expect(page.getByTestId("evaluation-lab")).toBeVisible();
   await expect(page.getByRole("button", { name: "Run evaluation" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Export ONNX bundle" })).toBeVisible();

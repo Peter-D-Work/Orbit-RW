@@ -1,6 +1,9 @@
+import { useTrainingContext } from "../design/useTrainingContext";
+import { TaskContext } from "../design/TaskContext";
+import { RevisionHistory } from "../design/RevisionHistory";
 import { useT } from "../i18n";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { TaskNav, StudioHeader, Button, Feedback, Form, NumericInput } from "../design";
+import { Button, Feedback, Form, NumericInput } from "../design";
 import { listProjectModels } from "../workspace/api";
 import {
   fetchModelRevisionStructure,
@@ -57,45 +60,25 @@ const indexPaths = {
   events: "M2 12h5l3-8 4 16 3-8h5",
   randomization: "M2 6h4c5 0 7 12 12 12h4m-4-4 4 4-4 4M2 18h4c5 0 7-12 12-12h4m-4-4 4 4-4 4",
   curriculum: "M2 20h6v-6h6V8h6V2",
-  validation: "M3 12l6 6L21 5",
+  all: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
 };
 
-function TaskIndex({ sections }: { sections: SectionState }) {
+function currentSection() {
+  const id = location.hash.slice(1);
+  return Object.hasOwn(indexPaths, id) ? id : "all";
+}
+
+function TaskIndex({ sections, active }: { sections: SectionState; active: string }) {
   const t = useT();
-  const [active, setActive] = useState("timing");
-  useEffect(() => {
-    const panels = document.querySelectorAll<HTMLElement>("#task-edit section[id]");
-    // At the bottom of short sections the requested anchor cannot reach the top.
-    const anchor = () => {
-      const id = location.hash.slice(1);
-      if (Object.hasOwn(indexPaths, id)) setActive(id);
-    };
-    const sync = () => {
-      let current = "timing";
-      for (const panel of panels) {
-        if (panel.getBoundingClientRect().top > 40) break;
-        current = panel.id;
-      }
-      setActive(current);
-      if (window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 1) anchor();
-    };
-    sync();
-    window.addEventListener("scroll", sync, { passive: true });
-    window.addEventListener("hashchange", anchor);
-    return () => {
-      window.removeEventListener("scroll", sync);
-      window.removeEventListener("hashchange", anchor);
-    };
-  }, []);
   return (
     <nav className="task-index" aria-label={t("Task sections")}>
-      {(["timing", ...TASK_SECTIONS, "validation"] as const).map(id => (
+      {(["all", "timing", ...TASK_SECTIONS] as const).map(id => (
         <a key={id} href={`#${id}`} aria-current={active === id ? "location" : undefined}>
           <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
             <path d={indexPaths[id]} />
           </svg>
-          {t(id === "timing" ? "Timing" : id === "validation" ? "Validate & Smoke" : id)}
-          {id !== "timing" && id !== "validation" && <span>{sections[id].length}</span>}
+          {t(id === "timing" ? "Timing" : id === "all" ? "All" : id)}
+          {id !== "timing" && id !== "all" && <span>{sections[id].length}</span>}
         </a>
       ))}
     </nav>
@@ -103,6 +86,15 @@ function TaskIndex({ sections }: { sections: SectionState }) {
 }
 
 export function TaskStudioPage(props: Props) {
+  const [active, setActive] = useState(currentSection);
+  useEffect(() => {
+    const sync = () => {
+      setActive(currentSection());
+      document.getElementById("task-edit")?.scrollTo(0, 0);
+    };
+    window.addEventListener("hashchange", sync);
+    return () => window.removeEventListener("hashchange", sync);
+  }, []);
   const t = useT();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -111,6 +103,7 @@ export function TaskStudioPage(props: Props) {
   const [taskName, setTaskName] = useState("");
   const [revisionNumber, setRevisionNumber] = useState(1);
   const [currentRevisionId, setCurrentRevisionId] = useState(props.revisionId);
+  const training = useTrainingContext(props.projectId, currentRevisionId);
   const [contentHash, setContentHash] = useState("");
   const [controlDt, setControlDt] = useState(0.02);
   const [decimation, setDecimation] = useState(4);
@@ -218,7 +211,7 @@ export function TaskStudioPage(props: Props) {
     window.history.replaceState(
       null,
       "",
-      taskStudioHref(props.projectId, saved.task_id, saved.revision_id),
+      taskStudioHref(props.projectId, saved.task_id, saved.revision_id) + location.hash,
     );
     return saved;
   }
@@ -268,30 +261,21 @@ export function TaskStudioPage(props: Props) {
   }
 
   return (
-    <div className="ws task-studio" data-testid="task-studio">
-      <StudioHeader projectId={props.projectId} />
-
+    <>
+      <TaskContext {...props} current="Setup" training={training} revisionId={currentRevisionId} name={taskName} revisionNumber={revisionNumber} detail={t("{0} active rewards", rewardCount)}>
+        {contentHash && <RevisionHistory {...props} revisionId={currentRevisionId} href={taskStudioHref} />}
+      </TaskContext>
       <main className="ws-shell task-studio-layout">
-        <header className="ws-header">
-          <div>
-            <h1>{t("Task Studio")}</h1>
-            <p>
-              {taskName || t("Task")} {t("· revision #")}{revisionNumber} · {rewardCount} {t("active rewards ·")}{" "}
-              <code>{currentRevisionId}</code>
-            </p>
-          </div>
-          <TaskNav {...props} revisionId={currentRevisionId} current="Task" />
-        </header>
 
         {loading ? <Feedback kind="loading">{t("Loading task…")}</Feedback> : null}
         {error ? <Feedback kind="error" request>{error}</Feedback> : null}
 
         {!loading && contentHash ? (
           <div className="task-studio-grid">
-            <TaskIndex sections={sections} />
+            <TaskIndex active={active} sections={sections} />
             <Form id="task-edit" className="orbit-stack task-form" onSubmit={onSave} data-testid="task-form">
               <fieldset disabled={checking || saving}>
-                <section id="timing" className="ws-panel" aria-label={t("Timing")}>
+                {(active === "all" || active === "timing") && <section id="timing" className="ws-panel" aria-label={t("Timing")}>
                   <h2>{t("Timing")}</h2>
                   <label className="task-field">
                     <span>{t("Control dt")}</span>
@@ -314,9 +298,9 @@ export function TaskStudioPage(props: Props) {
                   <p className="ws-muted">
                     {t("Content hash:")} <code>{contentHash.slice(0, 12)}…</code>
                   </p>
-                </section>
+                </section>}
 
-                {TASK_SECTIONS.map((section) => (
+                {TASK_SECTIONS.filter(section => active === "all" || active === section).map((section) => (
                   <SectionEditor
                     key={section}
                     section={section}
@@ -348,6 +332,6 @@ export function TaskStudioPage(props: Props) {
           </div>
         ) : null}
       </main>
-    </div>
+    </>
   );
 }

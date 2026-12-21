@@ -1,5 +1,5 @@
 import { useT } from "../i18n";
-import { ActionLabel, Badge, Brand, Button, Feedback, ProjectNav } from "../design";
+import { ActionLabel, Badge, Brand, Button, Feedback, ProjectLink, ProjectNav } from "../design";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { subscribeAgentEvents } from "../activityCenter/api";
 import {
@@ -440,6 +440,7 @@ export function ModelStudioPage(props: ModelStudioPageProps) {
     <div className="ms-root" data-focused={focused} data-testid="model-studio">
       <header className="ms-header">
         <Brand />
+        {scene?.project_id && <ProjectLink projectId={scene.project_id} />}
         <div className="ms-title">
           <h1><ActionLabel name="Model Studio" /></h1>
           {revision && <Badge tone="neutral">r{revision.revision_number}</Badge>}

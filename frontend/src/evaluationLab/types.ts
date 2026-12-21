@@ -14,6 +14,7 @@ export type CheckpointRow = {
   experiment_id: string;
   experiment_name: string;
   task_revision_id: string;
+  model_id?: string;
   model_revision_id: string;
 };
 
@@ -31,6 +32,15 @@ export type Evaluation = {
 
 export type EvaluationDetail = {
   evaluation: Evaluation;
+  live_frame?: {
+    step: number;
+    episode: number;
+    reward: number;
+    terminations: number;
+    body_names: string[];
+    body_pos: number[][];
+    body_quat: number[][];
+  } | null;
   live_status: string | null;
   trajectory_url: string | null;
   video_url: string | null;

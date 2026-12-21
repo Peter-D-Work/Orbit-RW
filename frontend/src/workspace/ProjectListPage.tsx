@@ -139,7 +139,6 @@ export function ProjectListPage({ serviceLabel }: Props) {
                   <p className="ws-muted">{project.description || new Date(project.updated_at).toLocaleString(language)}</p>
                 </div>
                 <div className="ws-actions">
-                  <a href={`/projects/${project.id}`}><ActionLabel name="Open ↗" /></a>
                   <Button type="button" disabled={busy} onClick={() => void onRename(project)}>
                     <ActionLabel name="Rename" />
                   </Button>

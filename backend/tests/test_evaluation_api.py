@@ -151,9 +151,11 @@ np.savez_compressed(
     body_names=np.asarray(["base"]),
     dt=np.asarray([0.02], dtype=np.float32),
 )
-(out / "rollout.mp4").write_bytes(
-    b"\\x00\\x00\\x00\\x18ftypmp42\\x00\\x00\\x00\\x00mp42isom\\x00\\x00\\x00\\x08free\\x00\\x00\\x00\\x08mdat"
-)
+spec = json.loads(Path(sys.argv[sys.argv.index("--spec") + 1]).read_text())
+if spec["record_video"]:
+    (out / "rollout.mp4").write_bytes(
+        b"\\x00\\x00\\x00\\x18ftypmp42\\x00\\x00\\x00\\x00mp42isom\\x00\\x00\\x00\\x08free\\x00\\x00\\x00\\x08mdat"
+    )
 (out / "summary.json").write_text(json.dumps({
     "steps": 8, "episodes": 1, "mean_reward": 1.0, "terminated_episodes": 0
 }), encoding="utf-8")
@@ -224,7 +226,8 @@ def _wait_status(fetch, *, want: str, timeout_s: float = 8.0) -> dict:
     raise AssertionError(f"timed out waiting for {want}; last={last}")
 
 
-def test_evaluation_subprocess_produces_artifacts(client, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
+@pytest.mark.parametrize("record_video", [True, False])
+def test_evaluation_subprocess_produces_artifacts(client, tmp_path: Path, record_video: bool) -> None:  # type: ignore[no-untyped-def]
     ids = _seed_checkpoint(client, client.app.state.settings.workspace)
     script = _fake_eval_worker(tmp_path)
 
@@ -238,7 +241,8 @@ def test_evaluation_subprocess_produces_artifacts(client, tmp_path: Path) -> Non
     try:
         response = client.post(
             f"/api/v1/checkpoints/{ids['checkpoint_id']}/evaluations",
-            json={"num_episodes": 1, "seed": 3, "max_steps": 8, "prefer_gpu": False},
+            json={"num_episodes": 1, "seed": 3, "max_steps": 8, "prefer_gpu": False,
+                  **({} if record_video else {"record_video": False, "realtime": True})},
         )
         assert response.status_code == 201, response.text
         evl_id = response.json()["id"]
@@ -249,15 +253,17 @@ def test_evaluation_subprocess_produces_artifacts(client, tmp_path: Path) -> Non
         evaluation = detail["evaluation"]
         assert evaluation["status"] == "completed"
         assert evaluation["trajectory_artifact_id"]
-        assert evaluation["video_artifact_id"]
+        assert bool(evaluation["video_artifact_id"]) == record_video
         assert detail["trajectory_url"]
-        assert detail["video_url"]
+        assert bool(detail["video_url"]) == record_video
+        assert detail["live_frame"] is None
 
         traj = client.get(detail["trajectory_url"])
         assert traj.status_code == 200
-        video = client.get(detail["video_url"])
-        assert video.status_code == 200
-        assert video.headers["content-type"].startswith("video/")
+        if record_video:
+            video = client.get(detail["video_url"])
+            assert video.status_code == 200
+            assert video.headers["content-type"].startswith("video/")
     finally:
         service_mod.EvaluationService._build_engine_argv = original  # type: ignore[method-assign]
 

@@ -10,6 +10,8 @@
   inset: 12px auto 12px 12px;
   width: min(360px, 36%);
   overflow: auto;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
   padding: var(--space-4);
   border-radius: var(--panel-radius);
   background: var(--overlay);
@@ -47,7 +49,7 @@
   color: var(--muted);
 }
 .scene-preserved-list {
-  margin: 0;
+  margin: 12px 0 0;
   display: grid;
   gap: var(--space-1);
   font: 500 var(--caption) / 1.4 var(--mono);
@@ -116,3 +118,34 @@
   .scene-preview-panel { height: 46dvh; }
   .scene-form-panel { position: static; width: 100%; }
 }
+
+.scene-picker { display: flex; gap: 4px; flex-wrap: wrap; }
+.scene-picker button { padding: 4px; width: 32px; }
+.scene-picker button[aria-pressed=true] { background: var(--lime); color: var(--ink); }
+.scene-box[data-selected=true] { box-shadow: inset 3px 0 var(--lime); }
+.scene-box[data-selected=true] legend { color: var(--lime); }
+.scene-legend { max-width: 52%; flex-wrap: wrap; justify-content: end; }
+.scene-legend span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+.scene-picker button[data-hover=true]:not([aria-pressed=true]) { background: var(--blue); color: var(--ink); }
+.scene-box[data-hover=true]:not([data-selected=true]) { box-shadow: inset 3px 0 var(--blue); }
+.scene-preview[data-hit=true] { cursor: pointer; }
+
+.scene-form-panel form.orbit-stack { gap: 10px 12px; }
+.scene-form-panel .scene-group {
+  grid-column: 1 / -1; display: flex; align-items: center; gap: 8px;
+  padding-top: 12px; margin: 4px 0 0;
+  border-top: 1px solid #ffffff1a;
+  color: var(--inverse-key); font: 600 14px/1.3 var(--mono);
+}
+.scene-group::before {
+  content: ""; width: 4px; height: 14px; border-radius: 1px; background: var(--blue);
+}
+.scene-group > span { margin-right: auto; }
+.scene-group button { width: 130px; flex: none; --button-height: 30px; padding-inline: 9px; font-size: 12px; }
+.scene-form-panel .scene-field input { min-width: 0; height: 34px; padding: 5px 9px; font-size: 14px; }
+.scene-form-panel form p.scene-note { margin: 0; line-height: 1.45; font-size: 12px; }
+.scene-form-panel fieldset:not(.scene-box) { margin-top: 8px; }
+.scene-preserved { grid-column: 1/-1; padding: 12px; background: var(--plate); border-radius: var(--radius); }
+.scene-preserved summary { cursor: pointer; font-size: var(--caption); }
+.scene-preserved summary:hover { color: var(--blue); }

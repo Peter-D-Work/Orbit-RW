@@ -75,13 +75,17 @@ def test_arm_scene_matches_structure_visual_flags(client: TestClient, project_id
     assert link2["pos"][2] == pytest.approx(0.2)
 
 
-def test_mesh_bundle_scene_and_file_bytes(client: TestClient, project_id: str) -> None:
+@pytest.mark.parametrize("use_meshdir", [False, True])
+def test_mesh_bundle_scene_and_file_bytes(client: TestClient, project_id: str, use_meshdir: bool) -> None:
     bundle_dir = FIXTURES / "mesh_bundle"
     expected_stl = (bundle_dir / "assets" / "link.stl").read_bytes()
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
         for path in bundle_dir.rglob("*"):
-            if path.is_file():
+            if use_meshdir and path.name == "robot.xml":
+                xml = path.read_text().replace("<asset>", '<compiler meshdir="assets"/><asset>')
+                archive.writestr("robot.xml", xml.replace("assets/link.stl", "link.stl"))
+            elif path.is_file():
                 archive.write(path, path.relative_to(bundle_dir).as_posix())
     imported = _post_model(client, project_id, filename="mesh_bundle.zip", data=buffer.getvalue())
     assert imported.status_code == 201, imported.text

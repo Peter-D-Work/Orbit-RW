@@ -1,0 +1,85 @@
+/* Selection and keyboard focus remain visible even with motion disabled. */
+:where(a,button,input,select,textarea,summary,[tabindex]):focus-visible {
+  outline: 2px solid var(--lime);
+  outline-offset: 2px;
+}
+:where(.orbit-stack,.ms-tree,.task-index) :focus-visible { outline-offset: -2px; }
+.ws-list-item:focus-within, .ms-tree li.selected, .policy-cards li:has(:checked) {
+  box-shadow: inset 3px 0 var(--lime);
+}
+.policy-cards li:has(:checked) label { box-shadow: inset 3px 0 var(--lime); }
+.scene-box[data-selected=true] { background: color-mix(in srgb, var(--lime) 6%, var(--plate)); }
+.scene-picker button[aria-pressed=true]:hover { background: var(--lime); }
+:where(button:enabled,a:not(.ws-list-item a),summary):active { filter: brightness(.85); }
+
+@media (prefers-reduced-motion: no-preference) {
+  :root {
+    --ease-out: cubic-bezier(.2,.75,.25,1);
+    --quick: 110ms;
+    --reveal: 170ms;
+  }
+  @keyframes orbit-enter {
+    from { opacity: .35; translate: 0 5px; }
+    to { opacity: 1; translate: 0 0; }
+  }
+  @keyframes orbit-status {
+    from { opacity: .65; }
+    to { opacity: 1; }
+  }
+  @keyframes task-loading {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  .task-context + main > .orbit-feedback[data-kind="loading"] {
+    animation: task-loading 100ms 150ms backwards;
+  }
+  .task-context + main {
+    animation: none;
+  }
+
+  /* Animate only newly mounted content. The studio bar and canvas stay anchored. */
+  :where(.ws > main, .ms-main, .hub-content > :not([hidden]), .training-studio-layout > section,
+    .training-param-row, .project-browser .hub-entries, .experiment-results, .orbit-feedback) {
+    animation: orbit-enter var(--reveal) var(--ease-out);
+  }
+  :where(.orbit-badge, .plot-tooltip, .metric-chart svg, .resource-card progress) {
+    animation: orbit-status var(--quick) ease-out;
+  }
+  :where(button, a, summary, label, .ws-list-item, .ws-task, .ms-tree li, .scene-box,
+    .scene-box legend, .orbit-badge, .policy-cards li, .orbit-metric, .task-index a span,
+    .ws-file, input, textarea, select, .hub-row small, .hub-row span) {
+    transition-property: color, background-color, box-shadow, border-color, scale;
+    transition-duration: var(--quick);
+    transition-timing-function: var(--ease-out);
+  }
+  :where(button:enabled, .orbit-nav a, .orbit-metric, .hub-row, .task-steps a):active {
+    scale: .985;
+    transition-duration: 55ms;
+  }
+  progress::-webkit-progress-value { transition: width 240ms var(--ease-out); }
+  progress::-moz-progress-bar { transition: width 240ms var(--ease-out); }
+
+  @supports (transition-behavior: allow-discrete) {
+    .orbit-settings, .orbit-settings::backdrop, .ms-main :is(.ms-tree, .ms-tools) {
+      transition: opacity var(--quick) ease-out, translate var(--reveal) var(--ease-out),
+        display var(--reveal) allow-discrete, overlay var(--reveal) allow-discrete;
+    }
+    .orbit-settings:not([open]), .orbit-settings:not([open])::backdrop,
+    .ms-root[data-focused=true] :is(.ms-tree,.ms-tools) { opacity: 0; pointer-events: none; }
+    .orbit-settings:not([open]) { translate: 0 8px; }
+    .ms-root[data-focused=true] .ms-tree { translate: -10px 0; }
+    .ms-root[data-focused=true] .ms-tools { translate: 10px 0; }
+    @starting-style {
+      .orbit-settings[open], .orbit-settings[open]::backdrop { opacity: 0; }
+      .orbit-settings[open] { translate: 0 8px; }
+      .ms-main .ms-tree { opacity: 0; translate: -10px 0; }
+      .ms-main .ms-tools { opacity: 0; translate: 10px 0; }
+    }
+  }
+  @supports selector(details::details-content) {
+    details::details-content {
+      transition: opacity var(--quick) ease-out, content-visibility var(--quick) allow-discrete;
+    }
+    details:not([open])::details-content { opacity: 0; pointer-events: none; }
+  }
+}

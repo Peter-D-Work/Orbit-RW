@@ -1,5 +1,7 @@
+import { trainingQuery, useTrainingContext } from "../design/useTrainingContext";
+import { TaskContext } from "../design/TaskContext";
 import "../experimentLayout.css";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActionLabel,
   Badge,
@@ -7,8 +9,6 @@ import {
   Feedback,
   Form,
   NumericInput,
-  StudioHeader,
-  TaskNav,
 } from "../design";
 import { useT } from "../i18n";
 import {
@@ -58,15 +58,27 @@ export function EvaluationLabPage(props: Props) {
   const [exportJob, setExportJob] = useState<PolicyExport | null>(null);
   const [trajectory, setTrajectory] = useState<TrajectoryPayload | null>(null);
   const [frameIndex, setFrameIndex] = useState(0);
+  const [monitor, setMonitor] = useState(false);
   const [playing, setPlaying] = useState(false);
+  const [recordVideo, setRecordVideo] = useState(true);
   const [numEpisodes, setNumEpisodes] = useState(1);
   const [seed, setSeed] = useState(42);
   const [maxSteps, setMaxSteps] = useState(250);
 
+  const origin = useTrainingContext(props.projectId, props.revisionId);
+  function contextFor(row?: CheckpointRow) {
+    return row?.experiment_id ? {
+      id: row.experiment_id, name: row.experiment_name, runId: row.run_id || row.checkpoint.run_id,
+    } : origin;
+  }
+  const training = origin || new URLSearchParams(location.search).has("checkpoint")
+    ? contextFor(rows.find(row => row.checkpoint.id === selectedCkptId))
+    : undefined;
   const selection = useRef(0);
 
   function resetReplay() {
     selection.current++;
+    setMonitor(false);
     setPlaying(false);
     setFrameIndex(0);
     setTrajectory(null);
@@ -76,7 +88,10 @@ export function EvaluationLabPage(props: Props) {
   function selectCheckpoint(id: string) {
     if (id === selectedCkptId) return;
     resetReplay();
+    const next = contextFor(rows.find(row => row.checkpoint.id === id));
+    history.replaceState(null, "", evaluationLabHref(props.projectId, props.taskId, props.revisionId) + trainingQuery(next, id));
     setSelectedCkptId(id);
+    setExportJob(null);
     setEvaluations([]);
     setError(null);
   }
@@ -94,7 +109,16 @@ export function EvaluationLabPage(props: Props) {
         if (cancelled) return;
         setRows(items);
         const forTask = items.filter((row) => row.task_revision_id === props.revisionId);
-        setSelectedCkptId(forTask[0]?.checkpoint.id ?? "");
+        const params = new URLSearchParams(location.search);
+        const requested = params.get("checkpoint");
+        const experiment = params.get("experiment");
+        const run = params.get("run");
+        const scoped = forTask.find(row =>
+          (!experiment || row.experiment_id === experiment) && (!run || (row.run_id || row.checkpoint.run_id) === run)
+        );
+        const match = forTask.find(row => row.checkpoint.id === requested);
+        setSelectedCkptId((requested ? match : scoped)?.checkpoint.id ?? "");
+        if (requested && !match) setError("Checkpoint unavailable for this revision.");
       })
       .catch((err: unknown) => {
         if (!cancelled) setError(err instanceof Error ? err.message : "Failed to load evaluation lab");
@@ -113,9 +137,13 @@ export function EvaluationLabPage(props: Props) {
       return;
     }
     let cancelled = false;
+    const version = selection.current;
     listEvaluations(selectedCkptId)
       .then((items) => {
-        if (!cancelled) setEvaluations(items);
+        if (cancelled || version !== selection.current) return;
+        setEvaluations(items);
+        const latest = items[0];
+        if (latest) void onSelectEvaluation(latest.id);
       })
       .catch((err: unknown) => {
         if (!cancelled) setError(err instanceof Error ? err.message : "Failed to list evaluations");
@@ -129,34 +157,40 @@ export function EvaluationLabPage(props: Props) {
     const active = detail?.evaluation;
     if (!active || active.status !== "running") return;
     const version = selection.current;
-    const handle = window.setInterval(() => {
+    let cancelled = false;
+    let handle: number;
+    const poll = () => {
       void getEvaluation(active.id)
         .then((payload) => {
-          if (selection.current !== version) return;
+          if (cancelled || selection.current !== version) return;
           setDetail(payload);
-          if (payload.evaluation.status === "completed") {
-            void loadTrajectory(payload.evaluation.id).catch(() => {
-              if (selection.current === version) setError("Failed to load trajectory");
-            });
-            void listEvaluations(selectedCkptId).then(items => {
-              if (selection.current === version) setEvaluations(items);
-            }).catch(() => {
-              if (selection.current === version) setError("Failed to list evaluations");
-            });
+          if (payload.evaluation.status === "running") {
+            handle = window.setTimeout(poll, payload.live_frame && monitor ? 50 : 350);
+            return;
           }
+          setMonitor(false);
+          if (payload.evaluation.status === "completed") void loadTrajectory(payload.evaluation.id).catch(() => {
+            if (selection.current === version) setError("Failed to load trajectory");
+          });
+          void listEvaluations(selectedCkptId).then(items => {
+            if (selection.current === version) setEvaluations(items);
+          }).catch(() => {
+            if (selection.current === version) setError("Failed to list evaluations");
+          });
         })
         .catch(() => {
-          /* soft fail */
+          if (!cancelled) handle = window.setTimeout(poll, 1000);
         });
-    }, 1500);
-    return () => window.clearInterval(handle);
-  }, [detail?.evaluation?.id, detail?.evaluation?.status, selectedCkptId]);
+    };
+    poll();
+    return () => { cancelled = true; window.clearTimeout(handle); };
+  }, [detail?.evaluation?.id, detail?.evaluation?.status, selectedCkptId, monitor]);
 
   useEffect(() => {
     if (!exportJob || exportJob.status !== "running") return;
     const handle = window.setInterval(() => {
       void getExport(exportJob.id)
-        .then(setExportJob)
+        .then(job => setExportJob(current => current?.id === job.id ? job : current))
         .catch(() => {
           /* soft fail */
         });
@@ -171,7 +205,7 @@ export function EvaluationLabPage(props: Props) {
         if (!trajectory.frames.length) return 0;
         return (prev + 1) % trajectory.frames.length;
       });
-    }, Math.max(30, Math.round((trajectory.dt || 0.02) * 1000)));
+    }, Math.max(16, Math.round((trajectory.dt || 0.02) * 1000)));
     return () => window.clearInterval(handle);
   }, [playing, trajectory]);
 
@@ -181,25 +215,28 @@ export function EvaluationLabPage(props: Props) {
     if (!response.ok) throw new Error("Failed to load trajectory");
     const payload = (await response.json()) as TrajectoryPayload;
     if (selection.current !== version) return;
+    if (!payload.frames.length) throw new Error("Failed to load trajectory");
     setTrajectory(payload);
     setFrameIndex(0);
   }
 
   async function onEvaluate() {
-    if (!selectedCkptId) return;
+    if (!selectedCkptId || running) return;
+    selection.current++;
     setBusy(true);
     setError(null);
     try {
       const created = await startEvaluation(selectedCkptId, {
         num_episodes: numEpisodes,
+        record_video: recordVideo,
         seed,
         max_steps: maxSteps,
       });
       const payload = await getEvaluation(created.id);
       resetReplay();
+      setMonitor(payload.evaluation.status === "running");
       setDetail(payload);
       setEvaluations(await listEvaluations(selectedCkptId));
-      window.history.replaceState({}, "", evaluationLabHref(props.projectId, props.taskId, props.revisionId));
       if (payload.evaluation.status === "completed") await loadTrajectory(created.id);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to start evaluation");
@@ -228,6 +265,7 @@ export function EvaluationLabPage(props: Props) {
     try {
       const payload = await getEvaluation(evaluationId);
       resetReplay();
+      setMonitor(payload.evaluation.status === "running");
       setDetail(payload);
       if (payload.evaluation.status === "completed") {
         await loadTrajectory(evaluationId);
@@ -239,52 +277,30 @@ export function EvaluationLabPage(props: Props) {
     }
   }
 
+  const selectedRow = filtered.find(row => row.checkpoint.id === selectedCkptId);
+  const live = detail?.live_frame;
+  const running = detail?.evaluation.status === "running";
+  const metrics = detail?.evaluation.summary_metrics;
   const frame = trajectory?.frames[frameIndex];
-  const jointSeries = trajectory?.frames.map((item) => item.joint_pos[0] ?? 0) ?? [];
-  const imuSeries = trajectory?.frames.map((item) => item.imu[0] ?? 0) ?? [];
-  const contactSeries = trajectory?.frames.map((item) => {
-    const row = item.contact ?? [];
-    if (!row.length) return 0;
-    return row.reduce((sum, value) => sum + Number(value), 0);
-  }) ?? [];
-  const rewardSeries = trajectory?.frames.map((item) => item.reward) ?? [];
-  const rewardTermCount = Math.max(
-    0,
-    ...(trajectory?.frames.map((item) => item.reward_terms?.length ?? 0) ?? [0]),
-  );
-  const rewardTermSeries = Array.from({ length: rewardTermCount }, (_, termIndex) =>
-    (trajectory?.frames ?? []).map((item) => item.reward_terms?.[termIndex] ?? 0),
-  );
+
 
   return (
-    <div className="ws evaluation-lab" data-testid="evaluation-lab">
-      <StudioHeader projectId={props.projectId} />
+    <>
+      <TaskContext {...props} current="Evaluation" training={training} />
       <main className="ws-shell experiment-layout evaluation-lab">
-        <header className="ws-header">
-          <div>
-            <h1>{t("Evaluation Lab")}</h1>
-            <p className="ws-muted">
-              {t("Checkpoint rollout, trajectory replay, video, and ONNX export.")}
-            </p>
-          </div>
-          <TaskNav
-            projectId={props.projectId}
-            taskId={props.taskId}
-            revisionId={props.revisionId}
-            current="Evaluation"
-          />
-        </header>
 
         {loading ? <Feedback kind="loading">{t("Loading evaluation lab…")}</Feedback> : null}
         {error ? (
-          <Feedback kind="error" request>
-            {error}
+          <Feedback kind="error" request={error !== "Checkpoint unavailable for this revision."}>
+            {error === "Checkpoint unavailable for this revision." ? t(error) : error}
           </Feedback>
         ) : null}
 
         <div className="experiment-results">
           <section className="ws-panel" aria-label={t("Checkpoints")}>
             <h2>{t("Checkpoints")}</h2>
+            {!loading && !error && !!filtered.length && !selectedCkptId &&
+              <Feedback kind="empty">{t("No checkpoint for this run. Select another checkpoint to switch runs.")}</Feedback>}
             {filtered.length === 0 ? <Feedback kind="empty">{t("Train this revision to generate a checkpoint.")}</Feedback> : null}
             <ul className="orbit-stack experiment-list">
               {filtered.map((row) => (
@@ -320,7 +336,12 @@ export function EvaluationLabPage(props: Props) {
                 value={maxSteps}
                 onChange={(e) => setMaxSteps(Number(e.target.value))}
               /></label>
-              <Button type="submit" variant="primary" disabled={busy || !selectedCkptId}>
+              <label className="evaluation-record">
+                <input type="checkbox" checked={recordVideo} disabled={busy || running}
+                  onChange={event => setRecordVideo(event.target.checked)} />
+                {t("Record MP4")} <small>{t("Turn off for smoother monitoring")}</small>
+              </label>
+              <Button type="submit" variant="primary" disabled={busy || !selectedCkptId || running}>
                 <ActionLabel name="Run evaluation" />
               </Button>
             </Form>
@@ -332,8 +353,11 @@ export function EvaluationLabPage(props: Props) {
             <ul className="orbit-stack experiment-list">
               {evaluations.map((item) => (
                 <li key={item.id}>
-                  <Button className="experiment-choice" aria-pressed={detail?.evaluation.id === item.id} disabled={busy} onClick={() => void onSelectEvaluation(item.id)}>
-                    …{item.id.slice(-10)} <Badge tone="violet">{item.status}</Badge>
+                  <Button className="experiment-choice" aria-pressed={detail?.evaluation.id === item.id} disabled={busy} onClick={() => {
+                    if (item.id === detail?.evaluation.id && running) setMonitor(true);
+                    else void onSelectEvaluation(item.id);
+                  }}>
+                    …{item.id.slice(-10)} <Badge tone="violet">{t(item.status === "failed" ? "Failed" : item.status === "completed" ? "Completed" : "Running")}</Badge>
                   </Button>
                 </li>
               ))}
@@ -342,13 +366,13 @@ export function EvaluationLabPage(props: Props) {
 
           <section className="ws-panel" aria-label={t("Export")}>
             <h2>{t("Export")}</h2>
-            <Button type="button" disabled={busy || !selectedCkptId} onClick={() => void onExport()}>
+            <Button type="button" disabled={busy || !selectedCkptId || exportJob?.status === "running"} onClick={() => void onExport()}>
               <ActionLabel name="Export ONNX bundle" />
             </Button>
             {exportJob ? (
               <div className="orbit-stack">
                 <p>
-                  <Badge tone={exportJob.status === "completed" ? "lime" : "yellow"}>{exportJob.status}</Badge>{" "}
+                  <Badge tone={exportJob.status === "completed" ? "lime" : "yellow"}>{t(exportJob.status === "failed" ? "Failed" : exportJob.status === "completed" ? "Completed" : "Running")}</Badge>{" "}
                   {t("Checkpoint")} · …{exportJob.checkpoint_id.slice(-6)}
                 </p>
                 {exportJob.max_abs_error != null ? (
@@ -368,15 +392,27 @@ export function EvaluationLabPage(props: Props) {
         </div>
         <div className="evaluation-grid">
           <section className="ws-panel" aria-label={t("3D trajectory replay")}>
-            <h2>{t("3D trajectory replay")}</h2>
+            <div className="evaluation-switch">
+              <Button aria-pressed={!monitor} onClick={() => setMonitor(false)}>{t("Evaluation results")}</Button>
+              <Button aria-pressed={monitor} onClick={() => {setPlaying(false); setMonitor(true);}}>
+                <span className={live ? "monitor-active" : "monitor-idle"} />{t("Live monitor")}
+              </Button>
+            </div>
             <div className="evaluation-stage">
-              <TrajectoryReplay
-                frames={trajectory?.frames ?? []}
-                bodyNames={trajectory?.body_names ?? []}
-                frameIndex={frameIndex}
+              <TrajectoryReplay key={selectedRow?.model_revision_id}
+                modelId={selectedRow?.model_id} revisionId={selectedRow?.model_revision_id}
+                frame={monitor ? live : frame} bodyNames={monitor ? live?.body_names : trajectory?.body_names}
               />
-              {!trajectory ? <p className="evaluation-hint">{t("Select a completed evaluation to replay.")}</p> : null}
-              <div className="evaluation-controls">
+              {monitor && (live ? <div className="evaluation-controls live-readout" data-testid="live-telemetry">
+                <b>● LIVE</b><span>{t("Episodes")} {live.episode}</span>
+                <span>{t("Steps")} {live.step}</span><span>{t("Reward")} {live.reward.toFixed(4)}</span>
+                <span>{t("Terminated episodes")} {live.terminations}</span>
+              </div> : <p className="evaluation-hint">{running ? t("Waiting for simulation…") : t("Run evaluation to monitor this checkpoint.")}</p>)}
+              {!monitor && !trajectory && <p className="evaluation-hint">
+                {detail?.evaluation.status === "failed" ? t("Evaluation failed. No trajectory is available.") :
+                  detail?.evaluation.status === "running" ? t("Running") : t("Select a completed evaluation to replay.")}
+              </p>}
+              {!monitor && <div className="evaluation-controls">
                 <Button type="button" disabled={!trajectory} onClick={() => setPlaying((value) => !value)}>
                   <ActionLabel name={playing ? "Pause replay" : "Play replay"} />
                 </Button>
@@ -395,40 +431,61 @@ export function EvaluationLabPage(props: Props) {
                   />
                 </label>
                 {frame && <output>{t("Frame {0} / {1}", frameIndex + 1, trajectory?.frames.length ?? 0)}</output>}
-              </div>
+              </div>}
             </div>
+            {!monitor && metrics && metrics.mean_reward != null && <div className="evaluation-summary">
+              <span>{t("Mean reward")} <b>{metrics.mean_reward.toFixed(4)}</b></span>
+              <span>{t("Steps")} <b>{metrics.steps}</b></span>
+              <span>{t("Episodes")} <b>{metrics.episodes}</b></span>
+              <span>{t("Terminated episodes")} <b>{metrics.terminated_episodes}</b></span>
+            </div>}
           </section>
 
-          {trajectory && <section className="ws-panel evaluation-charts" aria-label={t("Signals")}>
-            <h2>{t("Signals")}</h2>
-            <MetricSpark title={t("Joint position")} values={jointSeries} />
-            <MetricSpark title={t("IMU")} values={imuSeries} />
-            <MetricSpark title={t("Contact")} values={contactSeries} />
-            <MetricSpark title={t("Reward")} values={rewardSeries} />
-            {rewardTermSeries.map((values, index) => (
-              <MetricSpark key={`reward-term-${index}`} title={t("Reward term {0}", index + 1)} values={values} />
-            ))}
-          </section>}
+          {!monitor && trajectory && <Signals trajectory={trajectory} />}
 
-          <section className="ws-panel" aria-label={t("Video")}>
+          {!monitor && detail?.video_url && <section className="ws-panel" aria-label={t("Video")}>
             <h2>{t("Video")}</h2>
-            {detail?.video_url ? (
-              <video controls src={detail.video_url} data-testid="evaluation-video" />
-            ) : (
-              <Feedback kind="empty">{t("No video yet.")}</Feedback>
-            )}
-          </section>
+            <video controls src={detail.video_url} data-testid="evaluation-video" />
+          </section>}
 
         </div>
       </main>
-    </div>
+    </>
   );
 }
 
+const Signals = memo(function Signals({trajectory}: {trajectory: TrajectoryPayload}) {
+  const t = useT();
+  const jointSeries = trajectory.frames.map((item) => item.joint_pos[0] ?? 0);
+  const imuSeries = trajectory.frames.map((item) => item.imu[0] ?? 0);
+  const contactSeries = trajectory.frames.map((item) => {
+    const row = item.contact ?? [];
+    if (!row.length) return 0;
+    return row.reduce((sum, value) => sum + Number(value), 0);
+  });
+  const rewardSeries = trajectory.frames.map((item) => item.reward);
+  const rewardTermCount = trajectory.frames.reduce((n, item) => Math.max(n, item.reward_terms?.length ?? 0), 0);
+  const rewardTermSeries = Array.from({ length: rewardTermCount }, (_, termIndex) =>
+    trajectory.frames.map((item) => item.reward_terms?.[termIndex] ?? 0),
+  );
+  return (
+    <section className="ws-panel evaluation-charts" aria-label={t("Signals")}>
+      <h2>{t("Signals")}</h2>
+      <MetricSpark title={t("Joint position")} values={jointSeries} />
+      <MetricSpark title={t("IMU")} values={imuSeries} />
+      <MetricSpark title={t("Contact")} values={contactSeries} />
+      <MetricSpark title={t("Reward")} values={rewardSeries} />
+      {rewardTermSeries.map((values, index) => (
+        <MetricSpark key={`reward-term-${index}`} title={t("Reward term {0}", index + 1)} values={values} />
+      ))}
+    </section>
+  );
+});
+
 function MetricSpark({ title, values }: { title: string; values: number[] }) {
   const latest = values.length ? values[values.length - 1] : null;
-  const max = values.length ? Math.max(...values) : 1;
-  const min = values.length ? Math.min(...values) : 0;
+  const max = values.length ? values.reduce((a,b) => Math.max(a,b)) : 1;
+  const min = values.length ? values.reduce((a,b) => Math.min(a,b)) : 0;
   const span = Math.max(max - min, 1e-6);
   return (
     <div className="evaluation-spark">
