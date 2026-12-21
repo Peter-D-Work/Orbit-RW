@@ -13,16 +13,19 @@ import {
 import { useT } from "../i18n";
 import {
   artifactContentHref,
+  compareProtocolRegression,
+  createEvaluationProtocol,
   evaluationLabHref,
   getEvaluation,
   getExport,
   listEvaluations,
   listProjectCheckpoints,
   startEvaluation,
+  startProtocolEvaluation,
   startExport,
 } from "./api";
 import { TrajectoryReplay } from "./TrajectoryReplay";
-import type { CheckpointRow, Evaluation, EvaluationDetail, PolicyExport } from "./types";
+import type { CheckpointRow, Evaluation, EvaluationDetail, EvaluationProtocol, PolicyExport, ProtocolRegression } from "./types";
 
 type Props = {
   projectId: string;
@@ -64,6 +67,10 @@ export function EvaluationLabPage(props: Props) {
   const [numEpisodes, setNumEpisodes] = useState(1);
   const [seed, setSeed] = useState(42);
   const [maxSteps, setMaxSteps] = useState(250);
+  const [protocolJson, setProtocolJson] = useState("");
+  const [protocol, setProtocol] = useState<EvaluationProtocol | null>(null);
+  const [protocolEvalIds, setProtocolEvalIds] = useState<string[]>([]);
+  const [regression, setRegression] = useState<ProtocolRegression | null>(null);
 
   const origin = useTrainingContext(props.projectId, props.revisionId);
   function contextFor(row?: CheckpointRow) {
@@ -245,6 +252,82 @@ export function EvaluationLabPage(props: Props) {
     }
   }
 
+  async function onCreateProtocol() {
+    if (!selectedRow) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const payload = protocolJson.trim()
+        ? JSON.parse(protocolJson) as Record<string, unknown>
+        : {
+            name: "lab-protocol",
+            model_revision_id: selectedRow.model_revision_id,
+            task_revision_id: selectedRow.task_revision_id,
+            seeds: [seed, seed + 1],
+            scenes: [{ scene_id: "flat", scene: {} }],
+            num_episodes: numEpisodes,
+            max_steps: maxSteps,
+            metrics: [
+              { metric_id: "locomotion_return", group: "locomotion", kind: "episode_return" },
+              { metric_id: "recovery_success", group: "recovery", kind: "survival_rate" },
+            ],
+            regression_thresholds: { locomotion_return: 0.1, recovery_success: 0.05 },
+          };
+      const created = await createEvaluationProtocol(props.projectId, payload);
+      setProtocol(created);
+      setProtocolJson(JSON.stringify({
+        name: created.name,
+        model_revision_id: created.model_revision_id,
+        task_revision_id: created.task_revision_id,
+        seeds: created.seeds,
+        scenes: created.scenes,
+        num_episodes: created.num_episodes,
+        max_steps: created.max_steps,
+        metrics: created.metrics,
+        regression_thresholds: created.regression_thresholds,
+        pass_criteria: created.pass_criteria,
+      }, null, 2));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to create evaluation protocol");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onProtocolEvaluate() {
+    if (!protocol || !selectedCkptId) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const created = await startProtocolEvaluation(protocol.id, {
+        checkpoint_id: selectedCkptId,
+        prefer_gpu: true,
+      });
+      setProtocolEvalIds((current) => [created.id, ...current.filter((id) => id !== created.id)]);
+      await onSelectEvaluation(created.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to start protocol evaluation");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onCompareProtocol() {
+    if (!protocol || protocolEvalIds.length < 2) return;
+    setBusy(true);
+    setError(null);
+    try {
+      setRegression(await compareProtocolRegression(protocol.id, {
+        left_evaluation_id: protocolEvalIds[1],
+        right_evaluation_id: protocolEvalIds[0],
+      }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to compare protocol evaluations");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function onExport() {
     if (!selectedCkptId) return;
     setBusy(true);
@@ -345,6 +428,49 @@ export function EvaluationLabPage(props: Props) {
                 <ActionLabel name="Run evaluation" />
               </Button>
             </Form>
+          </section>
+
+          <section className="ws-panel" aria-label={t("Evaluation Protocol")}>
+            <h2>{t("Evaluation Protocol")}</h2>
+            <p className="ws-muted">{t("Protocol fields are shared with REST, CLI and MCP. Legacy checkpoint evaluation stays single-seed.")}</p>
+            <label>
+              {t("Protocol JSON")}
+              <textarea
+                aria-label={t("Protocol JSON")}
+                rows={8}
+                value={protocolJson}
+                onChange={(event) => setProtocolJson(event.target.value)}
+                placeholder='{"name":"lab-protocol","seeds":[42,43],"scenes":[{"scene_id":"flat","scene":{}}]}'
+              />
+            </label>
+            <div className="evaluation-controls">
+              <Button type="button" disabled={busy || !selectedRow} onClick={() => void onCreateProtocol()}>
+                <ActionLabel name="Create protocol" />
+              </Button>
+              <Button type="button" disabled={busy || !protocol || !selectedCkptId} onClick={() => void onProtocolEvaluate()}>
+                <ActionLabel name="Run protocol evaluation" />
+              </Button>
+              <Button type="button" disabled={busy || protocolEvalIds.length < 2} onClick={() => void onCompareProtocol()}>
+                <ActionLabel name="Compare protocol results" />
+              </Button>
+            </div>
+            {protocol ? <p>{protocol.id} · {protocol.seeds.join(", ")}</p> : null}
+            {detail?.evaluation.protocol_result ? (
+              <ul>
+                {Object.entries(detail.evaluation.protocol_result.aggregates).map(([metricId, value]) => (
+                  <li key={metricId}>{metricId}: {value}</li>
+                ))}
+              </ul>
+            ) : null}
+            {regression ? (
+              <ul>
+                {regression.items.map((item) => (
+                  <li key={item.metric_id}>
+                    {item.metric_id}: Δ {item.delta} {item.exceeded ? t("exceeded") : t("within threshold")}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
           </section>
 
           <section className="ws-panel" aria-label={t("Evaluations")}>

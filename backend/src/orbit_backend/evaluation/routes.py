@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from orbit_backend.agent.audit import record_audit, resolve_actor
 from orbit_backend.db.engine import session_scope
-from orbit_backend.domain import Evaluation
+from orbit_backend.domain import Evaluation, EvaluationProtocol
 from orbit_backend.evaluation.errors import EvaluationError
 from orbit_backend.evaluation.service import EvaluationService
 
@@ -32,6 +32,36 @@ class ExportCreateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     prefer_gpu: bool = False
+
+
+class EvaluationProtocolCreateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    model_revision_id: str
+    task_revision_id: str
+    seeds: list[int]
+    scenes: list[dict[str, Any]]
+    num_episodes: int = Field(ge=1, le=16)
+    max_steps: int = Field(ge=1, le=10_000)
+    metrics: list[dict[str, Any]]
+    regression_thresholds: dict[str, float]
+    pass_criteria: list[dict[str, Any]] | None = None
+
+
+class ProtocolEvaluationCreateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    checkpoint_id: str | None = None
+    policy_artifact_id: str | None = None
+    prefer_gpu: bool = True
+
+
+class ProtocolRegressionIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    left_evaluation_id: str
+    right_evaluation_id: str
 
 
 def _service(request: Request, session: Any) -> EvaluationService:
@@ -93,6 +123,89 @@ def create_evaluation(
             request=request,
         )
         return evl
+
+
+@router.post(
+    "/projects/{project_id}/evaluation-protocols",
+    status_code=201,
+    response_model=EvaluationProtocol,
+)
+def create_evaluation_protocol(
+    project_id: str,
+    body: EvaluationProtocolCreateIn,
+    request: Request,
+) -> EvaluationProtocol:
+    actor = resolve_actor(request, fallback="gui")
+    bus = getattr(request.app.state, "event_bus", None)
+    with session_scope(request.app.state.session_factory) as session:
+        protocol = _service(request, session).create_protocol(project_id, body.model_dump(mode="json"))
+        record_audit(
+            session,
+            actor=actor,
+            tool="create_evaluation_protocol",
+            request_payload={"project_id": project_id, **body.model_dump(mode="json")},
+            diff_summary={"protocol_id": protocol.id, "project_id": project_id},
+            status="ok",
+            event_bus=bus,
+            request=request,
+        )
+        return protocol
+
+
+@router.get("/evaluation-protocols/{protocol_id}", response_model=EvaluationProtocol)
+def get_evaluation_protocol(protocol_id: str, request: Request) -> EvaluationProtocol:
+    with session_scope(request.app.state.session_factory) as session:
+        return _service(request, session).get_protocol(protocol_id)
+
+
+@router.post(
+    "/evaluation-protocols/{protocol_id}/evaluations",
+    status_code=201,
+    response_model=Evaluation,
+)
+def create_protocol_evaluation(
+    protocol_id: str,
+    body: ProtocolEvaluationCreateIn,
+    request: Request,
+) -> Evaluation:
+    actor = resolve_actor(request, fallback="gui")
+    bus = getattr(request.app.state, "event_bus", None)
+    with session_scope(request.app.state.session_factory) as session:
+        evl = _service(request, session).start_protocol_evaluation(
+            protocol_id=protocol_id,
+            checkpoint_id=body.checkpoint_id,
+            policy_artifact_id=body.policy_artifact_id,
+            prefer_gpu=body.prefer_gpu,
+        )
+        record_audit(
+            session,
+            actor=actor,
+            tool="evaluate_protocol",
+            request_payload={"protocol_id": protocol_id, **body.model_dump(mode="json")},
+            diff_summary={
+                "protocol_id": protocol_id,
+                "evaluation_id": evl.id,
+                "status": evl.status,
+            },
+            status=evl.status,
+            event_bus=bus,
+            request=request,
+        )
+        return evl
+
+
+@router.post("/evaluation-protocols/{protocol_id}/regressions")
+def compare_protocol_regression(
+    protocol_id: str,
+    body: ProtocolRegressionIn,
+    request: Request,
+) -> dict[str, Any]:
+    with session_scope(request.app.state.session_factory) as session:
+        return _service(request, session).compare_protocol_regression(
+            protocol_id,
+            left_evaluation_id=body.left_evaluation_id,
+            right_evaluation_id=body.right_evaluation_id,
+        )
 
 
 @router.get("/evaluations/{evaluation_id}")

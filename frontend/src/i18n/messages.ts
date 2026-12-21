@@ -653,5 +653,13 @@ export const zh = {
   "Freeze teacher": "冻结教师",
   "Failed to list teachers": "无法列出教师",
   "Failed to import teacher": "导入教师失败",
-  "Failed to freeze teacher": "冻结教师失败"
+  "Failed to freeze teacher": "冻结教师失败",
+  "Evaluation Protocol": "评估协议",
+  "Protocol fields are shared with REST, CLI and MCP. Legacy checkpoint evaluation stays single-seed.": "协议字段与 REST、CLI、MCP 共用。旧的检查点评估仍是单一种子。",
+  "Protocol JSON": "协议 JSON",
+  "Create protocol": "创建协议",
+  "Run protocol evaluation": "运行协议评估",
+  "Compare protocol results": "比较协议结果",
+  "exceeded": "超出阈值",
+  "within threshold": "未超出阈值"
 } as const;

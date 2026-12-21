@@ -6,7 +6,7 @@
 
 ## 1. ID 与版本规则
 
-- **实体 ID 格式**：`<prefix>_<ulid>`（如 `prj_01J...`、`mdl_01J...`、`tsk_01J...`、`exp_01J...`、`run_01J...`、`ckpt_01J...`、`evl_01J...`、`art_01J...`），按时间有序、全局唯一、URL 安全。
+- **实体 ID 格式**：`<prefix>_<ulid>`（如 `prj_01J...`、`mdl_01J...`、`tsk_01J...`、`exp_01J...`、`run_01J...`、`ckpt_01J...`、`evl_01J...`、`epr_01J...`、`art_01J...`），按时间有序、全局唯一、URL 安全。
 - **Revision 规则**：
   - `ModelRevision` 与 `TaskRevision` 一旦创建即**不可变**，包含自增整型 `revision_number`（1, 2, 3...）、`parent_revision_id` 与内容摘要 `content_sha256`。
   - 任何参数修改均生成新 Revision（支持草稿态 `draft` 与提交态 `committed`）。
@@ -29,7 +29,8 @@
 | `ExperimentSpec` | 可复用的实验配方：`ModelRevision + TaskRevision + Algorithm + Backend` | 四大组件 ID |
 | `ExperimentRun` | 一次具体执行记录（Smoke 或 Train），含状态机、进度与环境快照 | `experiment_spec_id`, `parent_run_id?`, `resume_checkpoint_id?` |
 | `Checkpoint` | 训练产出的权重快照（`.pt`），含迭代数、指标与完整性哈希 | `run_id`, `artifact_id` |
-| `Evaluation` | 独立于训练的策略评估记录（单环境/小批量推理结果与指标） | `checkpoint_id`, `model_revision_id`, `task_revision_id` |
+| `EvaluationProtocol` | 不可变评估协议：固定场景、seed、步数、分项指标和回归阈值 | `project_id`, `model_revision_id`, `task_revision_id`, `content_sha256` |
+| `Evaluation` | 独立于训练的策略评估记录。旧入口绑定 Checkpoint；协议评估可指向 Checkpoint 或 Policy Artifact | `checkpoint_id?`, `policy_artifact_id?`, `protocol_id?` |
 | `Artifact` | 大文件索引（MJCF/Mesh/PT/ONNX/MP4/Trajectory/Export ZIP） | `owner_type`, `owner_id`, `relative_path`, `sha256` |
 | `PolicyArtifact` | 冻结教师或可部署策略。含模型身份、修订、观测/动作契约、归一化、网络、checkpoint、来源、版本、哈希和兼容性状态 | `project_id`, `model_identity`, `file_hash`, `version`, `frozen` |
 | `TeacherStudentMapping` | 教师与学生的 Observation / Action Contract 对照。动作不一致时拒绝 | `teacher_artifact_id` |
@@ -155,15 +156,36 @@ class Checkpoint(BaseModel):
     created_at: datetime
 
 
+class EvaluationProtocol(BaseModel):
+    id: str = Field(pattern=r"^epr_[0-9A-HJKMNP-TV-Z]{26}$")
+    project_id: str
+    name: str
+    model_revision_id: str
+    task_revision_id: str
+    seeds: list[int]
+    scenes: list[dict]
+    num_episodes: int
+    max_steps: int
+    metrics: list[dict]
+    regression_thresholds: dict[str, float]
+    pass_criteria: list[dict] | None = None
+    content_sha256: str
+    created_at: datetime
+
+
 class Evaluation(BaseModel):
     id: str = Field(pattern=r"^evl_[0-9A-HJKMNP-TV-Z]{26}$")
-    checkpoint_id: str
+    checkpoint_id: str | None = None
+    policy_artifact_id: str | None = None
+    protocol_id: str | None = None
     num_episodes: int = Field(ge=1)
     seed: int
     status: Literal["running", "completed", "failed"]
     summary_metrics: dict[str, float] = Field(default_factory=dict)
+    protocol_result: dict | None = None
     trajectory_artifact_id: str | None = None
     video_artifact_id: str | None = None
+    forensics_artifact_id: str | None = None
     created_at: datetime
 
 
@@ -171,7 +193,8 @@ class Artifact(BaseModel):
     id: str = Field(pattern=r"^art_[0-9A-HJKMNP-TV-Z]{26}$")
     kind: Literal[
         "mjcf_bundle", "compiled_mjcf", "checkpoint_pt",
-        "policy_onnx", "eval_video", "trajectory", "export_bundle"
+        "policy_onnx", "eval_video", "trajectory", "export_bundle",
+        "eval_forensics"
     ]
     relative_path: str       # 严格限制在 workspace artifacts 根目录内
     size_bytes: int = Field(ge=0)

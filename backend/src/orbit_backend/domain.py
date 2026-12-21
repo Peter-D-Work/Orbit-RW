@@ -33,6 +33,7 @@ ExperimentId = _id_type("exp")
 RunId = _id_type("run")
 CheckpointId = _id_type("ckpt")
 EvaluationId = _id_type("evl")
+EvaluationProtocolId = _id_type("epr")
 ArtifactId = _id_type("art")
 PolicyId = _id_type("pol")
 PolicyArtifactId = _id_type("par")
@@ -71,6 +72,7 @@ ArtifactKind = Literal[
     "eval_video",
     "trajectory",
     "export_bundle",
+    "eval_forensics",
 ]
 BackendId = Literal["mujoco_cpu", "mjlab_warp"]
 ParameterTargetType = Literal["body", "joint", "geom", "site", "actuator", "sensor", "option"]
@@ -323,15 +325,66 @@ class Checkpoint(ImmutableDomainModel):
     created_at: datetime = Field(default_factory=utcnow)
 
 
+class EvaluationProtocolMetric(DomainModel):
+    metric_id: str = Field(min_length=1, max_length=120)
+    group: Literal["locomotion", "recovery"]
+    kind: Literal[
+        "mean_reward",
+        "episode_return",
+        "survival_rate",
+        "terminated_episode_rate",
+        "field_threshold_rate",
+    ]
+    reward_term: str | None = None
+    observation_contract_id: str | None = None
+    field_name: str | None = None
+    threshold: float | None = None
+    comparison: Literal["gt", "gte", "lt", "lte"] | None = None
+
+
+class EvaluationProtocolScene(DomainModel):
+    scene_id: str = Field(min_length=1, max_length=120)
+    scene: dict[str, Any]
+
+
+class EvaluationProtocolPassCriterion(DomainModel):
+    metric_id: str = Field(min_length=1, max_length=120)
+    op: Literal["gte", "lte"]
+    threshold: float
+
+
+class EvaluationProtocol(ImmutableDomainModel):
+    """Immutable evaluation recipe. A change always creates a new protocol id."""
+
+    id: EvaluationProtocolId = Field(default_factory=partial(new_id, "epr"))
+    project_id: ProjectId
+    name: Name
+    model_revision_id: ModelRevisionId
+    task_revision_id: TaskRevisionId
+    seeds: list[int] = Field(min_length=1)
+    scenes: list[EvaluationProtocolScene] = Field(min_length=1)
+    num_episodes: int = Field(ge=1, le=16)
+    max_steps: int = Field(ge=1, le=10_000)
+    metrics: list[EvaluationProtocolMetric] = Field(min_length=2)
+    regression_thresholds: dict[str, float]
+    pass_criteria: list[EvaluationProtocolPassCriterion] | None = None
+    content_sha256: Sha256
+    created_at: datetime = Field(default_factory=utcnow)
+
+
 class Evaluation(DomainModel):
     id: EvaluationId = Field(default_factory=partial(new_id, "evl"))
-    checkpoint_id: CheckpointId
+    checkpoint_id: CheckpointId | None = None
+    policy_artifact_id: PolicyArtifactId | None = None
+    protocol_id: EvaluationProtocolId | None = None
     num_episodes: int = Field(ge=1)
     seed: int
     status: EvaluationStatus
-    summary_metrics: dict[str, float | str] = Field(default_factory=dict)
+    summary_metrics: dict[str, Any] = Field(default_factory=dict)
+    protocol_result: dict[str, Any] | None = None
     trajectory_artifact_id: ArtifactId | None = None
     video_artifact_id: ArtifactId | None = None
+    forensics_artifact_id: ArtifactId | None = None
     created_at: datetime = Field(default_factory=utcnow)
 
 
@@ -469,6 +522,10 @@ DOMAIN_MODELS: tuple[type[BaseModel], ...] = (
     ExperimentSpec,
     ExperimentRun,
     Checkpoint,
+    EvaluationProtocolMetric,
+    EvaluationProtocolScene,
+    EvaluationProtocolPassCriterion,
+    EvaluationProtocol,
     Evaluation,
     Artifact,
     Policy,

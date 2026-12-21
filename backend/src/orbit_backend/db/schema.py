@@ -214,17 +214,40 @@ checkpoints = Table(
     UniqueConstraint("run_id", "iteration", name="uq_checkpoints_run_iteration"),
 )
 
+evaluation_protocols = Table(
+    "evaluation_protocols",
+    metadata,
+    _id(),
+    Column("project_id", ID, ForeignKey("projects.id"), nullable=False),
+    Column("name", String(200), nullable=False),
+    Column("model_revision_id", ID, ForeignKey("model_revisions.id"), nullable=False),
+    Column("task_revision_id", ID, ForeignKey("task_revisions.id"), nullable=False),
+    Column("seeds", JSON, nullable=False),
+    Column("scenes", JSON, nullable=False),
+    Column("num_episodes", Integer, nullable=False),
+    Column("max_steps", Integer, nullable=False),
+    Column("metrics", JSON, nullable=False),
+    Column("regression_thresholds", JSON, nullable=False),
+    Column("pass_criteria", JSON, nullable=True),
+    Column("content_sha256", String(64), nullable=False),
+    _ts("created_at"),
+)
+
 evaluations = Table(
     "evaluations",
     metadata,
     _id(),
-    Column("checkpoint_id", ID, ForeignKey("checkpoints.id"), nullable=False),
+    Column("checkpoint_id", ID, ForeignKey("checkpoints.id"), nullable=True),
+    Column("policy_artifact_id", ID, ForeignKey("policy_artifacts.id"), nullable=True),
+    Column("protocol_id", ID, ForeignKey("evaluation_protocols.id"), nullable=True),
     Column("num_episodes", Integer, nullable=False),
     Column("seed", Integer, nullable=False),
     Column("status", String(16), nullable=False),
     Column("summary_metrics", JSON, nullable=False),
+    Column("protocol_result", JSON, nullable=True),
     Column("trajectory_artifact_id", ID, ForeignKey("artifacts.id"), nullable=True),
     Column("video_artifact_id", ID, ForeignKey("artifacts.id"), nullable=True),
+    Column("forensics_artifact_id", ID, ForeignKey("artifacts.id"), nullable=True),
     _ts("created_at"),
 )
 

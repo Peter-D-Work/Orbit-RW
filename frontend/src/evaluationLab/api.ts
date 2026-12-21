@@ -1,4 +1,11 @@
-import type { CheckpointRow, Evaluation, EvaluationDetail, PolicyExport } from "./types";
+import type {
+  CheckpointRow,
+  Evaluation,
+  EvaluationDetail,
+  EvaluationProtocol,
+  PolicyExport,
+  ProtocolRegression,
+} from "./types";
 
 export function evaluationLabHref(projectId: string, taskId: string, revisionId: string) {
   return `/projects/${projectId}/tasks/${taskId}/revisions/${revisionId}/evaluation`;
@@ -64,4 +71,49 @@ export async function getExport(exportId: string): Promise<PolicyExport> {
 
 export function artifactContentHref(artifactId: string) {
   return `/api/v1/artifacts/${artifactId}/content`;
+}
+
+export async function createEvaluationProtocol(
+  projectId: string,
+  payload: Record<string, unknown>,
+): Promise<EvaluationProtocol> {
+  const response = await fetch(`/api/v1/projects/${projectId}/evaluation-protocols`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw new Error(await readError(response, "Failed to create evaluation protocol"));
+  return (await response.json()) as EvaluationProtocol;
+}
+
+export async function getEvaluationProtocol(protocolId: string): Promise<EvaluationProtocol> {
+  const response = await fetch(`/api/v1/evaluation-protocols/${protocolId}`);
+  if (!response.ok) throw new Error(await readError(response, "Failed to load evaluation protocol"));
+  return (await response.json()) as EvaluationProtocol;
+}
+
+export async function startProtocolEvaluation(
+  protocolId: string,
+  body: { checkpoint_id?: string; policy_artifact_id?: string; prefer_gpu?: boolean },
+): Promise<Evaluation> {
+  const response = await fetch(`/api/v1/evaluation-protocols/${protocolId}/evaluations`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error(await readError(response, "Failed to start protocol evaluation"));
+  return (await response.json()) as Evaluation;
+}
+
+export async function compareProtocolRegression(
+  protocolId: string,
+  body: { left_evaluation_id: string; right_evaluation_id: string },
+): Promise<ProtocolRegression> {
+  const response = await fetch(`/api/v1/evaluation-protocols/${protocolId}/regressions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error(await readError(response, "Failed to compare protocol evaluations"));
+  return (await response.json()) as ProtocolRegression;
 }

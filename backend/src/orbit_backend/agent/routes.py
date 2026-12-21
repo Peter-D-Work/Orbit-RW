@@ -177,7 +177,15 @@ def _resolve_activity_entry(entry: AuditLog, lookup: _AssetLookup) -> dict[str, 
     href: str | None = None
     label: str | None = None
 
-    if tool in {"evaluate_checkpoint", "export_policy"} or evaluation is not None:
+    if tool in {
+        "evaluate_checkpoint",
+        "export_policy",
+        "create_evaluation_protocol",
+        "get_evaluation_protocol",
+        "evaluate_protocol",
+        "get_evaluation",
+        "compare_protocol_regression",
+    } or evaluation is not None:
         kind = "evaluation"
         href = _evaluation_href(project_id, task_id, task_revision_id)
         label = (spec.name if spec else None) or (task.name if task else None) or ids.get("evaluation_id") or ids.get("checkpoint_id")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import time
@@ -250,6 +251,45 @@ class EvaluationOrchestrator:
             if record_video else None
         )
 
+        protocol_id = meta.get("protocol_id")
+        forensics_stored = None
+        protocol_result = None
+        if protocol_id:
+            protocol_result = summary.get("protocol_result") or {
+                "protocol_id": protocol_id,
+                "target": meta.get("target"),
+                "status": "completed",
+                "cells": summary.get("cells") or [],
+                "aggregates": summary.get("aggregates") or {},
+                "pass": summary.get("pass"),
+            }
+            weight_path = Path(str(meta.get("weight_path") or ""))
+            sha_after = None
+            if weight_path.is_file():
+                sha_after = hashlib.sha256(weight_path.read_bytes()).hexdigest()
+            forensics = {
+                "evaluation_id": evaluation_id,
+                "protocol_id": protocol_id,
+                "protocol_content_sha256": meta.get("protocol_content_sha256"),
+                "target": meta.get("target"),
+                "model_revision_id": meta.get("model_revision_id"),
+                "task_revision_id": meta.get("task_revision_id"),
+                "observation_contract": meta.get("observation_contract"),
+                "algorithm_snapshot": meta.get("algorithm"),
+                "seeds": meta.get("seeds"),
+                "scenes": meta.get("scenes"),
+                "max_steps": meta.get("max_steps"),
+                "num_episodes": meta.get("num_episodes"),
+                "results": protocol_result,
+                "weight_sha256_before": meta.get("weight_sha256_before"),
+                "weight_sha256_after": sha_after,
+            }
+            forensics_rel = f"{project_id}/evaluations/{evaluation_id}/forensics.json"
+            forensics_stored = self._artifact_store.write_bytes_atomic(
+                forensics_rel,
+                (json.dumps(forensics, indent=2, ensure_ascii=True) + "\n").encode("utf-8"),
+            )
+
         with session_scope(self._session_factory) as session:
             traj_art = Artifact(
                 kind="trajectory",
@@ -271,6 +311,17 @@ class EvaluationOrchestrator:
                 )
                 Repository(session, Artifact).add(video_art)
             Repository(session, Artifact).add(traj_art)
+            forensics_art = None
+            if forensics_stored is not None:
+                forensics_art = Artifact(
+                    kind="eval_forensics",
+                    relative_path=forensics_stored.relative_path,
+                    size_bytes=forensics_stored.size_bytes,
+                    sha256=forensics_stored.sha256,
+                    owner_type="evaluation",
+                    owner_id=evaluation_id,
+                )
+                Repository(session, Artifact).add(forensics_art)
             metrics = {
                 "mean_reward": float(summary.get("mean_reward", 0.0)),
                 "steps": float(summary.get("steps", 0)),
@@ -278,12 +329,17 @@ class EvaluationOrchestrator:
             }
             if "terminated_episodes" in summary:
                 metrics["terminated_episodes"] = float(summary["terminated_episodes"])
+            if protocol_result and isinstance(protocol_result.get("aggregates"), dict):
+                for key, value in protocol_result["aggregates"].items():
+                    metrics[str(key)] = float(value)
             Repository(session, Evaluation).update(
                 evaluation_id,
                 status="completed",
                 summary_metrics=metrics,
+                protocol_result=protocol_result,
                 trajectory_artifact_id=traj_art.id,
                 video_artifact_id=video_art.id if video_art else None,
+                forensics_artifact_id=forensics_art.id if forensics_art else None,
             )
 
     def _finalize_export(
