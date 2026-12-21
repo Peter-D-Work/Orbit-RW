@@ -6,7 +6,9 @@ import json
 import os
 import platform
 import secrets
-import shutil
+import hashlib
+
+from orbit_backend.storage.errors import InvalidArtifactPath, PathContainmentViolation
 import sys
 from hmac import compare_digest
 from pathlib import Path
@@ -187,6 +189,55 @@ class ExperimentService:
             raise RunNotFound(f"run not found: {run_id}")
         return run
 
+    def _validate_resume_checkpoint(
+        self, spec: ExperimentSpec, snapshot: dict[str, Any],
+        checkpoint_id: str | None, parent_id: str | None,
+    ) -> bytes | None:
+        runs = Repository(self._session, ExperimentRun)
+        if parent_id is not None:
+            parent = runs.get(parent_id)
+            if not parent or self.get_experiment(parent.experiment_spec_id).project_id != spec.project_id:
+                raise InvalidRunTransition("invalid parent run for project")
+        if checkpoint_id is None:
+            return None
+        checkpoint = Repository(self._session, Checkpoint).get(checkpoint_id)
+        if not checkpoint or (parent_id is not None and parent_id != checkpoint.run_id):
+            raise InvalidRunTransition("invalid checkpoint lineage")
+        source = runs.get(checkpoint.run_id)
+        if not source:
+            raise InvalidRunTransition("checkpoint source run missing")
+        original = self.get_experiment(source.experiment_spec_id)
+        prior = source.spec_snapshot
+        for key in ("project_id", "model_revision_id", "task_revision_id"):
+            expected = getattr(spec, key)
+            if getattr(original, key) != expected or prior.get(key) != expected or snapshot.get(key) != expected:
+                raise InvalidRunTransition(f"incompatible checkpoint {key}")
+        # Legacy runs lack dimensions. Require identical frozen task inputs as well.
+        if prior.get("task_revision") != snapshot["task_revision"]:
+            raise InvalidRunTransition("checkpoint task snapshot changed")
+        for key in ("observation_dim", "action_dim"):
+            if prior.get(key, snapshot[key]) != snapshot[key]:
+                raise InvalidRunTransition(f"incompatible checkpoint {key}")
+
+        def architecture(profile: dict[str, Any]) -> tuple[Any, ...]:
+            params = profile.get("hyperparameters", {})
+            return (profile.get("algorithm"), *(params.get(k) for k in (
+                "hidden_dims", "actor_hidden_dims", "critic_hidden_dims", "activation", "obs_normalization",
+            )))
+
+        if not prior.get("algorithm") or architecture(prior["algorithm"]) != architecture(snapshot["algorithm"]):
+            raise InvalidRunTransition("incompatible checkpoint network")
+        artifact = Repository(self._session, Artifact).get(checkpoint.artifact_id)
+        if not artifact or artifact.kind != "checkpoint_pt" or artifact.owner_id != source.id:
+            raise InvalidRunTransition("invalid checkpoint artifact")
+        try:
+            data = self._store.resolve(artifact.relative_path).read_bytes()
+        except (OSError, InvalidArtifactPath, PathContainmentViolation) as exc:
+            raise InvalidRunTransition("checkpoint file unavailable") from exc
+        if not data or hashlib.sha256(data).hexdigest() != artifact.sha256:
+            raise InvalidRunTransition("checkpoint digest mismatch")
+        return data
+
     def start_run(
         self,
         *,
@@ -238,6 +289,7 @@ class ExperimentService:
         }
 
         rejection = self._validate_run_preflight(
+            dimensions=snapshot,
             spec=spec,
             model_rev=model_rev,
             task_rev=task_rev,
@@ -271,15 +323,7 @@ class ExperimentService:
         else:
             needs_approval = created_by == "cli" and is_high_cost and not approve
 
-        resume_path: Path | None = None
-        if resume_checkpoint_id is not None:
-            ckpt = Repository(self._session, Checkpoint).get(resume_checkpoint_id)
-            if ckpt is None:
-                raise CheckpointNotFound(f"checkpoint not found: {resume_checkpoint_id}")
-            art = Repository(self._session, Artifact).get(ckpt.artifact_id)
-            if art is None:
-                raise CheckpointNotFound("checkpoint artifact missing")
-            resume_path = self._store.resolve(art.relative_path)
+        resume_data = self._validate_resume_checkpoint(spec, snapshot, resume_checkpoint_id, parent_run_id)
 
         if needs_approval:
             approval_token = secrets.token_urlsafe(24)
@@ -334,9 +378,9 @@ class ExperimentService:
 
         # Engine requires resume_checkpoint inside output_dir.
         resume_in_output: Path | None = None
-        if resume_path is not None:
+        if resume_data is not None:
             resume_in_output = output_dir / "resume_checkpoint.pt"
-            shutil.copy2(resume_path, resume_in_output)
+            resume_in_output.write_bytes(resume_data)
             snapshot["resume_checkpoint_path"] = str(resume_in_output)
             Repository(self._session, ExperimentRun).update(
                 run.id,
@@ -447,6 +491,7 @@ class ExperimentService:
                 snapshot["algorithm"] = algo_snap
         save_interval = snapshot.get("save_interval", spec.save_interval)
         rejection = self._validate_run_preflight(
+            dimensions=snapshot,
             spec=spec,
             model_rev=model_rev,
             task_rev=task_rev,
@@ -468,17 +513,11 @@ class ExperimentService:
             assert refreshed is not None
             return refreshed
 
-        resume_raw = snapshot.get("resume_checkpoint_path")
-        if resume_raw is None and run.resume_checkpoint_id is not None:
-            ckpt = Repository(self._session, Checkpoint).get(run.resume_checkpoint_id)
-            if ckpt is None:
-                raise CheckpointNotFound(f"checkpoint not found: {run.resume_checkpoint_id}")
-            art = Repository(self._session, Artifact).get(ckpt.artifact_id)
-            if art is None:
-                raise CheckpointNotFound("checkpoint artifact missing")
-            resume_src = self._store.resolve(art.relative_path)
+        resume_data = self._validate_resume_checkpoint(spec, snapshot, run.resume_checkpoint_id, run.parent_run_id)
+        resume_raw = None
+        if resume_data is not None:
             resume_in_output = output_dir / "resume_checkpoint.pt"
-            shutil.copy2(resume_src, resume_in_output)
+            resume_in_output.write_bytes(resume_data)
             resume_raw = str(resume_in_output)
             snapshot["resume_checkpoint_path"] = resume_raw
 
@@ -589,6 +628,8 @@ class ExperimentService:
     ) -> ExperimentRun:
         run = self.get_run(run_id)
         if run.status == "paused":
+            if checkpoint_id is not None:
+                raise InvalidRunTransition("paused runs resume in place")
             self._orchestrator.resume(run_id)
             return self.get_run(run_id)
         if run.status in {"stopped", "interrupted", "failed"}:
@@ -607,8 +648,7 @@ class ExperimentService:
                 parent_run_id=run.id,
                 argv_override=argv_override,
             )
-        self._orchestrator.resume(run_id)
-        return self.get_run(run_id)
+        raise InvalidRunTransition(f"cannot resume run in status {run.status}")
 
     def stop_run(self, run_id: str) -> ExperimentRun:
         self.get_run(run_id)
@@ -697,6 +737,7 @@ class ExperimentService:
         algo_snap: dict[str, Any] | None,
         save_interval: int | None,
         backend_id: str | None = None,
+        dimensions: dict[str, Any] | None = None,
     ) -> CapabilityRejection | None:
         """Unified Model + Task + Role Binding + Capability + Algorithm + Backend gate."""
         effective_backend = backend_id if backend_id is not None else spec.backend_id
@@ -826,6 +867,9 @@ class ExperimentService:
                 ),
                 target=first_err.target if first_err is not None else "task_revision",
             )
+
+        if dimensions is not None:
+            dimensions.update(observation_dim=task_validation.observation_dim, action_dim=task_validation.action_dim)
 
         # 4. Role binding evaluation (reject unbound and invalid).
         binding = effective_task.role_binding

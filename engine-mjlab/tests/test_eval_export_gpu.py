@@ -140,6 +140,25 @@ def test_real_checkpoint_eval_and_onnx_export(tmp_path: Path) -> None:
     )
     checkpoint = Path(train_result["checkpoint_path"])
     assert checkpoint.is_file()
+    from orbit_engine_mjlab.smoke_spec import SpecRejected
+
+    def resume(path: Path, name: str):
+        out = artifacts / name
+        out.mkdir()
+        return run_ppo(env_cfg=build_env_cfg(smoke), max_iterations=2, seed=0,
+                       output_dir=out, resume_checkpoint=path, device="cuda:0")
+
+    resumed = resume(checkpoint, "resumed")
+    assert resumed["finite"] and (artifacts / "resumed" / "metrics.jsonl").stat().st_size
+    import torch
+    weights = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    actor = weights.get("actor_state_dict") or weights["model_state_dict"]
+    key = next(k for k, v in actor.items() if isinstance(v, torch.Tensor) and v.ndim == 2)
+    actor[key] = actor[key][:0]
+    bad = artifacts / "bad.pt"
+    torch.save(weights, bad)
+    with pytest.raises(SpecRejected):
+        resume(bad, "rejected")
 
     eval_out = artifacts / "eval"
     eval_out.mkdir()

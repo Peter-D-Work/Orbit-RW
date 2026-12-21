@@ -29,6 +29,9 @@ from orbit_engine_mjlab.ppo_config import (
 )
 
 
+from orbit_engine_mjlab.smoke_spec import SpecRejected
+
+
 class NonFiniteError(RuntimeError):
     """Raised when metrics or checkpoint tensors contain NaN / Inf."""
 
@@ -173,7 +176,27 @@ def run_ppo(
     runner = MjlabOnPolicyRunner(env, _agent_cfg_dict(agent_cfg), str(log_dir), device)
 
     if resume_checkpoint is not None:
-        runner.load(str(resume_checkpoint))
+        try:
+            if not _checkpoint_tensors_finite(resume_checkpoint):
+                raise ValueError("non-finite weights")
+            runner.load(str(resume_checkpoint))
+        except Exception as exc:
+            env.close()
+            raise SpecRejected("INVALID_CHECKPOINT", str(exc), "resume_checkpoint") from exc
+
+    save = runner.save
+
+    def checked_save(path: str, *args: Any, **kwargs: Any) -> None:
+        target = Path(path)
+        staged = target.with_name("." + target.name)
+        save(str(staged), *args, **kwargs)
+        if not _checkpoint_tensors_finite(staged):
+            raise NonFiniteError("checkpoint contains non-finite tensors")
+        digest = _sha256_file(staged)
+        os.replace(staged, target)
+        _atomic_write_json(target.with_suffix(".finite.json"), {"sha256": digest})
+
+    runner.save = checked_save  # type: ignore[method-assign]
 
     finite = True
     recorded_iters = 0

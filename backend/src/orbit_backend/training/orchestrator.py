@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import time
@@ -40,6 +41,8 @@ class LiveRunState:
     resources: dict[str, Any] = field(default_factory=dict)
     pause_warning: str | None = None
     last_error: str | None = None
+    output_dir: Path | None = None
+    scan_lock: threading.Lock = field(default_factory=threading.Lock)
     registered_checkpoint_iterations: set[int] = field(default_factory=set)
 
 
@@ -142,6 +145,7 @@ class TrainingOrchestrator:
             state = LiveRunState(
                 run_id=run_id,
                 status="starting",
+                output_dir=output_dir,
                 pid=pid,
                 pgid=proc.pgid,
             )
@@ -204,7 +208,9 @@ class TrainingOrchestrator:
             log_tail = list(state.log_tail)
             resources = dict(state.resources)
             last_error = state.last_error
-            code = proc.stop(term_timeout_s=self._stop_term_timeout_s)
+        code = proc.stop(term_timeout_s=self._stop_term_timeout_s)
+        self._scan_checkpoints(run_id, state, final=True)
+        with self._lock:
             self._set_db_status(run_id, "stopped", extra={"returncode": code})
             self._cleanup_run(run_id)
             return LiveRunState(
@@ -257,63 +263,44 @@ class TrainingOrchestrator:
     def _watch_run(self, run_id: str, output_dir: Path, stop_flag: threading.Event) -> None:
         metrics_path = output_dir / "metrics.jsonl"
         log_path = output_dir / "train.log"
-        checkpoint_path = output_dir / "checkpoint.pt"
         last_resource = 0.0
-        metrics_offset = 0
         while not stop_flag.is_set():
             with self._lock:
                 proc = self._processes.get(run_id)
                 state = self._states.get(run_id)
                 if proc is None or state is None:
                     return
-                code = proc.poll()
-                state.pid = proc.pid
-                state.pgid = proc.pgid
-                state.metrics = _read_metrics_tail(metrics_path, limit=2000)
-                state.log_tail = _read_log_tail(log_path, limit=400)
-                if time.monotonic() - last_resource >= self._resource_interval_s:
-                    state.resources = sample_resources()
-                    last_resource = time.monotonic()
+            code = proc.poll()
+            metrics = _read_metrics_tail(metrics_path, limit=2000)
+            log_tail = _read_log_tail(log_path, limit=400)
+            resources = state.resources
+            if code is None and time.monotonic() - last_resource >= self._resource_interval_s:
+                resources = sample_resources()
+                last_resource = time.monotonic()
+            with self._lock:
+                if stop_flag.is_set():
+                    return
+                state.metrics, state.log_tail, state.resources = metrics, log_tail, resources
 
-                # Non-finite metrics → fail immediately.
-                for row in state.metrics[metrics_offset:]:
-                    if not metrics_row_finite(row):
-                        state.last_error = "non-finite metric detected"
-                        try:
-                            proc.stop(term_timeout_s=self._stop_term_timeout_s)
-                        except ProcessLookupError:
-                            pass
-                        state.status = "failed"
-                        self._set_db_status(run_id, "failed", extra={"error": state.last_error})
-                        self._cleanup_run(run_id)
-                        return
-                metrics_offset = len(state.metrics)
-
-                if checkpoint_path.is_file():
-                    registered = self._maybe_register_checkpoint(run_id, checkpoint_path, state)
-                    if registered is False and state.last_error == "checkpoint contains non-finite tensors":
-                        try:
-                            proc.stop(term_timeout_s=self._stop_term_timeout_s)
-                        except ProcessLookupError:
-                            pass
-                        state.status = "failed"
-                        self._set_db_status(run_id, "failed", extra={"error": state.last_error})
-                        self._cleanup_run(run_id)
-                        return
-
+            self._scan_checkpoints(run_id, state, final=code is not None)
+            if not all(metrics_row_finite(row) for row in metrics):
+                state.last_error = "non-finite metric detected"
+            failed = state.last_error in {"non-finite metric detected", "checkpoint contains non-finite tensors"}
+            if failed and code is None and not stop_flag.is_set():
+                try:
+                    proc.stop(term_timeout_s=self._stop_term_timeout_s)
+                except ProcessLookupError:
+                    pass
+            with self._lock:
+                if stop_flag.is_set():
+                    return
+                if failed:
+                    state.status = "failed"
+                    self._set_db_status(run_id, "failed", extra={"error": state.last_error})
+                    self._cleanup_run(run_id)
+                    return
                 if code is not None:
                     result = _read_result_json(output_dir / "result.json")
-                    if checkpoint_path.is_file():
-                        registered = self._maybe_register_checkpoint(run_id, checkpoint_path, state)
-                        if registered is False and state.last_error == "checkpoint contains non-finite tensors":
-                            state.status = "failed"
-                            self._set_db_status(
-                                run_id,
-                                "failed",
-                                extra={"returncode": code, "result": result, "error": state.last_error},
-                            )
-                            self._cleanup_run(run_id)
-                            return
                     if code == 0 and (result is None or result.get("ok", True)):
                         state.status = "completed"
                         self._set_db_status(run_id, "completed", extra={"returncode": code, "result": result})
@@ -329,6 +316,24 @@ class TrainingOrchestrator:
                     return
             time.sleep(0.2)
 
+    def _scan_checkpoints(self, run_id: str, state: LiveRunState, *, final: bool) -> None:
+        root = state.output_dir
+        if root is None:
+            return
+        with state.scan_lock:
+            paths = [p for p in (root / "rsl_rl").glob("model_*.pt") if p.stem[6:].isdigit()]
+            if not paths and (root / "checkpoint.pt").is_file():
+                paths.append(root / "checkpoint.pt")
+            for path in paths:
+                for _ in range(3 if final else 1):
+                    try:
+                        if self._maybe_register_checkpoint(run_id, path, state) is not None:
+                            break
+                    except OSError:
+                        pass
+                    if final:
+                        time.sleep(0.05)
+
     def _maybe_register_checkpoint(
         self,
         run_id: str,
@@ -336,10 +341,11 @@ class TrainingOrchestrator:
         state: LiveRunState,
     ) -> bool | None:
         """Return True if registered, False if rejected, None if not ready yet."""
-        iteration = _infer_iteration(state.metrics)
+        iteration = int(checkpoint_path.stem[6:]) if checkpoint_path.name.startswith("model_") else _infer_iteration(state.metrics)
         if iteration in state.registered_checkpoint_iterations:
             return True
-        verified = verify_checkpoint(checkpoint_path, stable_window_s=1.0)
+        marker = _read_result_json(checkpoint_path.with_suffix(".finite.json"))
+        verified = verify_checkpoint(checkpoint_path, stable_window_s=0.0 if marker else 0.1)
         if verified is None:
             return None
         if verified.finite_checked and not verified.verified_finite:
@@ -350,6 +356,10 @@ class TrainingOrchestrator:
         try:
             # Prefer hardlink/copy into artifact store via bytes write.
             data = checkpoint_path.read_bytes()
+            if hashlib.sha256(data).hexdigest() != verified.sha256:
+                return None
+            if marker and marker.get("sha256") != verified.sha256:
+                return None
             stored = self._artifact_store.write_bytes_atomic(relative, data)
         except Exception as exc:
             # Already registered path or write race — skip quietly.
@@ -378,7 +388,7 @@ class TrainingOrchestrator:
                     iteration=iteration,
                     artifact_id=artifact.id,
                     metrics_snapshot=metrics_snapshot,
-                    verified_finite=verified.verified_finite if verified.finite_checked else False,
+                    verified_finite=verified.verified_finite or bool(marker),
                 )
             )
         state.registered_checkpoint_iterations.add(iteration)
