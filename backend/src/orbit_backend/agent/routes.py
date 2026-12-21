@@ -343,6 +343,9 @@ def list_approvals(
     limit: int = Query(default=100, ge=1, le=500),
 ) -> list[dict[str, Any]]:
     """Return runs that requested or passed through human approval."""
+    from orbit_backend.agent.audit import resolve_actor
+
+    human = resolve_actor(request) != "mcp"
     with session_scope(request.app.state.session_factory) as session:
         lookup = _AssetLookup(session)
         items: list[dict[str, Any]] = []
@@ -385,7 +388,7 @@ def list_approvals(
                     "href": _training_href(run_project_id, task.id if task else None, task_revision_id),
                     "run_status": run.status,
                     "approval_status": approval_status,
-                    "approval_token": approval.get("token") if isinstance(approval, dict) else None,
+                    "approval_token": approval.get("token") if human and isinstance(approval, dict) else None,
                     "created_by": run.created_by,
                     "kind": run.kind,
                     "num_envs": snap.get("num_envs"),
@@ -462,6 +465,11 @@ async def events_websocket(
     after_seq: int = Query(default=0, ge=0),
 ) -> None:
     """WebSocket stream mirroring ``GET /api/v1/events/stream``."""
+    from orbit_backend.security import reject_reason
+
+    if reject_reason(websocket, websocket.app.state.settings) is not None:
+        await websocket.close(code=1008)
+        return
     await websocket.accept()
     bus: EventBus = websocket.app.state.event_bus
     queue, backlog = bus.subscribe(after_seq=after_seq)

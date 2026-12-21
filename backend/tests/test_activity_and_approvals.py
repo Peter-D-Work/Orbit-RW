@@ -244,12 +244,28 @@ def test_approval_center_approve_reject_and_failure_reasons(client, tmp_path: Pa
         assert failed_entries[0]["target"]["run_id"] == pending_a["id"]
 
         # Valid GUI approval transitions out of pending_approval and runs to completion.
-        approved = client.post(
-            f"/api/v1/runs/{pending_a['id']}/approve",
-            headers={"X-Orbit-Actor": "gui"},
-            json={"actor": "gui", "approval_token": item_a["approval_token"], "comment": "approved in UI"},
-        )
-        assert approved.status_code == 200
+        from concurrent.futures import ThreadPoolExecutor
+
+        url = f"/api/v1/runs/{pending_a['id']}"
+        token = item_a["approval_token"]
+        for path in [url, url + "/metrics", f"/api/v1/experiments/{seeded['experiment_id']}/runs"]:
+            assert token not in client.get(path).text
+        assert token not in client.get("/api/v1/approvals", headers={"X-Orbit-Actor": "mcp"}).text
+        for payload in [{}, {"approval_token": None}, {"approval_token": ""}]:
+            assert client.post(url + "/approve", json=payload).status_code == 403
+
+        def approve(_):
+            return client.post(url + "/approve", json={"approval_token": token, "comment": "approved in UI"})
+
+        lock = client.app.state.training_orchestrator.gpu_lock
+        assert lock.try_acquire("other", kind="train")
+        try:
+            assert approve(0).status_code == 409
+            assert client.get(url).json()["status"] == "pending_approval"
+        finally:
+            lock.release("other")
+        with ThreadPoolExecutor(2) as pool:
+            assert sorted(r.status_code for r in pool.map(approve, range(2))) == [200, 409]
         assert _wait_terminal(client, pending_a["id"])["status"] == "completed"
 
         # 2. Second pending_approval rejected -> run is NOT running, reason shown in activity.
@@ -278,3 +294,35 @@ def test_approval_center_approve_reject_and_failure_reasons(client, tmp_path: Pa
         assert reject_audits[0]["failure_reason"] == "budget exceeded"
     finally:
         training_service.ExperimentService._build_engine_argv = original  # type: ignore[method-assign]
+
+
+
+def test_mcp_credential_forces_high_cost_approval(tmp_path):
+    from fastapi.testclient import TestClient
+    from orbit_backend.config import Settings
+    from orbit_backend.main import create_app
+    from orbit_backend.training import service
+
+    settings = Settings(workspace=tmp_path, access_token="h" * 32, mcp_access_token="m" * 32)
+    with TestClient(create_app(settings), base_url="http://localhost") as client:
+        client.headers["authorization"] = "Bearer " + "h" * 32
+        seeded = _seed_project_model_task_experiment(client, tmp_path)
+        original = _install_fast_worker(tmp_path)
+        runs = f"/api/v1/experiments/{seeded['experiment_id']}/runs"
+        try:
+            smoke = client.post(runs, json={"kind": "smoke"}).json()
+            assert _wait_terminal(client, smoke["id"])["status"] == "completed"
+            spoof = {"authorization": "Bearer " + "m" * 32, "X-Orbit-Actor": "gui"}
+            pending = client.post(runs, headers=spoof, json={
+                "kind": "train", "created_by": "gui", "approve": True,
+            }).json()
+            assert pending["created_by"] == "mcp"
+            assert pending["status"] == "pending_approval"
+            token = client.get("/api/v1/approvals").json()[0]["approval_token"]
+            assert token not in client.get("/api/v1/approvals", headers=spoof).text
+            for action in ("approve", "reject"):
+                response = client.post(f"/api/v1/runs/{pending['id']}/{action}", headers=spoof,
+                                       json={"actor": "gui"})
+                assert response.status_code == 403
+        finally:
+            service.ExperimentService._build_engine_argv = original

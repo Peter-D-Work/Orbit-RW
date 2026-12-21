@@ -326,7 +326,8 @@ def test_mcp_e2e_workflow_approval_metrics_audit_and_events(client, tmp_path: Pa
         assert pending["created_by"] == "mcp"
         approval_meta = pending["spec_snapshot"]["_approval"]
         assert approval_meta["status"] == "pending"
-        token = approval_meta["token"]
+        assert "token" not in approval_meta
+        token = client.get("/api/v1/approvals").json()[0]["approval_token"]
         assert isinstance(token, str) and len(token) >= 16
 
         # Approvals queue exposes the pending run.
@@ -408,7 +409,7 @@ def test_mcp_e2e_workflow_approval_metrics_audit_and_events(client, tmp_path: Pa
     assert sse_resp.headers["content-type"].startswith("text/event-stream")
     assert "event:" in sse_resp.text and "data:" in sse_resp.text
 
-    with client.websocket_connect("/api/v1/events/ws?after_seq=0") as ws:
+    with client.websocket_connect("ws://localhost/api/v1/events/ws?after_seq=0") as ws:
         frame = ws.receive_json()
         assert "seq" in frame and "type" in frame and "payload" in frame
 

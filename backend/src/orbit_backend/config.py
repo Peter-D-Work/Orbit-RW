@@ -46,6 +46,7 @@ class Settings:
     workspace: Path
     bind_host: str = DEFAULT_BIND_HOST
     access_token: str | None = None
+    mcp_access_token: str | None = None
     engine_python: Path | None = None
     engine_root: Path | None = None
     engine_check_timeout_s: float = DEFAULT_ENGINE_CHECK_TIMEOUT_S
@@ -59,6 +60,9 @@ class Settings:
             raise ConfigError(
                 f"ORW_ACCESS_TOKEN must be at least {MIN_TOKEN_LENGTH} characters and contain no whitespace"
             )
+        mcp = self.mcp_access_token
+        if mcp is not None and (mcp == token or len(mcp) < MIN_TOKEN_LENGTH or any(c.isspace() for c in mcp)):
+            raise ConfigError("ORW_MCP_TOKEN must be distinct, sufficiently long and without whitespace")
         if self.engine_check_timeout_s <= 0:
             raise ConfigError("ORBIT_ENGINE_CHECK_TIMEOUT_S must be positive")
 
@@ -103,6 +107,7 @@ class Settings:
         return cls(
             workspace=Path(workspace).expanduser().resolve(),
             bind_host=source.get("ORBIT_HOST") or DEFAULT_BIND_HOST,
+            mcp_access_token=(source.get("ORW_MCP_TOKEN") or "").strip() or None,
             access_token=(source.get("ORW_ACCESS_TOKEN") or "").strip() or None,
             # Keep symlinks intact so venv bin/python still discovers its pyvenv.cfg.
             engine_python=(

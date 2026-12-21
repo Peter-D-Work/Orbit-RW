@@ -729,7 +729,7 @@ def test_approve_run_enforces_capability_gate_when_capabilities_missing(
     assert pending.status_code == 201, pending.text
     pending_run = pending.json()
     assert pending_run["status"] == "pending_approval"
-    token = pending_run["spec_snapshot"]["_approval"]["token"]
+    token = next(i["approval_token"] for i in client.get("/api/v1/approvals").json() if i["run_id"] == pending_run["id"])
 
     started: list[Any] = []
     monkeypatch.setattr(
@@ -1214,7 +1214,7 @@ def test_unified_preflight_gate_blocks_approve_run(
     assert pending.status_code == 201, pending.text
     pending_run = pending.json()
     assert pending_run["status"] == "pending_approval"
-    token = pending_run["spec_snapshot"]["_approval"]["token"]
+    token = next(i["approval_token"] for i in client.get("/api/v1/approvals").json() if i["run_id"] == pending_run["id"])
 
     with session_scope(client.app.state.session_factory) as session:
         row = Repository(session, ExperimentRun).get(pending_run["id"])

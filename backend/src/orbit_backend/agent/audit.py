@@ -31,6 +31,8 @@ _READ_ONLY_POST_SUFFIXES = (
 
 def resolve_actor(request: Request, *, fallback: CreatedBy = "gui") -> CreatedBy:
     """Resolve ``gui|cli|mcp`` actor from ``X-Orbit-Actor`` header or fallback."""
+    if getattr(request.state, "authenticated_actor", None) == "mcp":
+        return "mcp"
     header = request.headers.get("x-orbit-actor", "").strip().lower()
     if header in VALID_ACTORS:
         return cast(CreatedBy, header)

@@ -345,7 +345,7 @@ def test_approve_run_rejects_unknown_algorithm_key_and_writes_spec_on_valid_prof
     assert pending.status_code == 201, pending.text
     pending_run = pending.json()
     assert pending_run["status"] == "pending_approval"
-    token = pending_run["spec_snapshot"]["_approval"]["token"]
+    token = next(i["approval_token"] for i in client.get("/api/v1/approvals").json() if i["run_id"] == pending_run["id"])
 
     # Mutate stored snapshot to simulate an unsupported hyperparameter key before approval.
     with session_scope(client.app.state.session_factory) as session:
@@ -384,7 +384,7 @@ def test_approve_run_rejects_unknown_algorithm_key_and_writes_spec_on_valid_prof
         headers={"X-Orbit-Actor": "mcp"},
         json={"kind": "train", "created_by": "mcp"},
     ).json()
-    token_ok = pending_ok["spec_snapshot"]["_approval"]["token"]
+    token_ok = next(i["approval_token"] for i in client.get("/api/v1/approvals").json() if i["run_id"] == pending_ok["id"])
 
     approved_ok = client.post(
         f"/api/v1/runs/{pending_ok['id']}/approve",
