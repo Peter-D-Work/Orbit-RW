@@ -139,10 +139,19 @@ def get_experiment(experiment_id: str, request: Request) -> ExperimentSpec:
         return _service(request, session).get_experiment(experiment_id)
 
 
+def _public_run(run: ExperimentRun) -> ExperimentRun:
+    snapshot = dict(run.spec_snapshot)
+    if "_approval" in snapshot:
+        approval = dict(snapshot["_approval"])
+        approval.pop("token", None)
+        snapshot["_approval"] = approval
+    return run.model_copy(update={"spec_snapshot": snapshot})
+
+
 @router.get("/experiments/{experiment_id}/runs", response_model=list[ExperimentRun])
 def list_runs(experiment_id: str, request: Request) -> list[ExperimentRun]:
     with session_scope(request.app.state.session_factory) as session:
-        return _service(request, session).list_runs(experiment_id)
+        return [_public_run(run) for run in _service(request, session).list_runs(experiment_id)]
 
 
 @router.post("/experiments/{experiment_id}/runs", status_code=201, response_model=ExperimentRun)
@@ -200,7 +209,7 @@ def create_run(experiment_id: str, body: RunCreateIn, request: Request) -> Exper
                     "kind": run.kind,
                 },
             )
-        return run
+        return _public_run(run)
 
 
 @router.post("/runs/{run_id}/approve", response_model=ExperimentRun)
@@ -232,13 +241,13 @@ def approve_run(
                 "experiment_id": run.experiment_spec_id,
                 "run_id": run.id,
                 "status": run.status,
-                "decision": "approved",
+                "decision": "failed" if run.status == "failed" else "approved",
             },
-            status="approved",
+            status="failed" if run.status == "failed" else "approved",
             event_bus=bus,
             request=request,
         )
-        if bus is not None:
+        if bus is not None and run.status != "failed":
             bus.publish(
                 "approval.approved",
                 {
@@ -249,7 +258,7 @@ def approve_run(
                     "actor": actor,
                 },
             )
-        return run
+        return _public_run(run)
 
 
 @router.post("/runs/{run_id}/reject", response_model=ExperimentRun)
@@ -298,7 +307,7 @@ def reject_run(
                     "reason": reason,
                 },
             )
-        return run
+        return _public_run(run)
 
 
 @router.post("/runs/{run_id}/pause", response_model=PauseOut)
@@ -320,7 +329,7 @@ def pause_run(run_id: str, request: Request) -> PauseOut:
         )
         if bus is not None:
             bus.publish("run.status", {"run_id": run.id, "status": run.status, "actor": actor})
-        return PauseOut(run=run, warning=result["warning"])
+        return PauseOut(run=_public_run(run), warning=result["warning"])
 
 
 @router.post("/runs/{run_id}/resume", response_model=ExperimentRun)
@@ -356,7 +365,7 @@ def resume_run(
         )
         if bus is not None:
             bus.publish("run.status", {"run_id": run.id, "status": run.status, "actor": actor})
-        return run
+        return _public_run(run)
 
 
 @router.post("/runs/{run_id}/stop", response_model=ExperimentRun)
@@ -377,19 +386,20 @@ def stop_run(run_id: str, request: Request) -> ExperimentRun:
         )
         if bus is not None:
             bus.publish("run.status", {"run_id": run.id, "status": run.status, "actor": actor})
-        return run
+        return _public_run(run)
 
 
 @router.get("/runs/{run_id}")
 def get_run(run_id: str, request: Request) -> ExperimentRun:
     with session_scope(request.app.state.session_factory) as session:
-        return _service(request, session).get_run(run_id)
+        return _public_run(_service(request, session).get_run(run_id))
 
 
 @router.get("/runs/{run_id}/metrics")
 def get_run_metrics(run_id: str, request: Request) -> dict[str, Any]:
     with session_scope(request.app.state.session_factory) as session:
-        return _service(request, session).run_metrics(run_id)
+        result = _service(request, session).run_metrics(run_id)
+        return {**result, "run": _public_run(result["run"])}
 
 
 @router.get("/runs/{run_id}/checkpoints", response_model=list[Checkpoint])

@@ -56,6 +56,8 @@ class OrbitApiClient:
         timeout: float = 30.0,
     ) -> None:
         self._actor: Actor = actor
+        if actor == "mcp" and access_token is None:
+            access_token = os.environ.get("ORW_MCP_TOKEN") or None
         self._access_token = access_token if access_token is not None else os.environ.get("ORW_ACCESS_TOKEN")
         resolved_base = (base_url or os.environ.get("ORBIT_API_URL") or "http://127.0.0.1:8000").rstrip("/")
         self._owns_client = http_client is None

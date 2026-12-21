@@ -4,8 +4,8 @@ Implements the controls in docs/architecture/security-and-reliability.md section
 - ``Host`` must be a strictly well-formed, allowed name (blocks DNS rebinding).
 - ``Origin`` when present must be a strictly well-formed, allowed origin.
 - ``Sec-Fetch-Site: cross-site`` requests are rejected.
-- When ``ORW_ACCESS_TOKEN`` is configured, every route except ``/health`` requires
-  ``Authorization: Bearer <token>``, compared in constant time.
+- When either ``ORW_ACCESS_TOKEN`` or ``ORW_MCP_TOKEN`` is configured, every route except ``/health`` requires
+  ``Authorization: Bearer <token>``, compared in constant time. Configure both for\n  separate human and MCP access. Give the MCP process only ``ORW_MCP_TOKEN``.
 - Responses carry ``X-Content-Type-Options: nosniff`` and ``Cache-Control: no-store``.
 """
 
@@ -17,7 +17,7 @@ from hmac import compare_digest
 from typing import Any
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, WebSocket
 from fastapi.responses import JSONResponse, Response
 
 from orbit_backend.config import Settings
@@ -76,7 +76,7 @@ def origin_host_name(origin: str) -> str | None:
     return host.lower()
 
 
-def _reject_reason(request: Request, settings: Settings) -> Response | None:
+def reject_reason(request: Request | WebSocket, settings: Settings) -> Response | None:
     host = host_name_from_header(request.headers.get("host", ""))
     if host is None or host not in settings.allowed_hosts:
         return error_response(403, "HOST_NOT_ALLOWED", "Host header is not allowed")
@@ -90,13 +90,17 @@ def _reject_reason(request: Request, settings: Settings) -> Response | None:
     if request.headers.get("sec-fetch-site", "").strip().lower() == "cross-site":
         return error_response(403, "CROSS_SITE_REQUEST", "Cross-site requests are not allowed")
 
-    token = settings.access_token
-    if token is not None and request.url.path not in PUBLIC_PATHS:
+    if request.url.path not in PUBLIC_PATHS:
         scheme, _, value = request.headers.get("authorization", "").partition(" ")
-        authorized = scheme.lower() == "bearer" and compare_digest(
-            value.strip().encode("utf-8"), token.encode("utf-8")
-        )
-        if not authorized:
+
+        def matches(token: str | None) -> bool:
+            return bool(token) and scheme.lower() == "bearer" and compare_digest(
+                value.strip().encode(), str(token).encode()
+            )
+
+        if matches(settings.mcp_access_token):
+            request.state.authenticated_actor = "mcp"
+        elif (settings.access_token or settings.mcp_access_token) and not matches(settings.access_token):
             return error_response(
                 401,
                 "UNAUTHORIZED",
@@ -112,7 +116,7 @@ def install_security(app: FastAPI, settings: Settings) -> None:
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
-        response = _reject_reason(request, settings)
+        response = reject_reason(request, settings)
         if response is None:
             response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"

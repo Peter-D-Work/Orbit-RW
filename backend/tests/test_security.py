@@ -135,3 +135,22 @@ def test_token_with_whitespace_is_rejected(settings) -> None:  # type: ignore[no
         Settings(workspace=settings.workspace, access_token="x" * 16 + " ")
     with pytest.raises(ConfigError):
         Settings(workspace=settings.workspace, access_token="ab cd" * 4)
+
+
+
+def test_mcp_credential_and_ws(settings):
+    from starlette.websockets import WebSocketDisconnect
+
+    guarded = Settings(workspace=settings.workspace, access_token=TOKEN, mcp_access_token="m" * 32)
+    with TestClient(create_app(guarded), base_url="http://localhost") as client:
+        headers = {"authorization": "Bearer " + "m" * 32, "X-Orbit-Actor": "gui"}
+        for decision in ["approve", "reject"]:
+            response = client.post(f"/api/v1/runs/fake/{decision}", headers=headers, json={"actor": "gui"})
+            assert response.status_code == 403
+            assert response.json()["error"]["code"] == "APPROVAL_FORBIDDEN"
+        for bad in [{}, {**headers, "origin": "https://foreign.example"}, {**headers, "host": "evil.example"}]:
+            with pytest.raises(WebSocketDisconnect):
+                with client.websocket_connect("ws://localhost/api/v1/events/ws", headers=bad):
+                    pytest.fail("accepted unauthorized connection")
+        with client.websocket_connect("ws://localhost/api/v1/events/ws", headers=headers) as socket:
+            assert socket.receive_json()

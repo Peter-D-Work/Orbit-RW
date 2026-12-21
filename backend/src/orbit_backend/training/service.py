@@ -59,6 +59,7 @@ from orbit_backend.training.errors import (
     CheckpointNotFound,
     ExperimentNotFound,
     InvalidApprovalToken,
+    GpuLocked,
     InvalidRunTransition,
     RunNotFound,
     SmokeGateError,
@@ -442,6 +443,16 @@ class ExperimentService:
         assert refreshed is not None
         return refreshed
 
+    def _decide_pending(self, run_id: str, status: str, snapshot: dict[str, Any]) -> ExperimentRun:
+        table = Repository(self._session, ExperimentRun).table
+        result = self._session.execute(
+            table.update().where(table.c.id == run_id, table.c.status == "pending_approval")
+            .values(status=status, spec_snapshot=snapshot, updated_at=utcnow())
+        )
+        if result.rowcount != 1:
+            raise InvalidRunTransition("approval already decided")
+        return self.get_run(run_id)
+
     def approve_run(
         self,
         run_id: str,
@@ -460,21 +471,10 @@ class ExperimentService:
         snapshot = dict(run.spec_snapshot)
         approval = dict(snapshot.get("_approval") or {})
         expected_token = approval.get("token")
-        if approval_token is not None:
-            if not expected_token or not compare_digest(
-                approval_token.encode("utf-8"), str(expected_token).encode("utf-8")
-            ):
-                raise InvalidApprovalToken("approval token is invalid")
-
-        approval.update(
-            {
-                "status": "approved",
-                "decided_by": actor,
-                "decided_at": utcnow().isoformat(),
-                "comment": comment,
-            }
-        )
-        snapshot["_approval"] = approval
+        if not approval_token or not expected_token or not compare_digest(
+            approval_token.encode(), str(expected_token).encode()
+        ):
+            raise InvalidApprovalToken("approval token is invalid")
 
         output_dir = self._run_output_dir(spec.project_id, spec.id, run.id)
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -501,19 +501,23 @@ class ExperimentService:
             backend_id=snapshot.get("backend_id", spec.backend_id),
         )
         if rejection is not None:
+            snapshot["_approval"] = {**approval, "status": "preflight_failed"}
+            self._decide_pending(run.id, "failed", snapshot)
             self._apply_rejection_payload(snapshot=snapshot, output_dir=output_dir, rejection=rejection)
-            Repository(self._session, ExperimentRun).update(
-                run.id,
-                status="failed",
-                spec_snapshot=snapshot,
-                updated_at=utcnow(),
-            )
-            self._session.commit()
-            refreshed = Repository(self._session, ExperimentRun).get(run.id)
-            assert refreshed is not None
-            return refreshed
+            return Repository(self._session, ExperimentRun).update(run.id, spec_snapshot=snapshot)
 
         resume_data = self._validate_resume_checkpoint(spec, snapshot, run.resume_checkpoint_id, run.parent_run_id)
+        approval.update(
+            {
+                "status": "approved",
+                "decided_by": actor,
+                "decided_at": utcnow().isoformat(),
+                "comment": comment,
+            }
+        )
+        snapshot["_approval"] = approval
+
+        self._decide_pending(run.id, "starting", snapshot)
         resume_raw = None
         if resume_data is not None:
             resume_in_output = output_dir / "resume_checkpoint.pt"
@@ -561,7 +565,14 @@ class ExperimentService:
                 output_dir=output_dir,
                 env=env,
             )
+        except GpuLocked:
+            Repository(self._session, ExperimentRun).update(
+                run.id, status="pending_approval", spec_snapshot=run.spec_snapshot, updated_at=utcnow(),
+            )
+            self._session.commit()
+            raise
         except Exception as exc:
+            approval["status"] = "failed"
             Repository(self._session, ExperimentRun).update(
                 run.id,
                 status="failed",
@@ -600,13 +611,7 @@ class ExperimentService:
             }
         )
         snapshot["_approval"] = approval
-        updated = Repository(self._session, ExperimentRun).update(
-            run.id,
-            status="stopped",
-            spec_snapshot=snapshot,
-            updated_at=utcnow(),
-        )
-        return updated
+        return self._decide_pending(run.id, "stopped", snapshot)
 
     def pause_run(self, run_id: str) -> dict[str, Any]:
         run = self.get_run(run_id)
