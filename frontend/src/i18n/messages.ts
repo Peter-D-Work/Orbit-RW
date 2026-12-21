@@ -292,6 +292,8 @@ export const zh = {
   "Smoke run, formal training, live curves, and experiment compare.": "短试跑、正式训练、实时曲线与实验对比。",
   "Loading training studio…": "正在加载训练工作台…",
   "Create experiment": "创建实验",
+  "Algorithm": "算法",
+  "Failed to list algorithm profiles": "无法获取算法配置",
   "Copies the task revision scene into the run snapshot. No separate environment config.": "会把任务修订中的场景复制进运行快照，不另建环境配置。",
   "Num envs": "并行环境数",
   "Max iterations": "最大迭代数",

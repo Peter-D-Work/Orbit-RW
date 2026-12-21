@@ -152,6 +152,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "task_revision_id": {"type": "string"},
                 "backend_id": {"type": "string", "enum": ["mujoco_cpu", "mjlab_warp"], "default": "mjlab_warp"},
                 "algorithm_profile_id": {"type": "string", "default": "ppo_default"},
+                "algorithm": {"type": "string"},
                 "num_envs": {"type": "integer", "default": 512},
                 "max_iterations": {"type": "integer", "default": 1000},
                 "save_interval": {"type": "integer", "default": 50},

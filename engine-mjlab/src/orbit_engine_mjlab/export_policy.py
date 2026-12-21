@@ -315,7 +315,10 @@ def main(argv: list[str] | None = None) -> int:
         if output_dir != smoke.output_dir.resolve():
             raise SpecRejected("PATH_ESCAPE", "CLI --output-dir must equal spec.output_dir", str(output_dir))
         output_dir.mkdir(parents=True, exist_ok=True)
-        result = run_export(smoke=smoke, raw=raw, output_dir=output_dir)
+        from orbit_engine_mjlab.algorithms.registry import get_adapter_for_payload
+
+        adapter = get_adapter_for_payload(smoke.algorithm)
+        result = adapter.export(smoke=smoke, raw=raw, output_dir=output_dir)
         _atomic_write_json(output_dir / "result.json", result)
         print(json.dumps(result, ensure_ascii=True), flush=True)
         return EXIT_OK

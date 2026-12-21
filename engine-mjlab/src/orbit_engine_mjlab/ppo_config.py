@@ -13,17 +13,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from orbit_engine_mjlab.algorithms.registry import (
+    IMPLEMENTED_ALGORITHM_KINDS,
+    PPO_HYPERPARAMETER_KEYS,
+    REGISTERED_ALGORITHM_KINDS,
+    require_implemented,
+    resolve_algorithm_kind,
+)
 from orbit_engine_mjlab.smoke_spec import SpecRejected
 
-SUPPORTED_ALGORITHM_KINDS: frozenset[str] = frozenset({"rsl_rl_ppo"})
-SUPPORTED_PPO_HYPERPARAMETERS: frozenset[str] = frozenset(
-    {
-        "learning_rate",
-        "num_steps_per_env",
-        "clip_param",
-        "actor_hidden_dims", "critic_hidden_dims", "activation", "obs_normalization",
-    }
-)
+SUPPORTED_ALGORITHM_KINDS: frozenset[str] = REGISTERED_ALGORITHM_KINDS
+SUPPORTED_PPO_HYPERPARAMETERS: frozenset[str] = PPO_HYPERPARAMETER_KEYS
 _ALLOWED_ALGORITHM_TOP_KEYS: frozenset[str] = frozenset(
     {
         "id",
@@ -193,15 +193,12 @@ def validate_algorithm_profile(
             "algorithm.id",
         )
 
-    algo_kind = algorithm_payload.get("algorithm")
-    if algo_kind is None:
-        algo_kind = DEFAULT_ALGORITHM_KIND
-    elif not isinstance(algo_kind, str) or algo_kind not in SUPPORTED_ALGORITHM_KINDS:
-        raise SpecRejected(
-            "UNSUPPORTED_BY_ENGINE",
-            f"mjlab engine does not support algorithm '{algo_kind}'",
-            "algorithm.algorithm",
-        )
+    algo_kind = resolve_algorithm_kind(algorithm_payload)
+    if algo_kind not in IMPLEMENTED_ALGORITHM_KINDS:
+        from orbit_engine_mjlab.algorithms.distillation import DistillationAdapter
+
+        DistillationAdapter().validate_config(algorithm_payload)
+        require_implemented(algo_kind)
 
     hparams = algorithm_payload.get("hyperparameters")
     if hparams is None:

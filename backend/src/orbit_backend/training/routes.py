@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from orbit_backend.agent.audit import record_audit, resolve_actor
 from orbit_backend.db.engine import session_scope
 from orbit_backend.domain import Checkpoint, CreatedBy, ExperimentRun, ExperimentSpec, RunKind
+from orbit_backend.training.algorithms import list_registered_algorithms
 from orbit_backend.training.errors import TrainingError
 from orbit_backend.training.service import ExperimentService
 
@@ -24,6 +25,7 @@ class ExperimentCreateIn(BaseModel):
     task_revision_id: str
     backend_id: Literal["mujoco_cpu", "mjlab_warp"] = "mjlab_warp"
     algorithm_profile_id: str = "ppo_default"
+    algorithm: str | None = None
     num_envs: int = Field(default=512, ge=1, le=65536)
     max_iterations: int = Field(default=1000, ge=1)
     save_interval: int = Field(default=50, ge=1)
@@ -98,6 +100,17 @@ def _service(request: Request, session: Any) -> ExperimentService:
     )
 
 
+@router.get("/algorithm-profiles")
+def list_algorithm_profiles(request: Request) -> dict[str, Any]:
+    with session_scope(request.app.state.session_factory) as session:
+        profiles = _service(request, session).list_algorithm_profiles()
+        return {
+            "algorithm": [item["algorithm"] for item in list_registered_algorithms()],
+            "registry": list_registered_algorithms(),
+            "profiles": profiles,
+        }
+
+
 @router.get("/projects/{project_id}/experiments", response_model=list[ExperimentSpec])
 def list_experiments(project_id: str, request: Request) -> list[ExperimentSpec]:
     with session_scope(request.app.state.session_factory) as session:
@@ -116,6 +129,7 @@ def create_experiment(project_id: str, body: ExperimentCreateIn, request: Reques
             task_revision_id=body.task_revision_id,
             backend_id=body.backend_id,
             algorithm_profile_id=body.algorithm_profile_id,
+            algorithm=body.algorithm,
             num_envs=body.num_envs,
             max_iterations=body.max_iterations,
             save_interval=body.save_interval,

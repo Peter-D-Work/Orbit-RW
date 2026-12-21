@@ -93,6 +93,11 @@ test("dashboard scopes runs to the revision and compares the selected curves", a
       checkpoint: { id: "ckpt_" + i, iteration: 12000 + i },
     })));
     if (path.endsWith("/evaluations")) return ok([]);
+    if (path.endsWith("/algorithm-profiles")) return ok({
+      algorithm: ["rsl_rl_ppo", "distillation"],
+      registry: [],
+      profiles: [{ id: "ppo_default", algorithm: "rsl_rl_ppo", hyperparameters: {}, implemented: true }],
+    });
     if (path.endsWith("/experiments")) return ok(experiments);
     if (path.endsWith("/runs")) return ok(runs);
     if (path.endsWith("/metrics")) {

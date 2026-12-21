@@ -25,7 +25,7 @@
 | `TaskDefinition` | 训练任务逻辑容器 | `project_id` |
 | `TaskRevision` | 不可变 MDP 配置（Commands/Obs/Act/Rewards/Terms/Rand/Curr） | `task_id`, `parent_revision_id` |
 | `SimulationBackend` | 仿真后端配置描述（`mujoco_cpu`, `mjlab_warp` 等） | — |
-| `AlgorithmProfile` | RL 算法与超参配置（如 `rsl_rl_ppo`） | — |
+| `AlgorithmProfile` | RL 算法与超参配置。`algorithm` 为 Registry 种类字段（`rsl_rl_ppo` / `distillation`） | — |
 | `ExperimentSpec` | 可复用的实验配方：`ModelRevision + TaskRevision + Algorithm + Backend` | 四大组件 ID |
 | `ExperimentRun` | 一次具体执行记录（Smoke 或 Train），含状态机、进度与环境快照 | `experiment_spec_id`, `parent_run_id?`, `resume_checkpoint_id?` |
 | `Checkpoint` | 训练产出的权重快照（`.pt`），含迭代数、指标与完整性哈希 | `run_id`, `artifact_id` |
@@ -110,8 +110,8 @@ class SimulationBackend(BaseModel):
 
 class AlgorithmProfile(BaseModel):
     id: str
-    algorithm: Literal["rsl_rl_ppo"]
-    hyperparameters: dict[str, Any]  # learning_rate, num_steps_per_env, clip_param, ...
+    algorithm: str  # registry kind: rsl_rl_ppo | distillation
+    hyperparameters: dict[str, Any]  # per-algorithm config; PPO and Distillation keys differ
 
 
 class ExperimentSpec(BaseModel):

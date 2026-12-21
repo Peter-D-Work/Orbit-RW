@@ -48,6 +48,7 @@ from orbit_backend.tasks.binding import (
 from orbit_backend.tasks.registry import TASK_SECTIONS
 from orbit_backend.tasks.scene import TaskScene, scene_to_hash_dict
 from orbit_backend.tasks.validate import validate_task_against_model
+from orbit_backend.training.algorithms import list_registered_algorithms
 from orbit_backend.training.capabilities import (
     CapabilityRejection,
     check_algorithm_profile,
@@ -144,6 +145,7 @@ class ExperimentService:
         task_revision_id: str,
         backend_id: Literal["mujoco_cpu", "mjlab_warp"] = "mjlab_warp",
         algorithm_profile_id: str = DEFAULT_ALGORITHM_ID,
+        algorithm: str | None = None,
         num_envs: int = 512,
         max_iterations: int = 1000,
         save_interval: int = 50,
@@ -165,6 +167,10 @@ class ExperimentService:
         algo = Repository(self._session, AlgorithmProfile).get(algorithm_profile_id)
         if algo is None:
             raise TrainingConfigError(f"algorithm profile not found: {algorithm_profile_id}")
+        if algorithm is not None and algorithm != algo.algorithm:
+            raise TrainingConfigError(
+                f"algorithm '{algorithm}' does not match profile '{algorithm_profile_id}'"
+            )
         if model_rev.compiled_mjcf_artifact_id is None:
             raise TrainingConfigError("model revision has no compiled MJCF artifact")
 
@@ -185,6 +191,17 @@ class ExperimentService:
             seed=seed,
         )
         return Repository(self._session, ExperimentSpec).add(spec)
+
+    def list_algorithm_profiles(self) -> list[dict[str, Any]]:
+        profiles = Repository(self._session, AlgorithmProfile).find(limit=10_000)
+        registry = {item["algorithm"]: item for item in list_registered_algorithms()}
+        listed: list[dict[str, Any]] = []
+        for profile in profiles:
+            payload = profile.model_dump(mode="json")
+            kind = registry.get(profile.algorithm)
+            payload["implemented"] = bool(kind["implemented"]) if kind is not None else False
+            listed.append(payload)
+        return listed
 
     def list_runs(self, experiment_id: str) -> list[ExperimentRun]:
         self.get_experiment(experiment_id)

@@ -119,6 +119,20 @@ def student_observation_fields(task: TaskRevision) -> list[TaskComponentRef]:
     return list(task.observations)
 
 
+def contract_field_names(contract: ObservationContract) -> frozenset[str]:
+    """Return ObservationContract.fields[].name values. Never vector indices."""
+    return frozenset(field.name for field in contract.fields if field.name)
+
+
+def observation_contract_field_index(task: TaskRevision) -> dict[str, frozenset[str]]:
+    """Map contract_id to the field names declared on that contract."""
+    return {
+        contract.contract_id: contract_field_names(contract)
+        for contract in resolve_observation_contracts(task)
+        if contract.contract_id
+    }
+
+
 def policy_input_contract(
     task: TaskRevision | dict[str, Any],
     *,
