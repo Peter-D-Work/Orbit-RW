@@ -89,6 +89,7 @@ def validate_task_against_model(
     *,
     plugins_root: Path | None = None,
     role_binding: Any | None = None,
+    expert_rule_config: dict[str, Any] | None = None,
 ) -> TaskValidationResult:
     """Validate a task revision against an extracted model structure tree."""
     diagnostics: list[ValidationItem] = []
@@ -190,6 +191,8 @@ def validate_task_against_model(
         reward_names=reward_names,
         student_dim=obs_dim,
     )
+    if expert_rule_config is not None:
+        diagnostics.extend(validate_expert_rule_config(task, expert_rule_config))
 
     if (
         action_dim > 0
@@ -1084,6 +1087,16 @@ def _validate_heterogeneous_observations(
     if task.action_contracts:
         validate_action_contracts(list(task.action_contracts), diagnostics=diagnostics)
     return contract_summaries(contracts, dimensions)
+
+
+def validate_expert_rule_config(
+    task: TaskRevision,
+    config: dict[str, Any] | None,
+) -> list[ValidationItem]:
+    """Hook: validate expert rules against ObservationContract.fields[].name."""
+    from orbit_backend.tasks.expert_rules import validate_expert_rules
+
+    return validate_expert_rules(config, task)
 
 
 def diagnostics_as_structure_items(items: list[ValidationItem]) -> list[Diagnostic]:

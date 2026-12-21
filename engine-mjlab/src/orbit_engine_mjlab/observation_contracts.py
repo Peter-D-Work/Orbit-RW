@@ -309,6 +309,27 @@ def student_input_contract(task_revision: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def contract_field_names(contract: dict[str, Any]) -> frozenset[str]:
+    """Return ObservationContract fields[].name values. Never vector indices."""
+    names: set[str] = set()
+    for field in contract.get("fields") or []:
+        if isinstance(field, dict):
+            name = str(field.get("name") or "").strip()
+            if name:
+                names.add(name)
+    return frozenset(names)
+
+
+def observation_contract_field_index(task_revision: dict[str, Any]) -> dict[str, frozenset[str]]:
+    """Map contract_id to the field names declared on that contract."""
+    index: dict[str, frozenset[str]] = {}
+    for contract in resolve_observation_contracts(task_revision):
+        contract_id = str(contract.get("contract_id") or "").strip()
+        if contract_id:
+            index[contract_id] = contract_field_names(contract)
+    return index
+
+
 def policy_input_contract(task_revision: dict[str, Any], *, policy_id: str) -> dict[str, Any]:
     contracts = validate_observation_bundle(task_revision)
     for contract in contracts:

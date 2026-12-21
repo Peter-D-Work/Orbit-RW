@@ -1,0 +1,417 @@
+"""CPU-safe Expert Selection and Expert Mask execution.
+
+Must never import torch, mjlab, or warp. Rules read observation field names
+from Observation Contracts. This module does not train a student, and it does
+not implement a learnable Gating Network or Action Mask.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from orbit_engine_mjlab.observation_contracts import observation_contract_field_index
+from orbit_engine_mjlab.smoke_spec import SpecRejected
+
+THRESHOLD_OPS = frozenset({"gt", "gte", "lt", "lte", "eq"})
+CONDITION_TYPES = frozenset({"threshold", "range", "boolean", "and", "or"})
+NO_MATCH_STRATEGIES = frozenset({"none", "reject", "fallback"})
+FORBIDDEN_INDEX_KEYS = frozenset({"index", "vector_index", "obs_index", "slice"})
+
+
+def validate_expert_rule_config(
+    config: dict[str, Any] | None,
+    task_revision: dict[str, Any],
+) -> dict[str, Any]:
+    """Refuse startup when the rule config is missing, incomplete, or names unknown fields."""
+    if not isinstance(config, dict):
+        raise SpecRejected(
+            "EXPERT_RULE_INVALID_CONFIG",
+            "expert rule config must be an object",
+            "expert_rules",
+        )
+    field_index = observation_contract_field_index(task_revision)
+    _validate_no_match_policy(config.get("no_match_policy"))
+    experts = config.get("experts")
+    if not isinstance(experts, list) or not experts:
+        raise SpecRejected(
+            "EXPERT_RULE_INVALID_CONFIG",
+            "experts must be a non-empty list",
+            "expert_rules.experts",
+        )
+    seen_ids: set[str] = set()
+    for index, expert in enumerate(experts):
+        target = f"expert_rules.experts[{index}]"
+        if not isinstance(expert, dict):
+            raise SpecRejected("EXPERT_RULE_INVALID_CONFIG", "expert entry must be an object", target)
+        expert_id = str(expert.get("expert_id") or "").strip()
+        if not expert_id:
+            raise SpecRejected("EXPERT_RULE_INVALID_CONFIG", "expert_id is required", f"{target}.expert_id")
+        if expert_id in seen_ids:
+            raise SpecRejected(
+                "EXPERT_RULE_INVALID_CONFIG",
+                f"duplicate expert_id {expert_id!r}",
+                f"{target}.expert_id",
+            )
+        seen_ids.add(expert_id)
+        priority = expert.get("priority")
+        if isinstance(priority, bool) or not isinstance(priority, int):
+            raise SpecRejected(
+                "EXPERT_RULE_INVALID_CONFIG",
+                "priority must be an integer; higher values win",
+                f"{target}.priority",
+            )
+        contract_id = str(expert.get("observation_contract_id") or "").strip()
+        if not contract_id:
+            raise SpecRejected(
+                "EXPERT_RULE_MISSING_CONTRACT",
+                "observation_contract_id is required so the rule names a contract",
+                f"{target}.observation_contract_id",
+            )
+        if contract_id not in field_index:
+            raise SpecRejected(
+                "EXPERT_RULE_UNKNOWN_CONTRACT",
+                f"observation contract {contract_id!r} is not declared",
+                f"{target}.observation_contract_id",
+            )
+        if "selection" not in expert:
+            raise SpecRejected(
+                "EXPERT_RULE_INVALID_CONFIG",
+                "selection condition is required",
+                f"{target}.selection",
+            )
+        _validate_condition(
+            expert.get("selection"),
+            default_contract_id=contract_id,
+            field_index=field_index,
+            target=f"{target}.selection",
+        )
+        if "mask" in expert:
+            _validate_condition(
+                expert.get("mask"),
+                default_contract_id=contract_id,
+                field_index=field_index,
+                target=f"{target}.mask",
+            )
+    policy = config.get("no_match_policy")
+    if isinstance(policy, dict) and str(policy.get("strategy") or "") == "fallback":
+        fallback_id = str(policy.get("fallback_expert_id") or "").strip()
+        if fallback_id not in seen_ids:
+            raise SpecRejected(
+                "EXPERT_RULE_INVALID_CONFIG",
+                f"fallback expert {fallback_id!r} is not declared",
+                "expert_rules.no_match_policy.fallback_expert_id",
+            )
+    return dict(config)
+
+
+def execute_expert_rules(
+    config: dict[str, Any],
+    samples: list[dict[str, Any]],
+    task_revision: dict[str, Any],
+) -> dict[str, Any]:
+    """Select experts, evaluate per-teacher masks, and report Mask Coverage."""
+    validated = validate_expert_rule_config(config, task_revision)
+    experts = list(validated["experts"])
+    policy = dict(validated["no_match_policy"])
+    selections: list[str | None] = []
+    masks: dict[str, list[bool]] = {str(expert["expert_id"]): [] for expert in experts}
+
+    for sample_index, sample in enumerate(samples):
+        if not isinstance(sample, dict):
+            raise SpecRejected(
+                "EXPERT_RULE_INVALID_SAMPLE",
+                "each sample must be an object keyed by observation contract id",
+                f"samples[{sample_index}]",
+            )
+        matched: list[dict[str, Any]] = []
+        for expert in experts:
+            expert_id = str(expert["expert_id"])
+            default_contract_id = str(expert["observation_contract_id"])
+            selected = _evaluate_condition(
+                expert["selection"],
+                sample=sample,
+                default_contract_id=default_contract_id,
+                target=f"samples[{sample_index}].{expert_id}.selection",
+            )
+            mask_condition = expert["mask"] if "mask" in expert else expert["selection"]
+            masked = _evaluate_condition(
+                mask_condition,
+                sample=sample,
+                default_contract_id=default_contract_id,
+                target=f"samples[{sample_index}].{expert_id}.mask",
+            )
+            masks[expert_id].append(masked)
+            if selected:
+                matched.append(expert)
+        selections.append(_select_expert(matched, policy=policy, sample_index=sample_index))
+
+    sample_count = len(samples)
+    coverage = {
+        expert_id: (sum(1 for flag in flags if flag) / sample_count if sample_count else 0.0)
+        for expert_id, flags in masks.items()
+    }
+    return {
+        "selections": selections,
+        "masks": masks,
+        "coverage": coverage,
+        "sample_count": sample_count,
+    }
+
+
+def _select_expert(
+    matched: list[dict[str, Any]],
+    *,
+    policy: dict[str, Any],
+    sample_index: int,
+) -> str | None:
+    if not matched:
+        strategy = str(policy.get("strategy") or "")
+        if strategy == "none":
+            return None
+        if strategy == "fallback":
+            return str(policy.get("fallback_expert_id"))
+        raise SpecRejected(
+            "EXPERT_RULE_NO_MATCH_REJECTED",
+            "no expert matched and no_match_policy is reject",
+            f"samples[{sample_index}]",
+        )
+    highest = max(int(expert["priority"]) for expert in matched)
+    winners = [expert for expert in matched if int(expert["priority"]) == highest]
+    if len(winners) > 1:
+        names = ", ".join(sorted(str(expert["expert_id"]) for expert in winners))
+        raise SpecRejected(
+            "EXPERT_RULE_PRIORITY_TIE",
+            f"experts tied at priority {highest}: {names}",
+            f"samples[{sample_index}]",
+        )
+    return str(winners[0]["expert_id"])
+
+
+def _validate_no_match_policy(policy: Any) -> None:
+    target = "expert_rules.no_match_policy"
+    if policy is None:
+        raise SpecRejected(
+            "EXPERT_RULE_MISSING_NO_MATCH_POLICY",
+            "no_match_policy is required; missing policy refuses startup",
+            target,
+        )
+    if not isinstance(policy, dict):
+        raise SpecRejected(
+            "EXPERT_RULE_INVALID_CONFIG",
+            "no_match_policy must be an object with a strategy",
+            target,
+        )
+    strategy = str(policy.get("strategy") or "").strip()
+    if not strategy:
+        raise SpecRejected(
+            "EXPERT_RULE_MISSING_NO_MATCH_POLICY",
+            "no_match_policy is required; missing policy refuses startup",
+            f"{target}.strategy",
+        )
+    if strategy not in NO_MATCH_STRATEGIES:
+        raise SpecRejected(
+            "EXPERT_RULE_INVALID_CONFIG",
+            "no_match_policy.strategy must be none, reject, or fallback",
+            f"{target}.strategy",
+        )
+    if strategy == "fallback" and not str(policy.get("fallback_expert_id") or "").strip():
+        raise SpecRejected(
+            "EXPERT_RULE_INVALID_CONFIG",
+            "fallback strategy requires fallback_expert_id",
+            f"{target}.fallback_expert_id",
+        )
+
+
+def _validate_condition(
+    condition: Any,
+    *,
+    default_contract_id: str,
+    field_index: dict[str, frozenset[str]],
+    target: str,
+) -> None:
+    if not isinstance(condition, dict):
+        raise SpecRejected("EXPERT_RULE_INVALID_CONFIG", "condition must be an object", target)
+    for key in FORBIDDEN_INDEX_KEYS:
+        if key in condition:
+            raise SpecRejected(
+                "EXPERT_RULE_VECTOR_INDEX",
+                "rules must reference ObservationContract.fields[].name, not a vector index",
+                f"{target}.{key}",
+            )
+    condition_type = str(condition.get("type") or "").strip()
+    if condition_type not in CONDITION_TYPES:
+        raise SpecRejected(
+            "EXPERT_RULE_INVALID_CONFIG",
+            "condition type must be threshold, range, boolean, and, or",
+            f"{target}.type",
+        )
+    if condition_type in {"and", "or"}:
+        nested = condition.get("conditions")
+        if not isinstance(nested, list) or not nested:
+            raise SpecRejected(
+                "EXPERT_RULE_INVALID_CONFIG",
+                f"{condition_type} requires a non-empty conditions list",
+                f"{target}.conditions",
+            )
+        for index, child in enumerate(nested):
+            _validate_condition(
+                child,
+                default_contract_id=default_contract_id,
+                field_index=field_index,
+                target=f"{target}.conditions[{index}]",
+            )
+        return
+
+    contract_id = str(condition.get("observation_contract_id") or default_contract_id).strip()
+    if not contract_id:
+        raise SpecRejected(
+            "EXPERT_RULE_MISSING_CONTRACT",
+            "condition must name the observation contract it reads",
+            f"{target}.observation_contract_id",
+        )
+    if contract_id not in field_index:
+        raise SpecRejected(
+            "EXPERT_RULE_UNKNOWN_CONTRACT",
+            f"observation contract {contract_id!r} is not declared",
+            f"{target}.observation_contract_id",
+        )
+    field_name = str(condition.get("field") or "").strip()
+    if not field_name:
+        raise SpecRejected(
+            "EXPERT_RULE_INVALID_CONFIG",
+            "condition field must be an ObservationContract.fields[].name",
+            f"{target}.field",
+        )
+    if field_name not in field_index[contract_id]:
+        raise SpecRejected(
+            "EXPERT_RULE_UNKNOWN_FIELD",
+            f"observation field {field_name!r} is not declared on contract {contract_id!r}",
+            f"{target}.field",
+        )
+    if condition_type == "threshold":
+        op = str(condition.get("op") or "").strip()
+        if op not in THRESHOLD_OPS:
+            raise SpecRejected(
+                "EXPERT_RULE_INVALID_CONFIG",
+                "threshold op must be gt, gte, lt, lte, or eq",
+                f"{target}.op",
+            )
+        _require_finite_number(condition.get("value"), target=f"{target}.value")
+    elif condition_type == "range":
+        minimum = _require_finite_number(condition.get("min"), target=f"{target}.min")
+        maximum = _require_finite_number(condition.get("max"), target=f"{target}.max")
+        if minimum > maximum:
+            raise SpecRejected(
+                "EXPERT_RULE_INVALID_CONFIG",
+                "range min must be less than or equal to max",
+                target,
+            )
+    elif condition_type == "boolean" and "equals" in condition and not isinstance(
+        condition.get("equals"), bool
+    ):
+        raise SpecRejected(
+            "EXPERT_RULE_INVALID_CONFIG",
+            "boolean equals must be true or false",
+            f"{target}.equals",
+        )
+
+
+def _require_finite_number(value: Any, *, target: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        raise SpecRejected(
+            "EXPERT_RULE_INVALID_CONFIG",
+            "numeric rule parameters must be finite numbers from configuration",
+            target,
+        )
+    return float(value)
+
+
+def _evaluate_condition(
+    condition: dict[str, Any],
+    *,
+    sample: dict[str, Any],
+    default_contract_id: str,
+    target: str,
+) -> bool:
+    condition_type = str(condition.get("type") or "")
+    if condition_type == "and":
+        return all(
+            _evaluate_condition(
+                child,
+                sample=sample,
+                default_contract_id=default_contract_id,
+                target=f"{target}.conditions[{index}]",
+            )
+            for index, child in enumerate(condition.get("conditions") or [])
+        )
+    if condition_type == "or":
+        return any(
+            _evaluate_condition(
+                child,
+                sample=sample,
+                default_contract_id=default_contract_id,
+                target=f"{target}.conditions[{index}]",
+            )
+            for index, child in enumerate(condition.get("conditions") or [])
+        )
+    contract_id = str(condition.get("observation_contract_id") or default_contract_id)
+    field_name = str(condition.get("field") or "")
+    value = _read_named_field(sample, contract_id=contract_id, field_name=field_name, target=target)
+    if condition_type == "boolean":
+        expected = condition.get("equals", True)
+        return bool(value) is bool(expected)
+    number = _as_scalar(value, target=f"{target}.{field_name}")
+    if condition_type == "range":
+        return float(condition["min"]) <= number <= float(condition["max"])
+    op = str(condition.get("op") or "")
+    threshold = float(condition["value"])
+    if op == "gt":
+        return number > threshold
+    if op == "gte":
+        return number >= threshold
+    if op == "lt":
+        return number < threshold
+    if op == "lte":
+        return number <= threshold
+    return number == threshold
+
+
+def _read_named_field(
+    sample: dict[str, Any],
+    *,
+    contract_id: str,
+    field_name: str,
+    target: str,
+) -> Any:
+    contract_values = sample.get(contract_id)
+    if not isinstance(contract_values, dict):
+        raise SpecRejected(
+            "EXPERT_RULE_MISSING_FIELD",
+            f"sample is missing observation contract {contract_id!r}",
+            target,
+        )
+    if field_name not in contract_values:
+        raise SpecRejected(
+            "EXPERT_RULE_MISSING_FIELD",
+            f"sample is missing observation field {field_name!r} on contract {contract_id!r}",
+            f"{target}.{field_name}",
+        )
+    return contract_values[field_name]
+
+
+def _as_scalar(value: Any, *, target: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise SpecRejected(
+            "EXPERT_RULE_NON_SCALAR",
+            "threshold and range rules read a named scalar field, not a vector index",
+            target,
+        )
+    number = float(value)
+    if not math.isfinite(number):
+        raise SpecRejected(
+            "EXPERT_RULE_INVALID_VALUE",
+            "observation value must be a finite number",
+            target,
+        )
+    return number
