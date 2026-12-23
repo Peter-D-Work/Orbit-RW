@@ -143,19 +143,27 @@ def main(argv: list[str] | None = None) -> int:
 
         env_cfg = build_env_cfg(spec)
         adapter = get_adapter_for_payload(spec.algorithm)
-        try:
-            train_result = adapter.train(
-                env_cfg=env_cfg,
-                max_iterations=spec.max_iterations,
-                seed=spec.seed,
-                output_dir=output_dir,
-                resume_checkpoint=spec.resume_checkpoint,
-                algorithm=spec.algorithm,
-                save_interval=spec.save_interval,
-                device="cuda:0",
-                load_mode=spec.load_mode,
-                warm_start_checkpoint=spec.warm_start_checkpoint,
+        train_kwargs: dict[str, Any] = {
+            "env_cfg": env_cfg,
+            "max_iterations": spec.max_iterations,
+            "seed": spec.seed,
+            "output_dir": output_dir,
+            "resume_checkpoint": spec.resume_checkpoint,
+            "algorithm": spec.algorithm,
+            "save_interval": spec.save_interval,
+            "device": "cuda:0",
+            "load_mode": spec.load_mode,
+            "warm_start_checkpoint": spec.warm_start_checkpoint,
+        }
+        if adapter.kind == "distillation":
+            train_kwargs.update(
+                spec=spec,
+                teachers=(spec.raw or {}).get("teachers"),
+                expert_rule_config=(spec.raw or {}).get("expert_rule_config"),
+                task_revision=spec.task_revision,
             )
+        try:
+            train_result = adapter.train(**train_kwargs)
         except NonFiniteError as exc:
             manifest_path = output_dir / "run_manifest.json"
             engine_defaults = None

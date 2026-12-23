@@ -135,7 +135,25 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "description": "[Compute (Low)] Launch a fixed small-scale smoke run (64 envs / 5 iterations) for an experiment.",
         "inputSchema": {
             "type": "object",
-            "properties": {"experiment_id": {"type": "string"}},
+            "properties": {
+                "experiment_id": {"type": "string"},
+                "teachers": {
+                    "type": "array",
+                    "minItems": 2,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "expert_id": {"type": "string"},
+                            "policy_artifact_id": {"type": "string"},
+                        },
+                        "required": ["expert_id", "policy_artifact_id"],
+                        "additionalProperties": False,
+                    },
+                },
+                "expert_rule_config": {"type": "object"},
+                "warm_start_checkpoint_id": {"type": "string"},
+                "resume_checkpoint_id": {"type": "string"},
+            },
             "required": ["experiment_id"],
             "additionalProperties": False,
         },
@@ -170,7 +188,22 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "experiment_id": {"type": "string"},
                 "resume_checkpoint_id": {"type": "string"},
+                "warm_start_checkpoint_id": {"type": "string"},
                 "parent_run_id": {"type": "string"},
+                "teachers": {
+                    "type": "array",
+                    "minItems": 2,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "expert_id": {"type": "string"},
+                            "policy_artifact_id": {"type": "string"},
+                        },
+                        "required": ["expert_id", "policy_artifact_id"],
+                        "additionalProperties": False,
+                    },
+                },
+                "expert_rule_config": {"type": "object"},
             },
             "required": ["experiment_id"],
             "additionalProperties": False,

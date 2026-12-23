@@ -51,19 +51,20 @@ def test_unknown_algorithm_rejected() -> None:
     assert exc.value.target == "algorithm.algorithm"
 
 
-def test_distillation_rejected_as_unimplemented() -> None:
+def test_distillation_config_is_implemented() -> None:
     payload = {
         "id": "distill_1",
         "algorithm": "distillation",
         "hyperparameters": {"distill_coef": 0.4},
     }
-    DistillationAdapter().validate_config(payload)
-    with pytest.raises(SpecRejected) as exc:
-        validate_algorithm_profile(payload)
-    assert exc.value.code == "ALGORITHM_NOT_IMPLEMENTED"
+    resolved = DistillationAdapter().validate_config(payload)
+    assert resolved["algorithm"] == "distillation"
+    assert resolved["hyperparameters"]["distill_coef"] == 0.4
+    profile = validate_algorithm_profile(payload)
+    assert profile.algorithm == "distillation"
     with pytest.raises(SpecRejected) as train_exc:
         DistillationAdapter().train(algorithm=payload)
-    assert train_exc.value.code == "ALGORITHM_NOT_IMPLEMENTED"
+    assert train_exc.value.code == "DISTILLATION_TEACHERS_REQUIRED"
 
 
 def _hetero_task() -> dict:

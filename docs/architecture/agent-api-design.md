@@ -23,9 +23,9 @@
 | **Model** | `compare_model_versions` | `GET /api/v1/models/{mid}/diff?from=r1&to=r2` | Read | 返回两个 Revision 的结构化参数 Diff。 |
 | **Task** | `create_task` | `POST /api/v1/projects/{pid}/tasks` | Write (`dry_run`) | 创建或更新结构化 `TaskRevision`。 |
 | **Task** | `validate_task` | `POST /api/v1/tasks/{tid}/revisions/{rid}/validate` | Read | 校验维度、类型、单位、关节/传感器引用。 |
-| **Task** | `run_smoke_test` | `POST /api/v1/experiments/{eid}/runs` (`kind=smoke`) | Compute (Low) | 运行固定小规模（64 envs / 5 iters）短试跑验证链路。 |
+| **Task** | `run_smoke_test` | `POST /api/v1/experiments/{eid}/runs` (`kind=smoke`) | Compute (Low) | 运行固定小规模（64 envs / 5 iters）短试跑验证链路。蒸馏实验同时提交 `teachers`、`expert_rule_config`，可选 `warm_start_checkpoint_id`。 |
 | **Training** | `create_experiment` | `POST /api/v1/projects/{pid}/experiments` | Write | 绑定 ModelRevision + TaskRevision + Algorithm + Backend。 |
-| **Training** | `start_training` | `POST /api/v1/experiments/{eid}/runs` (`kind=train`) | **High-Cost (需确认)** | 创建正式训练任务；若由 Agent 发起且超过资源阈值，进入 `pending_approval`。 |
+| **Training** | `start_training` | `POST /api/v1/experiments/{eid}/runs` (`kind=train`) | **High-Cost (需确认)** | 创建正式训练任务；若由 Agent 发起且超过资源阈值，进入 `pending_approval`。蒸馏启动字段与 smoke 相同；蒸馏拒绝 `resume_checkpoint_id`。MCP 不能自审批。 |
 | **Training** | `pause_training` | `POST /api/v1/runs/{rid}/pause` | Write | 发送 Linux 进程组 `SIGSTOP`（保留显存）。 |
 | **Training** | `resume_training` | `POST /api/v1/runs/{rid}/resume` | Write | 暂停态发送 `SIGCONT`；停止态基于选定 Checkpoint 创建续训 Run。 |
 | **Training** | `stop_training` | `POST /api/v1/runs/{rid}/stop` | Write | 终止进程组并保留已落盘 Checkpoint。 |

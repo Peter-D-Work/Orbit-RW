@@ -14,6 +14,21 @@ async function readError(response: Response, fallback: string): Promise<string> 
   return `${fallback} (${response.status})`;
 }
 
+export type DistillationTeacherOption = {
+  id: string;
+  name: string;
+  frozen: boolean;
+  observation_contract?: { policy_id?: string; declared_dimension?: number };
+};
+
+export async function listTeachers(projectId: string): Promise<DistillationTeacherOption[]> {
+  const response = await fetch(`/api/v1/projects/${projectId}/teachers`);
+  if (!response.ok) throw new Error(await readError(response, "Failed to list teachers"));
+  const payload = (await response.json()) as unknown;
+  if (!Array.isArray(payload)) throw new Error("Failed to list teachers");
+  return payload as DistillationTeacherOption[];
+}
+
 export async function listAlgorithmProfiles(): Promise<AlgorithmProfileList> {
   const response = await fetch("/api/v1/algorithm-profiles");
   if (!response.ok) throw new Error(await readError(response, "Failed to list algorithm profiles"));
@@ -58,11 +73,33 @@ export async function listRuns(experimentId: string): Promise<ExperimentRun[]> {
   return (await response.json()) as ExperimentRun[];
 }
 
-export async function startRun(experimentId: string, kind: "smoke" | "train"): Promise<ExperimentRun> {
+export type DistillationStartFields = {
+  teachers?: Array<{ expert_id: string; policy_artifact_id: string }>;
+  expert_rule_config?: Record<string, unknown>;
+  warm_start_checkpoint_id?: string;
+};
+
+export function distillationStartPayload(
+  kind: "smoke" | "train",
+  fields?: DistillationStartFields,
+): Record<string, unknown> {
+  const body: Record<string, unknown> = { kind, created_by: "gui" };
+  if (!fields) return body;
+  if (fields.teachers) body.teachers = fields.teachers;
+  if (fields.expert_rule_config) body.expert_rule_config = fields.expert_rule_config;
+  if (fields.warm_start_checkpoint_id) body.warm_start_checkpoint_id = fields.warm_start_checkpoint_id;
+  return body;
+}
+
+export async function startRun(
+  experimentId: string,
+  kind: "smoke" | "train",
+  fields?: DistillationStartFields,
+): Promise<ExperimentRun> {
   const response = await fetch(`/api/v1/experiments/${experimentId}/runs`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ kind, created_by: "gui" }),
+    body: JSON.stringify(distillationStartPayload(kind, fields)),
   });
   if (!response.ok) throw new Error(await readError(response, "Failed to start run"));
   return (await response.json()) as ExperimentRun;

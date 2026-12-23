@@ -199,6 +199,28 @@ def validate_algorithm_profile(
 
         DistillationAdapter().validate_config(algorithm_payload)
         require_implemented(algo_kind)
+    if algo_kind == "distillation":
+        from orbit_engine_mjlab.distillation_config import validate_distillation_config
+
+        resolved = validate_distillation_config(algorithm_payload)
+        hparams = dict(resolved["hyperparameters"])
+        return ValidatedAlgorithmProfile(
+            profile_id=str(resolved["id"]),
+            algorithm="distillation",
+            learning_rate=float(hparams.get("learning_rate", DEFAULT_LEARNING_RATE)),
+            num_steps_per_env=int(hparams.get("num_steps_per_env", DEFAULT_NUM_STEPS_PER_ENV)),
+            clip_param=float(hparams.get("clip_param", DEFAULT_CLIP_PARAM)),
+            network={
+                key: hparams[key]
+                for key in (
+                    "actor_hidden_dims",
+                    "critic_hidden_dims",
+                    "activation",
+                    "obs_normalization",
+                )
+                if key in hparams
+            },
+        )
 
     hparams = algorithm_payload.get("hyperparameters")
     if hparams is None:

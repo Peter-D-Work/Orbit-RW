@@ -23,6 +23,7 @@ SIMULATION_BACKENDS: tuple[dict[str, object], ...] = (
 )
 
 DEFAULT_ALGORITHM_ID = "ppo_default"
+DEFAULT_DISTILLATION_ID = "distillation_default"
 
 
 def seed_simulation_backends(session: Session) -> None:
@@ -43,6 +44,20 @@ def seed_algorithm_profiles(session: Session) -> None:
                     "learning_rate": 3e-4,
                     "num_steps_per_env": 24,
                     "clip_param": 0.2,
+                },
+            )
+        )
+    if repo.get(DEFAULT_DISTILLATION_ID) is None:
+        repo.add(
+            domain.AlgorithmProfile(
+                id=DEFAULT_DISTILLATION_ID,
+                algorithm="distillation",
+                hyperparameters={
+                    "learning_rate": 3e-4,
+                    "num_steps_per_env": 24,
+                    "clip_param": 0.2,
+                    "distill_coef": 1.0,
+                    "bc_coef": 1.0,
                 },
             )
         )

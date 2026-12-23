@@ -1,0 +1,710 @@
+"""Multi-teacher student distillation training loop.
+
+Students train from actor observations. Each teacher reads ``teacher_{policy_id}``
+and applies that teacher's own normalization statistics. Teachers stay frozen.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import statistics
+import time
+from collections import deque
+from pathlib import Path
+from typing import Any
+
+import torch
+from mjlab.envs import ManagerBasedRlEnv
+from mjlab.rl import MjlabOnPolicyRunner, RslRlVecEnvWrapper
+from mjlab.utils.torch import configure_torch_backends
+from tensordict import TensorDict
+
+from orbit_engine_mjlab.distillation_config import (
+    field_layouts_from_terms,
+    resolve_teacher_normalization,
+    split_vector_fields,
+    student_ppo_algorithm,
+    validate_distillation_config,
+)
+from orbit_engine_mjlab.distillation_loss import teacher_supervision_mask
+from orbit_engine_mjlab.expert_rules import execute_expert_rules
+from orbit_engine_mjlab.observation_contracts import (
+    observation_group_name,
+    resolve_observation_contracts,
+)
+from orbit_engine_mjlab.ppo import (
+    NonFiniteError,
+    _agent_cfg_dict,
+    _annotate_checkpoint,
+    _append_metrics,
+    _atomic_write_json,
+    _checkpoint_tensors_finite,
+    _load_checkpoint_payload,
+    _reject_teacher_artifact,
+    _reset_warm_start_progress,
+    _sha256_file,
+    build_ppo_runner_cfg,
+)
+from orbit_engine_mjlab.ppo_config import STUDENT_ROLE, write_run_manifest, resolve_ppo_runner_params
+from orbit_engine_mjlab.smoke_spec import SpecRejected
+
+
+def _split_fields(
+    vector: torch.Tensor,
+    layout: list[tuple[str, int]],
+) -> dict[str, float | list[float]]:
+    values = [float(item) for item in vector.detach().cpu().reshape(-1).tolist()]
+    return split_vector_fields(values, layout)
+
+
+def _obs_group(obs: Any, name: str) -> torch.Tensor:
+    if isinstance(obs, dict) or (hasattr(obs, "keys") and hasattr(obs, "__getitem__")):
+        return obs[name]
+    raise SpecRejected("OBS_MAPPING_INCOMPATIBLE", f"observation group {name!r} is missing", name)
+
+
+def _apply_teacher_normalization(
+    obs: torch.Tensor,
+    stats: tuple[list[float], list[float]] | None,
+) -> torch.Tensor:
+    if stats is None:
+        return obs
+    mean, std = stats
+    if len(mean) != int(obs.shape[-1]) or len(std) != int(obs.shape[-1]):
+        raise SpecRejected(
+            "OBS_MAPPING_INCOMPATIBLE",
+            "teacher normalization dimension does not match teacher observation",
+            "normalization",
+        )
+    mean_t = torch.tensor(mean, dtype=obs.dtype, device=obs.device)
+    std_t = torch.tensor(std, dtype=obs.dtype, device=obs.device)
+    return (obs - mean_t) / std_t
+
+
+def _load_teacher_actor(
+    *,
+    checkpoint: Path,
+    obs_dim: int,
+    action_dim: int,
+    architecture: dict[str, Any],
+    group_name: str,
+    device: str,
+    allow_internal_normalization: bool,
+) -> Any:
+    from rsl_rl.models import MLPModel
+
+    payload = _load_checkpoint_payload(checkpoint)
+    hidden = architecture.get("actor_hidden_dims") or [64, 64]
+    activation = str(architecture.get("activation") or "elu")
+    raw_state = payload.get("actor_state_dict")
+    if not isinstance(raw_state, dict) or not raw_state:
+        raise SpecRejected(
+            "INVALID_CHECKPOINT",
+            "teacher checkpoint has no actor_state_dict",
+            "teachers.checkpoint_path",
+        )
+    state = dict(raw_state)
+    if "std" in state and "distribution.std_param" not in state:
+        state["distribution.std_param"] = state.pop("std")
+    if "log_std" in state and "distribution.log_std_param" not in state:
+        state["distribution.log_std_param"] = state.pop("log_std")
+    has_internal = any(str(key).startswith("obs_normalizer.") for key in state)
+    internal_normalization = bool(allow_internal_normalization and has_internal)
+    dummy = TensorDict(
+        {group_name: torch.zeros(1, obs_dim, device=device)},
+        batch_size=[1],
+        device=device,
+    )
+    model = MLPModel(
+        dummy,
+        {"actor": [group_name]},
+        "actor",
+        action_dim,
+        hidden_dims=tuple(int(item) for item in hidden),
+        activation=activation,
+        obs_normalization=internal_normalization,
+        distribution_cfg={"class_name": "GaussianDistribution", "init_std": 1.0, "std_type": "scalar"},
+    ).to(device)
+    if not internal_normalization:
+        # Artifact normalization is authoritative. Drop any normalizer state
+        # embedded in the checkpoint so statistics are never applied twice.
+        state = {key: value for key, value in state.items() if not str(key).startswith("obs_normalizer.")}
+    try:
+        model.load_state_dict(state, strict=True)
+    except RuntimeError as exc:
+        raise SpecRejected(
+            "INVALID_CHECKPOINT",
+            f"teacher actor weights do not match the recorded architecture: {exc}",
+            "teachers.checkpoint_path",
+        ) from exc
+    model.eval()
+    for param in model.parameters():
+        param.requires_grad_(False)
+    return model
+
+
+def _teacher_forward(model: Any, obs: torch.Tensor, group_name: str) -> tuple[torch.Tensor, torch.Tensor]:
+    td = TensorDict({group_name: obs}, batch_size=[obs.shape[0]], device=obs.device)
+    with torch.no_grad():
+        mean = model(td)
+        distribution = getattr(model, "distribution", None)
+        if distribution is not None and hasattr(distribution, "update"):
+            # Deterministic forward returns the action mean. Update the
+            # distribution so its own std parameter is available without
+            # consuming random numbers or enabling gradients.
+            distribution.update(mean)
+            std = model.output_std
+            if not torch.is_tensor(std):
+                std = torch.ones_like(mean) * float(std)
+            elif std.ndim == 1:
+                std = std.unsqueeze(0).expand_as(mean)
+            return mean.detach(), std.detach()
+    return mean.detach(), torch.ones_like(mean)
+
+
+def _gaussian_kl(student_mean: torch.Tensor, student_std: torch.Tensor, teacher_mean: torch.Tensor, teacher_std: torch.Tensor) -> torch.Tensor:
+    s_var = student_std.clamp_min(1e-6).pow(2)
+    t_var = teacher_std.clamp_min(1e-6).pow(2)
+    kl = 0.5 * ((s_var / t_var) + (teacher_mean - student_mean).pow(2) / t_var - 1.0 + torch.log(t_var / s_var))
+    return kl.mean(dim=-1)
+
+
+def _combined_update(
+    alg: Any,
+    distill_coef: float,
+    bc_coef: float,
+    *,
+    teacher_action: torch.Tensor,
+    teacher_mean: torch.Tensor,
+    teacher_std: torch.Tensor,
+    supervise_mask: torch.Tensor,
+) -> dict[str, float]:
+    storage = alg.storage
+    batch_size = storage.num_envs * storage.num_transitions_per_env
+    mini_batch_size = batch_size // alg.num_mini_batches
+    observations = storage.observations.flatten(0, 1)
+    actions = storage.actions.flatten(0, 1)
+    values = storage.values.flatten(0, 1)
+    returns = storage.returns.flatten(0, 1)
+    old_actions_log_prob = storage.actions_log_prob.flatten(0, 1)
+    advantages = storage.advantages.flatten(0, 1)
+    old_distribution_params = tuple(p.flatten(0, 1) for p in storage.distribution_params)
+    teacher_action_flat = teacher_action.flatten(0, 1)
+    teacher_mean_flat = teacher_mean.flatten(0, 1)
+    teacher_std_flat = teacher_std.flatten(0, 1)
+    supervise_flat = supervise_mask.flatten(0, 1)
+
+    mean_value_loss = 0.0
+    mean_surrogate_loss = 0.0
+    mean_entropy = 0.0
+    mean_ppo = 0.0
+    mean_distill = 0.0
+    mean_bc = 0.0
+    updates = 0
+
+    for _epoch in range(alg.num_learning_epochs):
+        indices = torch.randperm(alg.num_mini_batches * mini_batch_size, device=alg.device)
+        for i in range(alg.num_mini_batches):
+            batch_idx = indices[i * mini_batch_size : (i + 1) * mini_batch_size]
+            batch_obs = observations[batch_idx]
+            batch_actions = actions[batch_idx]
+            batch_values = values[batch_idx]
+            batch_returns = returns[batch_idx]
+            batch_old_log_prob = old_actions_log_prob[batch_idx]
+            batch_adv = advantages[batch_idx]
+            batch_old_dist = tuple(p[batch_idx] for p in old_distribution_params)
+            if alg.normalize_advantage_per_mini_batch:
+                batch_adv = (batch_adv - batch_adv.mean()) / (batch_adv.std() + 1e-8)
+
+            alg.actor(batch_obs, stochastic_output=True)
+            actions_log_prob = alg.actor.get_output_log_prob(batch_actions)
+            critic_values = alg.critic(batch_obs)
+            entropy = alg.actor.output_entropy
+            distribution_params = alg.actor.output_distribution_params
+            student_mean, student_std = distribution_params[0], distribution_params[1]
+
+            if alg.desired_kl is not None and alg.schedule == "adaptive":
+                with torch.inference_mode():
+                    kl = alg.actor.get_kl_divergence(batch_old_dist, distribution_params)
+                    kl_mean = torch.mean(kl)
+                    if kl_mean > alg.desired_kl * 2.0:
+                        alg.learning_rate = max(1e-5, alg.learning_rate / 1.5)
+                    elif kl_mean < alg.desired_kl / 2.0 and kl_mean > 0.0:
+                        alg.learning_rate = min(1e-2, alg.learning_rate * 1.5)
+                    for param_group in alg.optimizer.param_groups:
+                        param_group["lr"] = alg.learning_rate
+
+            ratio = torch.exp(actions_log_prob - torch.squeeze(batch_old_log_prob))
+            surrogate = -torch.squeeze(batch_adv) * ratio
+            surrogate_clipped = -torch.squeeze(batch_adv) * torch.clamp(
+                ratio, 1.0 - alg.clip_param, 1.0 + alg.clip_param
+            )
+            surrogate_loss = torch.max(surrogate, surrogate_clipped).mean()
+            if alg.use_clipped_value_loss:
+                value_clipped = batch_values + (critic_values - batch_values).clamp(-alg.clip_param, alg.clip_param)
+                value_losses = (critic_values - batch_returns).pow(2)
+                value_losses_clipped = (value_clipped - batch_returns).pow(2)
+                value_loss = torch.max(value_losses, value_losses_clipped).mean()
+            else:
+                value_loss = (batch_returns - critic_values).pow(2).mean()
+            ppo_loss = surrogate_loss + alg.value_loss_coef * value_loss - alg.entropy_coef * entropy.mean()
+
+            batch_mask = supervise_flat[batch_idx].reshape(-1) > 0.5
+            batch_teacher_action = teacher_action_flat[batch_idx]
+            batch_teacher_mean = teacher_mean_flat[batch_idx]
+            batch_teacher_std = teacher_std_flat[batch_idx]
+            if bool(batch_mask.any()):
+                bc_loss = torch.mean((student_mean[batch_mask] - batch_teacher_action[batch_mask]).pow(2))
+                distill_loss = _gaussian_kl(
+                    student_mean[batch_mask],
+                    student_std[batch_mask],
+                    batch_teacher_mean[batch_mask],
+                    batch_teacher_std[batch_mask],
+                ).mean()
+            else:
+                bc_loss = student_mean.new_zeros(())
+                distill_loss = student_mean.new_zeros(())
+
+            loss = ppo_loss + distill_coef * distill_loss + bc_coef * bc_loss
+            alg.optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(alg.actor.parameters(), alg.max_grad_norm)
+            torch.nn.utils.clip_grad_norm_(alg.critic.parameters(), alg.max_grad_norm)
+            alg.optimizer.step()
+
+            mean_value_loss += float(value_loss.item())
+            mean_surrogate_loss += float(surrogate_loss.item())
+            mean_entropy += float(entropy.mean().item())
+            mean_ppo += float(ppo_loss.item())
+            mean_distill += float(distill_loss.item())
+            mean_bc += float(bc_loss.item())
+            updates += 1
+
+    storage.clear()
+    denom = float(updates or 1)
+    return {
+        "value": mean_value_loss / denom,
+        "surrogate": mean_surrogate_loss / denom,
+        "entropy": mean_entropy / denom,
+        "ppo_loss": mean_ppo / denom,
+        "distill_loss": mean_distill / denom,
+        "bc_loss": mean_bc / denom,
+    }
+
+
+def _update_episode_metrics(
+    *,
+    cur_reward_sum: torch.Tensor,
+    cur_episode_length: torch.Tensor,
+    rewards: torch.Tensor,
+    dones: torch.Tensor,
+    reward_buffer: deque[float],
+    length_buffer: deque[float],
+) -> None:
+    """Accumulate completed episodes exactly like the PPO runner logger."""
+    step_rewards = rewards.reshape(-1).to(dtype=torch.float32)
+    step_dones = dones.reshape(-1)
+    if step_rewards.numel() != cur_reward_sum.numel() or step_dones.numel() != cur_reward_sum.numel():
+        raise RuntimeError("environment reward/done shape does not match num_envs")
+    cur_reward_sum += step_rewards
+    cur_episode_length += 1.0
+    done_indices = (step_dones > 0).nonzero(as_tuple=False).reshape(-1)
+    if done_indices.numel():
+        reward_buffer.extend(
+            float(value)
+            for value in cur_reward_sum[done_indices].detach().cpu().tolist()
+        )
+        length_buffer.extend(
+            float(value)
+            for value in cur_episode_length[done_indices].detach().cpu().tolist()
+        )
+        cur_reward_sum[done_indices] = 0.0
+        cur_episode_length[done_indices] = 0.0
+
+
+def _samples_for_rules(
+    obs: Any,
+    *,
+    contracts: list[dict[str, Any]],
+    layouts: dict[str, list[tuple[str, int]]],
+) -> list[dict[str, Any]]:
+    contract_ids = {
+        observation_group_name(contract): str(contract.get("contract_id") or "")
+        for contract in contracts
+    }
+    actor = _obs_group(obs, "actor")
+    samples: list[dict[str, Any]] = []
+    for env_index in range(actor.shape[0]):
+        sample: dict[str, Any] = {}
+        for group_name, layout in layouts.items():
+            tensor = _obs_group(obs, group_name)[env_index]
+            sample[contract_ids[group_name]] = _split_fields(tensor, layout)
+        samples.append(sample)
+    return samples
+
+
+def run_distillation(
+    *,
+    env_cfg: Any,
+    max_iterations: int,
+    seed: int,
+    output_dir: Path,
+    algorithm: dict[str, Any] | None,
+    save_interval: int | None,
+    device: str,
+    load_mode: str | None,
+    warm_start_checkpoint: Path | None,
+    resume_checkpoint: Path | None,
+    teachers: list[dict[str, Any]] | None,
+    expert_rule_config: dict[str, Any] | None,
+    task_revision: dict[str, Any],
+    teacher_student_mappings: list[dict[str, Any]] | None = None,
+    observation_mappings: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    if resume_checkpoint is not None or load_mode == "resume":
+        raise SpecRejected(
+            "INVALID_CHECKPOINT",
+            "distillation runs reject resume; student initialization uses warm start",
+            "resume_checkpoint",
+        )
+    resolved = validate_distillation_config(algorithm)
+    distill_coef = float(resolved["hyperparameters"]["distill_coef"])
+    bc_coef = float(resolved["hyperparameters"]["bc_coef"])
+    if not isinstance(teachers, list) or len(teachers) < 2:
+        raise SpecRejected("DISTILLATION_TEACHERS_REQUIRED", "distillation requires at least two frozen teachers", "teachers")
+    if not isinstance(expert_rule_config, dict):
+        raise SpecRejected("EXPERT_RULE_INVALID_CONFIG", "expert_rule_config is required for distillation", "expert_rule_config")
+
+    configure_torch_backends()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    metrics_path = output_dir / "metrics.jsonl"
+    if metrics_path.exists():
+        metrics_path.unlink()
+    log_dir = output_dir / "rsl_rl"
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    student_algorithm = student_ppo_algorithm(resolved)
+    params = resolve_ppo_runner_params(
+        max_iterations=max_iterations,
+        seed=seed,
+        algorithm=student_algorithm,
+        save_interval=save_interval,
+    )
+    run_manifest_path, manifest = write_run_manifest(output_dir, params)
+    manifest["algorithm_profile"]["algorithm"] = "distillation"
+    manifest["algorithm_profile"]["hyperparameters"]["distill_coef"] = distill_coef
+    manifest["algorithm_profile"]["hyperparameters"]["bc_coef"] = bc_coef
+    _atomic_write_json(run_manifest_path, manifest)
+
+    teacher_hashes_before: dict[str, str] = {}
+    loaded_teachers: list[dict[str, Any]] = []
+    contracts = resolve_observation_contracts(task_revision)
+    action_dim = 0
+
+    env_cfg.seed = seed
+    raw_env = ManagerBasedRlEnv(cfg=env_cfg, device=device)
+    agent_cfg = build_ppo_runner_cfg(
+        max_iterations=max_iterations,
+        seed=seed,
+        algorithm=student_algorithm,
+        save_interval=save_interval,
+    )
+    env = RslRlVecEnvWrapper(raw_env, clip_actions=agent_cfg.clip_actions)
+    action_dim = int(getattr(env, "num_actions", 0) or 0)
+    if action_dim < 1:
+        env.close()
+        raise SpecRejected(
+            "ACTION_CONTRACT_MISMATCH",
+            "environment did not expose a positive action dimension",
+            "actions",
+        )
+    runner = MjlabOnPolicyRunner(env, _agent_cfg_dict(agent_cfg), str(log_dir), device)
+    manager = getattr(raw_env, "observation_manager", None)
+    if manager is None or not hasattr(manager, "active_terms") or not hasattr(manager, "group_obs_term_dim"):
+        env.close()
+        raise SpecRejected(
+            "OBS_MAPPING_INCOMPATIBLE",
+            "environment did not expose observation term metadata for rule evaluation",
+            "observation_contracts",
+        )
+    try:
+        field_layouts = field_layouts_from_terms(
+            contracts,
+            manager.active_terms,
+            manager.group_obs_term_dim,
+        )
+    except Exception:
+        env.close()
+        raise
+
+    resolved_mode = load_mode or ("warm_start" if warm_start_checkpoint is not None else "train")
+    if warm_start_checkpoint is not None:
+        payload = _load_checkpoint_payload(warm_start_checkpoint)
+        _reject_teacher_artifact(warm_start_checkpoint, payload)
+        runner.load(
+            str(warm_start_checkpoint),
+            load_cfg={"actor": True, "critic": True, "optimizer": False, "iteration": False, "rnd": False},
+        )
+        _reset_warm_start_progress(runner, env)
+
+    for item in teachers:
+        path = Path(str(item["checkpoint_path"]))
+        digest = _sha256_file(path)
+        teacher_hashes_before[str(item["policy_artifact_id"])] = digest
+        contract = dict(item.get("observation_contract") or {})
+        group = str(item.get("observation_group") or observation_group_name(contract))
+        obs_dim = int(contract.get("declared_dimension") or 0)
+        if obs_dim < 1:
+            raise SpecRejected(
+                "OBS_MAPPING_INCOMPATIBLE",
+                "teacher observation contract must declare a positive dimension",
+                "teachers.observation_contract.declared_dimension",
+            )
+        manual_stats = resolve_teacher_normalization(item.get("normalization"))
+        if manual_stats is not None and len(manual_stats[0]) != obs_dim:
+            raise SpecRejected(
+                "OBS_MAPPING_INCOMPATIBLE",
+                "teacher normalization dimension does not match teacher observation",
+                "teachers.normalization",
+            )
+        model = _load_teacher_actor(
+            checkpoint=path,
+            obs_dim=obs_dim,
+            action_dim=action_dim,
+            architecture=dict(item.get("network_architecture") or {}),
+            group_name=group,
+            device=device,
+            allow_internal_normalization=manual_stats is None,
+        )
+        loaded_teachers.append({
+            **item,
+            "model": model,
+            "group": group,
+            "obs_dim": obs_dim,
+            "normalization_stats": manual_stats,
+        })
+    rule_experts = {
+        str(rule.get("expert_id") or "")
+        for rule in (expert_rule_config.get("experts") or [])
+        if isinstance(rule, dict)
+    }
+    loaded_experts = {str(item["expert_id"]) for item in loaded_teachers}
+    if rule_experts != loaded_experts:
+        raise SpecRejected(
+            "EXPERT_RULE_INVALID_CONFIG",
+            "expert_rule_config experts must match the selected teachers",
+            "expert_rule_config.experts",
+        )
+
+    original_save = runner.save
+
+    def checked_save(path: str, *args: Any, **kwargs: Any) -> None:
+        target = Path(path)
+        staged = target.with_name("." + target.name)
+        original_save(str(staged), *args, **kwargs)
+        _annotate_checkpoint(staged, learning_rate=float(runner.alg.learning_rate), role=STUDENT_ROLE)
+        if not _checkpoint_tensors_finite(staged):
+            raise NonFiniteError("checkpoint contains non-finite tensors")
+        digest = _sha256_file(staged)
+        os.replace(staged, target)
+        _atomic_write_json(target.with_suffix(".finite.json"), {"sha256": digest})
+
+    runner.save = checked_save  # type: ignore[method-assign]
+
+    obs = env.get_observations()
+    for teacher in loaded_teachers:
+        raw_teacher_obs = _obs_group(obs, teacher["group"])
+        if int(raw_teacher_obs.shape[-1]) != int(teacher["obs_dim"]):
+            raise SpecRejected(
+                "OBS_MAPPING_INCOMPATIBLE",
+                "teacher observation dimension does not match the artifact contract",
+                f"teachers.{teacher['expert_id']}.observation_contract.declared_dimension",
+            )
+    runner.alg.train_mode()
+    last_coverage = {str(item["expert_id"]): 0.0 for item in loaded_teachers}
+    last_log_at = time.monotonic()
+    finite = True
+    num_envs = int(env.num_envs)
+    reward_buffer: deque[float] = deque(maxlen=100)
+    length_buffer: deque[float] = deque(maxlen=100)
+    cur_reward_sum = torch.zeros(num_envs, dtype=torch.float32, device=device)
+    cur_episode_length = torch.zeros(num_envs, dtype=torch.float32, device=device)
+    if hasattr(env, "episode_length_buf") and hasattr(env, "max_episode_length"):
+        env.episode_length_buf = torch.randint_like(
+            env.episode_length_buf,
+            high=int(env.max_episode_length),
+        )
+    try:
+        for iteration in range(int(max_iterations)):
+            coverage_acc = {str(item["expert_id"]): 0.0 for item in loaded_teachers}
+            steps = int(agent_cfg.num_steps_per_env)
+            buf_action = torch.zeros(steps, num_envs, action_dim, device=device)
+            buf_mean = torch.zeros_like(buf_action)
+            buf_std = torch.ones_like(buf_action)
+            buf_mask = torch.zeros(steps, num_envs, device=device)
+            with torch.inference_mode():
+                for step in range(steps):
+                    samples = _samples_for_rules(obs, contracts=contracts, layouts=field_layouts)
+                    executed = execute_expert_rules(expert_rule_config, samples, task_revision)
+                    for expert_id, value in executed["coverage"].items():
+                        coverage_acc[expert_id] = coverage_acc.get(expert_id, 0.0) + float(value)
+
+                    teacher_actions: dict[str, torch.Tensor] = {}
+                    teacher_means: dict[str, torch.Tensor] = {}
+                    teacher_stds: dict[str, torch.Tensor] = {}
+                    for teacher in loaded_teachers:
+                        raw_teacher_obs = _obs_group(obs, teacher["group"])
+                        normed = _apply_teacher_normalization(raw_teacher_obs, teacher.get("normalization_stats"))
+                        mean, std = _teacher_forward(teacher["model"], normed, teacher["group"])
+                        teacher_means[teacher["expert_id"]] = mean
+                        teacher_stds[teacher["expert_id"]] = std
+                        teacher_actions[teacher["expert_id"]] = mean
+
+                    selected_action = torch.zeros(obs["actor"].shape[0], action_dim, device=device)
+                    selected_mean = torch.zeros_like(selected_action)
+                    selected_std = torch.ones_like(selected_action)
+                    supervise = torch.zeros(obs["actor"].shape[0], device=device)
+                    gated = {
+                        expert_id: teacher_supervision_mask(
+                            expert_id=expert_id,
+                            selections=executed["selections"],
+                            masks=executed["masks"],
+                        )
+                        for expert_id in loaded_experts
+                    }
+                    for env_index, expert_id in enumerate(executed["selections"]):
+                        if expert_id is None or expert_id not in gated:
+                            continue
+                        if not gated[expert_id][env_index]:
+                            continue
+                        selected_action[env_index] = teacher_actions[expert_id][env_index]
+                        selected_mean[env_index] = teacher_means[expert_id][env_index]
+                        selected_std[env_index] = teacher_stds[expert_id][env_index]
+                        supervise[env_index] = 1.0
+
+                    buf_action[step] = selected_action
+                    buf_mean[step] = selected_mean
+                    buf_std[step] = selected_std
+                    buf_mask[step] = supervise
+
+                    actions = runner.alg.act(obs)
+                    next_obs, rewards, dones, extras = env.step(actions.to(env.device))
+                    next_obs = next_obs.to(device)
+                    rewards = rewards.to(device)
+                    dones = dones.to(device)
+                    runner.alg.process_env_step(next_obs, rewards, dones, extras)
+                    obs = next_obs
+                    _update_episode_metrics(
+                        cur_reward_sum=cur_reward_sum,
+                        cur_episode_length=cur_episode_length,
+                        rewards=rewards,
+                        dones=dones,
+                        reward_buffer=reward_buffer,
+                        length_buffer=length_buffer,
+                    )
+
+                runner.alg.compute_returns(obs)
+            loss_dict = _combined_update(
+                runner.alg,
+                distill_coef,
+                bc_coef,
+                teacher_action=buf_action,
+                teacher_mean=buf_mean,
+                teacher_std=buf_std,
+                supervise_mask=buf_mask,
+            )
+            runner.current_learning_iteration = iteration
+            last_coverage = {
+                expert_id: (coverage_acc.get(expert_id, 0.0) / max(steps, 1))
+                for expert_id in coverage_acc
+            }
+            reward = float(statistics.mean(reward_buffer)) if reward_buffer else 0.0
+            episode_length = float(statistics.mean(length_buffer)) if length_buffer else 0.0
+            now = time.monotonic()
+            fps = float(steps * max(int(env.num_envs), 1)) / max(now - last_log_at, 1e-6)
+            last_log_at = now
+            row = {
+                "iteration": iteration,
+                "reward": reward,
+                "episode_length": episode_length,
+                "fps": fps,
+                "ppo_loss": loss_dict["ppo_loss"],
+                "distill_loss": loss_dict["distill_loss"],
+                "bc_loss": loss_dict["bc_loss"],
+                "mask_coverage": last_coverage,
+            }
+            if not all(math.isfinite(float(row[key])) for key in ("reward", "episode_length", "fps", "ppo_loss", "distill_loss", "bc_loss")):
+                finite = False
+            _append_metrics(metrics_path, row)
+            if save_interval and (iteration + 1) % int(save_interval) == 0:
+                runner.save(str(log_dir / f"model_{iteration}.pt"))
+        runner.save(str(log_dir / f"model_{max(int(max_iterations) - 1, 0)}.pt"))
+    finally:
+        env.close()
+
+    candidates = sorted(
+        log_dir.glob("model_*.pt"),
+        key=lambda p: int(p.stem[6:]) if p.stem[6:].isdigit() else -1,
+    )
+    if not candidates:
+        raise RuntimeError("distillation runner did not write a checkpoint")
+    checkpoint_path = output_dir / "checkpoint.pt"
+    tmp_ckpt = output_dir / "checkpoint.pt.tmp"
+    # Runner saves are already annotated, finite-checked and atomically
+    # published by checked_save above. Copy those exact bytes: re-saving the
+    # copy would change the serialized bytes and make lineage hashes disagree.
+    tmp_ckpt.write_bytes(candidates[-1].read_bytes())
+    os.replace(tmp_ckpt, checkpoint_path)
+    if not _checkpoint_tensors_finite(checkpoint_path):
+        finite = False
+    checkpoint_sha256 = _sha256_file(checkpoint_path)
+
+    teacher_hashes_after = {
+        str(item["policy_artifact_id"]): _sha256_file(Path(str(item["checkpoint_path"])))
+        for item in loaded_teachers
+    }
+    if teacher_hashes_after != teacher_hashes_before:
+        raise RuntimeError("teacher weights changed during distillation")
+
+    lineage = {
+        "student_checkpoint_id": None,
+        "student_checkpoint_path": str(checkpoint_path.resolve()),
+        "student_checkpoint_sha256": checkpoint_sha256,
+        "teachers": [
+            {
+                "policy_artifact_id": item["policy_artifact_id"],
+                "version": item.get("version"),
+                "file_hash": item.get("file_hash"),
+                "observation_contract": item.get("observation_contract"),
+                "normalization": item.get("normalization"),
+                "file_hash_before": teacher_hashes_before[str(item["policy_artifact_id"])],
+                "file_hash_after": teacher_hashes_after[str(item["policy_artifact_id"])],
+            }
+            for item in teachers
+        ],
+        "teacher_student_mappings": list(teacher_student_mappings or []),
+        "observation_mappings": list(observation_mappings or task_revision.get("observation_mappings") or []),
+        "expert_rule_config": expert_rule_config,
+        "algorithm": resolved,
+        "teacher_weight_sha256": {
+            "before": teacher_hashes_before,
+            "after": teacher_hashes_after,
+        },
+    }
+    _atomic_write_json(output_dir / "distillation_lineage.json", lineage)
+
+    result = {
+        "checkpoint_path": str(checkpoint_path.resolve()),
+        "checkpoint_sha256": checkpoint_sha256,
+        "finite": finite,
+        "iterations": int(max_iterations),
+        "final_iteration": int(runner.current_learning_iteration),
+        "load_mode": resolved_mode,
+        "metrics_path": str(metrics_path.resolve()),
+        "run_manifest_path": str(run_manifest_path.resolve()),
+        "engine_defaults": manifest["engine_defaults"],
+    }
+    if not finite:
+        raise NonFiniteError("non-finite metrics or checkpoint tensors")
+    return result

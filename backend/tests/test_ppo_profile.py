@@ -55,7 +55,7 @@ def _seed_experiment(
     max_iterations: int = 3,
     save_interval: int = 25,
 ) -> dict[str, str]:  # type: ignore[no-untyped-def]
-    project = client.post("/api/v1/projects", json={"name": "ppo-profile-proj"}).json()
+    project = client.post("/api/v1/projects", json={"name": f"ppo-profile-proj-{algorithm_profile.id if algorithm_profile else 'default'}"}).json()
     project_id = project["id"]
     model_resp = client.post(
         f"/api/v1/projects/{project_id}/models",

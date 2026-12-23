@@ -61,12 +61,12 @@ REGISTERED_ALGORITHMS: dict[str, AlgorithmKind] = {
     ),
     DISTILLATION_ALGORITHM_KIND: AlgorithmKind(
         kind=DISTILLATION_ALGORITHM_KIND,
-        implemented=False,
+        implemented=True,
         hyperparameter_keys=DISTILLATION_HYPERPARAMETER_KEYS,
         observation_roles=("student", "critic", "teacher", "evaluation"),
         description=(
-            "Distillation adapter interface. Registered so Teacher/Student can "
-            "keep separate observation contracts; training is not implemented yet."
+            "Multi-teacher distillation adapter. Students and teachers keep "
+            "independent observation contracts; teachers stay frozen."
         ),
     ),
 }

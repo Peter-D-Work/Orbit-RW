@@ -72,6 +72,10 @@ def build_parser() -> argparse.ArgumentParser:
     # 8. run_smoke_test
     p = sub.add_parser("run-smoke-test", aliases=["run_smoke_test"])
     p.add_argument("--experiment-id", required=True)
+    p.add_argument("--teachers", default=None, help="JSON list of {expert_id, policy_artifact_id}")
+    p.add_argument("--expert-rule-config", default=None, help="JSON expert rule object")
+    p.add_argument("--warm-start-checkpoint-id", default=None)
+    p.add_argument("--resume-checkpoint-id", default=None)
 
     # 9. list_algorithm_profiles
     sub.add_parser("list-algorithm-profiles", aliases=["list_algorithm_profiles"])
@@ -94,8 +98,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("start-training", aliases=["start_training"])
     p.add_argument("--experiment-id", required=True)
     p.add_argument("--resume-checkpoint-id", default=None)
+    p.add_argument("--warm-start-checkpoint-id", default=None)
     p.add_argument("--parent-run-id", default=None)
     p.add_argument("--approve", action="store_true")
+    p.add_argument("--teachers", default=None, help="JSON list of {expert_id, policy_artifact_id}")
+    p.add_argument("--expert-rule-config", default=None, help="JSON expert rule object")
 
     # 11. pause_training
     p = sub.add_parser("pause-training", aliases=["pause_training"])
@@ -240,7 +247,13 @@ def dispatch(args: argparse.Namespace, client: OrbitApiClient) -> Any:
             model_revision_id=args.model_revision_id,
         )
     if cmd == "run-smoke-test":
-        return client.run_smoke_test(experiment_id=args.experiment_id)
+        return client.run_smoke_test(
+            experiment_id=args.experiment_id,
+            teachers=_load_json_arg(args.teachers) if args.teachers else None,
+            expert_rule_config=_load_json_arg(args.expert_rule_config) if args.expert_rule_config else None,
+            warm_start_checkpoint_id=args.warm_start_checkpoint_id,
+            resume_checkpoint_id=args.resume_checkpoint_id,
+        )
     if cmd == "list-algorithm-profiles":
         return client.list_algorithm_profiles()
     if cmd == "create-experiment":
@@ -261,8 +274,11 @@ def dispatch(args: argparse.Namespace, client: OrbitApiClient) -> Any:
         return client.start_training(
             experiment_id=args.experiment_id,
             resume_checkpoint_id=args.resume_checkpoint_id,
+            warm_start_checkpoint_id=args.warm_start_checkpoint_id,
             parent_run_id=args.parent_run_id,
             approve=bool(args.approve),
+            teachers=_load_json_arg(args.teachers) if args.teachers else None,
+            expert_rule_config=_load_json_arg(args.expert_rule_config) if args.expert_rule_config else None,
         )
     if cmd == "pause-training":
         return client.pause_training(run_id=args.run_id)

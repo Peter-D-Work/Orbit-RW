@@ -22,10 +22,12 @@ import {
   listAlgorithmProfiles,
   listExperiments,
   listRuns,
+  listTeachers,
   pauseRun,
   resumeRun,
   startRun,
   stopRun,
+  type DistillationTeacherOption,
 } from "./api";
 import type { AlgorithmProfile, CompareResult, ExperimentRun, ExperimentSpec, RunMetrics } from "./types";
 
@@ -63,6 +65,13 @@ export function TrainingStudioPage(props: Props) {
   const [seed, setSeed] = useState(42);
   const [algorithmProfiles, setAlgorithmProfiles] = useState<AlgorithmProfile[]>([]);
   const [algorithmProfileId, setAlgorithmProfileId] = useState("ppo_default");
+  const [teachers, setTeachers] = useState<DistillationTeacherOption[]>([]);
+  const [teacherRows, setTeacherRows] = useState([
+    { expert_id: "", policy_artifact_id: "" },
+    { expert_id: "", policy_artifact_id: "" },
+  ]);
+  const [expertRuleJson, setExpertRuleJson] = useState("{\n  \"experts\": [],\n  \"no_match_policy\": {\"strategy\": \"none\"}\n}");
+  const [warmStartCheckpointId, setWarmStartCheckpointId] = useState("");
 
   function selectRun(id: string) {
     const url = new URL(location.href);
@@ -93,13 +102,14 @@ export function TrainingStudioPage(props: Props) {
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
-    Promise.all([listExperiments(props.projectId), listProjectModels(props.projectId), listAlgorithmProfiles()])
-      .then(([exps, models, algorithms]) => {
+    Promise.all([listExperiments(props.projectId), listProjectModels(props.projectId), listAlgorithmProfiles(), listTeachers(props.projectId)])
+      .then(([exps, models, algorithms, teacherRowsLoaded]) => {
         if (cancelled) return;
         const matching = exps.filter(item => item.task_revision_id === props.revisionId);
         setExperiments(matching);
         const profiles = Array.isArray(algorithms.profiles) ? algorithms.profiles : [];
         setAlgorithmProfiles(profiles);
+        setTeachers(teacherRowsLoaded.filter(item => item.frozen));
         if (profiles.some(item => item.id === "ppo_default")) {
           setAlgorithmProfileId("ppo_default");
         } else if (profiles[0]) {
@@ -226,7 +236,22 @@ export function TrainingStudioPage(props: Props) {
     setError(null);
     setPauseWarning(null);
     try {
-      const run = await startRun(selectedExpId, kind);
+      const algorithm = algorithmProfiles.find(item => item.id === experiment?.algorithm_profile_id)?.algorithm;
+      let fields;
+      if (algorithm === "distillation") {
+        let expertRule: Record<string, unknown>;
+        try {
+          expertRule = JSON.parse(expertRuleJson) as Record<string, unknown>;
+        } catch {
+          throw new Error("Expert rule JSON is invalid");
+        }
+        fields = {
+          teachers: teacherRows.filter(row => row.expert_id.trim() && row.policy_artifact_id),
+          expert_rule_config: expertRule,
+          warm_start_checkpoint_id: warmStartCheckpointId.trim() || undefined,
+        };
+      }
+      const run = await startRun(selectedExpId, kind, fields);
       setRuns(prev => [run, ...prev]);
       selectRun(run.id);
     } catch (err) {
@@ -471,6 +496,45 @@ export function TrainingStudioPage(props: Props) {
                 </Button>
               </div>
             </div>
+            {(algorithmProfiles.find(item => item.id === experiment.algorithm_profile_id)?.algorithm === "distillation") && (
+              <section className="ws-panel">
+                <h2>{t("Distillation start")}</h2>
+                <p className="ws-muted">{t("Distillation uses teachers, expert rules, and optional student warm start. Resume is rejected.")}</p>
+                {teacherRows.map((row, index) => (
+                  <div className="training-param-row" key={index}>
+                    <label>
+                      {t("Expert id")}
+                      <input
+                        value={row.expert_id}
+                        onChange={event => setTeacherRows(prev => prev.map((item, itemIndex) => itemIndex === index ? { ...item, expert_id: event.target.value } : item))}
+                      />
+                    </label>
+                    <label>
+                      {t("Teacher artifact")}
+                      <select
+                        value={row.policy_artifact_id}
+                        onChange={event => setTeacherRows(prev => prev.map((item, itemIndex) => itemIndex === index ? { ...item, policy_artifact_id: event.target.value } : item))}
+                      >
+                        <option value="">{t("Select teacher…")}</option>
+                        {teachers.map(teacher => (
+                          <option key={teacher.id} value={teacher.id}>
+                            {teacher.name} · {teacher.observation_contract?.policy_id || teacher.id}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                ))}
+                <label>
+                  {t("Expert rule JSON")}
+                  <textarea rows={8} value={expertRuleJson} onChange={event => setExpertRuleJson(event.target.value)} />
+                </label>
+                <label>
+                  {t("Warm start checkpoint")}
+                  <input value={warmStartCheckpointId} onChange={event => setWarmStartCheckpointId(event.target.value)} />
+                </label>
+              </section>
+            )}
             <dialog ref={runDialog} className="orbit-settings run-index" aria-label={t("Run history")}>
               <header>
                 <h2>{t("Run history")}</h2>

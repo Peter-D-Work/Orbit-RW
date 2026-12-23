@@ -29,3 +29,6 @@ frontend/playwright/.cache/
 
 # TypeScript build info
 *.tsbuildinfo
+
+# MuJoCo logs
+MUJOCO_LOG.TXT

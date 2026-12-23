@@ -258,11 +258,28 @@ class OrbitApiClient:
             json_body={"model_revision_id": model_revision_id},
         )
 
-    def run_smoke_test(self, *, experiment_id: str) -> dict[str, Any]:
+    def run_smoke_test(
+        self,
+        *,
+        experiment_id: str,
+        teachers: list[dict[str, Any]] | None = None,
+        expert_rule_config: dict[str, Any] | None = None,
+        warm_start_checkpoint_id: str | None = None,
+        resume_checkpoint_id: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"kind": "smoke", "created_by": self._actor}
+        if teachers is not None:
+            body["teachers"] = teachers
+        if expert_rule_config is not None:
+            body["expert_rule_config"] = expert_rule_config
+        if warm_start_checkpoint_id is not None:
+            body["warm_start_checkpoint_id"] = warm_start_checkpoint_id
+        if resume_checkpoint_id is not None:
+            body["resume_checkpoint_id"] = resume_checkpoint_id
         return self._request(
             "POST",
             f"/api/v1/experiments/{experiment_id}/runs",
-            json_body={"kind": "smoke", "created_by": self._actor},
+            json_body=body,
         )
 
     def list_algorithm_profiles(self) -> dict[str, Any]:
@@ -305,8 +322,11 @@ class OrbitApiClient:
         *,
         experiment_id: str,
         resume_checkpoint_id: str | None = None,
+        warm_start_checkpoint_id: str | None = None,
         parent_run_id: str | None = None,
         approve: bool = False,
+        teachers: list[dict[str, Any]] | None = None,
+        expert_rule_config: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "kind": "train",
@@ -315,8 +335,14 @@ class OrbitApiClient:
         }
         if resume_checkpoint_id is not None:
             body["resume_checkpoint_id"] = resume_checkpoint_id
+        if warm_start_checkpoint_id is not None:
+            body["warm_start_checkpoint_id"] = warm_start_checkpoint_id
         if parent_run_id is not None:
             body["parent_run_id"] = parent_run_id
+        if teachers is not None:
+            body["teachers"] = teachers
+        if expert_rule_config is not None:
+            body["expert_rule_config"] = expert_rule_config
         return self._request("POST", f"/api/v1/experiments/{experiment_id}/runs", json_body=body)
 
     def pause_training(self, *, run_id: str) -> dict[str, Any]:

@@ -32,6 +32,13 @@ class ExperimentCreateIn(BaseModel):
     seed: int = 42
 
 
+class DistillationTeacherIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expert_id: str
+    policy_artifact_id: str
+
+
 class RunCreateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -41,6 +48,8 @@ class RunCreateIn(BaseModel):
     warm_start_checkpoint_id: str | None = None
     parent_run_id: str | None = None
     approve: bool = False
+    teachers: list[DistillationTeacherIn] | None = None
+    expert_rule_config: dict[str, Any] | None = None
 
 
 class TeacherImportIn(BaseModel):
@@ -196,6 +205,12 @@ def create_run(experiment_id: str, body: RunCreateIn, request: Request) -> Exper
             warm_start_checkpoint_id=body.warm_start_checkpoint_id,
             parent_run_id=body.parent_run_id,
             approve=body.approve,
+            teachers=(
+                [item.model_dump(mode="json") for item in body.teachers]
+                if body.teachers is not None
+                else None
+            ),
+            expert_rule_config=body.expert_rule_config,
         )
         snap = run.spec_snapshot or {}
         diff_summary: dict[str, Any] = {

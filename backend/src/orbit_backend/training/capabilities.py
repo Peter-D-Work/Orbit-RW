@@ -858,6 +858,11 @@ def check_algorithm_profile(
             target="save_interval",
         )
 
+    if algo_kind == DISTILLATION_ALGORITHM_KIND:
+        coef_rejection = _check_distillation_coefficients(hparams)
+        if coef_rejection is not None:
+            return coef_rejection
+
     if not registered.implemented:
         return CapabilityRejection(
             code="ALGORITHM_NOT_IMPLEMENTED",
@@ -865,4 +870,31 @@ def check_algorithm_profile(
             target="algorithm.algorithm",
         )
 
+    return None
+
+
+def _check_distillation_coefficients(hparams: dict[str, Any]) -> CapabilityRejection | None:
+    values: dict[str, float] = {}
+    for key in ("distill_coef", "bc_coef"):
+        raw = hparams.get(key, 0.0)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
+            return CapabilityRejection(
+                code="UNSUPPORTED_BY_ENGINE",
+                message=f"algorithm hyperparameter '{key}' must be a finite non-negative number",
+                target=f"algorithm.hyperparameters.{key}",
+            )
+        numeric = float(raw)
+        if numeric < 0.0:
+            return CapabilityRejection(
+                code="UNSUPPORTED_BY_ENGINE",
+                message=f"algorithm hyperparameter '{key}' must be a finite non-negative number",
+                target=f"algorithm.hyperparameters.{key}",
+            )
+        values[key] = numeric
+    if values["distill_coef"] <= 0.0 and values["bc_coef"] <= 0.0:
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message="distill_coef and bc_coef must include at least one value greater than 0",
+            target="algorithm.hyperparameters.distill_coef",
+        )
     return None
