@@ -133,6 +133,101 @@ def _eval_obs_groups(group_name: str) -> dict[str, tuple[str, ...]]:
     return {"actor": (group_name,), "critic": (group_name,)}
 
 
+def _is_policy_artifact_target(raw: dict[str, Any]) -> bool:
+    target = raw.get("target")
+    return isinstance(target, dict) and target.get("kind") == "policy_artifact"
+
+
+def _policy_artifact_architecture(smoke: SmokeSpec, raw: dict[str, Any]) -> dict[str, Any]:
+    raw_arch = raw.get("network_architecture")
+    arch = dict(raw_arch) if isinstance(raw_arch, dict) else {}
+    hparams = dict((smoke.algorithm or {}).get("hyperparameters") or {})
+    if not arch.get("actor_hidden_dims") and hparams.get("actor_hidden_dims"):
+        arch["actor_hidden_dims"] = list(hparams["actor_hidden_dims"])
+    if not arch.get("activation") and hparams.get("activation"):
+        arch["activation"] = str(hparams["activation"])
+    return arch
+
+
+def _policy_artifact_normalization(contract: dict[str, Any], raw: dict[str, Any]) -> dict[str, Any]:
+    raw_norm = raw.get("normalization")
+    if isinstance(raw_norm, dict) and raw_norm:
+        return dict(raw_norm)
+    contract_norm = contract.get("normalization")
+    if isinstance(contract_norm, dict) and contract_norm:
+        return dict(contract_norm)
+    return {"mode": "none", "mean": [], "std": [], "count": 0}
+
+
+def _build_frozen_policy_artifact_policy(
+    *,
+    checkpoint: Path,
+    obs_dim: int | None,
+    action_dim: int,
+    contract: dict[str, Any],
+    smoke: SmokeSpec,
+    raw: dict[str, Any],
+    group_name: str,
+    policy_id: str,
+    device: str,
+) -> Any:
+    """Load only the frozen actor weights and apply artifact normalization."""
+    from orbit_engine_mjlab.distillation import (
+        _apply_teacher_normalization,
+        _load_teacher_actor,
+        _teacher_forward,
+    )
+    from orbit_engine_mjlab.distillation_config import resolve_teacher_normalization
+
+    if obs_dim is None or int(obs_dim) < 1:
+        raise SpecRejected(
+            "OBS_MAPPING_INCOMPATIBLE",
+            "evaluation observation group did not expose a positive dimension",
+            "observation_contract",
+        )
+    declared = contract.get("declared_dimension")
+    if declared is not None and int(declared) != int(obs_dim):
+        raise SpecRejected(
+            "OBS_MAPPING_INCOMPATIBLE",
+            f"observation dimension {obs_dim} does not match declared_dimension {declared}",
+            "observation_contract.declared_dimension",
+        )
+    if int(action_dim) < 1:
+        raise SpecRejected(
+            "ACTION_CONTRACT_MISMATCH",
+            "environment did not expose a positive action dimension",
+            "actions",
+        )
+    normalization = _policy_artifact_normalization(contract, raw)
+    manual_stats = resolve_teacher_normalization(normalization)
+    if manual_stats is not None and len(manual_stats[0]) != int(obs_dim):
+        raise SpecRejected(
+            "OBS_MAPPING_INCOMPATIBLE",
+            "teacher normalization dimension does not match teacher observation",
+            "normalization",
+        )
+    architecture = _policy_artifact_architecture(smoke, raw)
+    teacher_model = _load_teacher_actor(
+        checkpoint=checkpoint,
+        obs_dim=int(obs_dim),
+        action_dim=int(action_dim),
+        architecture=architecture,
+        group_name=group_name,
+        device=device,
+        allow_internal_normalization=manual_stats is None,
+    )
+
+    def _policy(obs: Any) -> Any:
+        obs_tensor = _require_group(obs, group_name=group_name, policy_id=policy_id)
+        if hasattr(obs_tensor, "to"):
+            obs_tensor = obs_tensor.to(device=device)
+        normed = _apply_teacher_normalization(obs_tensor, manual_stats)
+        mean, _std = _teacher_forward(teacher_model, normed, group_name)
+        return mean
+
+    return _policy
+
+
 def _adapt_policy(policy: Any, group_name: str) -> Any:
     if group_name == "actor":
         return policy
@@ -321,11 +416,25 @@ def _run_single_evaluation(
             )
         agent_cfg = build_ppo_runner_cfg(max_iterations=1, algorithm=smoke.algorithm, seed=seed)
         env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
-        runner_cfg = _agent_cfg_dict(agent_cfg)
-        runner_cfg["obs_groups"] = _eval_obs_groups(group_name)
-        runner = MjlabOnPolicyRunner(env, runner_cfg, str(output_dir / "rsl_rl"), device)
-        runner.load(str(checkpoint), map_location=device)
-        policy = _adapt_policy(runner.get_inference_policy(device=device), group_name)
+        if _is_policy_artifact_target(raw):
+            action_dim = int(getattr(env, "num_actions", 0) or 0)
+            policy = _build_frozen_policy_artifact_policy(
+                checkpoint=checkpoint,
+                obs_dim=observation_dim,
+                action_dim=action_dim,
+                contract=contract,
+                smoke=smoke,
+                raw=raw,
+                group_name=group_name,
+                policy_id=policy_id,
+                device=device,
+            )
+        else:
+            runner_cfg = _agent_cfg_dict(agent_cfg)
+            runner_cfg["obs_groups"] = _eval_obs_groups(group_name)
+            runner = MjlabOnPolicyRunner(env, runner_cfg, str(output_dir / "rsl_rl"), device)
+            runner.load(str(checkpoint), map_location=device)
+            policy = _adapt_policy(runner.get_inference_policy(device=device), group_name)
 
         joint_pos_rows: list[np.ndarray] = []
         joint_vel_rows: list[np.ndarray] = []

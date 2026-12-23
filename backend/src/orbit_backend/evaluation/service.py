@@ -325,6 +325,13 @@ class EvaluationService:
             },
             "target": {"kind": target["kind"], "id": target["id"]},
         }
+        if target["kind"] == "policy_artifact":
+            spec["normalization"] = dict(
+                target.get("normalization")
+                or checked["observation_contract"].get("normalization")
+                or {}
+            )
+            spec["network_architecture"] = dict(target.get("network_architecture") or {})
         spec_path = output_dir / "eval_spec.json"
         spec_path.write_text(json.dumps(spec, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
 

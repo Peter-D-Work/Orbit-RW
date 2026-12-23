@@ -37,6 +37,7 @@ CONTRACT_KEYS = (
     "declared_dimension",
     "normalization",
 )
+_VALID_ACTIVATIONS = frozenset({"elu", "relu", "tanh", "selu", "sigmoid"})
 
 
 def _field_names(contract: dict[str, Any]) -> list[str]:
@@ -49,11 +50,69 @@ def _field_names(contract: dict[str, Any]) -> list[str]:
     return names
 
 
-def _normalization(contract: dict[str, Any]) -> dict[str, Any]:
-    value = contract.get("normalization") or {}
+def _canonical_normalization(value: Any) -> dict[str, Any]:
     if hasattr(value, "model_dump"):
-        return value.model_dump(mode="json")
-    return dict(value)
+        data = value.model_dump(mode="json")
+    elif isinstance(value, dict):
+        data = dict(value)
+    else:
+        return {"_raw": value}
+    if not data:
+        return {"mode": "none", "mean": [], "std": [], "count": 0}
+    return {
+        "mode": data.get("mode", "none"),
+        "mean": data.get("mean", []),
+        "std": data.get("std", []),
+        "count": data.get("count", 0),
+    }
+
+
+def _normalization(contract: dict[str, Any]) -> dict[str, Any]:
+    return _canonical_normalization(contract.get("normalization") or {})
+
+
+def _valid_hidden_dims(value: Any) -> bool:
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and all(type(item) is int and item > 0 for item in value)
+    )
+
+
+def _frozen_policy_artifact_algorithm(
+    *,
+    artifact_id: str,
+    network_architecture: dict[str, Any],
+    normalization: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Build a read-only inference algorithm snapshot from a frozen PolicyArtifact."""
+    if not isinstance(network_architecture, dict) or not network_architecture:
+        return None
+    actor_dims = network_architecture.get("actor_hidden_dims")
+    if not _valid_hidden_dims(actor_dims):
+        return None
+    raw_critic_dims = network_architecture.get("critic_hidden_dims")
+    if raw_critic_dims is None or raw_critic_dims == []:
+        critic_dims = list(actor_dims)
+    elif _valid_hidden_dims(raw_critic_dims):
+        critic_dims = list(raw_critic_dims)
+    else:
+        return None
+    activation = network_architecture.get("activation", "elu")
+    if activation not in _VALID_ACTIVATIONS:
+        return None
+    norm = _canonical_normalization(normalization)
+    obs_normalization = norm.get("mode") == "independent"
+    return {
+        "id": f"policy_artifact:{artifact_id}",
+        "algorithm": "rsl_rl_ppo",
+        "hyperparameters": {
+            "actor_hidden_dims": list(actor_dims),
+            "critic_hidden_dims": critic_dims,
+            "activation": activation,
+            "obs_normalization": obs_normalization,
+        },
+    }
 
 
 def contracts_match(left: dict[str, Any], right: dict[str, Any]) -> bool:
@@ -140,6 +199,16 @@ def resolve_policy_artifact_target(session: Session, artifact_id: str) -> dict[s
         dict(artifact.observation_contract),
         label="policy artifact observation_contract",
     )
+    network_architecture = (
+        dict(artifact.network_architecture)
+        if isinstance(artifact.network_architecture, dict)
+        else {}
+    )
+    normalization = (
+        dict(artifact.normalization)
+        if isinstance(artifact.normalization, dict)
+        else {}
+    )
     algorithm = None
     task_revision_id = None
     task_snapshot = None
@@ -149,11 +218,17 @@ def resolve_policy_artifact_target(session: Session, artifact_id: str) -> dict[s
         run = bundle["run"]
         task_revision_id = spec.task_revision_id
         algorithm = run.spec_snapshot.get("algorithm")
-        if not isinstance(algorithm, dict):
+        if not isinstance(algorithm, dict) or not algorithm:
             algorithm = None
         task = Repository(session, TaskRevision).get(spec.task_revision_id)
         if task is not None:
             task_snapshot = task_revision_snapshot(task)
+    if algorithm is None and artifact.frozen:
+        algorithm = _frozen_policy_artifact_algorithm(
+            artifact_id=artifact.id,
+            network_architecture=network_architecture,
+            normalization=normalization,
+        )
     weight = Repository(session, Artifact).get(artifact.checkpoint_artifact_id)
     if weight is None:
         raise EvaluationConfigError("policy artifact weight missing")
@@ -167,6 +242,8 @@ def resolve_policy_artifact_target(session: Session, artifact_id: str) -> dict[s
         "observation_group": observation_group_name(contract),
         "policy_id": str(contract.get("policy_id") or artifact.id),
         "algorithm": algorithm,
+        "network_architecture": network_architecture,
+        "normalization": normalization,
         "weight_artifact": weight,
         "task_revision": task_snapshot,
         "source_checkpoint_id": artifact.source_checkpoint_id,
@@ -181,9 +258,14 @@ def check_protocol_snapshots(
     protocol: EvaluationProtocol,
     target: dict[str, Any],
 ) -> dict[str, Any]:
+    target_kind = target.get("kind")
+    if target_kind == "policy_artifact" and target.get("frozen") is not True:
+        raise EvaluationSnapshotMismatch(
+            "Policy Artifact mismatch: target policy artifact must be frozen"
+        )
     if target.get("model_revision_id") != protocol.model_revision_id:
         raise EvaluationSnapshotMismatch("Model mismatch: target model_revision_id does not match protocol")
-    if target.get("task_revision_id") != protocol.task_revision_id:
+    if target_kind != "policy_artifact" and target.get("task_revision_id") != protocol.task_revision_id:
         raise EvaluationSnapshotMismatch("Task mismatch: target task_revision_id does not match protocol")
 
     protocol_task = Repository(session, TaskRevision).get(protocol.task_revision_id)
@@ -209,6 +291,11 @@ def check_protocol_snapshots(
         raise EvaluationSnapshotMismatch(
             "Observation Contract mismatch: target contract does not match the protocol task contract"
         )
+    if target_kind == "policy_artifact" and isinstance(target.get("normalization"), dict) and target["normalization"]:
+        if _canonical_normalization(target["normalization"]) != _normalization(expected):
+            raise EvaluationSnapshotMismatch(
+                "Observation Contract mismatch: policy artifact normalization does not match the protocol task contract"
+            )
 
     algorithm = target.get("algorithm")
     if not isinstance(algorithm, dict) or not algorithm:
