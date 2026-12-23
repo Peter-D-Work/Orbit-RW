@@ -7,7 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from orbit_engine_mjlab.expert_rules import execute_expert_rules, validate_expert_rule_config
+from orbit_engine_mjlab.expert_rules import (
+    FORBIDDEN_INDEX_KEYS,
+    VECTOR_REDUCTIONS,
+    execute_expert_rules,
+    validate_expert_rule_config,
+)
 from orbit_engine_mjlab.observation_contracts import observation_contract_field_index
 from orbit_engine_mjlab.smoke_spec import SpecRejected
 
@@ -255,3 +260,241 @@ def test_changing_threshold_only_changes_configuration() -> None:
     high = execute_expert_rules(_config(alpha_threshold=0.5), samples, _task())
     assert low["selections"] == ["expert_b"]
     assert high["selections"] == ["expert_a"]
+
+
+def _single_expert_config(condition: dict) -> dict:
+    return {
+        "experts": [
+            {
+                "expert_id": "expert_a",
+                "priority": 10,
+                "observation_contract_id": "walk_teacher",
+                "selection": condition,
+            }
+        ],
+        "no_match_policy": {"strategy": "none"},
+    }
+
+
+@pytest.mark.parametrize("reduction", sorted(VECTOR_REDUCTIONS))
+def test_valid_reduce_passes_validation_on_threshold_and_range(reduction: str) -> None:
+    for condition in (
+        {"type": "threshold", "field": "metric_alpha", "reduce": reduction, "op": "lt", "value": 1.0},
+        {"type": "range", "field": "metric_alpha", "reduce": reduction, "min": -1.0, "max": 1.0},
+    ):
+        validated = validate_expert_rule_config(_single_expert_config(condition), _task())
+        assert validated["experts"][0]["selection"]["reduce"] == reduction
+
+
+@pytest.mark.parametrize("bad_reduce", ["unknown", "", None, 0, True, " x "])
+def test_invalid_reduce_fails_validation(bad_reduce: object) -> None:
+    for condition in (
+        {"type": "threshold", "field": "metric_alpha", "reduce": bad_reduce, "op": "lt", "value": 1.0},
+        {"type": "range", "field": "metric_alpha", "reduce": bad_reduce, "min": -1.0, "max": 1.0},
+    ):
+        with pytest.raises(SpecRejected) as excinfo:
+            validate_expert_rule_config(_single_expert_config(condition), _task())
+        assert excinfo.value.code == "EXPERT_RULE_INVALID_CONFIG"
+        assert excinfo.value.target.endswith(".reduce")
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        {"type": "boolean", "field": "flag_ready", "equals": True, "reduce": "x"},
+        {
+            "type": "and",
+            "reduce": "norm",
+            "conditions": [{"type": "boolean", "field": "flag_ready", "equals": True}],
+        },
+        {
+            "type": "or",
+            "reduce": "max",
+            "conditions": [{"type": "boolean", "field": "flag_ready", "equals": False}],
+        },
+    ],
+)
+def test_reduce_on_boolean_and_or_fails_validation(condition: dict) -> None:
+    with pytest.raises(SpecRejected) as excinfo:
+        validate_expert_rule_config(_single_expert_config(condition), _task())
+    assert excinfo.value.code == "EXPERT_RULE_INVALID_CONFIG"
+    assert excinfo.value.target.endswith(".reduce")
+
+
+@pytest.mark.parametrize("forbidden_key", sorted(FORBIDDEN_INDEX_KEYS))
+def test_forbidden_index_keys_still_rejected_with_reduce(forbidden_key: str) -> None:
+    condition = {
+        "type": "threshold",
+        "field": "metric_alpha",
+        "reduce": "z",
+        "op": "lt",
+        "value": -0.5,
+        forbidden_key: 2,
+    }
+    with pytest.raises(SpecRejected) as excinfo:
+        validate_expert_rule_config(_single_expert_config(condition), _task())
+    assert excinfo.value.code == "EXPERT_RULE_VECTOR_INDEX"
+
+
+@pytest.mark.parametrize(
+    ("reduction", "vector", "expected"),
+    [
+        ("x", [3.0, -4.0, 12.0], 3.0),
+        ("y", [3.0, -4.0, 12.0], -4.0),
+        ("z", [3.0, -4.0, 12.0], 12.0),
+        ("norm", [3.0, -4.0, 12.0], 13.0),
+        ("l2_xy", [3.0, -4.0, 12.0], 5.0),
+        ("mean", [3.0, -4.0, 13.0], 4.0),
+        ("min", [3.0, -4.0, 12.0], -4.0),
+        ("max", [3.0, -4.0, 12.0], 12.0),
+    ],
+)
+def test_vector_reductions_compute_deterministic_scalars(
+    reduction: str,
+    vector: list[float],
+    expected: float,
+) -> None:
+    sample = [{"walk_teacher": {"metric_alpha": vector, "flag_ready": True}}]
+    exact = execute_expert_rules(
+        _single_expert_config(
+            {"type": "threshold", "field": "metric_alpha", "reduce": reduction, "op": "eq", "value": expected}
+        ),
+        sample,
+        _task(),
+    )
+    assert exact["selections"] == ["expert_a"]
+    assert exact["masks"]["expert_a"] == [True]
+
+    above = execute_expert_rules(
+        _single_expert_config(
+            {
+                "type": "threshold",
+                "field": "metric_alpha",
+                "reduce": reduction,
+                "op": "gt",
+                "value": expected + 0.001,
+            }
+        ),
+        sample,
+        _task(),
+    )
+    assert above["selections"] == [None]
+
+    in_range = execute_expert_rules(
+        _single_expert_config(
+            {
+                "type": "range",
+                "field": "metric_alpha",
+                "reduce": reduction,
+                "min": expected - 0.001,
+                "max": expected + 0.001,
+            }
+        ),
+        sample,
+        _task(),
+    )
+    assert in_range["selections"] == ["expert_a"]
+
+
+def test_vector_reduction_gates_two_teachers_on_3d_field() -> None:
+    config = {
+        "experts": [
+            {
+                "expert_id": "expert_a",
+                "priority": 20,
+                "observation_contract_id": "walk_teacher",
+                "selection": {
+                    "type": "threshold",
+                    "field": "metric_alpha",
+                    "reduce": "z",
+                    "op": "lt",
+                    "value": -0.5,
+                },
+            },
+            {
+                "expert_id": "expert_b",
+                "priority": 10,
+                "observation_contract_id": "recovery_teacher",
+                "selection": {
+                    "type": "range",
+                    "field": "metric_alpha",
+                    "reduce": "z",
+                    "min": -0.5,
+                    "max": 1.0,
+                },
+            },
+        ],
+        "no_match_policy": {"strategy": "none"},
+    }
+    samples = [
+        {
+            "walk_teacher": {"metric_alpha": [0.0, 0.0, -1.0], "flag_ready": True},
+            "recovery_teacher": {"metric_alpha": [0.0, 0.0, -1.0], "metric_beta": [0.0], "flag_ready": True},
+        },
+        {
+            "walk_teacher": {"metric_alpha": [0.8, 0.6, 0.0], "flag_ready": True},
+            "recovery_teacher": {"metric_alpha": [0.8, 0.6, 0.0], "metric_beta": [0.0], "flag_ready": True},
+        },
+    ]
+    result = execute_expert_rules(config, samples, _task())
+    assert result["selections"] == ["expert_a", "expert_b"]
+    assert result["masks"]["expert_a"] == [True, False]
+    assert result["masks"]["expert_b"] == [False, True]
+    assert result["coverage"] == {"expert_a": 0.5, "expert_b": 0.5}
+
+
+def test_omitting_reduce_still_rejects_vector_field_as_non_scalar() -> None:
+    sample = [{"walk_teacher": {"metric_alpha": [0.0, 0.0, -1.0], "flag_ready": True}}]
+    config = _single_expert_config(
+        {"type": "threshold", "field": "metric_alpha", "op": "lt", "value": 0.0}
+    )
+    with pytest.raises(SpecRejected) as excinfo:
+        execute_expert_rules(config, sample, _task())
+    assert excinfo.value.code == "EXPERT_RULE_NON_SCALAR"
+
+
+@pytest.mark.parametrize(
+    ("reduction", "value"),
+    [
+        ("x", 0.5),
+        ("z", True),
+        ("norm", "not_a_vector"),
+        ("x", []),
+        ("norm", []),
+        ("mean", []),
+        ("min", []),
+        ("max", []),
+        ("y", [1.0]),
+        ("l2_xy", [1.0]),
+        ("z", [1.0, 2.0]),
+    ],
+)
+def test_reduce_rejects_non_vector_or_insufficient_length(reduction: str, value: object) -> None:
+    sample = [{"walk_teacher": {"metric_alpha": value, "flag_ready": True}}]
+    config = _single_expert_config(
+        {"type": "threshold", "field": "metric_alpha", "reduce": reduction, "op": "lt", "value": 1.0}
+    )
+    with pytest.raises(SpecRejected) as excinfo:
+        execute_expert_rules(config, sample, _task())
+    assert excinfo.value.code == "EXPERT_RULE_NON_SCALAR"
+
+
+@pytest.mark.parametrize(
+    ("reduction", "vector"),
+    [
+        ("x", [1.0, float("nan"), 0.0]),
+        ("z", [0.0, 0.0, float("inf")]),
+        ("norm", [0.0, float("-inf"), 0.0]),
+        ("l2_xy", [1.0, 2.0, "bad"]),
+        ("mean", [1.0, True, 3.0]),
+        ("norm", [1e308, 1e308]),
+    ],
+)
+def test_reduce_rejects_non_finite_or_non_numeric_elements(reduction: str, vector: list) -> None:
+    sample = [{"walk_teacher": {"metric_alpha": vector, "flag_ready": True}}]
+    config = _single_expert_config(
+        {"type": "threshold", "field": "metric_alpha", "reduce": reduction, "op": "lt", "value": 1.0}
+    )
+    with pytest.raises(SpecRejected) as excinfo:
+        execute_expert_rules(config, sample, _task())
+    assert excinfo.value.code == "EXPERT_RULE_INVALID_VALUE"

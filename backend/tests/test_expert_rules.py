@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import mujoco
+import pytest
 
 from orbit_backend.domain import (
     ObservationContract,
@@ -14,6 +15,7 @@ from orbit_backend.domain import (
 )
 from orbit_backend.ids import new_id
 from orbit_backend.mjcf.structure import extract_structure
+from orbit_backend.tasks.expert_rules import FORBIDDEN_INDEX_KEYS, VECTOR_REDUCTIONS
 from orbit_backend.tasks.observations import contract_field_names, observation_contract_field_index
 from orbit_backend.tasks.validate import (
     bind_walking_template,
@@ -275,3 +277,79 @@ def test_changing_threshold_is_config_only() -> None:
         first["experts"][0]["selection"]["conditions"][0]["value"]
         != second["experts"][0]["selection"]["conditions"][0]["value"]
     )
+
+
+@pytest.mark.parametrize("reduction", sorted(VECTOR_REDUCTIONS))
+def test_valid_reduce_is_accepted_on_threshold_and_range(reduction: str) -> None:
+    task = _metric_task()
+    config = _rule_config()
+    config["experts"][0]["selection"] = {
+        "type": "threshold",
+        "field": "metric_alpha",
+        "reduce": reduction,
+        "op": "lt",
+        "value": 0.5,
+    }
+    config["experts"][0]["mask"] = {
+        "type": "range",
+        "field": "metric_alpha",
+        "reduce": reduction,
+        "min": -1.0,
+        "max": 1.0,
+    }
+    assert validate_expert_rule_config(task, config) == []
+
+
+@pytest.mark.parametrize("bad_reduce", ["unknown", "", None, 0, True, " z "])
+def test_invalid_reduce_is_rejected_on_threshold_and_range(bad_reduce: object) -> None:
+    task = _metric_task()
+    for condition in (
+        {"type": "threshold", "field": "metric_alpha", "reduce": bad_reduce, "op": "lt", "value": 0.5},
+        {"type": "range", "field": "metric_alpha", "reduce": bad_reduce, "min": 0.0, "max": 1.0},
+    ):
+        config = _rule_config()
+        config["experts"][0]["selection"] = condition
+        diagnostics = validate_expert_rule_config(task, config)
+        invalid = [item for item in diagnostics if item.code == "EXPERT_RULE_INVALID_CONFIG"]
+        assert any(item.target.endswith(".reduce") for item in invalid)
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        {"type": "boolean", "field": "flag_ready", "equals": True, "reduce": "x"},
+        {
+            "type": "and",
+            "reduce": "norm",
+            "conditions": [{"type": "boolean", "field": "flag_ready", "equals": True}],
+        },
+        {
+            "type": "or",
+            "reduce": "mean",
+            "conditions": [{"type": "boolean", "field": "flag_ready", "equals": False}],
+        },
+    ],
+)
+def test_reduce_is_rejected_on_boolean_and_or(condition: dict) -> None:
+    task = _metric_task()
+    config = _rule_config()
+    config["experts"][0]["selection"] = condition
+    diagnostics = validate_expert_rule_config(task, config)
+    invalid = [item for item in diagnostics if item.code == "EXPERT_RULE_INVALID_CONFIG"]
+    assert any(item.target.endswith(".reduce") for item in invalid)
+
+
+@pytest.mark.parametrize("forbidden_key", sorted(FORBIDDEN_INDEX_KEYS))
+def test_forbidden_index_keys_remain_rejected_even_with_reduce(forbidden_key: str) -> None:
+    task = _metric_task()
+    config = _rule_config()
+    config["experts"][0]["selection"] = {
+        "type": "threshold",
+        "field": "metric_alpha",
+        "reduce": "z",
+        "op": "lt",
+        "value": -0.5,
+        forbidden_key: 2,
+    }
+    diagnostics = validate_expert_rule_config(task, config)
+    assert any(item.code == "EXPERT_RULE_VECTOR_INDEX" for item in diagnostics)

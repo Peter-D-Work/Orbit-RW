@@ -17,6 +17,17 @@ THRESHOLD_OPS = frozenset({"gt", "gte", "lt", "lte", "eq"})
 CONDITION_TYPES = frozenset({"threshold", "range", "boolean", "and", "or"})
 NO_MATCH_STRATEGIES = frozenset({"none", "reject", "fallback"})
 FORBIDDEN_INDEX_KEYS = frozenset({"index", "vector_index", "obs_index", "slice"})
+VECTOR_REDUCTIONS = frozenset({"x", "y", "z", "norm", "l2_xy", "mean", "min", "max"})
+_REDUCTION_MIN_LENGTH: dict[str, int] = {
+    "x": 1,
+    "y": 2,
+    "z": 3,
+    "norm": 1,
+    "l2_xy": 2,
+    "mean": 1,
+    "min": 1,
+    "max": 1,
+}
 
 
 def validate_expert_rule_config(
@@ -247,6 +258,12 @@ def _validate_condition(
             f"{target}.type",
         )
     if condition_type in {"and", "or"}:
+        if "reduce" in condition:
+            raise SpecRejected(
+                "EXPERT_RULE_INVALID_CONFIG",
+                f"{condition_type} condition does not accept reduce",
+                f"{target}.reduce",
+            )
         nested = condition.get("conditions")
         if not isinstance(nested, list) or not nested:
             raise SpecRejected(
@@ -290,6 +307,8 @@ def _validate_condition(
             f"{target}.field",
         )
     if condition_type == "threshold":
+        if "reduce" in condition:
+            _validate_reduce(condition.get("reduce"), target=f"{target}.reduce")
         op = str(condition.get("op") or "").strip()
         if op not in THRESHOLD_OPS:
             raise SpecRejected(
@@ -299,6 +318,8 @@ def _validate_condition(
             )
         _require_finite_number(condition.get("value"), target=f"{target}.value")
     elif condition_type == "range":
+        if "reduce" in condition:
+            _validate_reduce(condition.get("reduce"), target=f"{target}.reduce")
         minimum = _require_finite_number(condition.get("min"), target=f"{target}.min")
         maximum = _require_finite_number(condition.get("max"), target=f"{target}.max")
         if minimum > maximum:
@@ -307,13 +328,28 @@ def _validate_condition(
                 "range min must be less than or equal to max",
                 target,
             )
-    elif condition_type == "boolean" and "equals" in condition and not isinstance(
-        condition.get("equals"), bool
-    ):
+    elif condition_type == "boolean":
+        if "reduce" in condition:
+            raise SpecRejected(
+                "EXPERT_RULE_INVALID_CONFIG",
+                "boolean condition does not accept reduce",
+                f"{target}.reduce",
+            )
+        if "equals" in condition and not isinstance(condition.get("equals"), bool):
+            raise SpecRejected(
+                "EXPERT_RULE_INVALID_CONFIG",
+                "boolean equals must be true or false",
+                f"{target}.equals",
+            )
+
+
+def _validate_reduce(reduction: Any, *, target: str) -> None:
+    if not isinstance(reduction, str) or reduction not in VECTOR_REDUCTIONS:
+        allowed = ", ".join(sorted(VECTOR_REDUCTIONS))
         raise SpecRejected(
             "EXPERT_RULE_INVALID_CONFIG",
-            "boolean equals must be true or false",
-            f"{target}.equals",
+            f"reduce must be one of: {allowed}",
+            target,
         )
 
 
@@ -361,7 +397,14 @@ def _evaluate_condition(
     if condition_type == "boolean":
         expected = condition.get("equals", True)
         return bool(value) is bool(expected)
-    number = _as_scalar(value, target=f"{target}.{field_name}")
+    if "reduce" in condition:
+        number = _reduce_vector(
+            value,
+            reduction=condition["reduce"],
+            target=f"{target}.{field_name}",
+        )
+    else:
+        number = _as_scalar(value, target=f"{target}.{field_name}")
     if condition_type == "range":
         return float(condition["min"]) <= number <= float(condition["max"])
     op = str(condition.get("op") or "")
@@ -415,3 +458,72 @@ def _as_scalar(value: Any, *, target: str) -> float:
             target,
         )
     return number
+
+
+def _reduce_vector(value: Any, *, reduction: Any, target: str) -> float:
+    if not isinstance(reduction, str) or reduction not in VECTOR_REDUCTIONS:
+        allowed = ", ".join(sorted(VECTOR_REDUCTIONS))
+        raise SpecRejected(
+            "EXPERT_RULE_INVALID_CONFIG",
+            f"reduce must be one of: {allowed}",
+            f"{target}.reduce",
+        )
+    if not isinstance(value, (list, tuple)):
+        raise SpecRejected(
+            "EXPERT_RULE_NON_SCALAR",
+            f"reduce {reduction!r} requires a named vector observation field",
+            target,
+        )
+    min_length = _REDUCTION_MIN_LENGTH[reduction]
+    if len(value) < min_length:
+        raise SpecRejected(
+            "EXPERT_RULE_NON_SCALAR",
+            f"reduce {reduction!r} requires vector length >= {min_length}, got {len(value)}",
+            target,
+        )
+    numbers: list[float] = []
+    for element in value:
+        if isinstance(element, bool) or not isinstance(element, (int, float)):
+            raise SpecRejected(
+                "EXPERT_RULE_INVALID_VALUE",
+                "vector observation elements must be finite numbers",
+                target,
+            )
+        number = float(element)
+        if not math.isfinite(number):
+            raise SpecRejected(
+                "EXPERT_RULE_INVALID_VALUE",
+                "vector observation elements must be finite numbers",
+                target,
+            )
+        numbers.append(number)
+    try:
+        if reduction == "x":
+            result = numbers[0]
+        elif reduction == "y":
+            result = numbers[1]
+        elif reduction == "z":
+            result = numbers[2]
+        elif reduction == "norm":
+            result = math.sqrt(sum(v * v for v in numbers))
+        elif reduction == "l2_xy":
+            result = math.hypot(numbers[0], numbers[1])
+        elif reduction == "mean":
+            result = sum(numbers) / len(numbers)
+        elif reduction == "min":
+            result = min(numbers)
+        else:
+            result = max(numbers)
+    except OverflowError as exc:
+        raise SpecRejected(
+            "EXPERT_RULE_INVALID_VALUE",
+            "vector reduction produced a non-finite number",
+            target,
+        ) from exc
+    if not math.isfinite(result):
+        raise SpecRejected(
+            "EXPERT_RULE_INVALID_VALUE",
+            "vector reduction produced a non-finite number",
+            target,
+        )
+    return result

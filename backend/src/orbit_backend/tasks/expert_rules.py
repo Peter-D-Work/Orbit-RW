@@ -16,6 +16,7 @@ THRESHOLD_OPS = frozenset({"gt", "gte", "lt", "lte", "eq"})
 CONDITION_TYPES = frozenset({"threshold", "range", "boolean", "and", "or"})
 NO_MATCH_STRATEGIES = frozenset({"none", "reject", "fallback"})
 FORBIDDEN_INDEX_KEYS = frozenset({"index", "vector_index", "obs_index", "slice"})
+VECTOR_REDUCTIONS = frozenset({"x", "y", "z", "norm", "l2_xy", "mean", "min", "max"})
 
 
 def _item(code: str, message: str, target: str) -> Any:
@@ -220,6 +221,14 @@ def _validate_condition(
         )
         return
     if condition_type in {"and", "or"}:
+        if "reduce" in condition:
+            diagnostics.append(
+                _item(
+                    "EXPERT_RULE_INVALID_CONFIG",
+                    f"{condition_type} condition does not accept reduce",
+                    f"{target}.reduce",
+                )
+            )
         nested = condition.get("conditions")
         if not isinstance(nested, list) or not nested:
             diagnostics.append(
@@ -283,6 +292,12 @@ def _validate_condition(
         )
 
     if condition_type == "threshold":
+        if "reduce" in condition:
+            _validate_reduce(
+                condition.get("reduce"),
+                target=f"{target}.reduce",
+                diagnostics=diagnostics,
+            )
         op = str(condition.get("op") or "").strip()
         if op not in THRESHOLD_OPS:
             diagnostics.append(
@@ -294,6 +309,12 @@ def _validate_condition(
             )
         _require_finite_number(condition.get("value"), target=f"{target}.value", diagnostics=diagnostics)
     elif condition_type == "range":
+        if "reduce" in condition:
+            _validate_reduce(
+                condition.get("reduce"),
+                target=f"{target}.reduce",
+                diagnostics=diagnostics,
+            )
         _require_finite_number(condition.get("min"), target=f"{target}.min", diagnostics=diagnostics)
         _require_finite_number(condition.get("max"), target=f"{target}.max", diagnostics=diagnostics)
         minimum = condition.get("min")
@@ -312,14 +333,33 @@ def _validate_condition(
                     target,
                 )
             )
-    elif condition_type == "boolean" and "equals" in condition and not isinstance(
-        condition.get("equals"), bool
-    ):
+    elif condition_type == "boolean":
+        if "reduce" in condition:
+            diagnostics.append(
+                _item(
+                    "EXPERT_RULE_INVALID_CONFIG",
+                    "boolean condition does not accept reduce",
+                    f"{target}.reduce",
+                )
+            )
+        if "equals" in condition and not isinstance(condition.get("equals"), bool):
+            diagnostics.append(
+                _item(
+                    "EXPERT_RULE_INVALID_CONFIG",
+                    "boolean equals must be true or false",
+                    f"{target}.equals",
+                )
+            )
+
+
+def _validate_reduce(reduction: Any, *, target: str, diagnostics: list[Any]) -> None:
+    if not isinstance(reduction, str) or reduction not in VECTOR_REDUCTIONS:
+        allowed = ", ".join(sorted(VECTOR_REDUCTIONS))
         diagnostics.append(
             _item(
                 "EXPERT_RULE_INVALID_CONFIG",
-                "boolean equals must be true or false",
-                f"{target}.equals",
+                f"reduce must be one of: {allowed}",
+                target,
             )
         )
 
