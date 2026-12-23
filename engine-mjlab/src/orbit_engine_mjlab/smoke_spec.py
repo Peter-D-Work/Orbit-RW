@@ -498,21 +498,30 @@ def load_smoke_spec(spec_path: str | Path) -> SmokeSpec:
         validate_save_interval,
     )
 
-    profile = validate_algorithm_profile(raw.get("algorithm"))
+    raw_algorithm = raw.get("algorithm")
+    algorithm_kind = None
+    if isinstance(raw_algorithm, dict):
+        algorithm_kind = raw_algorithm.get("algorithm")
+    if algorithm_kind == "distillation":
+        from orbit_engine_mjlab.distillation_config import validate_distillation_config
+
+        resolved_algorithm = validate_distillation_config(raw_algorithm)
+    else:
+        profile = validate_algorithm_profile(raw_algorithm)
+        resolved_algorithm = {
+            "id": profile.profile_id,
+            "algorithm": profile.algorithm,
+            "hyperparameters": {
+                "learning_rate": profile.learning_rate,
+                "num_steps_per_env": profile.num_steps_per_env,
+                "clip_param": profile.clip_param,
+                **profile.network,
+            },
+        }
     save_interval = validate_save_interval(
         raw.get("save_interval"),
         max_iterations=max_iterations,
     )
-    resolved_algorithm: dict[str, Any] = {
-        "id": profile.profile_id,
-        "algorithm": profile.algorithm,
-        "hyperparameters": {
-            "learning_rate": profile.learning_rate,
-            "num_steps_per_env": profile.num_steps_per_env,
-            "clip_param": profile.clip_param,
-            **profile.network,
-        },
-    }
 
     return SmokeSpec(
         workspace_root=workspace_root,

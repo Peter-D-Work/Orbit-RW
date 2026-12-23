@@ -213,7 +213,7 @@ class Artifact(BaseModel):
 | Resume | 模型权重、optimizer、可用的 scheduler / 自适应学习率、observation normalization 统计、iteration、训练 lineage。从 checkpoint 的 `iter` 继续跑到目标 `max_iterations` | 不把标记为教师的产物当作可续训对象 |
 | Warm Start | 仅模型权重（含开启时的网络内 normalization 统计） | optimizer、旧 iteration、旧学习率。新实验从 iteration 0 和新 optimizer 开始 |
 | Teacher Import | 把 checkpoint 登记为冻结教师产物 | 不启动学生训练。教师产物不能被 Resume 或 Warm Start 入口加载 |
-| Student Distillation | 后续实现；学生初始化走 Warm Start 语义，教师保持冻结 | 不复用 Resume 的完整状态恢复 |
+| Student Distillation | 学生初始化走 Warm Start 语义，教师保持冻结。启动字段为 `teachers`、`expert_rule_config` 和可选 `warm_start_checkpoint_id` | 不复用 Resume 的完整状态恢复。教师产物不能作为 Warm Start 来源 |
 
 Resume 迭代语义：checkpoint 停在 rsl_rl `iter = 7`、目标 `max_iterations = 10` 时，只再运行 3 次。结果中的 `iterations` 等于本次实际运行次数。
 

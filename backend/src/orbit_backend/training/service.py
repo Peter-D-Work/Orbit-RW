@@ -48,12 +48,20 @@ from orbit_backend.tasks.binding import (
 from orbit_backend.tasks.registry import TASK_SECTIONS
 from orbit_backend.tasks.scene import TaskScene, scene_to_hash_dict
 from orbit_backend.tasks.validate import validate_task_against_model
-from orbit_backend.training.algorithms import list_registered_algorithms
+from orbit_backend.training.algorithms import (
+    DISTILLATION_ALGORITHM_KIND,
+    list_registered_algorithms,
+)
 from orbit_backend.training.capabilities import (
     CapabilityRejection,
     check_algorithm_profile,
     check_backend_id,
     check_task_capabilities,
+)
+from orbit_backend.training.distillation import (
+    algorithm_kind,
+    check_distillation_start,
+    copy_teacher_weights,
 )
 from orbit_backend.training.errors import (
     ApprovalForbidden,
@@ -254,7 +262,21 @@ class ExperimentService:
                 params.get("obs_normalization", False),
             )
 
-        if not prior.get("algorithm") or architecture(prior["algorithm"]) != architecture(snapshot["algorithm"]):
+        prior_algorithm = prior.get("algorithm") or {}
+        snapshot_algorithm = snapshot.get("algorithm") or {}
+        if snapshot_algorithm.get("algorithm") == DISTILLATION_ALGORITHM_KIND:
+            def network(profile: dict[str, Any]) -> tuple[Any, ...]:
+                params = profile.get("hyperparameters", {}) if isinstance(profile, dict) else {}
+                return (
+                    params.get("actor_hidden_dims", [64, 64]),
+                    params.get("critic_hidden_dims", [64, 64]),
+                    params.get("activation", "elu"),
+                    params.get("obs_normalization", False),
+                )
+
+            if not prior_algorithm or network(prior_algorithm) != network(snapshot_algorithm):
+                raise InvalidRunTransition("incompatible checkpoint network")
+        elif not prior_algorithm or architecture(prior_algorithm) != architecture(snapshot_algorithm):
             raise InvalidRunTransition("incompatible checkpoint network")
         artifact = Repository(self._session, Artifact).get(checkpoint.artifact_id)
         if not artifact or artifact.kind != "checkpoint_pt" or artifact.owner_id != source.id:
@@ -305,6 +327,8 @@ class ExperimentService:
         parent_run_id: str | None = None,
         approve: bool = False,
         argv_override: list[str] | None = None,
+        teachers: list[dict[str, Any]] | None = None,
+        expert_rule_config: dict[str, Any] | None = None,
     ) -> ExperimentRun:
         if resume_checkpoint_id and warm_start_checkpoint_id:
             raise TrainingConfigError("resume and warm start cannot be requested together")
@@ -350,6 +374,10 @@ class ExperimentService:
             "compiled_mjcf_relative_path": compiled.relative_path if compiled is not None else None,
             "model_assets_dir": str(model_assets_dir) if model_assets_dir is not None else None,
         }
+        if teachers is not None:
+            snapshot["teachers"] = teachers
+        if expert_rule_config is not None:
+            snapshot["expert_rule_config"] = expert_rule_config
 
         rejection = self._validate_run_preflight(
             dimensions=snapshot,
@@ -360,6 +388,10 @@ class ExperimentService:
             algo_snap=algo_snap,
             save_interval=spec.save_interval,
             backend_id=spec.backend_id,
+            teachers=teachers,
+            expert_rule_config=expert_rule_config,
+            resume_checkpoint_id=resume_checkpoint_id,
+            warm_start_checkpoint_id=warm_start_checkpoint_id,
         )
         if rejection is not None:
             return self._create_rejected_run(
@@ -459,24 +491,23 @@ class ExperimentService:
             )
 
         compiled_abs = self._store.resolve(compiled.relative_path)
-        smoke_spec = {
-            "workspace_root": str(self._settings.workspace),
-            "compiled_mjcf_path": str(compiled_abs),
-            "model_assets_dir": str(model_assets_dir) if model_assets_dir is not None else None,
-            "task_revision": task_snap,
-            "algorithm": snapshot["algorithm"],
-            "num_envs": num_envs,
-            "max_iterations": max_iterations,
-            "save_interval": spec.save_interval,
-            "seed": spec.seed,
-            "resume_checkpoint": str(resume_in_output) if resume_in_output else None,
-            "warm_start_checkpoint": str(warm_in_output) if warm_in_output else None,
-            "load_mode": snapshot["load_mode"],
-            "output_dir": str(output_dir),
-            "plugin_hashes": {},
-        }
+        smoke_spec = self._build_smoke_spec(
+            snapshot=snapshot,
+            compiled_abs=compiled_abs,
+            model_assets_dir=model_assets_dir,
+            task_snap=task_snap,
+            output_dir=output_dir,
+            resume_checkpoint=str(resume_in_output) if resume_in_output else None,
+            warm_start_checkpoint=str(warm_in_output) if warm_in_output else None,
+            save_interval=spec.save_interval,
+        )
         spec_path = output_dir / "smoke_spec.json"
         spec_path.write_text(json.dumps(smoke_spec, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+        Repository(self._session, ExperimentRun).update(
+            run.id,
+            spec_snapshot=snapshot,
+            updated_at=utcnow(),
+        )
 
         if argv_override is not None:
             argv = list(argv_override)
@@ -570,6 +601,10 @@ class ExperimentService:
             algo_snap=algo_snap,
             save_interval=save_interval,
             backend_id=snapshot.get("backend_id", spec.backend_id),
+            teachers=snapshot.get("teachers"),
+            expert_rule_config=snapshot.get("expert_rule_config"),
+            resume_checkpoint_id=run.resume_checkpoint_id,
+            warm_start_checkpoint_id=snapshot.get("warm_start_checkpoint_id"),
         )
         if rejection is not None:
             snapshot["_approval"] = {**approval, "status": "preflight_failed"}
@@ -613,24 +648,23 @@ class ExperimentService:
 
         compiled_rel = snapshot["compiled_mjcf_relative_path"]
         compiled_abs = self._store.resolve(compiled_rel)
-        smoke_spec = {
-            "workspace_root": str(self._settings.workspace),
-            "compiled_mjcf_path": str(compiled_abs),
-            "model_assets_dir": snapshot.get("model_assets_dir"),
-            "task_revision": task_snap,
-            "algorithm": algo_snap,
-            "num_envs": snapshot["num_envs"],
-            "max_iterations": snapshot["max_iterations"],
-            "save_interval": int(save_interval),
-            "seed": snapshot["seed"],
-            "resume_checkpoint": resume_raw,
-            "warm_start_checkpoint": warm_raw,
-            "load_mode": snapshot.get("load_mode") or ("resume" if resume_raw else "train"),
-            "output_dir": str(output_dir),
-            "plugin_hashes": {},
-        }
+        smoke_spec = self._build_smoke_spec(
+            snapshot=snapshot,
+            compiled_abs=compiled_abs,
+            model_assets_dir=Path(snapshot["model_assets_dir"]) if snapshot.get("model_assets_dir") else None,
+            task_snap=task_snap if isinstance(task_snap, dict) else {},
+            output_dir=output_dir,
+            resume_checkpoint=resume_raw,
+            warm_start_checkpoint=warm_raw,
+            save_interval=int(save_interval),
+        )
         spec_path = output_dir / "smoke_spec.json"
         spec_path.write_text(json.dumps(smoke_spec, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+        Repository(self._session, ExperimentRun).update(
+            run.id,
+            spec_snapshot=snapshot,
+            updated_at=utcnow(),
+        )
         argv = argv_override if argv_override is not None else self._build_engine_argv(
             spec_path=spec_path, output_dir=output_dir
         )
@@ -824,6 +858,10 @@ class ExperimentService:
         save_interval: int | None,
         backend_id: str | None = None,
         dimensions: dict[str, Any] | None = None,
+        teachers: list[dict[str, Any]] | None = None,
+        expert_rule_config: dict[str, Any] | None = None,
+        resume_checkpoint_id: str | None = None,
+        warm_start_checkpoint_id: str | None = None,
     ) -> CapabilityRejection | None:
         """Unified Model + Task + Role Binding + Capability + Algorithm + Backend gate."""
         effective_backend = backend_id if backend_id is not None else spec.backend_id
@@ -996,10 +1034,77 @@ class ExperimentService:
             return cap_rejection
 
         # 6. Algorithm profile validation.
-        return check_algorithm_profile(
+        algo_rejection = check_algorithm_profile(
             algo_snap,
             save_interval=save_interval,
         )
+        if algo_rejection is not None:
+            return algo_rejection
+        distill_rejection, frozen = check_distillation_start(
+            session=self._session,
+            store=self._store,
+            spec=spec,
+            task_snap=task_snap,
+            algo_snap=algo_snap,
+            teachers=teachers,
+            expert_rule_config=expert_rule_config,
+            resume_checkpoint_id=resume_checkpoint_id,
+            warm_start_checkpoint_id=warm_start_checkpoint_id,
+            action_dim=(dimensions or {}).get("action_dim") if dimensions is not None else None,
+        )
+        if frozen is not None and dimensions is not None:
+            dimensions.update(frozen)
+        return distill_rejection
+
+    def _build_smoke_spec(
+        self,
+        *,
+        snapshot: dict[str, Any],
+        compiled_abs: Path,
+        model_assets_dir: Path | None,
+        task_snap: dict[str, Any],
+        output_dir: Path,
+        resume_checkpoint: str | None,
+        warm_start_checkpoint: str | None,
+        save_interval: int,
+    ) -> dict[str, Any]:
+        smoke_spec: dict[str, Any] = {
+            "workspace_root": str(self._settings.workspace),
+            "compiled_mjcf_path": str(compiled_abs),
+            "model_assets_dir": str(model_assets_dir) if model_assets_dir is not None else None,
+            "task_revision": task_snap,
+            "algorithm": snapshot["algorithm"],
+            "num_envs": snapshot["num_envs"],
+            "max_iterations": snapshot["max_iterations"],
+            "save_interval": save_interval,
+            "seed": snapshot["seed"],
+            "resume_checkpoint": resume_checkpoint,
+            "warm_start_checkpoint": warm_start_checkpoint,
+            "warm_start_checkpoint_id": snapshot.get("warm_start_checkpoint_id"),
+            "load_mode": snapshot.get("load_mode") or ("resume" if resume_checkpoint else "train"),
+            "output_dir": str(output_dir),
+            "plugin_hashes": {},
+        }
+        if algorithm_kind(snapshot.get("algorithm") if isinstance(snapshot.get("algorithm"), dict) else None) == DISTILLATION_ALGORITHM_KIND:
+            teachers = snapshot.get("teachers") or []
+            try:
+                copied = copy_teacher_weights(
+                    store=self._store,
+                    output_dir=output_dir,
+                    teachers=list(teachers),
+                )
+            except (OSError, ValueError) as exc:
+                raise TrainingConfigError(f"teacher weights changed before launch: {exc}") from exc
+            lineage_path = output_dir / "distillation_lineage.json"
+            snapshot["teachers"] = copied
+            snapshot["distillation_lineage_path"] = str(lineage_path)
+            smoke_spec["teachers"] = copied
+            smoke_spec["expert_rule_config"] = snapshot.get("expert_rule_config")
+            smoke_spec["teacher_student_mappings"] = snapshot.get("teacher_student_mappings")
+            smoke_spec["observation_mappings"] = snapshot.get("observation_mappings")
+            smoke_spec["student_observation_contract"] = snapshot.get("student_observation_contract")
+            smoke_spec["distillation_lineage_path"] = str(lineage_path)
+        return smoke_spec
 
     def _create_rejected_run(
         self,

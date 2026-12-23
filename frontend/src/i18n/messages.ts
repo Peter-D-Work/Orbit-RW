@@ -661,5 +661,13 @@ export const zh = {
   "Run protocol evaluation": "运行协议评估",
   "Compare protocol results": "比较协议结果",
   "exceeded": "超出阈值",
-  "within threshold": "未超出阈值"
+  "within threshold": "未超出阈值",
+  "Distillation start": "蒸馏启动",
+  "Distillation uses teachers, expert rules, and optional student warm start. Resume is rejected.": "蒸馏使用教师、专家规则和可选的学生 Warm Start。Resume 会被拒绝。",
+  "Expert id": "专家 id",
+  "Teacher artifact": "教师产物",
+  "Select teacher…": "选择教师…",
+  "Expert rule JSON": "专家规则 JSON",
+  "Warm start checkpoint": "Warm Start checkpoint",
+  "Expert rule JSON is invalid": "专家规则 JSON 无效"
 } as const;

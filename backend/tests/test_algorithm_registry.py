@@ -29,7 +29,7 @@ def test_registry_lists_ppo_and_distillation() -> None:
         item for item in list_registered_algorithms() if item["algorithm"] == DISTILLATION_ALGORITHM_KIND
     )
     assert ppo["implemented"] is True
-    assert distill["implemented"] is False
+    assert distill["implemented"] is True
     assert "learning_rate" in ppo["hyperparameter_keys"]
     assert "distill_coef" in distill["hyperparameter_keys"]
     assert "teacher" in distill["observation_roles"]
@@ -61,7 +61,7 @@ def test_unknown_algorithm_is_rejected() -> None:
     assert rejection.target == "algorithm.algorithm"
 
 
-def test_distillation_is_registered_but_not_implemented() -> None:
+def test_distillation_profile_is_implemented() -> None:
     rejection = check_algorithm_profile(
         {
             "id": "distill_1",
@@ -69,9 +69,19 @@ def test_distillation_is_registered_but_not_implemented() -> None:
             "hyperparameters": {"distill_coef": 0.5, "bc_coef": 0.1},
         }
     )
+    assert rejection is None
+
+
+def test_distillation_coefficients_must_include_a_positive_term() -> None:
+    rejection = check_algorithm_profile(
+        {
+            "id": "distill_1",
+            "algorithm": "distillation",
+            "hyperparameters": {"distill_coef": 0.0, "bc_coef": 0.0},
+        }
+    )
     assert rejection is not None
-    assert rejection.code == "ALGORITHM_NOT_IMPLEMENTED"
-    assert rejection.target == "algorithm.algorithm"
+    assert rejection.code == "UNSUPPORTED_BY_ENGINE"
 
 
 def test_unknown_algorithm_rejected_before_engine_launch(client, monkeypatch) -> None:  # type: ignore[no-untyped-def]
@@ -123,11 +133,11 @@ def test_distillation_rejected_before_engine_launch(client, monkeypatch) -> None
     assert resp.status_code == 201, resp.text
     run = resp.json()
     assert run["status"] == "failed"
-    assert run["spec_snapshot"]["error"]["code"] == "ALGORITHM_NOT_IMPLEMENTED"
+    assert run["spec_snapshot"]["error"]["code"] == "DISTILLATION_TEACHERS_REQUIRED"
     assert started == []
     result_path = Path(run["spec_snapshot"]["output_dir"]) / "result.json"
     disk = json.loads(result_path.read_text(encoding="utf-8"))
-    assert disk["error"]["code"] == "ALGORITHM_NOT_IMPLEMENTED"
+    assert disk["error"]["code"] == "DISTILLATION_TEACHERS_REQUIRED"
 
 
 def test_algorithm_profiles_rest_exposes_algorithm_kind(client) -> None:  # type: ignore[no-untyped-def]

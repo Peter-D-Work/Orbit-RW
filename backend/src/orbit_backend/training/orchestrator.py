@@ -210,6 +210,7 @@ class TrainingOrchestrator:
             last_error = state.last_error
         code = proc.stop(term_timeout_s=self._stop_term_timeout_s)
         self._scan_checkpoints(run_id, state, final=True)
+        self._enrich_distillation_lineage(run_id, state)
         with self._lock:
             self._set_db_status(run_id, "stopped", extra={"returncode": code})
             self._cleanup_run(run_id)
@@ -283,6 +284,8 @@ class TrainingOrchestrator:
                 state.metrics, state.log_tail, state.resources = metrics, log_tail, resources
 
             self._scan_checkpoints(run_id, state, final=code is not None)
+            if code is not None:
+                self._enrich_distillation_lineage(run_id, state)
             if not all(metrics_row_finite(row) for row in metrics):
                 state.last_error = "non-finite metric detected"
             failed = state.last_error in {"non-finite metric detected", "checkpoint contains non-finite tensors"}
@@ -399,6 +402,35 @@ class TrainingOrchestrator:
             )
         state.registered_checkpoint_iterations.add(iteration)
         return True
+
+    def _enrich_distillation_lineage(self, run_id: str, state: LiveRunState) -> None:
+        root = state.output_dir
+        if root is None:
+            return
+        path = root / "distillation_lineage.json"
+        if not path.is_file():
+            return
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(payload, dict):
+            return
+        with session_scope(self._session_factory) as session:
+            rows = Repository(session, Checkpoint).find(run_id=run_id, limit=10_000)
+            if not rows:
+                return
+            latest = max(rows, key=lambda item: item.iteration)
+            payload["student_checkpoint_id"] = latest.id
+            artifact = Repository(session, Artifact).get(latest.artifact_id)
+            if artifact is not None:
+                payload["student_checkpoint_sha256"] = artifact.sha256
+                payload["student_checkpoint_path"] = str(
+                    self._artifact_store.resolve(artifact.relative_path)
+                )
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+        tmp.replace(path)
 
     def _checkpoint_relative_path(self, run_id: str, iteration: int) -> str:
         with session_scope(self._session_factory) as session:

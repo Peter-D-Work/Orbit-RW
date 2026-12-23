@@ -69,6 +69,74 @@ test("Training Studio creates an experiment and exposes smoke/train controls", a
   await expect(page.getByRole("heading", { name: "Live metrics" })).toBeVisible();
 });
 
+test("distillation start collects and posts the shared start fields", async ({ page }) => {
+  const experiment = {
+    id: "exp_distill",
+    name: "Distill · Arm",
+    model_revision_id: "mrev_1",
+    task_revision_id: "rev_3",
+    algorithm_profile_id: "distillation_default",
+    num_envs: 64,
+    max_iterations: 5,
+  };
+  const teachers = [
+    { id: "par_walk", name: "Walk", frozen: true, observation_contract: { policy_id: "walk_teacher", declared_dimension: 1 } },
+    { id: "par_recovery", name: "Recovery", frozen: true, observation_contract: { policy_id: "recovery_teacher", declared_dimension: 2 } },
+  ];
+  const rule = {
+    experts: [
+      { expert_id: "walk_teacher", priority: 20, observation_contract_id: "walk_teacher", selection: { type: "threshold", field: "q", op: "lt", value: 10 } },
+      { expert_id: "recovery_teacher", priority: 10, observation_contract_id: "recovery_teacher", selection: { type: "threshold", field: "qd", op: "gt", value: -10 } },
+    ],
+    no_match_policy: { strategy: "none" },
+  };
+  let posted: Record<string, unknown> | null = null;
+  await page.route("**/api/v1/**", async route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    const ok = (json: unknown) => route.fulfill({ json });
+    if (path.endsWith("/revisions/rev_3")) return ok({ name: "Arm", revision_number: 1 });
+    if (path.endsWith("/models")) return ok([{ name: "Arm", revisions: [{ id: "mrev_1", revision_number: 1 }] }]);
+    if (path.endsWith("/algorithm-profiles")) return ok({
+      algorithm: ["rsl_rl_ppo", "distillation"],
+      registry: [],
+      profiles: [{ id: "distillation_default", algorithm: "distillation", hyperparameters: {}, implemented: true }],
+    });
+    if (path.endsWith("/teachers")) return ok(teachers);
+    if (path.endsWith("/experiments")) return ok([experiment]);
+    if (path.endsWith("/runs") && request.method() === "POST") {
+      posted = request.postDataJSON() as Record<string, unknown>;
+      return ok({ id: "run_distill", experiment_spec_id: experiment.id, status: "running", kind: "smoke", created_at: "2026-12-21T10:00:00Z", spec_snapshot: {} });
+    }
+    if (path.endsWith("/runs")) return ok([]);
+    if (path.endsWith("/metrics")) return ok({
+      run: { id: "run_distill", experiment_spec_id: experiment.id, status: "running", kind: "smoke", created_at: "2026-12-21T10:00:00Z", spec_snapshot: {} },
+      metrics: [], log_tail: [], resources: {}, checkpoints: [],
+    });
+    return ok({ project: { name: "Arm" } });
+  });
+  await page.goto("/projects/prj_1/tasks/task_1/revisions/rev_3/training?experiment=exp_distill");
+  await expect(page.getByRole("heading", { name: "Distillation start" })).toBeVisible();
+  await page.getByLabel("Expert id").nth(0).fill("walk_teacher");
+  await page.getByLabel("Teacher artifact").nth(0).selectOption("par_walk");
+  await page.getByLabel("Expert id").nth(1).fill("recovery_teacher");
+  await page.getByLabel("Teacher artifact").nth(1).selectOption("par_recovery");
+  await page.getByLabel("Expert rule JSON").fill(JSON.stringify(rule));
+  await page.getByLabel("Warm start checkpoint").fill("ckpt_student");
+  await page.getByRole("button", { name: "Smoke Run" }).click();
+  await expect.poll(() => posted).not.toBeNull();
+  expect(posted).toEqual({
+    kind: "smoke",
+    created_by: "gui",
+    teachers: [
+      { expert_id: "walk_teacher", policy_artifact_id: "par_walk" },
+      { expert_id: "recovery_teacher", policy_artifact_id: "par_recovery" },
+    ],
+    expert_rule_config: rule,
+    warm_start_checkpoint_id: "ckpt_student",
+  });
+});
+
 test("dashboard scopes runs to the revision and compares the selected curves", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   const experiments = [
@@ -98,6 +166,7 @@ test("dashboard scopes runs to the revision and compares the selected curves", a
       registry: [],
       profiles: [{ id: "ppo_default", algorithm: "rsl_rl_ppo", hyperparameters: {}, implemented: true }],
     });
+    if (path.endsWith("/teachers")) return ok([]);
     if (path.endsWith("/experiments")) return ok(experiments);
     if (path.endsWith("/runs")) return ok(runs);
     if (path.endsWith("/metrics")) {
