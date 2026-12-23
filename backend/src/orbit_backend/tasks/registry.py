@@ -89,6 +89,36 @@ def _build_registry() -> dict[str, BuiltinComponent]:
             output_unit="mixed",
         ),
         BuiltinComponent(
+            component_type="uniform_vector",
+            section="commands",
+            description="Sample bounded continuous vector commands of configurable dimension.",
+            params_schema={
+                "dimension": _p(
+                    "int",
+                    required=True,
+                    description="Vector command dimension (1..64)",
+                ),
+                "low": _p(
+                    "float_list",
+                    default=None,
+                    description="Per-element lower bounds (defaults to zeros of length dimension)",
+                ),
+                "high": _p(
+                    "float_list",
+                    default=None,
+                    description="Per-element upper bounds (defaults to zeros of length dimension)",
+                ),
+                "resampling_time_range": _p(
+                    "float_list",
+                    default=[10.0, 10.0],
+                    unit="s",
+                    description="Positive [min, max] resampling period in seconds",
+                ),
+            },
+            dim_mode="none",
+            output_unit="1",
+        ),
+        BuiltinComponent(
             component_type="base_lin_vel",
             section="observations",
             description="Base linear velocity in body frame.",
@@ -173,6 +203,21 @@ def _build_registry() -> dict[str, BuiltinComponent]:
             dim_mode="fixed",
             dim_fixed=3,
             output_unit="mixed",
+        ),
+        BuiltinComponent(
+            component_type="vector_commands",
+            section="observations",
+            description="Current vector command observation for a declared uniform_vector command.",
+            params_schema={
+                "command_name": _p(
+                    "string",
+                    required=True,
+                    description="Name of a declared uniform_vector command in task.commands",
+                ),
+                "scale": _p("float", default=1.0),
+            },
+            dim_mode="none",
+            output_unit="1",
         ),
         BuiltinComponent(
             component_type="contact",

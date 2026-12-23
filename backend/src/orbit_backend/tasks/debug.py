@@ -19,11 +19,13 @@ import numpy as np
 from orbit_backend.domain import TaskComponentRef, TaskRevision
 from orbit_backend.ids import new_id
 from orbit_backend.tasks.binding import TaskRoleBinding, is_binding_empty
+from orbit_backend.tasks.observations import student_observation_fields
 from orbit_backend.tasks.registry import get_component
 from orbit_backend.tasks.scene import TaskScene
 
 MAX_DEBUG_STEPS = 64
 DEFAULT_MAX_EPISODE_STEPS = 1000
+MAX_UNIFORM_VECTOR_DIM = 64
 DebugStatus = Literal["running", "terminated", "stopped"]
 
 
@@ -83,6 +85,7 @@ class TaskDebugSession:
     _step: int = field(default=0, init=False)
     _last_action: list[float] = field(default_factory=list, init=False)
     _command_values: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0], init=False)
+    _vector_commands: dict[str, list[float]] = field(default_factory=dict, init=False)
     _stop_reason: str | None = field(default=None, init=False)
     _non_finite_field: str | None = field(default=None, init=False)
     _last_snapshot: dict[str, Any] = field(default_factory=dict, init=False)
@@ -121,6 +124,7 @@ class TaskDebugSession:
             self._step = 0
             self._last_action = []
             self._command_values = self._sample_commands()
+            self._vector_commands = self._sample_vector_commands()
             self._stop_reason = None
             self._non_finite_field = None
             self._last_snapshot = self._build_snapshot(actions=self._zero_actions(), stepped=False)
@@ -194,6 +198,38 @@ class TaskDebugSession:
                     _mid_range(component.params.get("ang_vel_z"), 0.0),
                 ]
         return [0.0, 0.0, 0.0]
+
+    def _sample_vector_commands(self) -> dict[str, list[float]]:
+        result: dict[str, list[float]] = {}
+        for component in self.task.commands:
+            if component.component_type != "uniform_vector":
+                continue
+            params = component.params
+            raw_dim = params.get("dimension")
+            if isinstance(raw_dim, bool) or not isinstance(raw_dim, int) or not (1 <= raw_dim <= MAX_UNIFORM_VECTOR_DIM):
+                raise TaskDebugRejected(
+                    f"uniform_vector {component.name!r} dimension must be an int in [1, {MAX_UNIFORM_VECTOR_DIM}]"
+                )
+            raw_low = params.get("low")
+            raw_high = params.get("high")
+            low = [0.0] * raw_dim if raw_low is None else _parse_finite_vector(raw_low, dim=raw_dim, label=f"{component.name}.low")
+            high = [0.0] * raw_dim if raw_high is None else _parse_finite_vector(raw_high, dim=raw_dim, label=f"{component.name}.high")
+            values: list[float] = []
+            for idx, (lo, hi) in enumerate(zip(low, high, strict=True)):
+                if lo > hi:
+                    raise TaskDebugRejected(
+                        f"uniform_vector {component.name!r} low[{idx}] ({lo}) > high[{idx}] ({hi})"
+                    )
+                values.append((lo + hi) / 2.0)
+            raw_rtr = params.get("resampling_time_range")
+            if raw_rtr is not None:
+                rtr = _parse_finite_vector(raw_rtr, dim=2, label=f"{component.name}.resampling_time_range")
+                if rtr[0] <= 0.0 or rtr[0] > rtr[1]:
+                    raise TaskDebugRejected(
+                        f"uniform_vector {component.name!r} resampling_time_range must satisfy 0 < low <= high"
+                    )
+            result[component.name] = values
+        return result
 
     def _zero_actions(self) -> list[float]:
         names = self._action_actuator_names()
@@ -288,7 +324,12 @@ class TaskDebugSession:
     def _eval_commands(self) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         for component in self.task.commands:
-            values = list(self._command_values) if component.component_type == "uniform_velocity" else []
+            if component.component_type == "uniform_velocity":
+                values = list(self._command_values)
+            elif component.component_type == "uniform_vector":
+                values = list(self._vector_commands.get(component.name, []))
+            else:
+                values = []
             rows.append(_component_row(component, values=values, dim=len(values)))
         return rows
 
@@ -296,7 +337,7 @@ class TaskDebugSession:
         assert self._data is not None
         rows: list[dict[str, Any]] = []
         vector: list[float] = []
-        for component in self.task.observations:
+        for component in student_observation_fields(self.task):
             values = self._observation_values(component, actions)
             rows.append(_component_row(component, values=values, dim=len(values)))
             vector.extend(values)
@@ -305,7 +346,8 @@ class TaskDebugSession:
     def _observation_values(self, component: TaskComponentRef, actions: list[float]) -> list[float]:
         assert self._data is not None
         ctype = component.component_type
-        scale = float(component.params.get("scale", 1.0))
+        raw_scale = component.params.get("scale")
+        scale = 1.0 if raw_scale is None else float(raw_scale)
         if ctype == "base_lin_vel":
             body = str(component.params.get("body_name") or self.binding.base_body or "")
             return [scale * v for v in self._body_vel_local(body)[:3]]
@@ -333,6 +375,13 @@ class TaskDebugSession:
             return list(actions)
         if ctype == "velocity_commands":
             return list(self._command_values)
+        if ctype == "vector_commands":
+            command_name = component.params.get("command_name")
+            if not isinstance(command_name, str) or command_name not in self._vector_commands:
+                raise TaskDebugRejected(
+                    f"vector_commands {component.name!r} references unknown uniform_vector command {command_name!r}"
+                )
+            return [scale * v for v in self._vector_commands[command_name]]
         if ctype == "contact":
             names = self._resolve_name_list(
                 component.params.get("body_names"),
@@ -703,6 +752,17 @@ def _mid_range(raw: Any, default: float) -> float:
     if isinstance(raw, list) and len(raw) == 2:
         return float((float(raw[0]) + float(raw[1])) / 2.0)
     return float(default)
+
+
+def _parse_finite_vector(raw: Any, *, dim: int, label: str) -> list[float]:
+    if not isinstance(raw, list) or len(raw) != dim:
+        raise TaskDebugRejected(f"{label} must be a list of length {dim}")
+    values: list[float] = []
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(float(item)):
+            raise TaskDebugRejected(f"{label} must contain only finite numbers")
+        values.append(float(item))
+    return values
 
 
 def _first_non_finite(sections: list[tuple[str, list[dict[str, Any]]]]) -> str | None:

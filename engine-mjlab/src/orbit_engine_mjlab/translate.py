@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import re
 from typing import Any
 
@@ -31,6 +32,7 @@ from mjlab.envs.mdp import (
 )
 from mjlab.envs.mdp.actions import JointEffortActionCfg, JointPositionActionCfg
 from mjlab.managers.action_manager import ActionTermCfg
+from mjlab.managers.command_manager import CommandTerm, CommandTermCfg
 from mjlab.managers.curriculum_manager import CurriculumTermCfg
 from mjlab.managers.event_manager import EventTermCfg, requires_model_fields
 from mjlab.managers.observation_manager import ObservationGroupCfg, ObservationTermCfg
@@ -77,17 +79,77 @@ from orbit_engine_mjlab.translate_checks import (
     parse_reward_weight_curriculum,
     parse_scale_range,
     parse_scene_randomization,
+    parse_uniform_vector_params,
     parse_vec3,
     reject_unsupported_scene_fields,
     resolve_decimation,
     resolve_max_episode_steps,
     resolve_reset_root_body,
     resolve_target_body,
+    resolve_vector_command_name,
 )
 
 _SUPPORTED_TYPES: frozenset[str] = load_engine_capabilities().components
 
 _ROBOT_ENTITY = "robot"
+
+
+@dataclass(kw_only=True)
+class UniformVectorCommandCfg(CommandTermCfg):
+    """Configuration for a generic bounded continuous vector command."""
+
+    dimension: int
+    low: tuple[float, ...]
+    high: tuple[float, ...]
+
+    def __post_init__(self) -> None:
+        if self.dimension < 1:
+            raise ValueError(f"dimension must be >= 1, got {self.dimension}")
+        if len(self.low) != self.dimension or len(self.high) != self.dimension:
+            raise ValueError(
+                f"low ({len(self.low)}) and high ({len(self.high)}) lengths "
+                f"must equal dimension ({self.dimension})"
+            )
+        for idx, (lo, hi) in enumerate(zip(self.low, self.high, strict=True)):
+            if lo > hi:
+                raise ValueError(f"low[{idx}] ({lo}) must be <= high[{idx}] ({hi})")
+
+    def build(self, env: Any) -> UniformVectorCommand:
+        return UniformVectorCommand(self, env)
+
+
+class UniformVectorCommand(CommandTerm):
+    """Generic bounded continuous vector command sampled uniformly per element."""
+
+    cfg: UniformVectorCommandCfg
+
+    def __init__(self, cfg: UniformVectorCommandCfg, env: Any) -> None:
+        super().__init__(cfg, env)
+        self._low = torch.tensor(cfg.low, device=self.device, dtype=torch.float32)
+        self._high = torch.tensor(cfg.high, device=self.device, dtype=torch.float32)
+        self._span = self._high - self._low
+        self._command = self._low.unsqueeze(0).expand(self.num_envs, -1).clone()
+
+    @property
+    def command(self) -> torch.Tensor:
+        return self._command
+
+    def _update_metrics(self) -> None:
+        pass
+
+    def _resample_command(self, env_ids: torch.Tensor) -> None:
+        if len(env_ids) == 0:
+            return
+        u = torch.rand(
+            (len(env_ids), self.cfg.dimension),
+            device=self.device,
+            dtype=torch.float32,
+        )
+        sampled = self._low + u * self._span
+        self._command[env_ids] = torch.clamp(sampled, min=self._low, max=self._high)
+
+    def _update_command(self) -> None:
+        pass
 
 
 def _resolve_env_ids(env: Any, env_ids: torch.Tensor | slice | None) -> torch.Tensor:
@@ -713,11 +775,19 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
 
     # Commands
     commands: dict[str, Any] = {}
+    command_types: dict[str, str] = {}
     for item in _component_items(task, "commands"):
         ctype = str(item["component_type"])
         _require_supported(ctype)
         params = item.get("params") or {}
         name = str(item.get("name") or ctype)
+        if name in commands:
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"duplicate command name: {name}",
+                f"commands.{name}",
+            )
+        command_types[name] = ctype
         if ctype == "uniform_velocity":
             heading_command = bool(params.get("heading_command", False))
             ranges = UniformVelocityCommandCfg.Ranges(
@@ -732,6 +802,18 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                 heading_command=heading_command,
                 debug_vis=False,
                 ranges=ranges,
+            )
+        elif ctype == "uniform_vector":
+            vec_params = parse_uniform_vector_params(
+                params,
+                field_prefix=f"commands.{name}",
+            )
+            commands[name] = UniformVectorCommandCfg(
+                dimension=vec_params.dimension,
+                low=vec_params.low,
+                high=vec_params.high,
+                resampling_time_range=vec_params.resampling_time_range,
+                debug_vis=False,
             )
         else:
             raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported command: {ctype}", ctype)
@@ -800,6 +882,17 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                 obs_terms[name] = ObservationTermCfg(
                     func=generated_commands,
                     params={"command_name": velocity_command_name},
+                    scale=scale,
+                )
+            elif ctype == "vector_commands":
+                command_name = resolve_vector_command_name(
+                    params,
+                    command_types=command_types,
+                    field_prefix=f"observations.{group_name}.{name}",
+                )
+                obs_terms[name] = ObservationTermCfg(
+                    func=generated_commands,
+                    params={"command_name": command_name},
                     scale=scale,
                 )
             elif ctype == "contact":

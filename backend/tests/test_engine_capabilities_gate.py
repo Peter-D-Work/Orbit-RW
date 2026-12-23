@@ -113,7 +113,7 @@ def test_capabilities_json_matches_translator_and_no_gpu_imports() -> None:
     translator_components = _extract_translator_supported_components(translate_path)
     assert caps.components == translator_components
     assert caps.components == frozenset(BUILTIN_COMPONENTS.keys())
-    assert len(caps.components) == 28
+    assert len(caps.components) == 30
     assert caps.plugins is False
     assert {
         "scene.randomization.friction_range",
