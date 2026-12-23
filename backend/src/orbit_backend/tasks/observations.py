@@ -42,6 +42,7 @@ _DEFAULT_FRAMES: dict[str, str] = {
     "joint_vel": "joint",
     "last_action": "action",
     "velocity_commands": "command",
+    "vector_commands": "command",
     "contact": "body",
     "sensor_reading": "sensor",
 }

@@ -14,6 +14,7 @@ _FRICTION_TOL = 1e-6
 _DT_TOL = 1e-6
 _QUAT_NORM_SQ_MIN = 1e-12
 DEFAULT_MAX_EPISODE_STEPS = 1000
+MAX_UNIFORM_VECTOR_DIM = 64
 
 SUPPORTED_SCENE_RANDOMIZATION_FIELDS: tuple[str, ...] = (
     "friction_range",
@@ -38,6 +39,14 @@ class RewardWeightSchedule:
     end_iteration: int
     start_step: int
     end_step: int
+
+
+@dataclass(frozen=True)
+class UniformVectorCommandParams:
+    dimension: int
+    low: tuple[float, ...]
+    high: tuple[float, ...]
+    resampling_time_range: tuple[float, float]
 
 
 def _is_non_empty_range(value: Any) -> bool:
@@ -702,6 +711,128 @@ def resolve_max_episode_steps(task_revision: dict[str, Any]) -> int:
     if timeout_steps is not None:
         return timeout_steps
     return DEFAULT_MAX_EPISODE_STEPS
+
+
+def parse_uniform_vector_params(
+    params: Any,
+    *,
+    field_prefix: str = "uniform_vector",
+) -> UniformVectorCommandParams:
+    """Validate ``uniform_vector`` command parameters."""
+    if not isinstance(params, dict):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_prefix}.params must be an object",
+            f"{field_prefix}.params",
+        )
+    raw_dim = params.get("dimension")
+    if (
+        isinstance(raw_dim, bool)
+        or not isinstance(raw_dim, int)
+        or not (1 <= raw_dim <= MAX_UNIFORM_VECTOR_DIM)
+    ):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            (
+                f"{field_prefix}.dimension must be an integer in "
+                f"[1, {MAX_UNIFORM_VECTOR_DIM}] (got {raw_dim!r})"
+            ),
+            f"{field_prefix}.dimension",
+        )
+
+    def _parse_bound(raw: Any, *, name: str) -> tuple[float, ...]:
+        if raw is None:
+            return (0.0,) * raw_dim
+        target = f"{field_prefix}.{name}"
+        if not isinstance(raw, (list, tuple)) or len(raw) != raw_dim:
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"{target} must be a list of {raw_dim} finite numbers",
+                target,
+            )
+        return tuple(
+            _finite_float(item, field_name=f"{target}[{idx}]", target=target)
+            for idx, item in enumerate(raw)
+        )
+
+    low_vals = _parse_bound(params.get("low"), name="low")
+    high_vals = _parse_bound(params.get("high"), name="high")
+    for idx, (lo, hi) in enumerate(zip(low_vals, high_vals, strict=True)):
+        if lo > hi:
+            bound_target = (
+                f"{field_prefix}.high"
+                if params.get("high") is not None
+                else f"{field_prefix}.low"
+            )
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"{field_prefix} bound low[{idx}] ({lo}) must be <= high[{idx}] ({hi})",
+                bound_target,
+            )
+
+    raw_rtr = params.get("resampling_time_range")
+    if raw_rtr is None:
+        resampling_time_range = (10.0, 10.0)
+    else:
+        rtr_target = f"{field_prefix}.resampling_time_range"
+        resampling_time_range = validate_range_pair(
+            raw_rtr,
+            field_name=rtr_target,
+            target=rtr_target,
+            non_negative=False,
+        )
+        if resampling_time_range[0] <= 0.0:
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"{rtr_target} low ({resampling_time_range[0]}) must be > 0.0",
+                rtr_target,
+            )
+
+    return UniformVectorCommandParams(
+        dimension=raw_dim,
+        low=low_vals,
+        high=high_vals,
+        resampling_time_range=resampling_time_range,
+    )
+
+
+def resolve_vector_command_name(
+    params: Any,
+    *,
+    command_types: dict[str, str],
+    field_prefix: str = "vector_commands",
+) -> str:
+    """Validate ``vector_commands.params.command_name`` against declared commands."""
+    target = f"{field_prefix}.command_name"
+    if not isinstance(params, dict):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_prefix} requires params.command_name",
+            target,
+        )
+    raw_name = params.get("command_name")
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{target} must be a non-empty string",
+            target,
+        )
+    if raw_name not in command_types:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{target} {raw_name!r} does not match any declared command",
+            target,
+        )
+    if command_types[raw_name] != "uniform_vector":
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            (
+                f"{target} {raw_name!r} references {command_types[raw_name]!r}, "
+                "expected 'uniform_vector'"
+            ),
+            target,
+        )
+    return raw_name
 
 
 def check_constant_reward_gpu_params(params: dict[str, Any]) -> float:

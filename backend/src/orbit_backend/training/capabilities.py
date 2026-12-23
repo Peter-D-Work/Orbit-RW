@@ -33,6 +33,7 @@ SUPPORTED_TRAINING_BACKENDS: frozenset[str] = frozenset({"mjlab_warp"})
 SUPPORTED_ALGORITHM_KINDS: frozenset[str] = REGISTERED_ALGORITHM_KINDS
 _DT_TOL = 1e-6
 _QUAT_NORM_SQ_MIN = 1e-12
+_MAX_UNIFORM_VECTOR_DIM = 64
 _RANGE_PARAM_RULES: dict[tuple[str, str], bool] = {
     ("uniform_velocity", "lin_vel_x"): False,
     ("uniform_velocity", "lin_vel_y"): False,
@@ -49,6 +50,7 @@ _SCALE_PARAM_COMPONENTS: frozenset[str] = frozenset(
         "joint_vel",
         "joint_position",
         "joint_effort",
+        "vector_commands",
     }
 )
 SUPPORTED_PPO_HYPERPARAMETERS: frozenset[str] = PPO_HYPERPARAMETER_KEYS
@@ -291,6 +293,80 @@ def _check_quat_dict(value: Any, *, target: str) -> CapabilityRejection | None:
     return None
 
 
+def _check_uniform_vector_params(params: Any) -> CapabilityRejection | None:
+    if not isinstance(params, dict):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message="uniform_vector.params must be an object",
+            target="uniform_vector.params",
+        )
+    raw_dim = params.get("dimension")
+    if (
+        isinstance(raw_dim, bool)
+        or not isinstance(raw_dim, int)
+        or not (1 <= raw_dim <= _MAX_UNIFORM_VECTOR_DIM)
+    ):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message=f"uniform_vector.dimension must be an integer in [1, {_MAX_UNIFORM_VECTOR_DIM}]",
+            target="uniform_vector.dimension",
+        )
+    raw_low = params.get("low")
+    if raw_low is None:
+        eff_low = [0.0] * raw_dim
+    else:
+        if (
+            not isinstance(raw_low, list)
+            or len(raw_low) != raw_dim
+            or not all(_is_finite_number(v) for v in raw_low)
+        ):
+            return CapabilityRejection(
+                code="UNSUPPORTED_BY_ENGINE",
+                message=f"uniform_vector.low must be a list of {raw_dim} finite numbers",
+                target="uniform_vector.low",
+            )
+        eff_low = [float(v) for v in raw_low]
+    raw_high = params.get("high")
+    if raw_high is None:
+        eff_high = [0.0] * raw_dim
+    else:
+        if (
+            not isinstance(raw_high, list)
+            or len(raw_high) != raw_dim
+            or not all(_is_finite_number(v) for v in raw_high)
+        ):
+            return CapabilityRejection(
+                code="UNSUPPORTED_BY_ENGINE",
+                message=f"uniform_vector.high must be a list of {raw_dim} finite numbers",
+                target="uniform_vector.high",
+            )
+        eff_high = [float(v) for v in raw_high]
+    for idx, (lo, hi) in enumerate(zip(eff_low, eff_high, strict=True)):
+        if lo > hi:
+            bound_target = "uniform_vector.high" if raw_high is not None else "uniform_vector.low"
+            return CapabilityRejection(
+                code="UNSUPPORTED_BY_ENGINE",
+                message=f"uniform_vector bound low[{idx}] ({lo}) must be <= high[{idx}] ({hi})",
+                target=bound_target,
+            )
+    raw_rtr = params.get("resampling_time_range")
+    if raw_rtr is not None:
+        rej = _check_finite_range_pair(
+            raw_rtr,
+            target="uniform_vector.resampling_time_range",
+            non_negative=False,
+        )
+        if rej is not None:
+            return rej
+        if float(raw_rtr[0]) <= 0.0:
+            return CapabilityRejection(
+                code="UNSUPPORTED_BY_ENGINE",
+                message="uniform_vector.resampling_time_range low must be > 0.0",
+                target="uniform_vector.resampling_time_range",
+            )
+    return None
+
+
 def check_task_capabilities(
     task_snapshot: dict[str, Any],
     *,
@@ -307,6 +383,7 @@ def check_task_capabilities(
         return exc.rejection
 
     timeout_steps: int | None = None
+    declared_commands: dict[str, str] = {}
     extra_observation_fields: list[dict[str, Any]] = []
     raw_contracts = task_snapshot.get("observation_contracts") or []
     if raw_contracts and not isinstance(raw_contracts, list):
@@ -384,6 +461,48 @@ def check_task_capabilities(
                     target=f"{ctype}.weight",
                 )
             params = item.get("params")
+            if section == "commands":
+                cmd_name = str(item.get("name") or ctype)
+                if cmd_name in declared_commands:
+                    return CapabilityRejection(
+                        code="UNSUPPORTED_BY_ENGINE",
+                        message=f"duplicate command name in task.commands: {cmd_name}",
+                        target=f"commands.{cmd_name}",
+                    )
+                declared_commands[cmd_name] = ctype
+                if ctype == "uniform_vector":
+                    rej = _check_uniform_vector_params(params)
+                    if rej is not None:
+                        return rej
+            if ctype == "vector_commands":
+                if not isinstance(params, dict):
+                    return CapabilityRejection(
+                        code="UNSUPPORTED_BY_ENGINE",
+                        message="vector_commands requires params.command_name",
+                        target="vector_commands.command_name",
+                    )
+                cmd_name = params.get("command_name")
+                if not isinstance(cmd_name, str) or not cmd_name.strip():
+                    return CapabilityRejection(
+                        code="UNSUPPORTED_BY_ENGINE",
+                        message="vector_commands.command_name must be a non-empty string",
+                        target="vector_commands.command_name",
+                    )
+                if cmd_name not in declared_commands:
+                    return CapabilityRejection(
+                        code="UNSUPPORTED_BY_ENGINE",
+                        message=f"vector_commands references undeclared command {cmd_name!r}",
+                        target="vector_commands.command_name",
+                    )
+                if declared_commands[cmd_name] != "uniform_vector":
+                    return CapabilityRejection(
+                        code="UNSUPPORTED_BY_ENGINE",
+                        message=(
+                            f"vector_commands command_name {cmd_name!r} references "
+                            f"{declared_commands[cmd_name]!r}, expected 'uniform_vector'"
+                        ),
+                        target="vector_commands.command_name",
+                    )
             if isinstance(params, dict):
                 for (rule_ctype, rule_key), non_neg in _RANGE_PARAM_RULES.items():
                     if ctype == rule_ctype and params.get(rule_key) is not None:

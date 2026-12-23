@@ -14,6 +14,7 @@ from urllib.parse import unquote, urlparse
 BUILTIN_COMPONENT_TYPES: frozenset[str] = frozenset(
     {
         "uniform_velocity",
+        "uniform_vector",
         "base_lin_vel",
         "base_ang_vel",
         "projected_gravity",
@@ -21,6 +22,7 @@ BUILTIN_COMPONENT_TYPES: frozenset[str] = frozenset(
         "joint_vel",
         "last_action",
         "velocity_commands",
+        "vector_commands",
         "contact",
         "sensor_reading",
         "joint_position",

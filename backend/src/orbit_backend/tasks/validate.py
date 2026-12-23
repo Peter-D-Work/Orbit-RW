@@ -27,6 +27,7 @@ from orbit_backend.tasks.registry import (
 ValidationLevel = Literal["ERROR", "WARNING"]
 
 _DT_TOL = 1e-6
+_MAX_UNIFORM_VECTOR_DIM = 64
 
 # (component_type, param_name) -> non_negative (True requires low >= 0.0)
 _RANGE_PAIR_PARAMS: dict[tuple[str, str], bool] = {
@@ -101,6 +102,8 @@ def validate_task_against_model(
     action_dim = 0
     last_action_slots: list[str] = []
     reward_names = {item.name for item in task.rewards}
+    command_types: dict[str, str] = {}
+    vector_command_dims: dict[str, int] = {}
 
     _validate_task_timing(task, diagnostics=diagnostics)
 
@@ -141,6 +144,7 @@ def validate_task_against_model(
                 resolved,
                 params,
                 reward_names=reward_names,
+                command_types=command_types,
                 target=target,
                 diagnostics=diagnostics,
             )
@@ -157,10 +161,25 @@ def validate_task_against_model(
                 params,
                 resolved_refs,
                 catalog=catalog,
+                vector_command_dims=vector_command_dims,
                 target=target,
                 diagnostics=diagnostics,
             )
-            if section == "observations":
+            if section == "commands":
+                if component.name in command_types:
+                    diagnostics.append(
+                        ValidationItem(
+                            level="ERROR",
+                            code="duplicate_command_name",
+                            message=f"duplicate command name {component.name!r} in task.commands",
+                            target=target,
+                        )
+                    )
+                else:
+                    command_types[component.name] = resolved.component_type
+                    if resolved.component_type == "uniform_vector" and dim is not None:
+                        vector_command_dims[component.name] = dim
+            elif section == "observations":
                 if resolved.component_type == "last_action":
                     last_action_slots.append(target)
                 elif dim is not None:
@@ -189,6 +208,8 @@ def validate_task_against_model(
         plugins_root=plugins_root,
         plugin_hashes=plugin_hashes,
         reward_names=reward_names,
+        command_types=command_types,
+        vector_command_dims=vector_command_dims,
         student_dim=obs_dim,
     )
     if expert_rule_config is not None:
@@ -597,6 +618,7 @@ def _validate_params(
     params: dict[str, Any],
     *,
     reward_names: set[str],
+    command_types: dict[str, str] | None = None,
     target: str,
     diagnostics: list[ValidationItem],
 ) -> None:
@@ -624,6 +646,8 @@ def _validate_params(
                     )
                 )
             continue
+        if params[key] is None and not spec.required:
+            continue
         if _check_param_type(spec, params[key], target=f"{target}.params.{key}", diagnostics=diagnostics):
             valid_keys.add(key)
 
@@ -632,6 +656,7 @@ def _validate_params(
         params,
         valid_keys=valid_keys,
         reward_names=reward_names,
+        command_types=command_types,
         target=target,
         diagnostics=diagnostics,
     )
@@ -709,6 +734,7 @@ def _validate_param_constraints(
     *,
     valid_keys: set[str],
     reward_names: set[str],
+    command_types: dict[str, str] | None = None,
     target: str,
     diagnostics: list[ValidationItem],
 ) -> None:
@@ -824,6 +850,140 @@ def _validate_param_constraints(
                     )
                 )
 
+    if ctype == "uniform_vector":
+        dim_ok: int | None = None
+        if "dimension" in valid_keys:
+            dim_val = int(params["dimension"])
+            if not (1 <= dim_val <= _MAX_UNIFORM_VECTOR_DIM):
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code="param_out_of_range",
+                        message=(
+                            f"dimension must be in [1, {_MAX_UNIFORM_VECTOR_DIM}] "
+                            f"(got {dim_val})"
+                        ),
+                        target=f"{target}.params.dimension",
+                    )
+                )
+            else:
+                dim_ok = dim_val
+        if "resampling_time_range" in valid_keys:
+            rtr = params["resampling_time_range"]
+            rtr_target = f"{target}.params.resampling_time_range"
+            if len(rtr) != 2:
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code="invalid_range",
+                        message="resampling_time_range must be a [low, high] pair of length 2",
+                        target=rtr_target,
+                    )
+                )
+            else:
+                r_low, r_high = float(rtr[0]), float(rtr[1])
+                if r_low <= 0.0:
+                    diagnostics.append(
+                        ValidationItem(
+                            level="ERROR",
+                            code="invalid_range",
+                            message=f"resampling_time_range low ({r_low}) must be > 0.0",
+                            target=rtr_target,
+                        )
+                    )
+                elif r_low > r_high:
+                    diagnostics.append(
+                        ValidationItem(
+                            level="ERROR",
+                            code="invalid_range",
+                            message=f"resampling_time_range low ({r_low}) must be <= high ({r_high})",
+                            target=rtr_target,
+                        )
+                    )
+        if dim_ok is not None:
+            low_provided = params.get("low") is not None
+            high_provided = params.get("high") is not None
+            low_valid = not low_provided or "low" in valid_keys
+            high_valid = not high_provided or "high" in valid_keys
+            if "low" in valid_keys and len(params["low"]) != dim_ok:
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code="invalid_range",
+                        message=(
+                            f"low length ({len(params['low'])}) must equal dimension ({dim_ok})"
+                        ),
+                        target=f"{target}.params.low",
+                    )
+                )
+                low_valid = False
+            if "high" in valid_keys and len(params["high"]) != dim_ok:
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code="invalid_range",
+                        message=(
+                            f"high length ({len(params['high'])}) must equal dimension ({dim_ok})"
+                        ),
+                        target=f"{target}.params.high",
+                    )
+                )
+                high_valid = False
+            if low_valid and high_valid:
+                eff_low = (
+                    [float(item) for item in params["low"]]
+                    if "low" in valid_keys
+                    else [0.0] * dim_ok
+                )
+                eff_high = (
+                    [float(item) for item in params["high"]]
+                    if "high" in valid_keys
+                    else [0.0] * dim_ok
+                )
+                for idx, (lo, hi) in enumerate(zip(eff_low, eff_high, strict=True)):
+                    if lo > hi:
+                        bound_target = (
+                            f"{target}.params.high"
+                            if "high" in valid_keys
+                            else f"{target}.params.low"
+                        )
+                        diagnostics.append(
+                            ValidationItem(
+                                level="ERROR",
+                                code="invalid_range",
+                                message=f"low[{idx}] ({lo}) must be <= high[{idx}] ({hi})",
+                                target=bound_target,
+                            )
+                        )
+                        break
+
+    if ctype == "vector_commands" and "command_name" in valid_keys and command_types is not None:
+        cmd_name = params["command_name"]
+        if cmd_name not in command_types:
+            diagnostics.append(
+                ValidationItem(
+                    level="ERROR",
+                    code="unknown_command",
+                    message=(
+                        f"vector_commands command_name {cmd_name!r} "
+                        "does not match any command in task.commands"
+                    ),
+                    target=f"{target}.params.command_name",
+                )
+            )
+        elif command_types[cmd_name] != "uniform_vector":
+            diagnostics.append(
+                ValidationItem(
+                    level="ERROR",
+                    code="invalid_command_type",
+                    message=(
+                        f"vector_commands command_name {cmd_name!r} references "
+                        f"{command_types[cmd_name]!r}, expected 'uniform_vector'"
+                    ),
+                    target=f"{target}.params.command_name",
+                )
+            )
+
 
 def _resolve_and_check_refs(
     component: BuiltinComponent,
@@ -883,9 +1043,24 @@ def _compute_dim(
     resolved_refs: dict[str, list[str]],
     *,
     catalog: _ModelCatalog | None = None,
+    vector_command_dims: dict[str, int] | None = None,
     target: str = "",
     diagnostics: list[ValidationItem] | None = None,
 ) -> int | None:
+    if component.component_type == "uniform_vector":
+        raw_dim = params.get("dimension")
+        if (
+            not isinstance(raw_dim, bool)
+            and isinstance(raw_dim, int)
+            and 1 <= raw_dim <= _MAX_UNIFORM_VECTOR_DIM
+        ):
+            return raw_dim
+        return None
+    if component.component_type == "vector_commands":
+        cmd_name = params.get("command_name")
+        if isinstance(cmd_name, str) and vector_command_dims is not None:
+            return vector_command_dims.get(cmd_name)
+        return None
     if component.dim_mode == "none":
         return None
     if component.dim_mode == "fixed":
@@ -943,6 +1118,8 @@ def _validate_heterogeneous_observations(
     plugins_root: Path | None,
     plugin_hashes: dict[str, str],
     reward_names: set[str],
+    command_types: dict[str, str],
+    vector_command_dims: dict[str, int],
     student_dim: int,
 ) -> list[dict[str, Any]]:
     from orbit_backend.tasks.observations import (
@@ -990,9 +1167,11 @@ def _validate_heterogeneous_observations(
             )
 
     dimensions: dict[str, int] = {}
+    contract_field_dims: dict[str, dict[str, int]] = {}
     for contract in contracts:
         dim = 0
-        last_action_slots: list[str] = []
+        field_dims: dict[str, int] = {}
+        last_action_slots: list[tuple[str, str]] = []
         for index, component in enumerate(contract.fields):
             target = f"observation_contracts.{contract.contract_id}.fields[{index}].{component.name}"
             resolved = _resolve_component(
@@ -1010,6 +1189,7 @@ def _validate_heterogeneous_observations(
                 resolved,
                 params,
                 reward_names=reward_names,
+                command_types=command_types,
                 target=target,
                 diagnostics=diagnostics,
             )
@@ -1025,16 +1205,18 @@ def _validate_heterogeneous_observations(
                 params,
                 resolved_refs,
                 catalog=catalog,
+                vector_command_dims=vector_command_dims,
                 target=target,
                 diagnostics=diagnostics,
             )
             if resolved.component_type == "last_action":
-                last_action_slots.append(target)
+                last_action_slots.append((component.name, target))
             elif field_dim is not None:
                 dim += field_dim
+                field_dims[component.name] = field_dim
         if last_action_slots:
             if action_dim <= 0:
-                for slot in last_action_slots:
+                for _field_name, slot in last_action_slots:
                     diagnostics.append(
                         ValidationItem(
                             level="ERROR",
@@ -1045,7 +1227,10 @@ def _validate_heterogeneous_observations(
                     )
             else:
                 dim += action_dim * len(last_action_slots)
+                for field_name, _slot in last_action_slots:
+                    field_dims[field_name] = action_dim
         dimensions[contract.contract_id] = dim
+        contract_field_dims[contract.contract_id] = field_dims
         stats = contract.normalization
         for label, values in (("mean", stats.mean), ("std", stats.std)):
             if values and len(values) != dim:
@@ -1083,6 +1268,25 @@ def _validate_heterogeneous_observations(
                     target="observation_contracts.student",
                 )
             )
+
+    for index, mapping in enumerate(task.observation_mappings):
+        source_dims = contract_field_dims.get(mapping.source_contract_id, {})
+        target_dims = contract_field_dims.get(mapping.target_contract_id, {})
+        for field_index, item in enumerate(mapping.field_map):
+            src_dim = source_dims.get(item.source_field)
+            dst_dim = target_dims.get(item.target_field)
+            if src_dim is not None and dst_dim is not None and src_dim != dst_dim:
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code="OBS_MAPPING_INCOMPATIBLE",
+                        message=(
+                            f"dimension mismatch for field {item.source_field!r} ({src_dim}) -> "
+                            f"{item.target_field!r} ({dst_dim})"
+                        ),
+                        target=f"observation_mappings[{index}].field_map[{field_index}]",
+                    )
+                )
 
     if task.action_contracts:
         validate_action_contracts(list(task.action_contracts), diagnostics=diagnostics)

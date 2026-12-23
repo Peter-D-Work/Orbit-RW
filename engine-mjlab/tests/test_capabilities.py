@@ -43,7 +43,7 @@ def test_load_default_capabilities_matches_translator() -> None:
     assert DEFAULT_CAPABILITIES_PATH.is_file()
     caps = load_engine_capabilities()
     assert caps.components == BUILTIN_COMPONENT_TYPES
-    assert len(caps.components) == 28
+    assert len(caps.components) == 30
     assert caps.plugins is False
     assert caps.max_box_obstacles == 8
     assert caps.decimation == 4

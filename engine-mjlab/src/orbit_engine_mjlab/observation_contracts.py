@@ -8,6 +8,10 @@ from __future__ import annotations
 from typing import Any
 
 from orbit_engine_mjlab.smoke_spec import SpecRejected
+from orbit_engine_mjlab.translate_checks import (
+    parse_uniform_vector_params,
+    resolve_vector_command_name,
+)
 
 LEGACY_SOURCE = "robot_state"
 LEGACY_TIMESTEP = "control_step"
@@ -20,6 +24,7 @@ _DEFAULT_UNITS: dict[str, str] = {
     "joint_vel": "rad/s",
     "last_action": "1",
     "velocity_commands": "mixed",
+    "vector_commands": "1",
     "contact": "1",
     "sensor_reading": "sensor",
 }
@@ -31,6 +36,7 @@ _DEFAULT_FRAMES: dict[str, str] = {
     "joint_vel": "joint",
     "last_action": "action",
     "velocity_commands": "command",
+    "vector_commands": "command",
     "contact": "body",
     "sensor_reading": "sensor",
 }
@@ -124,7 +130,25 @@ def validate_observation_bundle(task_revision: dict[str, Any]) -> list[dict[str,
     contracts = resolve_observation_contracts(task_revision)
     if not contracts:
         raise SpecRejected("UNKNOWN_COMPONENT", "observations must not be empty", "observations")
+    command_types: dict[str, str] = {}
+    vector_command_dims: dict[str, int] = {}
+    for cmd in task_revision.get("commands") or []:
+        if not isinstance(cmd, dict):
+            continue
+        ctype = str(cmd.get("component_type") or "")
+        name = str(cmd.get("name") or ctype)
+        if not name or not ctype:
+            continue
+        command_types[name] = ctype
+        if ctype == "uniform_vector":
+            vec_params = parse_uniform_vector_params(
+                cmd.get("params") or {},
+                field_prefix=f"commands.{name}",
+            )
+            vector_command_dims[name] = vec_params.dimension
+
     by_id: dict[str, dict[str, Any]] = {}
+    contract_vector_dims: dict[str, dict[str, int]] = {}
     student_count = 0
     for index, contract in enumerate(contracts):
         target = f"observation_contracts[{index}]"
@@ -142,6 +166,7 @@ def validate_observation_bundle(task_revision: dict[str, Any]) -> list[dict[str,
                 f"{target}.contract_id",
             )
         by_id[contract_id] = contract
+        field_vector_dims: dict[str, int] = {}
         if str(contract.get("role") or "") == "student":
             student_count += 1
         _require_text(
@@ -165,7 +190,7 @@ def validate_observation_bundle(task_revision: dict[str, Any]) -> list[dict[str,
             )
         units = contract.get("units") or {}
         frames = contract.get("frames") or {}
-        for field in fields:
+        for field_index, field in enumerate(fields):
             if not isinstance(field, dict):
                 raise SpecRejected("UNKNOWN_COMPONENT", "observation field must be an object", target)
             name = str(field.get("name") or "")
@@ -181,6 +206,15 @@ def validate_observation_bundle(task_revision: dict[str, Any]) -> list[dict[str,
                     f"observation field {name!r} is missing coordinate frame declaration",
                     f"{target}.frames.{name}",
                 )
+            if str(field.get("component_type") or "") == "vector_commands":
+                cmd_name = resolve_vector_command_name(
+                    field.get("params") or {},
+                    command_types=command_types,
+                    field_prefix=f"{target}.fields[{field_index}]",
+                )
+                if cmd_name in vector_command_dims:
+                    field_vector_dims[name] = vector_command_dims[cmd_name]
+        contract_vector_dims[contract_id] = field_vector_dims
     if student_count == 0:
         raise SpecRejected(
             "OBS_CONTRACT_MISSING_STUDENT",
@@ -264,6 +298,17 @@ def validate_observation_bundle(task_revision: dict[str, Any]) -> list[dict[str,
                     "OBS_MAPPING_MISSING_FIELD",
                     f"target field {target_field!r} is missing",
                     f"{target}.field_map[{field_index}].target_field",
+                )
+            src_dim = contract_vector_dims.get(str(source.get("contract_id") or ""), {}).get(source_field)
+            dst_dim = contract_vector_dims.get(str(dest.get("contract_id") or ""), {}).get(target_field)
+            if src_dim is not None and dst_dim is not None and src_dim != dst_dim:
+                raise SpecRejected(
+                    "OBS_MAPPING_INCOMPATIBLE",
+                    (
+                        f"vector_commands dimension mismatch for {source_field!r} ({src_dim}) -> "
+                        f"{target_field!r} ({dst_dim})"
+                    ),
+                    f"{target}.field_map[{field_index}]",
                 )
 
     action_contracts = task_revision.get("action_contracts") or []
