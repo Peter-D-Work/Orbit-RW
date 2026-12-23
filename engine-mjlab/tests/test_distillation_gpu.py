@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 from copy import deepcopy
@@ -32,8 +33,20 @@ FIXTURE_ARM = (
 
 
 def _contract(contract_id: str, role: str, policy_id: str, fields: list[dict], dimension: int, mean: float) -> dict:
-    units = {"joint_pos": "rad", "joint_vel": "rad/s", "last_action": "1", "base_ang_vel": "rad/s"}
-    frames = {"joint_pos": "joint", "joint_vel": "joint", "last_action": "action", "base_ang_vel": "body"}
+    units = {
+        "joint_pos": "rad",
+        "joint_vel": "rad/s",
+        "last_action": "1",
+        "base_ang_vel": "rad/s",
+        "projected_gravity": "1",
+    }
+    frames = {
+        "joint_pos": "joint",
+        "joint_vel": "joint",
+        "last_action": "action",
+        "base_ang_vel": "body",
+        "projected_gravity": "body",
+    }
     return {
         "contract_id": contract_id,
         "role": role,
@@ -619,3 +632,201 @@ def test_distillation_episode_metrics_match_ppo_episode_semantics() -> None:
     assert list(length_buffer) == [1.0, 3.0]
     assert cur_reward_sum.tolist() == [0.0, 2.0]
     assert cur_episode_length.tolist() == [0.0, 2.0]
+
+
+def test_short_distillation_projected_gravity_z_reduction_gating(tmp_path: Path) -> None:
+    pytest.importorskip("mjlab")
+    os.environ["MUJOCO_GL"] = "egl"
+    from orbit_engine_mjlab.algorithms.distillation import DistillationAdapter
+    from orbit_engine_mjlab.smoke_spec import SmokeSpec
+    from orbit_engine_mjlab.translate import build_env_cfg
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    compiled = workspace / "arm.xml"
+    shutil.copy2(FIXTURE_ARM, compiled)
+    teachers_dir = workspace / "teachers"
+    teachers_dir.mkdir()
+    walk_path = teachers_dir / "walk_gravity.pt"
+    recovery_path = teachers_dir / "recovery_gravity.pt"
+    walk_hash = _write_teacher(walk_path, obs_dim=5, action_dim=2, group="teacher_walk_teacher")
+    recovery_hash = _write_teacher(recovery_path, obs_dim=8, action_dim=2, group="teacher_recovery_teacher")
+
+    task = _task()
+    student_fields = [
+        {"name": "projected_gravity", "component_type": "projected_gravity", "params": {"body_name": "base"}},
+        {"name": "joint_pos", "component_type": "joint_pos", "params": {"joint_names": ["shoulder", "elbow"]}},
+        {"name": "last_action", "component_type": "last_action", "params": {}},
+    ]
+    walk_fields = [
+        {"name": "projected_gravity", "component_type": "projected_gravity", "params": {"body_name": "base"}},
+        {"name": "joint_pos", "component_type": "joint_pos", "params": {"joint_names": ["shoulder", "elbow"]}},
+    ]
+    recovery_fields = [
+        {"name": "projected_gravity", "component_type": "projected_gravity", "params": {"body_name": "base"}},
+        {"name": "joint_vel", "component_type": "joint_vel", "params": {"joint_names": ["shoulder", "elbow"]}},
+        {"name": "base_ang_vel", "component_type": "base_ang_vel", "params": {"body_name": "base"}},
+    ]
+    task["observations"] = student_fields
+    task["observation_contracts"] = [
+        _contract("student", "student", "student", student_fields, 7, 0.0),
+        _contract("critic", "critic", "critic", student_fields, 7, 0.0),
+        _contract("walk_teacher", "teacher", "walk_teacher", walk_fields, 5, 0.0),
+        _contract("recovery_teacher", "teacher", "recovery_teacher", recovery_fields, 8, 0.0),
+    ]
+    task["observation_mappings"] = [
+        {
+            "mapping_id": "map_walk",
+            "source_contract_id": "walk_teacher",
+            "target_contract_id": "student",
+            "source": "robot_state",
+            "timestep": "control_step",
+            "unit": "per_field",
+            "frame": "per_field",
+            "field_map": [
+                {"source_field": "projected_gravity", "target_field": "projected_gravity"},
+                {"source_field": "joint_pos", "target_field": "joint_pos"},
+            ],
+        },
+        {
+            "mapping_id": "map_recovery",
+            "source_contract_id": "recovery_teacher",
+            "target_contract_id": "student",
+            "source": "robot_state",
+            "timestep": "control_step",
+            "unit": "1",
+            "frame": "body",
+            "field_map": [
+                {"source_field": "projected_gravity", "target_field": "projected_gravity"},
+            ],
+        },
+    ]
+
+    out = workspace / "distill_gravity_reduce"
+    out.mkdir()
+    teachers = [
+        {
+            "expert_id": "walk_teacher",
+            "policy_artifact_id": "par_walk_gravity",
+            "policy_id": "walk_teacher",
+            "version": 1,
+            "file_hash": walk_hash,
+            "checkpoint_path": str(walk_path),
+            "observation_contract": task["observation_contracts"][2],
+            "normalization": task["observation_contracts"][2]["normalization"],
+            "network_architecture": {"actor_hidden_dims": [32, 32], "activation": "elu"},
+            "observation_group": "teacher_walk_teacher",
+        },
+        {
+            "expert_id": "recovery_teacher",
+            "policy_artifact_id": "par_recovery_gravity",
+            "policy_id": "recovery_teacher",
+            "version": 1,
+            "file_hash": recovery_hash,
+            "checkpoint_path": str(recovery_path),
+            "observation_contract": task["observation_contracts"][3],
+            "normalization": task["observation_contracts"][3]["normalization"],
+            "network_architecture": {"actor_hidden_dims": [32, 32], "activation": "elu"},
+            "observation_group": "teacher_recovery_teacher",
+        },
+    ]
+    rules = {
+        "experts": [
+            {
+                "expert_id": "walk_teacher",
+                "priority": 20,
+                "observation_contract_id": "walk_teacher",
+                "selection": {
+                    "type": "threshold",
+                    "field": "projected_gravity",
+                    "reduce": "z",
+                    "op": "lt",
+                    "value": -0.5,
+                },
+                "mask": {
+                    "type": "threshold",
+                    "field": "projected_gravity",
+                    "reduce": "z",
+                    "op": "lt",
+                    "value": -0.5,
+                },
+            },
+            {
+                "expert_id": "recovery_teacher",
+                "priority": 10,
+                "observation_contract_id": "recovery_teacher",
+                "selection": {
+                    "type": "threshold",
+                    "field": "projected_gravity",
+                    "reduce": "z",
+                    "op": "gte",
+                    "value": -0.5,
+                },
+                "mask": {
+                    "type": "range",
+                    "field": "projected_gravity",
+                    "reduce": "z",
+                    "min": -0.5,
+                    "max": 1.0,
+                },
+            },
+        ],
+        "no_match_policy": {"strategy": "none"},
+    }
+    smoke = SmokeSpec(
+        workspace_root=workspace.resolve(),
+        compiled_mjcf_path=compiled.resolve(),
+        task_revision=task,
+        num_envs=8,
+        max_iterations=1,
+        seed=0,
+        resume_checkpoint=None,
+        output_dir=out.resolve(),
+        plugin_hashes={},
+        raw={
+            "teachers": teachers,
+            "expert_rule_config": rules,
+            "teacher_student_mappings": [],
+            "observation_mappings": task["observation_mappings"],
+        },
+        algorithm={
+            "id": "distillation_default",
+            "algorithm": "distillation",
+            "hyperparameters": {
+                "learning_rate": 3e-4,
+                "num_steps_per_env": 8,
+                "distill_coef": 1.0,
+                "bc_coef": 1.0,
+            },
+        },
+        save_interval=1,
+    )
+    result = DistillationAdapter().train(
+        env_cfg=build_env_cfg(smoke),
+        max_iterations=1,
+        seed=0,
+        output_dir=out,
+        algorithm=smoke.algorithm,
+        save_interval=1,
+        device="cuda:0",
+        load_mode="train",
+        spec=smoke,
+        teachers=teachers,
+        expert_rule_config=rules,
+        task_revision=task,
+    )
+    assert result["finite"] is True
+    metrics = [
+        json.loads(line)
+        for line in (out / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+        if line
+    ]
+    assert metrics
+    row = metrics[-1]
+    for key in ("reward", "episode_length", "fps", "ppo_loss", "distill_loss", "bc_loss"):
+        assert key in row
+        assert math.isfinite(float(row[key]))
+    assert row["mask_coverage"] == {"walk_teacher": 1.0, "recovery_teacher": 0.0}
+    lineage = json.loads((out / "distillation_lineage.json").read_text(encoding="utf-8"))
+    assert lineage["expert_rule_config"]["experts"][0]["selection"]["reduce"] == "z"
+    assert lineage["expert_rule_config"]["experts"][1]["mask"]["reduce"] == "z"
