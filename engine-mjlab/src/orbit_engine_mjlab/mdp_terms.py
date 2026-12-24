@@ -15,10 +15,18 @@ the reset re-seeds the history from the current state and returns exactly 0 for 
 no cross-episode spike is possible for any order, subset or repetition of resets. Several resets
 may also happen before the next step (auto reset plus manual ``reset``); marking is idempotent.
 If a term is skipped by the reward manager (zero weight) its history is invalidated for all envs.
+
+State condition rewards (``state_condition_penalty`` / ``recovery_success_bonus``) follow the same
+rule: the first evaluation after a reset returns exactly 0 for the reset envs and only seeds their
+state, and a hold counter starts counting at the first evaluation after that seeding one.
+``recovery_success_bonus`` with ``mode="once"`` pays for a *recovery*: the condition must have been
+observed false (at the seeding evaluation or later) after the reset before it can fire, so an env
+that spawns already satisfying the condition earns nothing until it leaves and re-enters it.
 """
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import torch
@@ -52,8 +60,27 @@ def env_id_mask(num_envs: int, env_ids: Any, device: str | torch.device) -> torc
 
 
 def resolve_env_ids(env: Any, env_ids: Any) -> torch.Tensor:
-    """Sorted unique env indices (int64) selected by ``env_ids``."""
+    """Env indices (int64) selected by ``env_ids`` without a host sync for the common cases.
+
+    mjlab passes int index tensors (``None`` / slices on full resets), which are used directly
+    (negative ids wrapped). Lists, ints and bool masks go through ``env_id_mask`` (sorted, unique).
+    """
+    if env_ids is None:
+        return torch.arange(env.num_envs, device=env.device)
+    if isinstance(env_ids, slice):
+        return torch.arange(env.num_envs, device=env.device)[env_ids]
+    if isinstance(env_ids, torch.Tensor) and env_ids.dtype in (torch.int32, torch.int64) and env_ids.ndim == 1:
+        ids = env_ids.to(device=env.device, dtype=torch.int64)
+        return torch.where(ids < 0, ids + env.num_envs, ids)
     return env_id_mask(env.num_envs, env_ids, env.device).nonzero(as_tuple=False).flatten()
+
+
+def _f32_bound(value: float) -> float:
+    """Clamp a Python float into the finite float32 range so tensor clamps never overflow."""
+    return max(min(float(value), _F32_MAX), -_F32_MAX)
+
+
+_F32_MAX = 3.0e38
 
 
 def _body_slice(tensor: torch.Tensor, asset_cfg: SceneEntityCfg) -> torch.Tensor:
@@ -101,6 +128,7 @@ class reset_pose_mixture:
         self._weights = torch.tensor(
             [spec.weight for spec in self._specs], dtype=torch.float64, device=self._device
         )
+        self._last_positive = max(i for i, spec in enumerate(self._specs) if spec.weight > 0.0)
         self._built = False
         self.last_mode_ids = torch.full((env.num_envs,), -1, dtype=torch.long, device=self._device)
 
@@ -109,10 +137,11 @@ class reset_pose_mixture:
     def set_mode_weights(self, weights: tuple[float, ...] | list[float]) -> None:
         if len(weights) != len(self._specs):
             raise ValueError(f"expected {len(self._specs)} mode weights, got {len(weights)}")
-        new = torch.tensor(list(weights), dtype=torch.float64, device=self._device)
-        if not bool(torch.isfinite(new).all()) or bool((new < 0).any()) or not float(new.sum()) > 0.0:
+        values = [float(w) for w in weights]  # host values: validated without any device sync
+        if not all(math.isfinite(w) and w >= 0.0 for w in values) or not sum(values) > 0.0:
             raise ValueError(f"invalid mode weights: {list(weights)}")
-        self._weights = new
+        self._weights = torch.tensor(values, dtype=torch.float64, device=self._device)
+        self._last_positive = max(i for i, w in enumerate(values) if w > 0.0)
 
     @property
     def mode_weights(self) -> torch.Tensor:
@@ -163,8 +192,7 @@ class reset_pose_mixture:
     def _sample_modes(self, n: int) -> torch.Tensor:
         weights = self._weights
         cdf = torch.cumsum(weights / weights.sum(), dim=0)
-        last_positive = int((weights > 0).nonzero().max())
-        cdf[last_positive:] = 1.0
+        cdf[self._last_positive :] = 1.0
         u = torch.rand(n, device=self._device, dtype=torch.float64)
         return torch.searchsorted(cdf, u, right=True).clamp_(max=len(self._specs) - 1)
 
@@ -352,7 +380,8 @@ class _PotentialProgress(_StatefulReward):
         if gate_below is not None:
             delta = torch.where(self._prev < gate_below, delta, torch.zeros_like(delta))
         if max_delta is not None:
-            delta = delta.clamp(-max_delta, max_delta)
+            bound = _f32_bound(max_delta)
+            delta = delta.clamp(-bound, bound)
         delta = torch.where(pending, torch.zeros_like(delta), delta)
         self._prev = potential.detach().clone()
         self._end()
@@ -388,9 +417,9 @@ class height_progress(_PotentialProgress):
         min_height: float | None = None,
         max_delta: float | None = None,
     ) -> torch.Tensor:
-        potential = _height(env, asset_cfg).clamp(max=target_height)
+        potential = _height(env, asset_cfg).clamp(max=_f32_bound(target_height))
         if min_height is not None:
-            potential = potential.clamp(min=min_height)
+            potential = potential.clamp(min=_f32_bound(min_height))
         return self._progress(env, potential, gate_below=None, max_delta=max_delta)
 
 
@@ -411,30 +440,38 @@ def upward_velocity(
     if max_height is None and min_tilt_rad is None:
         active[:] = True
     if max_height is not None:
-        active |= _height(env, asset_cfg) < max_height
+        active |= _height(env, asset_cfg) < _f32_bound(max_height)
     if min_tilt_rad is not None:
         active |= torch.acos(_upright_cos(env, asset_cfg).clamp(-1.0, 1.0)) > min_tilt_rad
     reward = vz.clamp(min=0.0)
     if max_velocity is not None:
-        reward = reward.clamp(max=max_velocity)
+        reward = reward.clamp(max=_f32_bound(max_velocity))
     return torch.where(active, reward, torch.zeros_like(reward))
 
 
 class state_condition(_StatefulReward):
     """Indicator of a state condition held for ``hold_steps`` consecutive steps.
 
-    ``mode="continuous"`` returns 1.0 on every step the condition is held (penalty use);
-    ``mode="once"`` returns 1.0 only on the first such step of an episode.
+    * The first evaluation after a reset returns exactly 0 and only seeds the state: the hold
+      counter restarts at 0 and starts counting on the next evaluation.
+    * ``mode="continuous"`` returns 1.0 on every evaluation after the condition has held for
+      ``hold_steps`` consecutive evaluations (penalty use).
+    * ``mode="once"`` returns 1.0 at most once per episode, and only for a *recovery*: the
+      condition must have been observed false (at the seeding evaluation or later) before it
+      can fire. An env that spawns satisfying the condition earns nothing until it leaves the
+      condition and meets it again.
     """
 
     def __init__(self, cfg: RewardTermCfg, env: Any) -> None:
         super().__init__(cfg, env)
         self._count = torch.zeros(env.num_envs, dtype=torch.int32, device=env.device)
         self._awarded = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        self._armed = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
 
     def _on_reset(self, mask: torch.Tensor) -> None:
         self._count[mask] = 0
         self._awarded[mask] = False
+        self._armed[mask] = False
 
     def __call__(
         self,
@@ -447,7 +484,7 @@ class state_condition(_StatefulReward):
         hold_steps: int = 1,
         mode: str = "continuous",
     ) -> torch.Tensor:
-        self._begin(env)
+        pending = self._begin(env)
         held = torch.ones(self._num_envs, dtype=torch.bool, device=self._device)
         if upright_below is not None or upright_above is not None:
             cos = _upright_cos(env, asset_cfg)
@@ -461,11 +498,13 @@ class state_condition(_StatefulReward):
                 held &= height < height_below
             if height_above is not None:
                 held &= height > height_above
-        self._count = torch.where(held, self._count + 1, torch.zeros_like(self._count))
-        active = self._count >= hold_steps
+        self._armed |= ~held
+        counted = torch.where(held, self._count + 1, torch.zeros_like(self._count))
+        self._count = torch.where(pending, torch.zeros_like(counted), counted)
+        active = (self._count >= hold_steps) & ~pending
         if mode == "once":
-            reward = active & ~self._awarded
-            self._awarded |= active
+            reward = active & self._armed & ~self._awarded
+            self._awarded |= reward
         else:
             reward = active
         self._end()

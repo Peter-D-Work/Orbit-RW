@@ -43,6 +43,11 @@ MAX_PUSH_INTERVAL_S = 3600.0
 MAX_VELOCITY_SCALE = 10.0
 MAX_CURRICULUM_STAGES = 64
 MAX_HOLD_STEPS = 100_000
+# Every free numeric threshold is capped so that no float32 computation (clamps, differences,
+# sums, squares) can overflow on the GPU: accepted configs must never crash env construction
+# or the first training step.
+MAX_PARAM_MAGNITUDE = 1.0e6
+MAX_CURRICULUM_ITERATION = 10**9
 QUAT_NORM_SQ_MIN = 1e-12
 
 MODE_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,63}$")
@@ -606,11 +611,11 @@ def check_event_param_curriculum(
                 continue
             out += _unknown_keys(stage, ("iteration", "value"), spath)
             iteration = stage.get("iteration")
-            if not _is_int(iteration) or iteration < 0:
+            if not _is_int(iteration) or not (0 <= iteration <= MAX_CURRICULUM_ITERATION):
                 out.append(
                     _issue(
                         "invalid_curriculum_stage",
-                        f"stage iteration must be a non-negative integer (got {iteration!r})",
+                        f"stage iteration must be an integer in [0, {MAX_CURRICULUM_ITERATION}] (got {iteration!r})",
                         f"{spath}.iteration",
                     )
                 )
@@ -638,8 +643,14 @@ def _check_optional_positive(params: dict[str, Any], key: str) -> list[ParamIssu
     raw = params.get(key)
     if raw is None:
         return []
-    if not _finite(raw) or float(raw) <= 0.0:
-        return [_issue("param_out_of_range", f"{key} must be a positive finite number (got {raw!r})", key)]
+    if not _num_in(raw, 0.0, MAX_PARAM_MAGNITUDE) or float(raw) <= 0.0:
+        return [
+            _issue(
+                "param_out_of_range",
+                f"{key} must be a finite number in (0, {MAX_PARAM_MAGNITUDE:g}] (got {raw!r})",
+                key,
+            )
+        ]
     return []
 
 
@@ -649,6 +660,14 @@ def _check_optional_finite(params: dict[str, Any], key: str) -> list[ParamIssue]
         return []
     if not _finite(raw):
         return [_issue("non_finite_param", f"{key} must be a finite number (got {raw!r})", key)]
+    if abs(float(raw)) > MAX_PARAM_MAGNITUDE:
+        return [
+            _issue(
+                "param_out_of_range",
+                f"{key} must be within [-{MAX_PARAM_MAGNITUDE:g}, {MAX_PARAM_MAGNITUDE:g}] (got {raw!r})",
+                key,
+            )
+        ]
     return []
 
 
@@ -677,6 +696,14 @@ def check_height_progress(params: dict[str, Any]) -> list[ParamIssue]:
         out.append(_issue("missing_param", "height_progress requires target_height", "target_height"))
     elif not _finite(target):
         out.append(_issue("non_finite_param", f"target_height must be a finite number (got {target!r})", "target_height"))
+    elif abs(float(target)) > MAX_PARAM_MAGNITUDE:
+        out.append(
+            _issue(
+                "param_out_of_range",
+                f"target_height must be within [-{MAX_PARAM_MAGNITUDE:g}, {MAX_PARAM_MAGNITUDE:g}] (got {target!r})",
+                "target_height",
+            )
+        )
     out += _check_optional_finite(params, "min_height")
     if _finite(target) and _finite(params.get("min_height")) and not float(params["min_height"]) < float(target):
         out.append(
@@ -851,6 +878,8 @@ def check_recovery_event_graph(
 
 # ---- engine-only normalization -------------------------------------------------------------
 
+MAX_CURRICULUM_STEP = 2**62
+
 _CODE_BY_ISSUE = {
     "unknown_event_target": "NAME_MISSING",
     "missing_param": "BINDING_INCOMPLETE",
@@ -981,7 +1010,7 @@ def _ranges_or(obj: Any, axes: tuple[str, ...]) -> tuple[tuple[float, float], ..
 
 
 def parse_reset_pose_mixture(params: dict[str, Any], *, field_name: str) -> ResetPoseMixtureSpec:
-    reject_issues("reset_pose_mixture", check_reset_pose_mixture(params), field_name=field_name)
+    reject_issues("reset_pose_mixture", check_recovery_component("reset_pose_mixture", params), field_name=field_name)
     modes: list[PoseModeSpec] = []
     for mode in params["modes"]:
         position_raw = mode.get("root_position") or {}
@@ -1019,7 +1048,7 @@ def parse_reset_pose_mixture(params: dict[str, Any], *, field_name: str) -> Rese
 
 
 def parse_push_root_velocity(params: dict[str, Any], *, field_name: str) -> PushRootVelocitySpec:
-    reject_issues("push_root_velocity", check_push_root_velocity(params), field_name=field_name)
+    reject_issues("push_root_velocity", check_recovery_component("push_root_velocity", params), field_name=field_name)
     low, high = params["interval_range_s"]
     return PushRootVelocitySpec(
         body_name=params.get("body_name"),
@@ -1039,7 +1068,7 @@ def parse_event_param_curriculum(
 ) -> EventParamCurriculumSpec:
     reject_issues(
         "event_param_curriculum",
-        check_event_param_curriculum(params, events=events),
+        check_recovery_component("event_param_curriculum", params, events=events),
         field_name=field_name,
     )
     if isinstance(steps_per_iteration, bool) or not isinstance(steps_per_iteration, int) or steps_per_iteration < 1:
@@ -1054,7 +1083,14 @@ def parse_event_param_curriculum(
     if parameter == "mode_weights":
         mode_names = tuple(mixture_mode_names(target["params"]) or ())
     stages: list[CurriculumStage] = []
-    for stage in params["stages"]:
+    for index, stage in enumerate(params["stages"]):
+        if int(stage["iteration"]) * steps_per_iteration > MAX_CURRICULUM_STEP:
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"stage iteration {stage['iteration']} * num_steps_per_env {steps_per_iteration} exceeds "
+                f"{MAX_CURRICULUM_STEP} env steps",
+                f"{field_name}.params.stages[{index}].iteration",
+            )
         value: float | tuple[float, ...]
         if parameter == "mode_weights":
             value = tuple(float(stage["value"][name]) for name in mode_names)
@@ -1090,7 +1126,7 @@ def evaluate_event_curriculum(
     lo, hi = stages[upper - 1], stages[upper]
     if interpolation == "step":
         return lo.value
-    alpha = float(step - lo.step) / float(hi.step - lo.step)
+    alpha = (step - lo.step) / (hi.step - lo.step)  # exact int true division, no float() overflow
     if isinstance(lo.value, tuple):
         assert isinstance(hi.value, tuple)
         return tuple(a + alpha * (b - a) for a, b in zip(lo.value, hi.value, strict=True))
@@ -1099,7 +1135,7 @@ def evaluate_event_curriculum(
 
 
 def parse_orientation_progress(params: dict[str, Any], *, field_name: str) -> ProgressRewardSpec:
-    reject_issues("orientation_progress", check_orientation_progress(params), field_name=field_name)
+    reject_issues("orientation_progress", check_recovery_component("orientation_progress", params), field_name=field_name)
     return ProgressRewardSpec(
         body_name=params.get("body_name"),
         active_below_upright=_opt_float(params, "active_below_upright"),
@@ -1108,7 +1144,7 @@ def parse_orientation_progress(params: dict[str, Any], *, field_name: str) -> Pr
 
 
 def parse_height_progress(params: dict[str, Any], *, field_name: str) -> ProgressRewardSpec:
-    reject_issues("height_progress", check_height_progress(params), field_name=field_name)
+    reject_issues("height_progress", check_recovery_component("height_progress", params), field_name=field_name)
     return ProgressRewardSpec(
         body_name=params.get("body_name"),
         target_height=float(params["target_height"]),
@@ -1118,7 +1154,7 @@ def parse_height_progress(params: dict[str, Any], *, field_name: str) -> Progres
 
 
 def parse_upward_velocity(params: dict[str, Any], *, field_name: str) -> UpwardVelocitySpec:
-    reject_issues("upward_velocity", check_upward_velocity(params), field_name=field_name)
+    reject_issues("upward_velocity", check_recovery_component("upward_velocity", params), field_name=field_name)
     return UpwardVelocitySpec(
         body_name=params.get("body_name"),
         max_height=_opt_float(params, "max_height"),
@@ -1128,9 +1164,9 @@ def parse_upward_velocity(params: dict[str, Any], *, field_name: str) -> UpwardV
 
 
 def _parse_condition(
-    component_type: str, checker: Any, params: dict[str, Any], *, field_name: str
+    component_type: str, params: dict[str, Any], *, field_name: str
 ) -> StateConditionSpec:
-    reject_issues(component_type, checker(params), field_name=field_name)
+    reject_issues(component_type, check_recovery_component(component_type, params), field_name=field_name)
     return StateConditionSpec(
         body_name=params.get("body_name"),
         upright_below=_opt_float(params, "upright_below"),
@@ -1143,11 +1179,11 @@ def _parse_condition(
 
 
 def parse_state_condition_penalty(params: dict[str, Any], *, field_name: str) -> StateConditionSpec:
-    return _parse_condition("state_condition_penalty", check_state_condition_penalty, params, field_name=field_name)
+    return _parse_condition("state_condition_penalty", params, field_name=field_name)
 
 
 def parse_recovery_success_bonus(params: dict[str, Any], *, field_name: str) -> StateConditionSpec:
-    return _parse_condition("recovery_success_bonus", check_recovery_success_bonus, params, field_name=field_name)
+    return _parse_condition("recovery_success_bonus", params, field_name=field_name)
 
 
 def check_recovery_task_graph(

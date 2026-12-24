@@ -458,6 +458,8 @@ class _ModelCatalog:
         self.joint_items: list[dict[str, Any]] = [
             item for item in structure.get("joints") or [] if isinstance(item, dict)
         ]
+        self.joints_known = isinstance(structure.get("joints"), list)
+        self.has_free_joint = any(item.get("type") == "free" for item in self.joint_items)
         self.hinge_joints = {
             str(item.get("name") or "")
             for item in structure.get("joints") or []
@@ -759,6 +761,9 @@ def _validate_recovery_event_graph(
         )
 
 
+_ROOT_ONLY_EVENTS = frozenset({"reset_pose_mixture", "push_root_velocity"})
+
+
 def _validate_recovery_component(
     task: TaskRevision,
     component_type: str,
@@ -769,6 +774,14 @@ def _validate_recovery_component(
     target: str,
     diagnostics: list[ValidationItem],
 ) -> None:
+    """Static checks for the ORW-59 recovery components.
+
+    Known gap: ``reset_pose_mixture`` / ``push_root_velocity`` only act on the kinematic root
+    body. The extracted model structure carries no body/joint parentage, so a non-root
+    ``body_name`` cannot be rejected here; the engine translator rejects it before environment
+    construction (``resolve_reset_root_body``). A model without any free joint (fixed base) is
+    rejected here because the structure does expose joint types.
+    """
     for issue in check_recovery_component(component_type, params, events=_event_items(task)):
         diagnostics.append(
             ValidationItem(
@@ -780,6 +793,18 @@ def _validate_recovery_component(
         )
     if component_type == "event_param_curriculum":
         return
+    if component_type in _ROOT_ONLY_EVENTS and catalog.joints_known and not catalog.has_free_joint:
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code="fixed_base_unsupported",
+                message=(
+                    f"{component_type} requires a floating-base robot "
+                    "(the bound ModelRevision declares no free joint)"
+                ),
+                target=f"{target}.params.body_name",
+            )
+        )
     if params.get("body_name") is None:
         base_body = (
             role_binding.get("base_body")
@@ -1297,6 +1322,14 @@ def _validate_action_scale_randomize(
         )
 
 
+def _float_is_finite(value: Any) -> bool:
+    """``isfinite`` that treats ints too large for a float as non-finite instead of raising."""
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
 def _check_param_type(
     spec: ParamSpec,
     value: Any,
@@ -1332,7 +1365,7 @@ def _check_param_type(
             )
         )
         return False
-    if expected == "float" and not math.isfinite(float(value)):
+    if expected == "float" and not _float_is_finite(value):
         diagnostics.append(
             ValidationItem(
                 level="ERROR",
@@ -1342,7 +1375,7 @@ def _check_param_type(
             )
         )
         return False
-    if expected == "float_list" and not all(math.isfinite(float(item)) for item in value):
+    if expected == "float_list" and not all(_float_is_finite(item) for item in value):
         diagnostics.append(
             ValidationItem(
                 level="ERROR",

@@ -1,16 +1,16 @@
-/** Text <-> value conversion for builtin component parameters with ``json`` type. */
+/** Text <-> value conversion for builtin component parameters. */
 
-function isPrimitive(value: unknown): boolean {
-  return value === null || ["string", "number", "boolean"].includes(typeof value);
-}
-
-/** Text shown in the parameter input. Structured json values (objects, lists of objects) are shown as JSON. */
+/**
+ * Text shown in the parameter input.
+ *
+ * `json` parameters are always shown as JSON so that every edit round trips losslessly (a pair like
+ * `[0.3, 0.5]` stays an array, a numeric string stays a string). The legacy comma-separated display
+ * is kept only for `string_list` / `float_list` parameters.
+ */
 export function formatParamValue(value: unknown, specType: string): string {
   if (value === undefined || value === null) return "";
-  if (Array.isArray(value)) {
-    if (specType === "json" && !value.every(isPrimitive)) return JSON.stringify(value);
-    return value.join(", ");
-  }
+  if (specType === "json") return JSON.stringify(value);
+  if (Array.isArray(value)) return value.join(", ");
   if (typeof value === "object") return JSON.stringify(value);
   return String(value);
 }
@@ -18,7 +18,7 @@ export function formatParamValue(value: unknown, specType: string): string {
 /** Value stored for a json parameter after an edit: parsed JSON when valid, otherwise the raw text. */
 export function parseJsonParam(raw: string): unknown {
   const text = raw.trim();
-  if (text === "") return "";
+  if (text === "") return null;
   try {
     return JSON.parse(text);
   } catch {

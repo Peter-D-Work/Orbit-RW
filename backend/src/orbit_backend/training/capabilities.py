@@ -15,6 +15,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from orbit_backend.envdiag.service import resolve_engine_root
+from orbit_backend.tasks.finite import first_non_finite
 from orbit_backend.tasks.recovery_params import (
     RECOVERY_COMPONENT_TYPES,
     check_recovery_component,
@@ -212,7 +213,10 @@ def check_backend_id(backend_id: Any) -> CapabilityRejection | None:
 def _is_finite_number(value: Any) -> bool:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
-    return math.isfinite(float(value))
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
 def _check_finite_range_pair(
@@ -492,7 +496,9 @@ def check_task_capabilities(
                 )
             params = item.get("params")
             if ctype in RECOVERY_COMPONENT_TYPES:
-                rej = _check_recovery_item(ctype, params, task_snapshot=task_snapshot)
+                rej = _check_recovery_item(
+                    ctype, params, task_snapshot=task_snapshot, model_structure=model_structure
+                )
                 if rej is not None:
                     return rej
             if section == "commands":
@@ -699,6 +705,21 @@ def check_task_capabilities(
                                 target="time_out.max_episode_steps",
                             )
                         timeout_steps = raw_steps
+
+    # Backstop for every component: a NaN/inf anywhere in params must never be executed (the
+    # JSON snapshot path would otherwise have turned it into ``null``).
+    for section in TASK_SECTIONS:
+        for item in task_snapshot.get(section) or []:
+            if not isinstance(item, dict):
+                continue
+            non_finite = first_non_finite(item.get("params"), "params")
+            if non_finite is not None:
+                ctype = str(item.get("component_type") or section)
+                return CapabilityRejection(
+                    code="UNSUPPORTED_BY_ENGINE",
+                    message=f"{ctype}.{non_finite[0]} must be a finite number (got {non_finite[1]!r})",
+                    target=f"{ctype}.{non_finite[0]}",
+                )
 
     rej = _check_recovery_event_graph(task_snapshot)
     if rej is not None:
@@ -1005,8 +1026,13 @@ def _check_recovery_item(
     params: Any,
     *,
     task_snapshot: dict[str, Any],
+    model_structure: dict[str, Any] | None = None,
 ) -> CapabilityRejection | None:
-    """Recovery / disturbance components (ORW-59): shared rules from ``tasks.recovery_params``."""
+    """Recovery / disturbance components (ORW-59): shared rules from ``tasks.recovery_params``.
+
+    ``model_structure`` (when available) enables the fixed-base check for the root-only events;
+    a non-root ``body_name`` is rejected by the engine translator (the structure has no parentage).
+    """
     params_obj = {} if params is None else params
     issues = check_recovery_component(ctype, params_obj, events=_snapshot_events(task_snapshot))
     if issues:
@@ -1016,6 +1042,17 @@ def _check_recovery_item(
             code="UNSUPPORTED_BY_ENGINE",
             message=f"{ctype}: {issue.message}",
             target=target,
+        )
+    joints = model_structure.get("joints") if isinstance(model_structure, dict) else None
+    if (
+        ctype in {"reset_pose_mixture", "push_root_velocity"}
+        and isinstance(joints, list)
+        and not any(isinstance(j, dict) and j.get("type") == "free" for j in joints)
+    ):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message=f"{ctype} requires a floating-base robot (the model declares no free joint)",
+            target=f"{ctype}.body_name",
         )
     if ctype != "event_param_curriculum" and params_obj.get("body_name") is None:
         binding = task_snapshot.get("role_binding")

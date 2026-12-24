@@ -609,65 +609,249 @@ def test_ac4_upward_velocity_gates_and_clips(tmp_path: Path) -> None:
         env.close()
 
 
+def _zeros(n: int = 4) -> torch.Tensor:
+    return torch.zeros(n, device=DEVICE)
+
+
+def _ones(n: int = 4) -> torch.Tensor:
+    return torch.ones(n, device=DEVICE)
+
+
 @needs_cuda
-def test_ac4_state_condition_penalty_and_success_bonus_gates(tmp_path: Path) -> None:
+def test_ac4_state_condition_first_evaluation_after_reset_is_zero_and_hold_counts_from_next(tmp_path: Path) -> None:
     env = _build_env(tmp_path, _reward_task(), num_envs=4, seed=4)
     try:
         env.reset()
-        ones, zeros = torch.ones(4, device=DEVICE), torch.zeros(4, device=DEVICE)
-        # fallen needs cos < 0.5 for hold_steps=2 consecutive evaluations
+        # "fallen": cos < 0.5 for hold_steps=2 evaluations. Evaluation 1 only seeds the state.
         _set_pose(env, None, z=0.2, pitch=2.0)
-        assert torch.equal(_call(env, "fallen"), zeros)  # count 1
-        assert torch.equal(_call(env, "fallen"), ones)  # count 2 -> held
-        assert torch.equal(_call(env, "fallen"), ones)  # continuous while held
+        assert torch.equal(_call(env, "fallen"), _zeros())  # seeding evaluation (reset spawn is fallen)
+        assert torch.equal(_call(env, "fallen"), _zeros())  # count 1
+        assert torch.equal(_call(env, "fallen"), _ones())  # count 2 -> held
+        assert torch.equal(_call(env, "fallen"), _ones())  # continuous while held
         _set_pose(env, None, z=0.2, pitch=0.0)
-        assert torch.equal(_call(env, "fallen"), zeros)  # condition lost resets the count
+        assert torch.equal(_call(env, "fallen"), _zeros())  # condition lost clears the count
         _set_pose(env, None, z=0.2, pitch=2.0)
-        assert torch.equal(_call(env, "fallen"), zeros)  # count restarts at 1
+        assert torch.equal(_call(env, "fallen"), _zeros())  # count restarts at 1
+        assert torch.equal(_call(env, "fallen"), _ones())
 
-        # recovery bonus (once): needs cos > 0.9 and height > 0.3
-        _set_pose(env, None, z=0.2, pitch=0.0)
-        assert torch.equal(_call(env, "recovered"), zeros)  # too low
-        assert torch.equal(_call(env, "recovered_cont"), ones)  # no height condition
-        _set_pose(env, None, z=0.4, pitch=1.0)
-        assert torch.equal(_call(env, "recovered"), zeros)  # not upright
-        _set_pose(env, None, z=0.4, pitch=0.0)
-        assert torch.equal(_call(env, "recovered"), ones)  # first success
-        assert torch.equal(_call(env, "recovered"), zeros)  # once per episode
-        assert torch.equal(_call(env, "recovered_cont"), ones)
-
-        # per-env reset re-arms exactly the reset envs
+        # a reset starts over: seeding evaluation is 0 even though the env was already fallen
         env.reset(env_ids=torch.tensor([0, 3], device=DEVICE))
-        _set_pose(env, None, z=0.4, pitch=0.0)
-        assert torch.equal(_call(env, "recovered"), torch.tensor([1.0, 0.0, 0.0, 1.0], device=DEVICE))
-        # fallen counters were cleared for the reset envs only
-        _set_pose(env, None, z=0.2, pitch=2.0)
-        assert _call(env, "fallen").tolist() == [0.0, 1.0, 1.0, 0.0]  # reset envs restart their hold count
+        _set_pose(env, None, z=0.2, pitch=2.0)  # the mixture re-sampled the reset envs: fall again
+        out = _call(env, "fallen")
+        assert out.tolist() == [0.0, 1.0, 1.0, 0.0], out
+        assert _call(env, "fallen").tolist() == [0.0, 1.0, 1.0, 0.0]  # reset envs count 1 of 2
         assert _call(env, "fallen").tolist() == [1.0, 1.0, 1.0, 1.0]
     finally:
         env.close()
 
 
 @needs_cuda
+def test_ac4_success_bonus_pays_only_for_a_recovery_never_for_a_standing_spawn(tmp_path: Path) -> None:
+    env = _build_env(tmp_path, _reward_task(), num_envs=4, seed=4)
+    try:
+        env.reset()
+        # stand spawn: condition (upright + high) already true at the seeding evaluation
+        _set_pose(env, None, z=0.4, pitch=0.0)
+        for _ in range(5):
+            assert torch.equal(_call(env, "recovered"), _zeros())  # nothing is earned by standing
+        # it falls (arms the bonus), then recovers: pays exactly once
+        _set_pose(env, None, z=0.2, pitch=2.0)
+        assert torch.equal(_call(env, "recovered"), _zeros())
+        _set_pose(env, None, z=0.4, pitch=0.0)
+        assert torch.equal(_call(env, "recovered"), _ones())
+        for _ in range(3):
+            assert torch.equal(_call(env, "recovered"), _zeros())  # once per episode
+        # a second fall and recovery in the same episode does not pay again
+        _set_pose(env, None, z=0.2, pitch=2.0)
+        _call(env, "recovered")
+        _set_pose(env, None, z=0.4, pitch=0.0)
+        assert torch.equal(_call(env, "recovered"), _zeros())
+    finally:
+        env.close()
+
+
+@needs_cuda
+def test_ac4_success_bonus_for_a_fallen_spawn_pays_exactly_once_when_it_recovers(tmp_path: Path) -> None:
+    env = _build_env(tmp_path, _reward_task(), num_envs=4, seed=4)
+    try:
+        env.reset()
+        _set_pose(env, None, z=0.2, pitch=2.0)
+        assert torch.equal(_call(env, "recovered"), _zeros())  # seeding evaluation, condition false
+        assert torch.equal(_call(env, "recovered"), _zeros())
+        _set_pose(env, None, z=0.4, pitch=1.0)  # upright enough? cos(1.0)=0.54 < 0.9: not yet
+        assert torch.equal(_call(env, "recovered"), _zeros())
+        _set_pose(env, None, z=0.4, pitch=0.0)
+        assert torch.equal(_call(env, "recovered"), _ones())
+        assert torch.equal(_call(env, "recovered"), _zeros())
+        # continuous mode needs no arming: pays on every held evaluation after the seeding one
+        assert torch.equal(_call(env, "recovered_cont"), _zeros())  # first evaluation after reset: seeding
+        assert torch.equal(_call(env, "recovered_cont"), _ones())
+        assert torch.equal(_call(env, "recovered_cont"), _ones())
+    finally:
+        env.close()
+
+
+@needs_cuda
+def test_ac4_success_bonus_repeated_subset_and_overlapping_resets(tmp_path: Path) -> None:
+    env = _build_env(tmp_path, _reward_task(), num_envs=4, seed=4)
+    try:
+        env.reset()
+
+        def fall_and_recover() -> torch.Tensor:
+            _set_pose(env, None, z=0.2, pitch=2.0)
+            _call(env, "recovered")
+            _set_pose(env, None, z=0.4, pitch=0.0)
+            return _call(env, "recovered")
+
+        _set_pose(env, None, z=0.2, pitch=2.0)
+        _call(env, "recovered")
+        _set_pose(env, None, z=0.4, pitch=0.0)
+        assert torch.equal(_call(env, "recovered"), _ones())  # everybody has been paid once
+
+        # subset reset: re-arms exactly the reset envs, and only after they observe the fall
+        env.reset(env_ids=torch.tensor([0, 3], device=DEVICE))
+        _set_pose(env, None, z=0.4, pitch=0.0)
+        assert torch.equal(_call(env, "recovered"), _zeros())  # seeding evaluation (upright spawn)
+        assert torch.equal(_call(env, "recovered"), _zeros())  # still nothing for standing
+        assert fall_and_recover().tolist() == [1.0, 0.0, 0.0, 1.0]
+
+        # repeated + overlapping + negative-id resets before the next evaluation
+        env.reset(env_ids=torch.tensor([0, 1], device=DEVICE))
+        env.reset(env_ids=torch.tensor([1, 2], device=DEVICE))
+        env.reset(env_ids=torch.tensor([-1], device=DEVICE))
+        _set_pose(env, None, z=0.4, pitch=0.0)
+        assert torch.equal(_call(env, "recovered"), _zeros())  # union {0,1,2,3} seeded upright
+        assert fall_and_recover().tolist() == [1.0, 1.0, 1.0, 1.0]
+
+        # full reset
+        env.reset()
+        _set_pose(env, None, z=0.4, pitch=0.0)
+        for _ in range(3):
+            assert torch.equal(_call(env, "recovered"), _zeros())
+    finally:
+        env.close()
+
+
+def _hold_task() -> dict[str, Any]:
+    rewards = [
+        {
+            "name": "bonus_hold3",
+            "component_type": "recovery_success_bonus",
+            "params": {"upright_above": 0.9, "hold_steps": 3, "mode": "once"},
+            "weight": 1.0,
+        },
+        {
+            "name": "penalty_hold2",
+            "component_type": "state_condition_penalty",
+            "params": {"upright_below": 0.5, "hold_steps": 2},
+            "weight": -1.0,
+        },
+    ]
+    return _task(events=[_mixture_event()], rewards=rewards)
+
+
+@needs_cuda
+def test_ac4_hold_steps_greater_than_one(tmp_path: Path) -> None:
+    env = _build_env(tmp_path, _hold_task(), num_envs=4, seed=4)
+    try:
+        env.reset()
+        _set_pose(env, None, z=0.2, pitch=2.0)
+        assert torch.equal(_call(env, "bonus_hold3"), _zeros())  # seed, armed (condition false)
+        _set_pose(env, None, z=0.4, pitch=0.0)
+        assert torch.equal(_call(env, "bonus_hold3"), _zeros())  # count 1
+        assert torch.equal(_call(env, "bonus_hold3"), _zeros())  # count 2
+        _set_pose(env, None, z=0.2, pitch=2.0)
+        assert torch.equal(_call(env, "bonus_hold3"), _zeros())  # interrupted, count 0
+        _set_pose(env, None, z=0.4, pitch=0.0)
+        assert torch.equal(_call(env, "bonus_hold3"), _zeros())  # 1
+        assert torch.equal(_call(env, "bonus_hold3"), _zeros())  # 2
+        assert torch.equal(_call(env, "bonus_hold3"), _ones())  # 3 -> pays
+        assert torch.equal(_call(env, "bonus_hold3"), _zeros())
+        # penalty hold 2 counts from the first non-pending evaluation
+        env.reset()
+        _set_pose(env, None, z=0.2, pitch=2.0)
+        assert [float(_call(env, "penalty_hold2")[0]) for _ in range(4)] == [0.0, 0.0, 1.0, 1.0]
+    finally:
+        env.close()
+
+
+@needs_cuda
+def test_ac4_stand_spawn_mixture_never_collects_the_bonus_through_env_step(tmp_path: Path) -> None:
+    """Reviewer repro: 50% stand / 50% fallen spawns, sole recovery bonus (once)."""
+    modes = [
+        _mode("stand", 0.5, root_position={"z": 0.45}),
+        _mode("fallen", 0.5, root_position={"z": 0.2}, root_orientation_rpy={"pitch": math.pi}),
+    ]
+    rewards = [
+        {
+            "name": "bonus",
+            "component_type": "recovery_success_bonus",
+            "params": {"upright_above": 0.9, "height_above": 0.3, "mode": "once"},
+            "weight": 1.0,
+        },
+        {
+            "name": "penalty",
+            "component_type": "state_condition_penalty",
+            "params": {"upright_below": 0.5},
+            "weight": -1.0,
+        },
+    ]
+    env = _build_env(tmp_path, _task(events=[_mixture_event(modes)], rewards=rewards), num_envs=64, seed=6)
+    try:
+        env.reset()
+        idx = {name: i for i, name in enumerate(env.reward_manager.active_terms)}
+        term = _mode_term(env)
+        spawn_mode = term.last_mode_ids.clone()
+        env.step(torch.zeros((64, 2), device=DEVICE))
+        bonus = env.reward_manager._step_reward[:, idx["bonus"]]
+        penalty = env.reward_manager._step_reward[:, idx["penalty"]]
+        assert torch.equal(bonus, torch.zeros_like(bonus)), "spawning upright must not pay the recovery bonus"
+        assert torch.equal(penalty, torch.zeros_like(penalty)), "first evaluation after reset must be exactly 0"
+        assert int((spawn_mode == 0).sum()) > 10 and int((spawn_mode == 1).sum()) > 10
+        # force a subset to auto-reset by timeout: still zero on the first evaluation after it
+        subset = torch.tensor([2, 3, 6, 7], device=DEVICE)
+        env.episode_length_buf[subset] = env.max_episode_length - 1
+        env.step(torch.zeros((64, 2), device=DEVICE))
+        env.step(torch.zeros((64, 2), device=DEVICE))
+        mask = torch.zeros(64, dtype=torch.bool, device=DEVICE)
+        mask[subset] = True
+        assert bool((env.reward_manager._step_reward[mask][:, idx["bonus"]] == 0).all())
+        assert bool((env.reward_manager._step_reward[mask][:, idx["penalty"]] == 0).all())
+    finally:
+        env.close()
+
+
+@needs_cuda
 def test_ac4_zero_weight_term_does_not_leave_stale_history(tmp_path: Path) -> None:
+    """A term skipped by the reward manager (weight 0) must not resume from stale history."""
     task = _reward_task()
-    for item in task["rewards"]:
-        if item["name"] == "orient":
-            item["weight"] = 0.0
+    task["events"] = []
     env = _build_env(tmp_path, task, num_envs=4, seed=1)
     try:
         env.reset()
-        idx = list(env.reward_manager.active_terms).index("orient")
+        cfg = env.reward_manager.get_term_cfg("height")
+        idx = list(env.reward_manager.active_terms).index("height")
         action = torch.zeros((4, 2), device=DEVICE)
-        for _ in range(3):
-            env.step(action)
-        assert float(env.reward_manager._step_reward[:, idx].abs().max()) == 0.0
-        # enabling the term later must not produce a spike from a stale history
-        env.reward_manager.get_term_cfg("orient").weight = 1.0
+        # step 0: the term runs normally and records its history (first evaluation: exactly 0)
         env.step(action)
-        assert torch.equal(env.reward_manager._step_reward[:, idx], torch.zeros(4, device=DEVICE))
+        assert torch.equal(env.reward_manager._step_reward[:, idx], _zeros())
+        # the weight is zero for several steps while the robots fall (potential changes a lot)
+        cfg.weight = 0.0
+        for _ in range(8):
+            env.step(action)
+        assert torch.equal(env.reward_manager._step_reward[:, idx], _zeros())
+        height_now = float(_height_of(env)[0])
+        assert height_now < 0.44, "robots should have dropped while the term was skipped"
+        # re-enabling must re-seed instead of differencing against the stale step-0 history
+        cfg.weight = 1.0
+        env.step(action)
+        assert torch.equal(env.reward_manager._step_reward[:, idx], _zeros())
     finally:
         env.close()
+
+
+def _height_of(env) -> torch.Tensor:
+    return _robot(env).data.root_link_pos_w[:, 2] - env.scene.env_origins[:, 2]
 
 
 # --------------------------------------------------------------------- build time rejections
@@ -744,6 +928,38 @@ def test_translator_rejects_conflicts_and_bad_targets(tmp_path: Path) -> None:
     _expect_rejected(tmp_path / "h", _task(rewards=[reward]), "body not in compiled model")
 
 
+@pytest.mark.parametrize(
+    "reward_type, params",
+    [
+        ("height_progress", {"target_height": 1e39}),
+        ("height_progress", {"target_height": 0.4, "min_height": -1e39}),
+        ("height_progress", {"target_height": 0.4, "max_delta": 1e39}),
+        ("orientation_progress", {"max_delta": 1e39}),
+        ("upward_velocity", {"max_velocity": 1e39}),
+        ("upward_velocity", {"max_height": 1e39}),
+        ("state_condition_penalty", {"height_below": 1e39}),
+    ],
+)
+def test_translator_rejects_thresholds_beyond_the_cap_before_env_construction(
+    tmp_path: Path, reward_type: str, params: dict[str, Any]
+) -> None:
+    reward = {"name": "r", "component_type": reward_type, "params": params, "weight": 1.0}
+    _expect_rejected(tmp_path, _task(rewards=[reward]), "within|in \\(0")
+
+
+def test_translator_rejects_curriculum_iteration_beyond_the_cap(tmp_path: Path) -> None:
+    cur = {
+        "name": "c",
+        "component_type": "event_param_curriculum",
+        "params": {
+            "target_event": "shove",
+            "parameter": "velocity_scale",
+            "stages": [{"iteration": 10**400, "value": 1.0}],
+        },
+    }
+    _expect_rejected(tmp_path, _task(events=[_push_event({"x": [0, 1]}, [1, 2])], curriculum=[cur]), "iteration")
+
+
 def test_translator_rejects_fixed_base_robot(tmp_path: Path) -> None:
     fixed = """<mujoco><worldbody><body name="base" pos="0 0 0.5"><geom type="box" size=".1 .1 .05"/><site name="imu" size=".01"/>
 <body name="thigh"><joint name="hip" type="hinge" axis="0 1 0"/><geom type="capsule" fromto="0 0 0 0 0 -.1" size=".02"/>
@@ -778,10 +994,10 @@ def test_extreme_accepted_configurations_build_reset_and_step_finite(tmp_path: P
     push = _push_event({k: [-100.0, 100.0] for k in ("x", "y", "z", "roll", "pitch", "yaw")}, [3600.0, 3600.0])
     rewards = [
         {"name": "o", "component_type": "orientation_progress", "params": {"max_delta": 1e-9}, "weight": 1.0},
-        {"name": "h", "component_type": "height_progress", "params": {"target_height": 1e6, "min_height": -1e6}, "weight": 1.0},
-        {"name": "u", "component_type": "upward_velocity", "params": {"max_height": 1e6, "max_velocity": 1e-9}, "weight": 1.0},
-        {"name": "s", "component_type": "state_condition_penalty", "params": {"upright_below": 1.0, "hold_steps": 100000}, "weight": -1.0},
-        {"name": "r", "component_type": "recovery_success_bonus", "params": {"height_above": -1e6, "mode": "continuous"}, "weight": 1.0},
+        {"name": "h", "component_type": "height_progress", "params": {"target_height": 1e6, "min_height": -1e6, "max_delta": 1e6}, "weight": 1.0},
+        {"name": "u", "component_type": "upward_velocity", "params": {"max_height": 1e6, "max_velocity": 1e6}, "weight": 1.0},
+        {"name": "s", "component_type": "state_condition_penalty", "params": {"upright_below": 1.0, "height_below": 1e6, "hold_steps": 100000}, "weight": -1.0},
+        {"name": "r", "component_type": "recovery_success_bonus", "params": {"height_above": -1e6, "height_below": 1e6, "mode": "continuous"}, "weight": 1.0},
     ]
     curriculum = [
         {
@@ -790,7 +1006,7 @@ def test_extreme_accepted_configurations_build_reset_and_step_finite(tmp_path: P
             "params": {
                 "target_event": "shove",
                 "parameter": "velocity_scale",
-                "stages": [{"iteration": 0, "value": 10.0}, {"iteration": 1, "value": 0.0}],
+                "stages": [{"iteration": 0, "value": 10.0}, {"iteration": 10**9, "value": 0.0}],
             },
         }
     ]
@@ -803,6 +1019,27 @@ def test_extreme_accepted_configurations_build_reset_and_step_finite(tmp_path: P
         for _ in range(3):
             obs, reward, *_ = env.step(torch.zeros((8, 2), device=DEVICE))
             assert bool(torch.isfinite(reward).all())
+    finally:
+        env.close()
+
+
+@needs_cuda
+def test_runtime_clamps_survive_thresholds_beyond_float32(tmp_path: Path) -> None:
+    """Defence in depth: even if validation were bypassed, huge Python floats must not crash clamps."""
+    env = _build_env(tmp_path, _reward_task(), num_envs=4, seed=4)
+    try:
+        env.reset()
+        from orbit_engine_mjlab import mdp_terms
+
+        cfg = env.reward_manager.get_term_cfg("height_clipped").params["asset_cfg"]
+        term = mdp_terms.height_progress(env.reward_manager.get_term_cfg("height_clipped"), env)
+        _set_pose(env, None, z=0.2, pitch=0.0)
+        term(env, cfg, target_height=1e39, min_height=-1e39, max_delta=1e39)
+        _set_pose(env, None, z=0.4, pitch=0.0)
+        out = term(env, cfg, target_height=1e39, min_height=-1e39, max_delta=1e39)
+        assert torch.allclose(out, torch.full((4,), 0.2, device=DEVICE), atol=1e-4)
+        up = mdp_terms.upward_velocity(env, cfg, max_height=1e39, max_velocity=1e39)
+        assert bool(torch.isfinite(up).all())
     finally:
         env.close()
 

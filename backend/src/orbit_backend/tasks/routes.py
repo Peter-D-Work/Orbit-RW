@@ -20,6 +20,7 @@ from orbit_backend.tasks.binding import BindingValidationError, TaskRoleBinding
 from orbit_backend.tasks.debug import MAX_DEBUG_STEPS, TaskDebugError
 from orbit_backend.tasks.registry import TASK_SECTIONS, TaskSection, list_components
 from orbit_backend.tasks.scene import TaskScene
+from orbit_backend.tasks.finite import NonFiniteParamError
 from orbit_backend.tasks.service import TASK_TEMPLATES, TaskService
 
 router = APIRouter(tags=["tasks"])
@@ -383,6 +384,8 @@ def create_task(project_id: str, body: TaskCreateIn, request: Request) -> TaskRe
             )
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=f"project not found: {exc}") from exc
+        except NonFiniteParamError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=exc.errors()) from exc
         task_diff = {

@@ -3601,5 +3601,293 @@
     },
     "valid": false,
     "events": []
+  },
+  {
+    "id": "hp_target_at_cap",
+    "component_type": "height_progress",
+    "params": {
+      "target_height": 1000000.0
+    },
+    "valid": true
+  },
+  {
+    "id": "hp_target_over_cap",
+    "component_type": "height_progress",
+    "params": {
+      "target_height": 1000000.1
+    },
+    "valid": false
+  },
+  {
+    "id": "hp_target_float32_overflow",
+    "component_type": "height_progress",
+    "params": {
+      "target_height": 1e+39
+    },
+    "valid": false
+  },
+  {
+    "id": "hp_target_neg_at_cap",
+    "component_type": "height_progress",
+    "params": {
+      "target_height": -1000000.0
+    },
+    "valid": true
+  },
+  {
+    "id": "hp_target_neg_over_cap",
+    "component_type": "height_progress",
+    "params": {
+      "target_height": -2000000.0
+    },
+    "valid": false
+  },
+  {
+    "id": "hp_min_at_cap",
+    "component_type": "height_progress",
+    "params": {
+      "target_height": 0.4,
+      "min_height": -1000000.0
+    },
+    "valid": true
+  },
+  {
+    "id": "hp_min_over_cap",
+    "component_type": "height_progress",
+    "params": {
+      "target_height": 0.4,
+      "min_height": -1e+39
+    },
+    "valid": false
+  },
+  {
+    "id": "hp_max_delta_at_cap",
+    "component_type": "height_progress",
+    "params": {
+      "target_height": 0.4,
+      "max_delta": 1000000.0
+    },
+    "valid": true
+  },
+  {
+    "id": "hp_max_delta_over_cap",
+    "component_type": "height_progress",
+    "params": {
+      "target_height": 0.4,
+      "max_delta": 1e+39
+    },
+    "valid": false
+  },
+  {
+    "id": "hp_max_delta_tiny",
+    "component_type": "height_progress",
+    "params": {
+      "target_height": 0.4,
+      "max_delta": 1e-300
+    },
+    "valid": true
+  },
+  {
+    "id": "op_max_delta_at_cap",
+    "component_type": "orientation_progress",
+    "params": {
+      "max_delta": 1000000.0
+    },
+    "valid": true
+  },
+  {
+    "id": "op_max_delta_over_cap",
+    "component_type": "orientation_progress",
+    "params": {
+      "max_delta": 1e+39
+    },
+    "valid": false
+  },
+  {
+    "id": "op_max_delta_huge_int",
+    "component_type": "orientation_progress",
+    "params": {
+      "max_delta": 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+    },
+    "valid": false
+  },
+  {
+    "id": "uv_max_velocity_at_cap",
+    "component_type": "upward_velocity",
+    "params": {
+      "max_velocity": 1000000.0
+    },
+    "valid": true
+  },
+  {
+    "id": "uv_max_velocity_over_cap",
+    "component_type": "upward_velocity",
+    "params": {
+      "max_velocity": 1e+39
+    },
+    "valid": false
+  },
+  {
+    "id": "uv_max_height_at_cap",
+    "component_type": "upward_velocity",
+    "params": {
+      "max_height": 1000000.0
+    },
+    "valid": true
+  },
+  {
+    "id": "uv_max_height_over_cap",
+    "component_type": "upward_velocity",
+    "params": {
+      "max_height": -1e+39
+    },
+    "valid": false
+  },
+  {
+    "id": "scp_height_below_at_cap",
+    "component_type": "state_condition_penalty",
+    "params": {
+      "height_below": 1000000.0
+    },
+    "valid": true
+  },
+  {
+    "id": "scp_height_below_over_cap",
+    "component_type": "state_condition_penalty",
+    "params": {
+      "height_below": 1e+39
+    },
+    "valid": false
+  },
+  {
+    "id": "scp_height_above_over_cap",
+    "component_type": "state_condition_penalty",
+    "params": {
+      "height_above": -1e+39
+    },
+    "valid": false
+  },
+  {
+    "id": "rsb_height_below_at_cap",
+    "component_type": "recovery_success_bonus",
+    "params": {
+      "height_below": 1000000.0
+    },
+    "valid": true
+  },
+  {
+    "id": "rsb_height_below_over_cap",
+    "component_type": "recovery_success_bonus",
+    "params": {
+      "height_below": 1e+39
+    },
+    "valid": false
+  },
+  {
+    "id": "rsb_height_above_over_cap",
+    "component_type": "recovery_success_bonus",
+    "params": {
+      "height_above": -1e+39
+    },
+    "valid": false
+  },
+  {
+    "id": "cur_iteration_at_cap",
+    "component_type": "event_param_curriculum",
+    "params": {
+      "target_event": "shove",
+      "parameter": "velocity_scale",
+      "stages": [
+        {
+          "iteration": 1000000000,
+          "value": 1.0
+        }
+      ]
+    },
+    "valid": true,
+    "events": [
+      {
+        "name": "shove",
+        "component_type": "push_root_velocity",
+        "params": {
+          "interval_range_s": [
+            1,
+            2
+          ],
+          "velocity_range": {
+            "x": [
+              -1,
+              1
+            ]
+          }
+        }
+      }
+    ]
+  },
+  {
+    "id": "cur_iteration_over_cap",
+    "component_type": "event_param_curriculum",
+    "params": {
+      "target_event": "shove",
+      "parameter": "velocity_scale",
+      "stages": [
+        {
+          "iteration": 1000000001,
+          "value": 1.0
+        }
+      ]
+    },
+    "valid": false,
+    "events": [
+      {
+        "name": "shove",
+        "component_type": "push_root_velocity",
+        "params": {
+          "interval_range_s": [
+            1,
+            2
+          ],
+          "velocity_range": {
+            "x": [
+              -1,
+              1
+            ]
+          }
+        }
+      }
+    ]
+  },
+  {
+    "id": "cur_iteration_huge",
+    "component_type": "event_param_curriculum",
+    "params": {
+      "target_event": "shove",
+      "parameter": "velocity_scale",
+      "stages": [
+        {
+          "iteration": 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000,
+          "value": 1.0
+        }
+      ]
+    },
+    "valid": false,
+    "events": [
+      {
+        "name": "shove",
+        "component_type": "push_root_velocity",
+        "params": {
+          "interval_range_s": [
+            1,
+            2
+          ],
+          "velocity_range": {
+            "x": [
+              -1,
+              1
+            ]
+          }
+        }
+      }
+    ]
   }
 ]

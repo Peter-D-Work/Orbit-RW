@@ -126,11 +126,9 @@ def test_validate_task_matches_shared_expectation(case: dict[str, Any]) -> None:
 
 @pytest.mark.parametrize("case", CASES, ids=[c["id"] for c in CASES])
 def test_capability_gate_matches_shared_expectation(case: dict[str, Any]) -> None:
-    # NaN / inf must reach the gate as-is (a JSON dump would turn them into null, i.e. "unset").
-    task = _task_for_case(case)
-    snapshot = task_revision_snapshot(task)
-    for section in ("events", "rewards", "curriculum"):
-        snapshot[section] = [item.model_dump(mode="python") for item in getattr(task, section)]
+    # The REAL snapshot used by training preflight: NaN / inf must survive it (model_dump(mode="json")
+    # would silently turn them into null, i.e. "unset").
+    snapshot = task_revision_snapshot(_task_for_case(case))
     rejection = check_task_capabilities(snapshot, model_structure=MODEL_STRUCTURE)
     if case["valid"]:
         assert rejection is None, rejection
@@ -321,3 +319,118 @@ def test_legacy_task_content_hash_and_payload_are_unchanged() -> None:
     dumped = json.dumps(task.model_dump(mode="json"))
     assert '"null"' not in dumped
     assert "recovery" not in json.dumps(task_revision_snapshot(_task())["scene"])
+
+
+# ----------------------------------------------------------- NaN / inf never become null (item 4)
+
+_NAN_CASES = [c for c in CASES if "NaN" in json.dumps(c["params"]) or "Infinity" in json.dumps(c["params"])]
+
+
+def test_fixture_contains_non_finite_cases() -> None:
+    assert len(_NAN_CASES) >= 12
+
+
+@pytest.mark.parametrize("case", _NAN_CASES, ids=[c["id"] for c in _NAN_CASES])
+def test_snapshot_preserves_non_finite_and_gate_rejects(case: dict[str, Any]) -> None:
+    snapshot = task_revision_snapshot(_task_for_case(case))
+    dumped = json.dumps(snapshot, allow_nan=True)
+    assert "NaN" in dumped or "Infinity" in dumped, "non-finite value was silently dropped by the snapshot"
+    rejection = check_task_capabilities(snapshot, model_structure=MODEL_STRUCTURE)
+    assert rejection is not None and rejection.code == "UNSUPPORTED_BY_ENGINE"
+
+
+def test_gate_backstop_rejects_non_finite_in_any_component() -> None:
+    snapshot = task_revision_snapshot(_task(rewards=[_plain("c", "constant_reward", {"value": 1.0})]))
+    snapshot["rewards"][0]["params"] = {"value": 1.0, "unknown_but_nested": {"deep": [1.0, float("nan")]}}
+    rejection = check_task_capabilities(snapshot, model_structure=MODEL_STRUCTURE)
+    assert rejection is not None and "finite" in rejection.message
+
+
+def _project_id(client: Any) -> str:
+    from orbit_backend.db.engine import session_scope
+    from orbit_backend.db.repository import Repository
+    from orbit_backend.domain import Project
+
+    with session_scope(client.app.state.session_factory) as session:
+        return Repository(session, Project).add(Project(name="finite")).id
+
+
+def _nan_body(name: str = "nan-task") -> str:
+    return (
+        '{"name": "%s", "control_dt": 0.02, "decimation": 4, "rewards": [{"name": "o", '
+        '"component_type": "orientation_progress", "params": {"active_below_upright": NaN}, "weight": 1.0}]}'
+        % name
+    )
+
+
+def test_api_rejects_non_finite_params_at_ingestion(client: Any) -> None:
+    project_id = _project_id(client)
+    headers = {"content-type": "application/json"}
+    response = client.post(f"/api/v1/projects/{project_id}/tasks", content=_nan_body(), headers=headers)
+    assert response.status_code == 422, response.text
+    assert "finite" in json.dumps(response.json())
+    ok = client.post(
+        f"/api/v1/projects/{project_id}/tasks",
+        json={"name": "fine", "control_dt": 0.02, "decimation": 4, "rewards": [
+            {"name": "o", "component_type": "orientation_progress", "params": {"active_below_upright": 0.5}, "weight": 1.0}
+        ]},
+    )
+    assert ok.status_code == 201, ok.text
+    task = ok.json()
+    bad_revision = (
+        '{"parent_revision_id": "%s", "rewards": [{"name": "o", "component_type": "orientation_progress", '
+        '"params": {"max_delta": Infinity}, "weight": 1.0}]}' % task["revision_id"]
+    )
+    response = client.post(f"/api/v1/tasks/{task['task_id']}/revisions", content=bad_revision, headers=headers)
+    assert response.status_code == 422, response.text
+
+
+def test_service_rejects_non_finite_in_observation_contract_fields() -> None:
+    from orbit_backend.tasks.finite import NonFiniteParamError, reject_non_finite_components
+
+    field = TaskComponentRef(name="q", component_type="joint_pos", params={"joint_names": ["hip"], "scale": float("inf")})
+    with pytest.raises(NonFiniteParamError, match="finite"):
+        reject_non_finite_components({"observation_contracts[0].fields": [field]})
+    reject_non_finite_components({"x": [TaskComponentRef(name="a", component_type="joint_pos", params={"scale": 1.0})]})
+
+
+# ------------------------------------------------------------- fixed base (item 5, backend side)
+
+
+def _fixed_structure() -> dict[str, Any]:
+    return {**MODEL_STRUCTURE, "joints": [{"name": "hip", "type": "hinge"}, {"name": "knee", "type": "hinge"}]}
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        _component("poses", "reset_pose_mixture", {"modes": [{"name": "up", "weight": 1.0}]}),
+        _component("shove", "push_root_velocity", {"interval_range_s": [1, 2], "velocity_range": {"x": [0, 1]}}),
+    ],
+    ids=["mixture", "push"],
+)
+def test_fixed_base_model_is_rejected_by_validator_and_gate(event: TaskComponentRef) -> None:
+    task = _task(events=[event])
+    assert _errors(task) == []
+    result = validate_task_against_model(task, _fixed_structure())
+    codes = [item.code for item in result.diagnostics if item.level == "ERROR"]
+    assert codes == ["fixed_base_unsupported"]
+    snapshot = task_revision_snapshot(task)
+    assert check_task_capabilities(snapshot, model_structure=MODEL_STRUCTURE) is None
+    rejection = check_task_capabilities(snapshot, model_structure=_fixed_structure())
+    assert rejection is not None and "floating-base" in rejection.message
+    assert check_task_capabilities(snapshot) is None  # without structure the engine decides
+
+
+# ---------------------------------------------------- legacy payload / hash unchanged (item 4)
+
+
+def test_snapshot_of_legacy_task_is_identical_to_json_dump() -> None:
+    task = _task(
+        rewards=[_plain("alive", "constant_reward", {"value": 1.0})],
+        events=[_plain("root", "reset_root_state", {"body_name": "base"})],
+    )
+    snapshot = task_revision_snapshot(task)
+    for section in ("rewards", "events", "commands", "observations", "actions", "curriculum"):
+        assert snapshot[section] == [item.model_dump(mode="json") for item in getattr(task, section)]
+    assert json.loads(json.dumps(snapshot)) == snapshot

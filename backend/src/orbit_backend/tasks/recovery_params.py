@@ -45,6 +45,11 @@ MAX_PUSH_INTERVAL_S = 3600.0
 MAX_VELOCITY_SCALE = 10.0
 MAX_CURRICULUM_STAGES = 64
 MAX_HOLD_STEPS = 100_000
+# Every free numeric threshold is capped so that no float32 computation (clamps, differences,
+# sums, squares) can overflow on the GPU: accepted configs must never crash env construction
+# or the first training step.
+MAX_PARAM_MAGNITUDE = 1.0e6
+MAX_CURRICULUM_ITERATION = 10**9
 QUAT_NORM_SQ_MIN = 1e-12
 
 MODE_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,63}$")
@@ -608,11 +613,11 @@ def check_event_param_curriculum(
                 continue
             out += _unknown_keys(stage, ("iteration", "value"), spath)
             iteration = stage.get("iteration")
-            if not _is_int(iteration) or iteration < 0:
+            if not _is_int(iteration) or not (0 <= iteration <= MAX_CURRICULUM_ITERATION):
                 out.append(
                     _issue(
                         "invalid_curriculum_stage",
-                        f"stage iteration must be a non-negative integer (got {iteration!r})",
+                        f"stage iteration must be an integer in [0, {MAX_CURRICULUM_ITERATION}] (got {iteration!r})",
                         f"{spath}.iteration",
                     )
                 )
@@ -640,8 +645,14 @@ def _check_optional_positive(params: dict[str, Any], key: str) -> list[ParamIssu
     raw = params.get(key)
     if raw is None:
         return []
-    if not _finite(raw) or float(raw) <= 0.0:
-        return [_issue("param_out_of_range", f"{key} must be a positive finite number (got {raw!r})", key)]
+    if not _num_in(raw, 0.0, MAX_PARAM_MAGNITUDE) or float(raw) <= 0.0:
+        return [
+            _issue(
+                "param_out_of_range",
+                f"{key} must be a finite number in (0, {MAX_PARAM_MAGNITUDE:g}] (got {raw!r})",
+                key,
+            )
+        ]
     return []
 
 
@@ -651,6 +662,14 @@ def _check_optional_finite(params: dict[str, Any], key: str) -> list[ParamIssue]
         return []
     if not _finite(raw):
         return [_issue("non_finite_param", f"{key} must be a finite number (got {raw!r})", key)]
+    if abs(float(raw)) > MAX_PARAM_MAGNITUDE:
+        return [
+            _issue(
+                "param_out_of_range",
+                f"{key} must be within [-{MAX_PARAM_MAGNITUDE:g}, {MAX_PARAM_MAGNITUDE:g}] (got {raw!r})",
+                key,
+            )
+        ]
     return []
 
 
@@ -679,6 +698,14 @@ def check_height_progress(params: dict[str, Any]) -> list[ParamIssue]:
         out.append(_issue("missing_param", "height_progress requires target_height", "target_height"))
     elif not _finite(target):
         out.append(_issue("non_finite_param", f"target_height must be a finite number (got {target!r})", "target_height"))
+    elif abs(float(target)) > MAX_PARAM_MAGNITUDE:
+        out.append(
+            _issue(
+                "param_out_of_range",
+                f"target_height must be within [-{MAX_PARAM_MAGNITUDE:g}, {MAX_PARAM_MAGNITUDE:g}] (got {target!r})",
+                "target_height",
+            )
+        )
     out += _check_optional_finite(params, "min_height")
     if _finite(target) and _finite(params.get("min_height")) and not float(params["min_height"]) < float(target):
         out.append(

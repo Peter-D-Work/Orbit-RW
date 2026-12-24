@@ -61,7 +61,10 @@ def _is_non_empty_range(value: Any) -> bool:
 def _finite_float(value: Any, *, field_name: str, target: str, code: str = "UNSUPPORTED_BY_ENGINE") -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise SpecRejected(code, f"{field_name} must be a finite number (got {value!r})", target)
-    numeric = float(value)
+    try:
+        numeric = float(value)
+    except OverflowError:
+        numeric = math.inf
     if not math.isfinite(numeric):
         raise SpecRejected(code, f"{field_name} must be a finite number (got {value!r})", target)
     return numeric

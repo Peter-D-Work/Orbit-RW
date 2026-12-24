@@ -189,3 +189,64 @@ def test_catalog_reports_free_joint_and_non_scalar_joints(tmp_path: Path) -> Non
     fixed = tmp_path / "f.xml"
     fixed.write_text('<mujoco><worldbody><body name="base"><joint name="hip"/></body></worldbody></mujoco>')
     assert not extract_mjcf_names(fixed).has_free_joint
+
+
+@pytest.mark.parametrize(
+    "parser",
+    [
+        parse_reset_pose_mixture,
+        parse_push_root_velocity,
+        parse_orientation_progress,
+        parse_height_progress,
+        parse_upward_velocity,
+        parse_state_condition_penalty,
+        parse_recovery_success_bonus,
+    ],
+)
+@pytest.mark.parametrize("bad", [["bad"], 5, "x", None, 1.5])
+def test_parsers_reject_non_object_params_cleanly(parser: Any, bad: Any) -> None:
+    with pytest.raises(SpecRejected) as excinfo:
+        parser(bad, field_name="t")
+    assert excinfo.value.code == "UNSUPPORTED_BY_ENGINE" and "must be an object" in excinfo.value.message
+
+
+def test_curriculum_parser_rejects_non_object_params_cleanly() -> None:
+    with pytest.raises(SpecRejected, match="must be an object"):
+        parse_event_param_curriculum(["x"], events=[], steps_per_iteration=24, field_name="t")
+
+
+def test_curriculum_iteration_cap_and_step_overflow() -> None:
+    events = [
+        {
+            "name": "shove",
+            "component_type": "push_root_velocity",
+            "params": {"interval_range_s": [1, 2], "velocity_range": {"x": [0, 1]}},
+        }
+    ]
+
+    def parse(iteration: int, spi: int = 24) -> Any:
+        return parse_event_param_curriculum(
+            {
+                "target_event": "shove",
+                "parameter": "velocity_scale",
+                "stages": [{"iteration": iteration, "value": 1.0}],
+            },
+            events=events,
+            steps_per_iteration=spi,
+            field_name="t",
+        )
+
+    assert parse(10**9).stages[0].step == 24 * 10**9
+    for bad in (10**9 + 1, 10**400):
+        with pytest.raises(SpecRejected):
+            parse(bad)
+    with pytest.raises(SpecRejected, match="exceeds"):
+        parse(10**9, spi=10**10)
+
+
+def test_evaluate_curriculum_with_huge_step_deltas_does_not_overflow() -> None:
+    stages = (
+        CurriculumStage(iteration=0, step=0, value=0.0),
+        CurriculumStage(iteration=10**9, step=10**9 * 10**10, value=1.0),
+    )
+    assert evaluate_event_curriculum(stages, "linear", 10**9 * 5 * 10**9) == pytest.approx(0.5)
