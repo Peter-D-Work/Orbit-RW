@@ -10,7 +10,14 @@ import math
 import re
 from typing import Any, Literal
 
-from pydantic import Field, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    Field,
+    SerializerFunctionWrapHandler,
+    ValidationInfo,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from orbit_backend.domain import DomainModel
 
@@ -392,6 +399,15 @@ class TaskScene(DomainModel):
             raise ValueError("actuator_models names must be unique")
         return value
 
+    @model_serializer(mode="wrap")
+    def _omit_unset_optional_sections(self, handler: SerializerFunctionWrapHandler) -> Any:
+        # Optional sections added after v0.2 are omitted when unset, so legacy scenes
+        # serialize (API payloads and content hashes) exactly as before.
+        data = handler(self)
+        if isinstance(data, dict) and data.get("actuator_models") is None:
+            data.pop("actuator_models", None)
+        return data
+
 
 def default_task_scene() -> TaskScene:
     """Ground plane + default robot root pose (model joint defaults remain empty)."""
@@ -399,5 +415,4 @@ def default_task_scene() -> TaskScene:
 
 
 def scene_to_hash_dict(scene: TaskScene) -> dict:
-    exclude = {"actuator_models"} if scene.actuator_models is None else None
-    return scene.model_dump(mode="json", exclude=exclude)
+    return scene.model_dump(mode="json")

@@ -337,3 +337,10 @@ def test_control_plane_modules_never_import_gpu_stack() -> None:
                     assert alias.name.split(".")[0] not in banned, f"{rel} imports {alias.name}"
             elif isinstance(node, ast.ImportFrom) and node.module:
                 assert node.module.split(".")[0] not in banned, f"{rel} imports {node.module}"
+
+
+def test_unset_actuator_models_is_omitted_from_scene_payload() -> None:
+    from orbit_backend.tasks.scene import TaskScene
+
+    assert "actuator_models" not in TaskScene().model_dump(mode="json")
+    assert "actuator_models" not in TaskScene().model_dump()
