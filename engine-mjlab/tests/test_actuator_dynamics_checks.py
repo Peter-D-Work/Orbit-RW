@@ -97,6 +97,13 @@ def test_parse_scene_actuator_models_valid_parametric_and_calibration() -> None:
         _servo_entry(backlash={"half_gap_by_joint": {"missing_joint": 0.01}}),
         _servo_entry(backlash={"half_gap_by_joint": {"hip": -0.01}}),
         _servo_entry(backlash={"half_gap_by_joint": {"hip": MAX_ACTUATOR_BACKLASH_RAD + 0.01}}),
+        _servo_entry(backlash={"half_gap_rad": False}),
+        _servo_entry(backlash={"half_gap_rad": "0.02"}),
+        _servo_entry(backlash={"half_gap_range": [False, 0.05]}),
+        _servo_entry(backlash={"half_gap_range": ["0.0", 0.05]}),
+        _servo_entry(backlash={"half_gap_by_joint": {"hip": False}}),
+        _servo_entry(backlash={"half_gap_by_joint": {"hip": "0.02"}}),
+        _servo_entry(backlash={"half_gap_by_joint": {"hip": 0.01}, "half_gap_range": [0.0, 0.05]}),
         _servo_entry(torque_speed_curve=[[2.0, 5.0], [1.0, 2.0]]),
     ],
 )
@@ -121,7 +128,6 @@ def test_parse_scene_actuator_models_accepts_backlash_alone_and_with_delay() -> 
                 backlash={
                     "mode": "deadband_hysteresis",
                     "half_gap_rad": 0.02,
-                    "half_gap_range": [0.0, 0.05],
                     "half_gap_by_joint": {"knee": 0.04},
                 },
             ),
@@ -134,7 +140,7 @@ def test_parse_scene_actuator_models_accepts_backlash_alone_and_with_delay() -> 
     assert parsed[0].backlash.half_gap_range is None
     assert parsed[1].delay_steps == 3
     assert parsed[1].backlash is not None
-    assert parsed[1].backlash.half_gap_range == (0.0, 0.05)
+    assert parsed[1].backlash.half_gap_range is None
     assert parsed[1].backlash.half_gap_by_joint == (("knee", 0.04),)
 
 

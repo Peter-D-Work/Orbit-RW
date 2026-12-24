@@ -1524,6 +1524,13 @@ def _parse_backlash(
                     f"{field_name}.half_gap_by_joint",
                 )
             pairs.append((joint_name, gap))
+    if pairs and half_gap_range is not None:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name}.half_gap_by_joint cannot be combined with {field_name}.half_gap_range "
+            "(per-joint gaps are not sampled per episode)",
+            f"{field_name}.half_gap_by_joint",
+        )
     return ActuatorBacklashSpec(
         mode=mode,
         half_gap_rad=half_gap_rad,

@@ -271,10 +271,16 @@ class SceneActuatorBacklash(DomainModel):
     """Transmission backlash (deadband + hysteresis) configuration for an actuator model.
 
     Units:
-    - ``half_gap_rad``: rad (finite, in [0, MAX_ACTUATOR_BACKLASH_RAD])
-    - ``half_gap_range``: optional [low, high] rad sampling range for per-episode DR
-    - ``half_gap_by_joint``: optional per-joint override map (joint name -> half gap rad)
-    - ``mode``: only ``"deadband_hysteresis"`` is supported
+    - ``half_gap_rad``, ``half_gap_range``, ``half_gap_by_joint``: radians of the
+      *position* command, finite, in [0, MAX_ACTUATOR_BACKLASH_RAD]. Only
+      position-command actuators support backlash; the engine rejects other command
+      fields, because a rad-valued deadband on velocity or effort is a unit error.
+    - ``half_gap_range``: optional [low, high] per-episode sampling range (DR).
+    - ``half_gap_by_joint``: optional per-joint overrides. It cannot be combined with
+      ``half_gap_range``, because per-episode sampling would discard the overrides.
+
+    Inputs are checked before pydantic coercion, so booleans and numeric strings are
+    rejected here exactly as the engine translator rejects them.
     """
 
     mode: Literal["deadband_hysteresis"] = "deadband_hysteresis"
@@ -282,24 +288,22 @@ class SceneActuatorBacklash(DomainModel):
     half_gap_range: list[float] | None = None
     half_gap_by_joint: dict[str, float] | None = None
 
-    @field_validator("half_gap_rad")
+    @field_validator("half_gap_rad", mode="before")
     @classmethod
-    def _valid_half_gap_rad(cls, value: float) -> float:
-        numeric = _validate_finite_float(
-            value, field_name="backlash.half_gap_rad", min_value=0.0
-        )
+    def _valid_half_gap_rad(cls, value: Any) -> float:
+        numeric = _validate_finite_float(value, field_name="backlash.half_gap_rad", min_value=0.0)
         if numeric > MAX_ACTUATOR_BACKLASH_RAD:
             raise ValueError(
                 f"backlash.half_gap_rad must be in [0, {MAX_ACTUATOR_BACKLASH_RAD}]"
             )
         return numeric
 
-    @field_validator("half_gap_range")
+    @field_validator("half_gap_range", mode="before")
     @classmethod
-    def _valid_half_gap_range(cls, value: list[float] | None) -> list[float] | None:
+    def _valid_half_gap_range(cls, value: Any) -> list[float] | None:
         if value is None:
             return None
-        if not isinstance(value, list) or len(value) != 2:
+        if not isinstance(value, (list, tuple)) or len(value) != 2:
             raise ValueError("backlash.half_gap_range must be a [low, high] pair")
         low = _validate_finite_float(value[0], field_name="backlash.half_gap_range[0]", min_value=0.0)
         high = _validate_finite_float(value[1], field_name="backlash.half_gap_range[1]", min_value=0.0)
@@ -311,9 +315,9 @@ class SceneActuatorBacklash(DomainModel):
             )
         return [low, high]
 
-    @field_validator("half_gap_by_joint")
+    @field_validator("half_gap_by_joint", mode="before")
     @classmethod
-    def _valid_half_gap_by_joint(cls, value: dict[str, float] | None) -> dict[str, float] | None:
+    def _valid_half_gap_by_joint(cls, value: Any) -> dict[str, float] | None:
         if value is None:
             return None
         if not isinstance(value, dict) or not value:
@@ -335,7 +339,12 @@ class SceneActuatorBacklash(DomainModel):
         return cleaned
 
     @model_validator(mode="after")
-    def _range_contains_initial_gap(self) -> SceneActuatorBacklash:
+    def _cross_field_rules(self) -> SceneActuatorBacklash:
+        if self.half_gap_by_joint and self.half_gap_range is not None:
+            raise ValueError(
+                "backlash.half_gap_by_joint cannot be combined with backlash.half_gap_range "
+                "(per-joint gaps are not sampled per episode)"
+            )
         if self.half_gap_range is not None and self.half_gap_rad > 0.0:
             lo, hi = self.half_gap_range
             if not (lo <= self.half_gap_rad <= hi):

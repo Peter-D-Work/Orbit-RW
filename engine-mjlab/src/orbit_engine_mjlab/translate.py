@@ -58,6 +58,7 @@ from mjlab.terrains import (
     TerrainGeneratorCfg,
 )
 from mjlab.utils.lab_api.math import quat_apply_inverse
+from mjlab.utils.mujoco import detect_command_field
 from mjlab.viewer import ViewerConfig
 
 from orbit_engine_mjlab.terrain_height import terrain_relative_height_below_minimum
@@ -936,6 +937,46 @@ def _build_terrain_entity_cfg(terrain: TerrainSpec | None, *, env_spacing: float
         terrain_generator=generator,
         env_spacing=env_spacing,
     )
+def _check_xml_backlash_command_fields(
+    spec: SmokeSpec,
+    actuator_models: tuple[ActuatorModelSpec, ...] | None,
+) -> None:
+    """Reject backlash on XML actuators whose MJCF command field is not position.
+
+    Only consulted when an ``xml`` actuator model carries backlash, so legacy tasks never
+    load the MJCF here.
+    """
+    if not actuator_models:
+        return
+    xml_models = [m for m in actuator_models if m.kind == "xml" and m.backlash is not None]
+    if not xml_models:
+        return
+    assets = collect_mjcf_assets(
+        spec.compiled_mjcf_path,
+        workspace_root=spec.workspace_root,
+        model_assets_dir=spec.model_assets_dir,
+    )
+    if assets:
+        mj_spec = mujoco.MjSpec.from_file(str(spec.compiled_mjcf_path), assets=assets)
+    else:
+        mj_spec = mujoco.MjSpec.from_file(str(spec.compiled_mjcf_path))
+    field_by_target: dict[str, str] = {}
+    for actuator in mj_spec.actuators:
+        try:
+            field_by_target.setdefault(str(actuator.target), detect_command_field(actuator))
+        except ValueError:
+            field_by_target.setdefault(str(actuator.target), "unsupported")
+    for model in xml_models:
+        for joint in model.matched_joints:
+            field = field_by_target.get(joint)
+            if field is None or field == "position":
+                continue
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"scene.actuator_models[{model.name}].backlash requires a position command; "
+                f"joint {joint!r} XML actuator resolves to command_field {field!r}",
+                f"scene.actuator_models.{model.name}.backlash",
+            )
 
 
 def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
@@ -966,6 +1007,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
         controlled_joints = [act_map[a] for a in binding.get("actuators") or [] if a in act_map]
     terrain_spec = parse_scene_terrain(scene)
     actuator_models = parse_scene_actuator_models(scene, controlled_joints=controlled_joints)
+    _check_xml_backlash_command_fields(spec, actuator_models)
     actuator_model_names = frozenset(m.name for m in actuator_models) if actuator_models else frozenset()
     extra_max_delay_by_model: dict[str, int] = {}
     global_extra_max_delay = 0
@@ -1632,6 +1674,18 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                 model_names=actuator_model_names,
                 field_name=f"randomization.{name}",
             )
+            if dr_spec.half_gap_range is not None:
+                for model in actuator_models or ():
+                    if dr_spec.actuator_model_name not in (None, model.name):
+                        continue
+                    if model.backlash is not None and model.backlash.half_gap_by_joint:
+                        raise SpecRejected(
+                            "UNSUPPORTED_BY_ENGINE",
+                            f"randomization.{name}.half_gap_range cannot be combined with "
+                            f"half_gap_by_joint on actuator model {model.name!r} "
+                            "(per-joint gaps are not sampled per episode)",
+                            f"randomization.{name}.half_gap_range",
+                        )
             if dr_spec.delay_steps_range is not None:
                 if dr_spec.actuator_model_name is not None:
                     prev = extra_max_delay_by_model.get(dr_spec.actuator_model_name, 0)

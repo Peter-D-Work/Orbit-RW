@@ -50,6 +50,38 @@ class Diagnostic:
         }
 
 
+
+def _actuator_command_field(actuator: Any) -> str:
+    """Classify an MJCF actuator by the ctrl meaning it expects.
+
+    Mirrors ``mjlab.utils.mujoco.detect_command_field`` (muscle, position, velocity,
+    then motor) so the control plane can reject backlash on non-position actuators
+    without importing mjlab.
+    """
+    if int(actuator.dyntype) == int(mujoco.mjtDyn.mjDYN_MUSCLE):
+        return "effort"
+    fixed_gain = int(actuator.gaintype) == int(mujoco.mjtGain.mjGAIN_FIXED)
+    affine_bias = int(actuator.biastype) == int(mujoco.mjtBias.mjBIAS_AFFINE)
+    if (
+        fixed_gain
+        and affine_bias
+        and int(actuator.dyntype) in (int(mujoco.mjtDyn.mjDYN_NONE), int(mujoco.mjtDyn.mjDYN_FILTEREXACT))
+        and float(actuator.gainprm[0]) == -float(actuator.biasprm[1])
+    ):
+        return "position"
+    if (
+        fixed_gain
+        and affine_bias
+        and int(actuator.dyntype) == int(mujoco.mjtDyn.mjDYN_NONE)
+        and float(actuator.biasprm[1]) == 0.0
+        and float(actuator.gainprm[0]) == -float(actuator.biasprm[2])
+    ):
+        return "velocity"
+    if fixed_gain and int(actuator.biastype) == int(mujoco.mjtBias.mjBIAS_NONE):
+        return "effort"
+    return "unsupported"
+
+
 def extract_structure(
     spec: mujoco.MjSpec,
     model: mujoco.MjModel | None = None,
@@ -89,6 +121,8 @@ def extract_structure(
     actuators = [
         {
             "name": actuator.name or "",
+            "target": actuator.target or "",
+            "command_field": _actuator_command_field(actuator),
             "ctrlrange": [float(actuator.ctrlrange[0]), float(actuator.ctrlrange[1])],
             "gear": float(actuator.gear[0]),
         }

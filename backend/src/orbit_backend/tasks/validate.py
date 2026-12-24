@@ -443,6 +443,11 @@ class _ModelCatalog:
             if isinstance(item, dict) and item.get("type") == "hinge" and item.get("name")
         }
         self.actuators = _named_set(structure.get("actuators"))
+        # target joint -> MJCF command field ("position" | "velocity" | "effort" | "unsupported")
+        self.actuator_command_fields: dict[str, str] = {}
+        for item in structure.get("actuators") or []:
+            if isinstance(item, dict) and item.get("target") and item.get("command_field"):
+                self.actuator_command_fields.setdefault(str(item["target"]), str(item["command_field"]))
         self.sensors = _named_set(structure.get("sensors"))
         self.sensor_dims: dict[str, int] = {}
         for item in structure.get("sensors") or []:
@@ -852,6 +857,57 @@ def _validate_scene_actuator_models(
                 target="scene.actuator_models",
             )
         )
+    _validate_backlash_command_fields(
+        raw_models,
+        catalog=catalog,
+        controlled_joints=controlled_joints,
+        diagnostics=diagnostics,
+    )
+
+
+def _validate_backlash_command_fields(
+    raw_models: Any,
+    *,
+    catalog: _ModelCatalog,
+    controlled_joints: list[str],
+    diagnostics: list[ValidationItem],
+) -> None:
+    """Reject backlash on XML actuators whose MJCF command field is not position."""
+    for idx, model in enumerate(raw_models):
+        if isinstance(model, dict):
+            name = str(model.get("name") or f"actuator_{idx}")
+            kind = model.get("kind") or "xml"
+            backlash = model.get("backlash")
+            exprs = list(model.get("target_names_expr") or [])
+        else:
+            name = model.name
+            kind = model.kind
+            backlash = model.backlash
+            exprs = list(model.target_names_expr)
+        if backlash is None or kind != "xml":
+            continue
+        matched: list[str] = []
+        for expr in exprs:
+            try:
+                pattern = re.compile(expr)
+            except re.error:
+                continue
+            matched.extend(j for j in controlled_joints if pattern.fullmatch(j) and j not in matched)
+        for joint in matched:
+            field = catalog.actuator_command_fields.get(joint)
+            if field is None or field == "position":
+                continue
+            diagnostics.append(
+                ValidationItem(
+                    level="ERROR",
+                    code="backlash_requires_position_command",
+                    message=(
+                        f"scene.actuator_models[{idx}].backlash requires a position command; "
+                        f"joint {joint!r} XML actuator resolves to command_field {field!r}"
+                    ),
+                    target=f"scene.actuator_models[{idx}].backlash",
+                )
+            )
 
 
 def _validate_actuator_dynamics_randomize(
@@ -996,6 +1052,37 @@ def _validate_actuator_dynamics_randomize(
                             "half_gap_range must satisfy 0 <= low <= high <= "
                             f"{MAX_ACTUATOR_BACKLASH_RAD} "
                             f"(got [{low_gap}, {high_gap}])"
+                        ),
+                        target=f"{target}.params.half_gap_range",
+                    )
+                )
+
+    half_gap_range = params.get("half_gap_range")
+    if half_gap_range is not None:
+        for model_item in raw_models or []:
+            item_name = (
+                str(model_item.get("name")) if isinstance(model_item, dict) else model_item.name
+            )
+            if isinstance(model_name, str) and model_name and item_name != model_name:
+                continue
+            item_backlash = (
+                model_item.get("backlash")
+                if isinstance(model_item, dict)
+                else getattr(model_item, "backlash", None)
+            )
+            item_by_joint = (
+                item_backlash.get("half_gap_by_joint")
+                if isinstance(item_backlash, dict)
+                else getattr(item_backlash, "half_gap_by_joint", None)
+            )
+            if item_by_joint:
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code="invalid_range",
+                        message=(
+                            "half_gap_range cannot be combined with half_gap_by_joint on actuator "
+                            f"model {item_name!r} (per-joint gaps are not sampled per episode)"
                         ),
                         target=f"{target}.params.half_gap_range",
                     )

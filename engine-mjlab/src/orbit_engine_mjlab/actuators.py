@@ -285,23 +285,28 @@ class CommandDelayStage(ActuatorPipelineStage):
 
 
 class BacklashStage(ActuatorPipelineStage):
-    """GPU-vectorized gear/transmission backlash (deadband + hysteresis) stage.
+    """GPU-vectorized transmission backlash (deadband + hysteresis) stage.
 
-    State is a per-environment, per-actuator offset tensor ``offset = y - u`` in
-    ``[-half_gap, +half_gap]`` plus the last commanded target. Given an input command
-    ``u`` and previous transmitted output ``y_prev = last_input + offset``:
+    Units: half gaps are radians of the *position* command. The stage only supports
+    position-command actuators; applying a rad-valued deadband to velocity or effort
+    commands would be a unit error, so those are rejected at construction.
 
-        offset_new = clamp(y_prev - u, -half_gap, +half_gap)
-        y          = u + offset_new
+    Play operator with per-env, per-actuator state ``last_input`` (u_prev) and
+    ``offset`` (y_prev - u_prev, kept within +/- half_gap)::
 
-    This is the discrete play operator: reversing the command inside the dead band
-    leaves the transmitted output unchanged (dead travel), and the output only moves
-    once the command exceeds ``2 * half_gap`` from the last reversal point. With
-    ``half_gap == 0`` the offset is always zero and the output equals the input.
+        y = clamp(y_prev, u - h, u + h) == u + clamp(y_prev - u, -h, +h)
 
-    ``reset(env_ids)`` resets only the ``env_ids`` slice (offset -> 0, last_input ->
-    default_target); if ``half_gap_range`` is configured it also resamples the
-    half-gap for those environments only.
+    Commands that stay inside the gap leave the transmitted output unchanged (dead
+    travel of 2h), and the output follows the command once it moves past the gap.
+
+    Reset contract:
+        ``reset(env_ids)`` sets ``offset = 0`` and ``last_input = default_target`` for
+        ``env_ids`` only, and marks those envs so that their next ``apply()`` is a
+        pass-through. mjlab calls ``write_data_to_sim()`` right after ``reset`` (in
+        ``ManagerBasedRlEnv.reset`` and in the auto-reset branch of ``step``). At that
+        point the joint targets were just zeroed by ``clear_state``, so the command
+        is not a real command. The pass-through keeps the reset state intact and
+        emits the command unchanged, so reset-time ctrl carries no half-gap bias.
     """
 
     def __init__(
@@ -313,6 +318,11 @@ class BacklashStage(ActuatorPipelineStage):
         half_gap_by_joint: dict[str, float] | None = None,
         target_names: list[str] | tuple[str, ...] | None = None,
     ) -> None:
+        if command_field != "position":
+            raise ValueError(
+                "backlash requires a position command; "
+                f"got command_field {command_field!r}"
+            )
         _check_finite(half_gap_rad, name="half_gap_rad", min_value=0.0)
         if float(half_gap_rad) > MAX_ACTUATOR_BACKLASH_RAD:
             raise ValueError(
@@ -328,21 +338,25 @@ class BacklashStage(ActuatorPipelineStage):
                     f"0 <= low <= high <= {MAX_ACTUATOR_BACKLASH_RAD}"
                 )
             half_gap_range = (lo, hi)
+        overrides = dict(half_gap_by_joint or {})
+        if overrides and half_gap_range is not None:
+            raise ValueError(
+                "half_gap_by_joint cannot be combined with half_gap_range "
+                "(per-joint gaps are not sampled per episode)"
+            )
 
         self.command_field: CommandField = command_field
         self.half_gap_rad: float = float(half_gap_rad)
         self.half_gap_range: tuple[float, float] | None = half_gap_range
-        self.half_gap_by_joint: dict[str, float] = dict(half_gap_by_joint or {})
+        self.half_gap_by_joint: dict[str, float] = overrides
         names = list(target_names or [])
-        unknown_overrides = sorted(set(self.half_gap_by_joint) - set(names))
+        unknown_overrides = sorted(set(overrides) - set(names))
         if names and unknown_overrides:
             raise ValueError(
                 f"half_gap_by_joint references unknown joint(s): {', '.join(unknown_overrides)}"
             )
         self._per_target_gap: list[float] | None = (
-            [self.half_gap_by_joint.get(name, self.half_gap_rad) for name in names]
-            if names
-            else None
+            [overrides.get(name, self.half_gap_rad) for name in names] if names else None
         )
 
         self._num_envs: int = 0
@@ -352,11 +366,17 @@ class BacklashStage(ActuatorPipelineStage):
         self._last_input: torch.Tensor | None = None
         self._offset: torch.Tensor | None = None
         self._half_gap: torch.Tensor | None = None
+        self._skip_next: torch.Tensor | None = None
 
     @property
     def offset(self) -> torch.Tensor:
         assert self._offset is not None
         return self._offset
+
+    @property
+    def last_input(self) -> torch.Tensor:
+        assert self._last_input is not None
+        return self._last_input
 
     @property
     def half_gap(self) -> torch.Tensor:
@@ -376,6 +396,7 @@ class BacklashStage(ActuatorPipelineStage):
         self._default_target = default_target.to(device=device, dtype=torch.float32).clone()
         self._last_input = self._default_target.clone()
         self._offset = torch.zeros_like(self._default_target)
+        self._skip_next = torch.zeros(num_envs, dtype=torch.bool, device=device)
         if self._per_target_gap is not None and len(self._per_target_gap) == num_targets:
             base = torch.tensor(self._per_target_gap, device=device, dtype=torch.float32)
         else:
@@ -401,31 +422,28 @@ class BacklashStage(ActuatorPipelineStage):
             self._half_gap[env_ids] = values
 
     def _extract_target(self, cmd: ActuatorCmd) -> torch.Tensor:
-        if self.command_field == "position":
-            return cmd.position_target
-        if self.command_field == "velocity":
-            return cmd.velocity_target
-        return cmd.effort_target
+        return cmd.position_target
 
     def _replace_target(self, cmd: ActuatorCmd, target: torch.Tensor) -> ActuatorCmd:
-        if self.command_field == "position":
-            return dataclasses.replace(cmd, position_target=target)
-        if self.command_field == "velocity":
-            return dataclasses.replace(cmd, velocity_target=target)
-        return dataclasses.replace(cmd, effort_target=target)
+        return dataclasses.replace(cmd, position_target=target)
 
     def apply(self, cmd: ActuatorCmd) -> ActuatorCmd:
-        if self._offset is None or self._last_input is None or self._half_gap is None:
+        if (
+            self._offset is None
+            or self._last_input is None
+            or self._half_gap is None
+            or self._skip_next is None
+        ):
             return cmd
         target = self._extract_target(cmd)
-        half_gap = self._half_gap
+        skip = self._skip_next.unsqueeze(-1)
         prev_output = self._last_input + self._offset
-        # offset_new = clamp(y_prev - u, -h, +h); transmitted y = u + offset_new.
         delta = prev_output - target
-        new_offset = torch.minimum(torch.maximum(delta, -half_gap), half_gap)
-        transmitted = target + new_offset
-        self._offset.copy_(new_offset)
-        self._last_input.copy_(target)
+        new_offset = torch.minimum(torch.maximum(delta, -self._half_gap), self._half_gap)
+        transmitted = torch.where(skip, target, target + new_offset)
+        self._offset.copy_(torch.where(skip, self._offset, new_offset))
+        self._last_input.copy_(torch.where(skip, self._last_input, target))
+        self._skip_next.zero_()
         return self._replace_target(cmd, transmitted)
 
     def reset(
@@ -434,7 +452,12 @@ class BacklashStage(ActuatorPipelineStage):
         *,
         default_target: torch.Tensor | None = None,
     ) -> None:
-        if self._offset is None or self._last_input is None or self._default_target is None:
+        if (
+            self._offset is None
+            or self._last_input is None
+            or self._default_target is None
+            or self._skip_next is None
+        ):
             return
         if default_target is not None:
             self._default_target.copy_(
@@ -445,6 +468,7 @@ class BacklashStage(ActuatorPipelineStage):
             return
         self._offset[resolved] = 0.0
         self._last_input[resolved] = self._default_target[resolved]
+        self._skip_next[resolved] = True
         if self.half_gap_range is not None and self._half_gap is not None:
             lo, hi = self.half_gap_range
             sampled = lo + (hi - lo) * torch.rand(
@@ -737,17 +761,6 @@ class DelayedActuatorWrapper(Actuator[DelayedActuatorWrapperCfg]):
         self._delay_stage: CommandDelayStage | None = None
         self._backlash_stage: BacklashStage | None = None
         self._pre_dynamics_stages: list[ActuatorPipelineStage] = list(cfg.pre_dynamics_stages)
-        if cfg.backlash is not None:
-            self._backlash_stage = BacklashStage(
-                command_field=(getattr(cfg.inner_cfg, "command_field", None) or "position"),
-                half_gap_rad=cfg.backlash.half_gap_rad,
-                half_gap_range=cfg.backlash.half_gap_range,
-                half_gap_by_joint=dict(cfg.backlash.half_gap_by_joint),
-                target_names=list(target_names),
-            )
-            # Built-in backlash runs immediately after the delay FIFO and before any
-            # user-attached orthogonal pre-dynamics stages.
-            self._pre_dynamics_stages.insert(0, self._backlash_stage)
         self._post_dynamics_stages: list[ActuatorTorqueStage] = list(cfg.post_dynamics_stages)
         self._initialized: bool = False
         self._num_envs: int = 0
@@ -868,8 +881,24 @@ class DelayedActuatorWrapper(Actuator[DelayedActuatorWrapperCfg]):
             decimation=self.cfg.decimation,
         )
         self._delay_stage.initialize(data.nworld, len(self._target_names), device, default_target)
-        if self._backlash_stage is not None:
-            self._backlash_stage.command_field = cf
+        if self.cfg.backlash is not None and self._backlash_stage is None:
+            # The command field is only known after the inner actuator resolved it (XML
+            # actuators detect it from MJCF), so backlash is built here, not in __init__.
+            if cf != "position":
+                raise ValueError(
+                    f"backlash requires a position command; actuator model {self.model_name!r} "
+                    f"resolves to command_field {cf!r}"
+                )
+            self._backlash_stage = BacklashStage(
+                command_field="position",
+                half_gap_rad=self.cfg.backlash.half_gap_rad,
+                half_gap_range=self.cfg.backlash.half_gap_range,
+                half_gap_by_joint=dict(self.cfg.backlash.half_gap_by_joint),
+                target_names=list(self._target_names),
+            )
+            # Built-in backlash runs immediately after the delay FIFO and before any
+            # user-attached orthogonal pre-dynamics stages.
+            self._pre_dynamics_stages.insert(0, self._backlash_stage)
         for stage in self._pre_dynamics_stages:
             stage.initialize(data.nworld, len(self._target_names), device, default_target)
         for post_stage in self._post_dynamics_stages:

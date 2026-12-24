@@ -1021,6 +1021,22 @@ def _check_scene_actuator_models(
         seen_names.add(model.name)
         parsed_models.append(model)
 
+    # Necessary condition that holds even without controlled_joints: every per-joint
+    # override key must be matched by one of the model's target expressions.
+    for idx, model in enumerate(parsed_models):
+        if model.backlash is None or not model.backlash.half_gap_by_joint:
+            continue
+        for joint_key in model.backlash.half_gap_by_joint:
+            if not any(re.fullmatch(expr, joint_key) for expr in model.target_names_expr):
+                return CapabilityRejection(
+                    code="UNSUPPORTED_BY_ENGINE",
+                    message=(
+                        f"scene.actuator_models[{idx}].backlash.half_gap_by_joint references "
+                        f"unknown joint(s): {joint_key}"
+                    ),
+                    target=f"scene.actuator_models[{idx}].backlash.half_gap_by_joint",
+                )
+
     if isinstance(role_binding, dict):
         raw_joints = role_binding.get("controlled_joints")
         if isinstance(raw_joints, list) and raw_joints:
@@ -1110,6 +1126,24 @@ def _check_actuator_dynamics_randomize_params(
                 ),
                 target="actuator_dynamics_randomize.actuator_model_name",
             )
+
+    if params.get("half_gap_range") is not None:
+        for model_item in raw_models:
+            if not isinstance(model_item, dict):
+                continue
+            if target_name is not None and model_item.get("name") != target_name:
+                continue
+            item_backlash = model_item.get("backlash")
+            if isinstance(item_backlash, dict) and item_backlash.get("half_gap_by_joint"):
+                return CapabilityRejection(
+                    code="UNSUPPORTED_BY_ENGINE",
+                    message=(
+                        "actuator_dynamics_randomize.half_gap_range cannot be combined with "
+                        f"half_gap_by_joint on actuator model {model_item.get('name')!r} "
+                        "(per-joint gaps are not sampled per episode)"
+                    ),
+                    target="actuator_dynamics_randomize.half_gap_range",
+                )
 
     dr_keys = (
         "kp_scale_range",

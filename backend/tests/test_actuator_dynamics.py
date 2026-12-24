@@ -193,6 +193,14 @@ def test_legacy_scene_hash_unchanged_when_actuator_models_is_none() -> None:
         {"backlash": {"mode": "elastic_spring"}},
         {"backlash": {"unknown_field": 0.01}},
         {"backlash": {"half_gap_rad": 0.2, "half_gap_range": [0.0, 0.1]}},
+        {"backlash": {"half_gap_rad": False}},
+        {"backlash": {"half_gap_rad": "0.1"}},
+        {"backlash": {"half_gap_range": [False, 0.1]}},
+        {"backlash": {"half_gap_range": ["0", 0.1]}},
+        {"backlash": {"half_gap_range": [0.0, "0.1"]}},
+        {"backlash": {"half_gap_by_joint": {"hip": False}}},
+        {"backlash": {"half_gap_by_joint": {"hip": "0.1"}}},
+        {"backlash": {"half_gap_by_joint": {"hip": 0.01}, "half_gap_range": [0.0, 0.05]}},
         {"backlash": {"half_gap_by_joint": {}}},
         {"backlash": {"half_gap_by_joint": {"hip": -0.01}}},
         {"backlash": {"half_gap_by_joint": {"hip": 0.6}}},
@@ -386,21 +394,27 @@ def _xml_model(**overrides: Any) -> dict[str, Any]:
 
 
 def test_backlash_schema_accepts_valid_config_and_defaults() -> None:
-    model = SceneActuatorModel.model_validate(
+    per_joint = SceneActuatorModel.model_validate(
         _parametric_servo_model(
             backlash={
                 "mode": "deadband_hysteresis",
                 "half_gap_rad": 0.02,
-                "half_gap_range": [0.0, 0.05],
                 "half_gap_by_joint": {"hip": 0.01, "knee": 0.03},
             }
         )
     )
-    assert model.backlash is not None
-    assert model.backlash.mode == "deadband_hysteresis"
-    assert model.backlash.half_gap_rad == 0.02
-    assert model.backlash.half_gap_range == [0.0, 0.05]
-    assert model.backlash.half_gap_by_joint == {"hip": 0.01, "knee": 0.03}
+    assert per_joint.backlash is not None
+    assert per_joint.backlash.mode == "deadband_hysteresis"
+    assert per_joint.backlash.half_gap_rad == 0.02
+    assert per_joint.backlash.half_gap_range is None
+    assert per_joint.backlash.half_gap_by_joint == {"hip": 0.01, "knee": 0.03}
+
+    ranged = SceneActuatorModel.model_validate(
+        _parametric_servo_model(backlash={"half_gap_rad": 0.02, "half_gap_range": [0.0, 0.05]})
+    )
+    assert ranged.backlash is not None
+    assert ranged.backlash.half_gap_range == [0.0, 0.05]
+    assert ranged.backlash.half_gap_by_joint is None
 
     defaulted = SceneActuatorModel.model_validate(
         _parametric_servo_model(backlash={"half_gap_rad": 0.0})
@@ -419,7 +433,6 @@ def test_validate_and_capabilities_accept_valid_backlash_xml_and_servo_delay() -
                     backlash={
                         "half_gap_rad": 0.02,
                         "half_gap_range": [0.0, 0.05],
-                        "half_gap_by_joint": {"hip": 0.01, "knee": 0.03},
                     },
                 )
             ],
@@ -502,6 +515,112 @@ def test_control_plane_modules_never_import_gpu_stack() -> None:
                     assert alias.name.split(".")[0] not in banned, f"{rel} imports {alias.name}"
             elif isinstance(node, ast.ImportFrom) and node.module:
                 assert node.module.split(".")[0] not in banned, f"{rel} imports {node.module}"
+
+
+def _xml_model(**overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {"name": "leg_xml", "target_names_expr": ["hip", "knee"], "kind": "xml"}
+    base.update(overrides)
+    return base
+
+
+def test_backlash_rejects_per_joint_overrides_combined_with_range() -> None:
+    with pytest.raises(ValidationError):
+        SceneActuatorModel.model_validate(
+            _parametric_servo_model(
+                backlash={
+                    "half_gap_rad": 0.01,
+                    "half_gap_range": [0.01, 0.05],
+                    "half_gap_by_joint": {"hip": 0.04},
+                }
+            )
+        )
+
+
+def test_validate_rejects_backlash_on_non_position_xml_command_field() -> None:
+    velocity_structure = {
+        **MODEL_STRUCTURE,
+        "actuators": [
+            {"name": "a_hip", "target": "hip", "command_field": "velocity"},
+            {"name": "a_knee", "target": "knee", "command_field": "position"},
+        ],
+    }
+    scene = TaskScene(
+        actuator_models=[
+            SceneActuatorModel.model_validate(
+                _xml_model(name="hip_xml", target_names_expr=["hip"], backlash={"half_gap_rad": 0.02})
+            ),
+            SceneActuatorModel.model_validate(
+                _xml_model(name="knee_xml", target_names_expr=["knee"], backlash={"half_gap_rad": 0.02})
+            ),
+        ]
+    )
+    task = _make_task(scene=scene)
+    res = validate_task_against_model(task, velocity_structure)
+    assert res.status == "invalid"
+    cmd_diags = [d for d in res.diagnostics if d.code == "backlash_requires_position_command"]
+    assert len(cmd_diags) == 1
+    assert "hip" in cmd_diags[0].message and "velocity" in cmd_diags[0].message
+
+    position_structure = {
+        **MODEL_STRUCTURE,
+        "actuators": [
+            {"name": "a_hip", "target": "hip", "command_field": "position"},
+            {"name": "a_knee", "target": "knee", "command_field": "position"},
+        ],
+    }
+    assert validate_task_against_model(task, position_structure).status == "valid"
+
+
+def test_validate_and_capabilities_reject_range_dr_with_per_joint_overrides() -> None:
+    scene = TaskScene(
+        actuator_models=[
+            SceneActuatorModel.model_validate(
+                _parametric_servo_model(backlash={"half_gap_rad": 0.0, "half_gap_by_joint": {"hip": 0.02}})
+            )
+        ]
+    )
+    dr_ref = TaskComponentRef(
+        name="backlash_dr",
+        component_type="actuator_dynamics_randomize",
+        params={"actuator_model_name": "leg_servos", "half_gap_range": [0.0, 0.05]},
+    )
+    task = _make_task(scene=scene, randomization=[dr_ref])
+    res = validate_task_against_model(task, MODEL_STRUCTURE)
+    assert res.status == "invalid"
+    assert any("cannot be combined with half_gap_by_joint" in d.message for d in res.diagnostics)
+    assert check_task_capabilities(task_revision_snapshot(task)) is not None
+
+
+@pytest.mark.parametrize(
+    "bad_backlash",
+    [
+        {"half_gap_rad": False},
+        {"half_gap_rad": "0.02"},
+        {"half_gap_range": [False, 0.05]},
+        {"half_gap_range": ["0.0", 0.05]},
+        {"half_gap_by_joint": {"hip": False}},
+        {"half_gap_by_joint": {"hip": "0.02"}},
+    ],
+)
+def test_capabilities_reject_bool_and_string_backlash_values(bad_backlash: dict[str, Any]) -> None:
+    snapshot = task_revision_snapshot(_make_task(scene=default_task_scene()))
+    snapshot["scene"] = {"actuator_models": [_parametric_servo_model(backlash=bad_backlash)]}
+    assert check_task_capabilities(snapshot) is not None
+
+
+def test_capabilities_reject_unknown_backlash_joint_without_controlled_joints() -> None:
+    scene = TaskScene(
+        actuator_models=[
+            SceneActuatorModel.model_validate(
+                _parametric_servo_model(backlash={"half_gap_by_joint": {"missing_joint": 0.02}})
+            )
+        ]
+    )
+    snapshot = task_revision_snapshot(_make_task(scene=scene))
+    snapshot["role_binding"]["controlled_joints"] = []
+    rej = check_task_capabilities(snapshot)
+    assert rej is not None
+    assert "missing_joint" in rej.message
 
 
 def test_unset_actuator_models_is_omitted_from_scene_payload() -> None:
