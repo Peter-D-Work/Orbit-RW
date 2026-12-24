@@ -15,13 +15,13 @@ import copy
 from pathlib import Path
 from typing import Any
 
-import mujoco
 import numpy as np
 import pytest
 
-from orbit_engine_mjlab.terrain_height import build_ground_height_map
-
+mujoco = pytest.importorskip("mujoco")
 torch = pytest.importorskip("torch")
+
+from orbit_engine_mjlab.terrain_height import build_ground_height_map  # noqa: E402
 
 _PYRAMID: dict[str, Any] = {
     "kind": "hf_pyramid_sloped",
