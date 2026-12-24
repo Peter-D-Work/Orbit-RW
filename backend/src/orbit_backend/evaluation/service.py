@@ -50,6 +50,9 @@ from orbit_backend.evaluation.snapshots import (
     resolve_policy_artifact_target,
 )
 from orbit_backend.ids import new_id
+from orbit_backend.mjcf.errors import InvalidMjcfPackage
+from orbit_backend.mjcf.overrides import OverrideError
+from orbit_backend.mjcf.service import ModelImportService
 from orbit_backend.storage.artifacts import ArtifactStore
 from orbit_backend.training.capabilities import check_algorithm_profile
 from orbit_backend.training.service import task_revision_snapshot
@@ -57,6 +60,14 @@ from orbit_backend.training.service import task_revision_snapshot
 
 def _utcnow_iso() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _task_has_actuator_models(task: TaskRevision) -> bool:
+    """Only model-structure-dependent backlash checks need the MJCF compile."""
+    scene = task.scene
+    if isinstance(scene, dict):
+        return bool(scene.get("actuator_models"))
+    return bool(getattr(scene, "actuator_models", None))
 
 
 class EvaluationService:
@@ -98,10 +109,38 @@ class EvaluationService:
         model = Repository(self._session, ModelRevision).get(str(payload.get("model_revision_id") or ""))
         if model is None:
             raise EvaluationConfigError("model revision missing")
-        body = validate_protocol_payload(payload, task=task)
+        model_structure = (
+            self._load_model_structure(model) if _task_has_actuator_models(task) else None
+        )
+        body = validate_protocol_payload(payload, task=task, model_structure=model_structure)
         protocol = EvaluationProtocol(project_id=project_id, **body)
         Repository(self._session, EvaluationProtocol).add(protocol)
         return protocol
+
+    def _load_model_structure(self, model: ModelRevision) -> dict[str, Any] | None:
+        """Load the model structure the same way training preflight does.
+
+        Returns None when the structure truly cannot be loaded (missing/invalid model
+        revision or artifact), so protocol validation defers XML backlash command-field
+        checks to the engine.
+        """
+        if model.validation_status != "valid" or model.compiled_mjcf_artifact_id is None:
+            return None
+        compiled = Repository(self._session, Artifact).get(model.compiled_mjcf_artifact_id)
+        if compiled is None or not self._store.resolve(compiled.relative_path).is_file():
+            return None
+        try:
+            validated = ModelImportService(self._session, self._store).validate_revision(
+                model_id=model.model_id,
+                revision_id=model.id,
+                backend_id="mjlab_warp",
+            )
+        except (LookupError, InvalidMjcfPackage, OverrideError, OSError, ValueError):
+            return None
+        if validated.get("validation_status") != "valid":
+            return None
+        structure = validated.get("structure")
+        return structure if isinstance(structure, dict) else None
 
     def get_protocol(self, protocol_id: str) -> EvaluationProtocol:
         protocol = Repository(self._session, EvaluationProtocol).get(protocol_id)

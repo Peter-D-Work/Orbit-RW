@@ -3,7 +3,8 @@
 Pipeline execution order (per actuator group):
     raw_cmd
       -> CommandDelayStage (control-step FIFO delay queue)
-      -> pre_dynamics_stages (orthogonal hook reserved for PET-147 backlash)
+      -> BacklashStage (deadband + hysteresis transmission gap)
+      -> aux pre_dynamics_stages (orthogonal user hooks)
       -> inner electromechanical actuator (xml | ideal_pd | dc_motor | parametric_servo)
       -> post_dynamics_stages (optional torque-level hook)
 
@@ -31,7 +32,12 @@ from mjlab.actuator.xml_actuator import XmlActuator, XmlActuatorCfg
 from mjlab.utils.mujoco import detect_command_field
 from mjlab.utils.spec import create_motor_actuator
 
-from orbit_engine_mjlab.translate_checks import ActuatorModelSpec, MAX_ACTUATOR_DELAY_STEPS
+from orbit_engine_mjlab.translate_checks import (
+    ActuatorBacklashSpec,
+    ActuatorModelSpec,
+    MAX_ACTUATOR_BACKLASH_RAD,
+    MAX_ACTUATOR_DELAY_STEPS,
+)
 
 if TYPE_CHECKING:
     from mjlab.entity import Entity
@@ -52,9 +58,70 @@ def _resolve_env_ids_tensor(
     device: str | torch.device,
     env_ids: torch.Tensor | slice | None,
 ) -> torch.Tensor:
-    if env_ids is None or isinstance(env_ids, slice):
-        return torch.arange(num_envs, device=device, dtype=torch.long)
-    return env_ids.to(device=device, dtype=torch.long)
+    """Resolve any env index expression to a 1-D long tensor of env indices.
+
+    Uses PyTorch tensor indexing on ``arange(num_envs)`` so ints, negative ids,
+    slices (with steps/None bounds), lists, long tensors and bool masks all follow
+    PyTorch's own indexing semantics.
+    """
+    indices = torch.arange(num_envs, device=device, dtype=torch.long)
+    if env_ids is None:
+        return indices
+    if isinstance(env_ids, torch.Tensor):
+        index: Any = env_ids.to(device=device)
+    elif isinstance(env_ids, slice):
+        index = env_ids
+    else:
+        index = torch.as_tensor(env_ids, device=device)
+    resolved = indices[index]
+    if resolved.dim() == 0:
+        resolved = resolved.reshape(1)
+    return resolved.to(device=device, dtype=torch.long)
+
+
+def _install_action_target_hook(entity: Any, callback: Any) -> None:
+    """Invoke ``callback(written_cells)`` whenever mjlab writes joint position targets.
+
+    ``written_cells`` is a boolean tensor shaped like
+    ``entity._data.joint_pos_target`` marking exactly the (env, joint) cells that the
+    entity write touched, computed with the same PyTorch indexing expression the
+    entity uses. Action terms write processed policy targets only through
+    ``entity.set_joint_position_target(...)`` (called from ``apply_actions`` on every
+    physics substep). Wrapping that method gives the actuator pipeline a precise
+    signal that real action targets arrived, separate from the zeroed targets that
+    mjlab writes during reset.
+    """
+    hooks = getattr(entity, "_orbit_action_target_hooks", None)
+    if hooks is None:
+        hooks = []
+        setattr(entity, "_orbit_action_target_hooks", hooks)
+        original = entity.set_joint_position_target
+
+        def _wrapped(position: Any, joint_ids: Any = None, env_ids: Any = None) -> None:
+            env_index = slice(None) if env_ids is None else env_ids
+            joint_index = slice(None) if joint_ids is None else joint_ids
+            written_cells: torch.Tensor | None = None
+            try:
+                target_ref = entity._data.joint_pos_target
+                written_cells = torch.zeros(
+                    target_ref.shape, dtype=torch.bool, device=target_ref.device
+                )
+                written_cells[env_index, joint_index] = True
+            except Exception:
+                # Let the entity write raise its own error (or succeed and skip the hook
+                # rather than failing with a different exception type).
+                written_cells = None
+            original(position, joint_ids=joint_ids, env_ids=env_ids)
+            if written_cells is not None:
+                for hook in list(hooks):
+                    try:
+                        hook(written_cells)
+                    except Exception:
+                        # A hook must never turn a successful entity write into an error.
+                        continue
+
+        setattr(entity, "set_joint_position_target", _wrapped)
+    hooks.append(callback)
 
 
 class ActuatorPipelineStage(ABC):
@@ -276,6 +343,245 @@ class CommandDelayStage(ActuatorPipelineStage):
             lo, hi = self.delay_steps_range
             sampled = torch.randint(lo, hi + 1, (len(resolved),), device=self._device, dtype=torch.long)
             self._delay_steps[resolved] = sampled
+
+
+class BacklashStage(ActuatorPipelineStage):
+    """GPU-vectorized transmission backlash (deadband + hysteresis) stage.
+
+    Units: half gaps are radians of the *position* command. The stage only supports
+    position-command actuators; applying a rad-valued deadband to velocity or effort
+    commands would be a unit error, so those are rejected at construction.
+
+    Play operator with per-env, per-actuator state ``last_input`` (u_prev) and
+    ``offset`` (y_prev - u_prev, kept within +/- half_gap)::
+
+        y = clamp(y_prev, u - h, u + h) == u + clamp(y_prev - u, -h, +h)
+
+    Commands that stay inside the gap leave the transmitted output unchanged (dead
+    travel of 2h), and the output follows the command once it moves past the gap.
+
+    Reset contract:
+        ``reset(env_ids)`` sets ``offset = 0`` and ``last_input = default_target`` for
+        ``env_ids`` only and marks those envs as waiting for a real action command.
+        Until that action arrives, every ``apply()`` on those envs passes the command
+        through unchanged and leaves the hysteresis state untouched, no matter how
+        many reset-time ``write_data_to_sim()`` calls occur (mjlab zeroes joint
+        targets with ``clear_state`` before writing controls, so those commands are
+        not real commands). The wait flag is cleared per env only when mjlab writes
+        new action targets via ``entity.set_joint_position_target`` (the action term
+        path), so a legitimate first command after reset is processed normally.
+    """
+
+    def __init__(
+        self,
+        *,
+        command_field: CommandField,
+        half_gap_rad: float = 0.0,
+        half_gap_range: tuple[float, float] | None = None,
+        half_gap_by_joint: dict[str, float] | None = None,
+        target_names: list[str] | tuple[str, ...] | None = None,
+    ) -> None:
+        if command_field != "position":
+            raise ValueError(
+                "backlash requires a position command; "
+                f"got command_field {command_field!r}"
+            )
+        _check_finite(half_gap_rad, name="half_gap_rad", min_value=0.0)
+        if float(half_gap_rad) > MAX_ACTUATOR_BACKLASH_RAD:
+            raise ValueError(
+                f"half_gap_rad must be <= {MAX_ACTUATOR_BACKLASH_RAD} (got {half_gap_rad})"
+            )
+        if half_gap_range is not None:
+            lo, hi = float(half_gap_range[0]), float(half_gap_range[1])
+            _check_finite(lo, name="half_gap_range[0]", min_value=0.0)
+            _check_finite(hi, name="half_gap_range[1]", min_value=0.0)
+            if lo > hi or hi > MAX_ACTUATOR_BACKLASH_RAD:
+                raise ValueError(
+                    f"half_gap_range {half_gap_range} must satisfy "
+                    f"0 <= low <= high <= {MAX_ACTUATOR_BACKLASH_RAD}"
+                )
+            half_gap_range = (lo, hi)
+        overrides = dict(half_gap_by_joint or {})
+        if overrides and half_gap_range is not None:
+            raise ValueError(
+                "half_gap_by_joint cannot be combined with half_gap_range "
+                "(per-joint gaps are not sampled per episode)"
+            )
+
+        self.command_field: CommandField = command_field
+        self.half_gap_rad: float = float(half_gap_rad)
+        self.half_gap_range: tuple[float, float] | None = half_gap_range
+        self.half_gap_by_joint: dict[str, float] = overrides
+        names = list(target_names or [])
+        unknown_overrides = sorted(set(overrides) - set(names))
+        if names and unknown_overrides:
+            raise ValueError(
+                f"half_gap_by_joint references unknown joint(s): {', '.join(unknown_overrides)}"
+            )
+        self._per_target_gap: list[float] | None = (
+            [overrides.get(name, self.half_gap_rad) for name in names] if names else None
+        )
+
+        self._num_envs: int = 0
+        self._num_targets: int = 0
+        self._device: str = "cpu"
+        self._default_target: torch.Tensor | None = None
+        self._last_input: torch.Tensor | None = None
+        self._offset: torch.Tensor | None = None
+        self._half_gap: torch.Tensor | None = None
+        self._pending_action: torch.Tensor | None = None
+
+    @property
+    def offset(self) -> torch.Tensor:
+        assert self._offset is not None
+        return self._offset
+
+    @property
+    def last_input(self) -> torch.Tensor:
+        assert self._last_input is not None
+        return self._last_input
+
+    @property
+    def half_gap(self) -> torch.Tensor:
+        assert self._half_gap is not None
+        return self._half_gap
+
+    @property
+    def pending_action(self) -> torch.Tensor:
+        assert self._pending_action is not None
+        return self._pending_action
+
+    def initialize(
+        self,
+        num_envs: int,
+        num_targets: int,
+        device: str,
+        default_target: torch.Tensor,
+    ) -> None:
+        self._num_envs = num_envs
+        self._num_targets = num_targets
+        self._device = device
+        self._default_target = default_target.to(device=device, dtype=torch.float32).clone()
+        self._last_input = self._default_target.clone()
+        self._offset = torch.zeros_like(self._default_target)
+        self._pending_action = torch.zeros(
+            (num_envs, num_targets), dtype=torch.bool, device=device
+        )
+        if self._per_target_gap is not None and len(self._per_target_gap) == num_targets:
+            base = torch.tensor(self._per_target_gap, device=device, dtype=torch.float32)
+        else:
+            base = torch.full((num_targets,), self.half_gap_rad, device=device, dtype=torch.float32)
+        self._half_gap = base.unsqueeze(0).expand(num_envs, num_targets).clone()
+
+    def set_half_gap(
+        self,
+        half_gaps: torch.Tensor,
+        env_ids: torch.Tensor | slice | None = None,
+    ) -> None:
+        """Update per-environment half-gap (rad) for ``env_ids``."""
+        assert self._half_gap is not None
+        values = half_gaps.to(device=self._device, dtype=torch.float32)
+        if values.dim() == 1:
+            values = values.unsqueeze(-1)
+        if values.shape[-1] == 1 and self._num_targets > 1:
+            values = values.expand(-1, self._num_targets)
+        values = torch.clamp(values, min=0.0, max=MAX_ACTUATOR_BACKLASH_RAD)
+        if env_ids is None:
+            self._half_gap[:] = values
+        else:
+            self._half_gap[env_ids] = values
+
+    def clear_action_pending(
+        self,
+        env_ids: torch.Tensor | slice | None = None,
+        *,
+        target_mask: torch.Tensor | None = None,
+    ) -> None:
+        """Mark real action targets as available.
+
+        Clears only the selected targets (all targets when ``target_mask`` is None) for
+        the selected envs (all envs when ``env_ids`` is None).
+        """
+        if self._pending_action is None:
+            return
+        if target_mask is None:
+            target_sel = torch.ones(
+                self._num_targets, dtype=torch.bool, device=self._device
+            )
+        else:
+            target_sel = target_mask.to(device=self._device, dtype=torch.bool)
+        if env_ids is None:
+            self._pending_action[:, target_sel] = False
+            return
+        resolved = _resolve_env_ids_tensor(self._num_envs, self._device, env_ids)
+        if len(resolved) == 0:
+            return
+        rows = self._pending_action[resolved]
+        rows[:, target_sel] = False
+        self._pending_action[resolved] = rows
+
+    def clear_written_targets(self, written_cells: torch.Tensor) -> None:
+        """Clear pending cells for the ``(env, target)`` boolean mask ``written_cells``."""
+        if self._pending_action is None:
+            return
+        mask = written_cells.to(device=self._device, dtype=torch.bool)
+        if mask.shape != self._pending_action.shape:
+            return
+        self._pending_action.copy_(self._pending_action & ~mask)
+
+    def _extract_target(self, cmd: ActuatorCmd) -> torch.Tensor:
+        return cmd.position_target
+
+    def _replace_target(self, cmd: ActuatorCmd, target: torch.Tensor) -> ActuatorCmd:
+        return dataclasses.replace(cmd, position_target=target)
+
+    def apply(self, cmd: ActuatorCmd) -> ActuatorCmd:
+        if (
+            self._offset is None
+            or self._last_input is None
+            or self._half_gap is None
+            or self._pending_action is None
+        ):
+            return cmd
+        target = self._extract_target(cmd)
+        skip = self._pending_action
+        prev_output = self._last_input + self._offset
+        delta = prev_output - target
+        new_offset = torch.minimum(torch.maximum(delta, -self._half_gap), self._half_gap)
+        transmitted = torch.where(skip, target, target + new_offset)
+        self._offset.copy_(torch.where(skip, self._offset, new_offset))
+        self._last_input.copy_(torch.where(skip, self._last_input, target))
+        return self._replace_target(cmd, transmitted)
+
+    def reset(
+        self,
+        env_ids: torch.Tensor | slice | None = None,
+        *,
+        default_target: torch.Tensor | None = None,
+    ) -> None:
+        if (
+            self._offset is None
+            or self._last_input is None
+            or self._default_target is None
+            or self._pending_action is None
+        ):
+            return
+        if default_target is not None:
+            self._default_target.copy_(
+                default_target.to(device=self._device, dtype=torch.float32)
+            )
+        resolved = _resolve_env_ids_tensor(self._num_envs, self._device, env_ids)
+        if len(resolved) == 0:
+            return
+        self._offset[resolved] = 0.0
+        self._last_input[resolved] = self._default_target[resolved]
+        self._pending_action[resolved] = True
+        if self.half_gap_range is not None and self._half_gap is not None:
+            lo, hi = self.half_gap_range
+            sampled = lo + (hi - lo) * torch.rand(
+                (len(resolved), self._num_targets), device=self._device, dtype=torch.float32
+            )
+            self._half_gap[resolved] = sampled
 
 
 @dataclass(kw_only=True)
@@ -536,6 +842,7 @@ class DelayedActuatorWrapperCfg(ActuatorCfg):
     max_delay_steps: int = 0
     delay_steps_range: tuple[int, int] | None = None
     decimation: int = 1
+    backlash: ActuatorBacklashSpec | None = None
     pre_dynamics_stages: tuple[ActuatorPipelineStage, ...] = field(default_factory=tuple)
     post_dynamics_stages: tuple[ActuatorTorqueStage, ...] = field(default_factory=tuple)
 
@@ -559,11 +866,13 @@ class DelayedActuatorWrapper(Actuator[DelayedActuatorWrapperCfg]):
         self.model_name: str = cfg.model_name
         self._inner: Actuator[Any] = cfg.inner_cfg.build(entity, target_ids, target_names)
         self._delay_stage: CommandDelayStage | None = None
+        self._backlash_stage: BacklashStage | None = None
         self._pre_dynamics_stages: list[ActuatorPipelineStage] = list(cfg.pre_dynamics_stages)
         self._post_dynamics_stages: list[ActuatorTorqueStage] = list(cfg.post_dynamics_stages)
         self._initialized: bool = False
         self._num_envs: int = 0
         self._device: str = "cpu"
+        self._action_hook_installed: bool = False
 
     @property
     def inner_actuator(self) -> Actuator[Any]:
@@ -572,6 +881,10 @@ class DelayedActuatorWrapper(Actuator[DelayedActuatorWrapperCfg]):
     @property
     def delay_stage(self) -> CommandDelayStage | None:
         return self._delay_stage
+
+    @property
+    def backlash_stage(self) -> BacklashStage | None:
+        return self._backlash_stage
 
     @property
     def pre_dynamics_stages(self) -> tuple[ActuatorPipelineStage, ...]:
@@ -676,6 +989,34 @@ class DelayedActuatorWrapper(Actuator[DelayedActuatorWrapperCfg]):
             decimation=self.cfg.decimation,
         )
         self._delay_stage.initialize(data.nworld, len(self._target_names), device, default_target)
+        if self.cfg.backlash is not None and self._backlash_stage is None:
+            # The command field is only known after the inner actuator resolved it (XML
+            # actuators detect it from MJCF), so backlash is built here, not in __init__.
+            if cf != "position":
+                raise ValueError(
+                    f"backlash requires a position command; actuator model {self.model_name!r} "
+                    f"resolves to command_field {cf!r}"
+                )
+            self._backlash_stage = BacklashStage(
+                command_field="position",
+                half_gap_rad=self.cfg.backlash.half_gap_rad,
+                half_gap_range=self.cfg.backlash.half_gap_range,
+                half_gap_by_joint=dict(self.cfg.backlash.half_gap_by_joint),
+                target_names=list(self._target_names),
+            )
+            # Built-in backlash runs immediately after the delay FIFO and before any
+            # user-attached orthogonal pre-dynamics stages.
+            self._pre_dynamics_stages.insert(0, self._backlash_stage)
+        if self._backlash_stage is not None and not self._action_hook_installed:
+            def _on_action_cells_written(written_cells: torch.Tensor) -> None:
+                stage = self._backlash_stage
+                if stage is None or self._target_ids is None:
+                    return
+                own_ids = self._target_ids.to(device=written_cells.device, dtype=torch.long)
+                stage.clear_written_targets(written_cells[:, own_ids])
+
+            _install_action_target_hook(self.entity, _on_action_cells_written)
+            self._action_hook_installed = True
         for stage in self._pre_dynamics_stages:
             stage.initialize(data.nworld, len(self._target_names), device, default_target)
         for post_stage in self._post_dynamics_stages:
@@ -719,9 +1060,12 @@ def build_actuator_cfgs(
     decimation: int,
     extra_max_delay_by_model: dict[str, int] | None = None,
     global_extra_max_delay: int = 0,
+    extra_max_half_gap_by_model: dict[str, float] | None = None,
+    global_extra_max_half_gap: float = 0.0,
 ) -> tuple[ActuatorCfg, ...]:
     """Build mjlab ``ActuatorCfg`` tuple from validated ``ActuatorModelSpec`` entries."""
     extra_map = extra_max_delay_by_model or {}
+    extra_half_gap_map = extra_max_half_gap_by_model or {}
     cfgs: list[ActuatorCfg] = []
     for spec in models:
         target_expr = tuple(spec.matched_joints)
@@ -729,6 +1073,18 @@ def build_actuator_cfgs(
         if spec.delay_steps_range is not None:
             model_max_delay = max(model_max_delay, spec.delay_steps_range[1])
         max_delay = max(model_max_delay, extra_map.get(spec.name, 0), global_extra_max_delay)
+        model_max_half_gap = extra_half_gap_map.get(spec.name, 0.0)
+        if spec.backlash is not None:
+            model_max_half_gap = max(model_max_half_gap, spec.backlash.half_gap_rad)
+            if spec.backlash.half_gap_range is not None:
+                model_max_half_gap = max(model_max_half_gap, spec.backlash.half_gap_range[1])
+            for _, gap in spec.backlash.half_gap_by_joint:
+                model_max_half_gap = max(model_max_half_gap, gap)
+        max_half_gap = max(model_max_half_gap, global_extra_max_half_gap)
+        backlash_cfg = spec.backlash
+        if backlash_cfg is None and max_half_gap > 0.0:
+            # DR event supplies per-env half-gaps dynamically even without static config.
+            backlash_cfg = ActuatorBacklashSpec()
 
         inner_cfg: ActuatorCfg
         if spec.kind == "xml":
@@ -795,6 +1151,7 @@ def build_actuator_cfgs(
                 delay_steps=spec.delay_steps,
                 max_delay_steps=max_delay,
                 delay_steps_range=spec.delay_steps_range,
+                backlash=backlash_cfg,
                 decimation=decimation,
             )
         )
@@ -811,6 +1168,7 @@ def actuator_dynamics_randomize(
     voltage_range: tuple[float, float] | None = None,
     friction_scale_range: tuple[float, float] | None = None,
     delay_steps_range: tuple[int, int] | None = None,
+    half_gap_range: tuple[float, float] | None = None,
     entity_name: str = "robot",
 ) -> None:
     """Reset event that samples per-environment actuator dynamics parameters in-place."""
@@ -833,6 +1191,13 @@ def actuator_dynamics_randomize(
             lo_d, hi_d = int(delay_steps_range[0]), int(delay_steps_range[1])
             lags = torch.randint(lo_d, hi_d + 1, (n_reset,), device=env.device, dtype=torch.long)
             act.delay_stage.set_delay_steps(lags, resolved)
+
+        if half_gap_range is not None and act.backlash_stage is not None:
+            lo_g, hi_g = float(half_gap_range[0]), float(half_gap_range[1])
+            gaps = lo_g + (hi_g - lo_g) * torch.rand(
+                (n_reset, num_targets), device=env.device, dtype=torch.float32
+            )
+            act.backlash_stage.set_half_gap(gaps, resolved)
 
         if isinstance(inner, ParametricServoActuator):
             kp_s = None

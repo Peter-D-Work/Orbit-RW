@@ -18,6 +18,7 @@ from orbit_backend.envdiag.service import resolve_engine_root
 from orbit_backend.tasks.registry import BUILTIN_COMPONENTS, TASK_SECTIONS
 from orbit_backend.tasks.action_clip import ActionClipError, parse_action_clip, resolve_action_clip
 from orbit_backend.tasks.scene import (
+    MAX_ACTUATOR_BACKLASH_RAD,
     MAX_ACTUATOR_DELAY_STEPS,
     SceneActuatorModel,
     SceneTerrain,
@@ -55,6 +56,7 @@ _RANGE_PARAM_RULES: dict[tuple[str, str], bool] = {
     ("actuator_dynamics_randomize", "kd_scale_range"): True,
     ("actuator_dynamics_randomize", "voltage_range"): True,
     ("actuator_dynamics_randomize", "friction_scale_range"): True,
+    ("actuator_dynamics_randomize", "half_gap_range"): True,
 }
 _SCALE_PARAM_COMPONENTS: frozenset[str] = frozenset(
     {
@@ -386,8 +388,17 @@ def check_task_capabilities(
     *,
     engine_root: Path | None = None,
     capabilities_path: Path | None = None,
+    model_structure: dict[str, Any] | None = None,
+    defer_unresolved_backlash: bool = False,
 ) -> CapabilityRejection | None:
-    """Validate that a task snapshot only uses components and scene fields executed by mjlab."""
+    """Validate that a task snapshot only uses components and scene fields executed by mjlab.
+
+    ``model_structure`` is optional; when supplied it is used for checks that need the
+    model (e.g. XML actuator command field). Without it, unresolved backlash cases are
+    rejected conservatively, unless ``defer_unresolved_backlash`` is set (protocol path
+    when the model structure cannot be loaded), in which case they are deferred to the
+    engine translator.
+    """
     try:
         caps = load_engine_capabilities(
             engine_root=engine_root,
@@ -830,9 +841,27 @@ def check_task_capabilities(
                     message="mjlab engine does not execute scene.actuator_models",
                     target="scene.actuator_models",
                 )
+            raw_models_for_backlash = scene["actuator_models"]
+            if (
+                isinstance(raw_models_for_backlash, list)
+                and any(
+                    isinstance(entry, dict) and entry.get("backlash") is not None
+                    for entry in raw_models_for_backlash
+                )
+                and "scene.actuator_models.backlash" not in caps.scene_supported
+                and "actuator_models.backlash" not in caps.scene_supported
+            ):
+                return CapabilityRejection(
+                    code="UNSUPPORTED_BY_ENGINE",
+                    message="mjlab engine does not execute scene.actuator_models.backlash",
+                    target="scene.actuator_models.backlash",
+                )
             rej = _check_scene_actuator_models(
                 scene["actuator_models"],
                 role_binding=task_snapshot.get("role_binding"),
+                task_snapshot=task_snapshot,
+                model_structure=model_structure,
+                defer_unresolved_backlash=defer_unresolved_backlash,
             )
             if rej is not None:
                 return rej
@@ -977,6 +1006,9 @@ def _check_scene_actuator_models(
     raw_models: Any,
     *,
     role_binding: Any = None,
+    task_snapshot: dict[str, Any] | None = None,
+    model_structure: dict[str, Any] | None = None,
+    defer_unresolved_backlash: bool = False,
 ) -> CapabilityRejection | None:
     if not isinstance(raw_models, list) or not raw_models:
         return CapabilityRejection(
@@ -1003,6 +1035,102 @@ def _check_scene_actuator_models(
             )
         seen_names.add(model.name)
         parsed_models.append(model)
+
+    controlled_joints: list[str] = []
+    if isinstance(role_binding, dict):
+        raw_joints = role_binding.get("controlled_joints")
+        if isinstance(raw_joints, list):
+            controlled_joints = [j for j in raw_joints if isinstance(j, str) and j]
+    if not controlled_joints and isinstance(model_structure, dict):
+        controlled_joints = [
+            str(item.get("name"))
+            for item in model_structure.get("joints") or []
+            if isinstance(item, dict)
+            and item.get("name")
+            and item.get("type") == "hinge"
+        ]
+
+    # Per-joint override keys must resolve against real joints. Without controlled_joints
+    # (and model structure), regex wildcards cannot be resolved, so require a literal match.
+    for idx, model in enumerate(parsed_models):
+        if model.backlash is None or not model.backlash.half_gap_by_joint:
+            continue
+        for joint_key in model.backlash.half_gap_by_joint:
+            if controlled_joints:
+                resolved = joint_key in controlled_joints and any(
+                    re.fullmatch(expr, joint_key) for expr in model.target_names_expr
+                )
+            else:
+                resolved = joint_key in model.target_names_expr
+            if not resolved:
+                return CapabilityRejection(
+                    code="UNSUPPORTED_BY_ENGINE",
+                    message=(
+                        f"scene.actuator_models[{idx}].backlash.half_gap_by_joint references "
+                        f"unknown joint(s): {joint_key}"
+                    ),
+                    target=f"scene.actuator_models[{idx}].backlash.half_gap_by_joint",
+                )
+
+    # Position-command rule applies to every model receiving backlash, whether from a
+    # static config or from actuator_dynamics_randomize.half_gap_range (incl. global DR).
+    command_fields: dict[str, str] = {}
+    if isinstance(model_structure, dict):
+        for item in model_structure.get("actuators") or []:
+            if isinstance(item, dict) and item.get("target") and item.get("command_field"):
+                command_fields.setdefault(str(item["target"]), str(item["command_field"]))
+    all_names = {model.name for model in parsed_models}
+    static_names = {model.name for model in parsed_models if model.backlash is not None}
+    dr_names: set[str] = set()
+    raw_randomization = (task_snapshot or {}).get("randomization") or []
+    if isinstance(raw_randomization, list):
+        for item in raw_randomization:
+            if not isinstance(item, dict):
+                continue
+            if item.get("component_type") != "actuator_dynamics_randomize":
+                continue
+            params = item.get("params")
+            if not isinstance(params, dict) or params.get("half_gap_range") is None:
+                continue
+            target_name = params.get("actuator_model_name")
+            if isinstance(target_name, str) and target_name:
+                dr_names.add(target_name)
+            else:
+                dr_names.update(all_names)
+    backlash_names = static_names | dr_names
+    for idx, model in enumerate(parsed_models):
+        if model.name not in backlash_names or model.kind != "xml":
+            continue
+        if not command_fields:
+            if defer_unresolved_backlash:
+                continue
+            if model.name in dr_names:
+                return CapabilityRejection(
+                    code="UNSUPPORTED_BY_ENGINE",
+                    message=(
+                        f"scene.actuator_models[{idx}].backlash from half_gap_range requires a "
+                        "position command; cannot verify XML command field without model structure"
+                    ),
+                    target=f"scene.actuator_models[{idx}].backlash",
+                )
+            continue
+        matched: list[str] = []
+        for expr in model.target_names_expr:
+            matched.extend(
+                j for j in controlled_joints if re.fullmatch(expr, j) and j not in matched
+            )
+        for joint in matched:
+            field = command_fields.get(joint)
+            if field is None or field == "position":
+                continue
+            return CapabilityRejection(
+                code="UNSUPPORTED_BY_ENGINE",
+                message=(
+                    f"scene.actuator_models[{idx}].backlash requires a position command; "
+                    f"joint {joint!r} XML actuator resolves to command_field {field!r}"
+                ),
+                target=f"scene.actuator_models[{idx}].backlash",
+            )
 
     if isinstance(role_binding, dict):
         raw_joints = role_binding.get("controlled_joints")
@@ -1043,6 +1171,20 @@ def _check_scene_actuator_models(
                     ),
                     target="scene.actuator_models",
                 )
+            for idx, model in enumerate(parsed_models):
+                if model.backlash is None or not model.backlash.half_gap_by_joint:
+                    continue
+                model_joints = {j for j, owner in covered_by.items() if owner == model.name}
+                unknown_joints = sorted(set(model.backlash.half_gap_by_joint) - model_joints)
+                if unknown_joints:
+                    return CapabilityRejection(
+                        code="UNSUPPORTED_BY_ENGINE",
+                        message=(
+                            f"scene.actuator_models[{idx}].backlash.half_gap_by_joint references "
+                            f"unknown joint(s): {', '.join(unknown_joints)}"
+                        ),
+                        target=f"scene.actuator_models[{idx}].backlash.half_gap_by_joint",
+                    )
     return None
 
 
@@ -1080,12 +1222,31 @@ def _check_actuator_dynamics_randomize_params(
                 target="actuator_dynamics_randomize.actuator_model_name",
             )
 
+    if params.get("half_gap_range") is not None:
+        for model_item in raw_models:
+            if not isinstance(model_item, dict):
+                continue
+            if target_name is not None and model_item.get("name") != target_name:
+                continue
+            item_backlash = model_item.get("backlash")
+            if isinstance(item_backlash, dict) and item_backlash.get("half_gap_by_joint"):
+                return CapabilityRejection(
+                    code="UNSUPPORTED_BY_ENGINE",
+                    message=(
+                        "actuator_dynamics_randomize.half_gap_range cannot be combined with "
+                        f"half_gap_by_joint on actuator model {model_item.get('name')!r} "
+                        "(per-joint gaps are not sampled per episode)"
+                    ),
+                    target="actuator_dynamics_randomize.half_gap_range",
+                )
+
     dr_keys = (
         "kp_scale_range",
         "kd_scale_range",
         "voltage_range",
         "friction_scale_range",
         "delay_steps_range",
+        "half_gap_range",
     )
     if not any(params.get(key) is not None for key in dr_keys):
         return CapabilityRejection(
@@ -1129,6 +1290,26 @@ def _check_actuator_dynamics_randomize_params(
                     f"0 <= min_lag <= max_lag <= {MAX_ACTUATOR_DELAY_STEPS}"
                 ),
                 target="actuator_dynamics_randomize.delay_steps_range",
+            )
+
+    raw_half_gap = params.get("half_gap_range")
+    if raw_half_gap is not None:
+        rej = _check_finite_range_pair(
+            raw_half_gap,
+            target="actuator_dynamics_randomize.half_gap_range",
+            non_negative=True,
+        )
+        if rej is not None:
+            return rej
+        low_gap, high_gap = float(raw_half_gap[0]), float(raw_half_gap[1])
+        if high_gap > MAX_ACTUATOR_BACKLASH_RAD:
+            return CapabilityRejection(
+                code="UNSUPPORTED_BY_ENGINE",
+                message=(
+                    "actuator_dynamics_randomize.half_gap_range must satisfy "
+                    f"0 <= low <= high <= {MAX_ACTUATOR_BACKLASH_RAD}"
+                ),
+                target="actuator_dynamics_randomize.half_gap_range",
             )
     return None
 

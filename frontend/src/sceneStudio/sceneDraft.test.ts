@@ -300,4 +300,41 @@ describe("sceneDraft lossless round-trip and validation", () => {
     expect("terrain" in sceneFromDraft(base, draftFromScene(base))).toBe(false);
     expect("terrain" in previewSceneFromDraft(base, draftFromScene(base))).toBe(false);
   });
+
+  it("losslessly preserves nested backlash config in actuator_models across scene edits", () => {
+    const backlash = {
+      mode: "deadband_hysteresis",
+      half_gap_rad: 0.02,
+      half_gap_by_joint: { hip: 0.01, knee: 0.03 },
+    };
+    const actuatorModels = [
+      {
+        name: "leg_servos",
+        target_names_expr: ["hip", "knee"],
+        kind: "parametric_servo",
+        stiffness: 25.0,
+        damping: 1.0,
+        effort_limit: 8.0,
+        delay_steps: 2,
+        backlash,
+      },
+    ];
+    const base: TaskScene = {
+      ...richRoughScene(),
+      actuator_models: actuatorModels,
+    };
+    const editedDraft = {
+      ...draftFromScene(base),
+      friction: "0.75",
+    };
+    const saved = sceneFromDraft(base, editedDraft);
+    expect(saved.ground.friction).toBe(0.75);
+    expect(saved.actuator_models).toEqual(actuatorModels);
+    expect(saved.actuator_models?.[0]?.backlash).toEqual(backlash);
+    expect(saved.actuator_models?.[0]?.backlash).not.toBe(backlash);
+
+    const preview = previewSceneFromDraft(base, editedDraft);
+    expect(preview.actuator_models?.[0]?.backlash).toEqual(backlash);
+    expect(preview.actuator_models?.[0]?.backlash).not.toBe(backlash);
+  });
 });

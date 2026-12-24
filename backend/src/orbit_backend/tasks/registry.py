@@ -459,7 +459,8 @@ def _build_registry() -> dict[str, BuiltinComponent]:
             section="randomization",
             description=(
                 "Randomize physical actuator dynamics parameters (kp/kd scales, supply voltage, "
-                "friction scale, and command delay steps) per environment on episode reset."
+                "friction scale, command delay steps, and gear backlash half-gap) per environment "
+                "on episode reset."
             ),
             params_schema={
                 "actuator_model_name": _p(
@@ -487,6 +488,11 @@ def _build_registry() -> dict[str, BuiltinComponent]:
                     "json",
                     unit="steps",
                     description="[min_lag, max_lag] integer control-step delay range within [0, 16]",
+                ),
+                "half_gap_range": _p(
+                    "float_list",
+                    unit="rad",
+                    description="[low, high] backlash half-gap range with 0 <= low <= high <= 0.5",
                 ),
             },
         ),

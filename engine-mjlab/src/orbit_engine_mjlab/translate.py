@@ -58,6 +58,7 @@ from mjlab.terrains import (
     TerrainGeneratorCfg,
 )
 from mjlab.utils.lab_api.math import quat_apply_inverse
+from mjlab.utils.mujoco import detect_command_field
 from mjlab.viewer import ViewerConfig
 
 from orbit_engine_mjlab.terrain_height import terrain_relative_height_below_minimum
@@ -666,6 +667,8 @@ def _robot_entity_cfg(
     decimation: int = 4,
     extra_max_delay_by_model: dict[str, int] | None = None,
     global_extra_max_delay: int = 0,
+    extra_max_half_gap_by_model: dict[str, float] | None = None,
+    global_extra_max_half_gap: float = 0.0,
 ) -> EntityCfg:
     mjcf_path = spec.compiled_mjcf_path
     binding = _binding(spec.task_revision)
@@ -727,6 +730,8 @@ def _robot_entity_cfg(
             decimation=decimation,
             extra_max_delay_by_model=extra_max_delay_by_model,
             global_extra_max_delay=global_extra_max_delay,
+            extra_max_half_gap_by_model=extra_max_half_gap_by_model,
+            global_extra_max_half_gap=global_extra_max_half_gap,
         )
 
     return EntityCfg(
@@ -932,6 +937,75 @@ def _build_terrain_entity_cfg(terrain: TerrainSpec | None, *, env_spacing: float
         terrain_generator=generator,
         env_spacing=env_spacing,
     )
+def _backlash_source_model_names(
+    task_revision: dict[str, Any],
+    actuator_models: tuple[ActuatorModelSpec, ...],
+) -> set[str]:
+    """Model names receiving backlash from static config or DR ``half_gap_range``.
+
+    DR sources include an explicit ``actuator_model_name`` and global DR (no name),
+    which applies to every configured model.
+    """
+    all_names = {m.name for m in actuator_models}
+    names = {m.name for m in actuator_models if m.backlash is not None}
+    for item in _component_items(task_revision, "randomization"):
+        if item.get("component_type") != "actuator_dynamics_randomize":
+            continue
+        params = item.get("params")
+        if not isinstance(params, dict) or params.get("half_gap_range") is None:
+            continue
+        target_name = params.get("actuator_model_name")
+        if isinstance(target_name, str) and target_name:
+            names.add(target_name)
+        else:
+            names.update(all_names)
+    return names
+
+
+def _check_xml_backlash_command_fields(
+    spec: SmokeSpec,
+    task_revision: dict[str, Any],
+    actuator_models: tuple[ActuatorModelSpec, ...] | None,
+) -> None:
+    """Reject backlash (static or DR half_gap_range) on non-position XML actuators.
+
+    Only consulted when an ``xml`` actuator model ends up with backlash, so legacy tasks
+    never load the MJCF here.
+    """
+    if not actuator_models:
+        return
+    backlash_names = _backlash_source_model_names(task_revision, actuator_models)
+    xml_models = [
+        m for m in actuator_models if m.kind == "xml" and m.name in backlash_names
+    ]
+    if not xml_models:
+        return
+    assets = collect_mjcf_assets(
+        spec.compiled_mjcf_path,
+        workspace_root=spec.workspace_root,
+        model_assets_dir=spec.model_assets_dir,
+    )
+    if assets:
+        mj_spec = mujoco.MjSpec.from_file(str(spec.compiled_mjcf_path), assets=assets)
+    else:
+        mj_spec = mujoco.MjSpec.from_file(str(spec.compiled_mjcf_path))
+    field_by_target: dict[str, str] = {}
+    for actuator in mj_spec.actuators:
+        try:
+            field_by_target.setdefault(str(actuator.target), detect_command_field(actuator))
+        except ValueError:
+            field_by_target.setdefault(str(actuator.target), "unsupported")
+    for model in xml_models:
+        for joint in model.matched_joints:
+            field = field_by_target.get(joint)
+            if field is None or field == "position":
+                continue
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"scene.actuator_models[{model.name}].backlash requires a position command; "
+                f"joint {joint!r} XML actuator resolves to command_field {field!r}",
+                f"scene.actuator_models.{model.name}.backlash",
+            )
 
 
 def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
@@ -962,9 +1036,12 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
         controlled_joints = [act_map[a] for a in binding.get("actuators") or [] if a in act_map]
     terrain_spec = parse_scene_terrain(scene)
     actuator_models = parse_scene_actuator_models(scene, controlled_joints=controlled_joints)
+    _check_xml_backlash_command_fields(spec, task, actuator_models)
     actuator_model_names = frozenset(m.name for m in actuator_models) if actuator_models else frozenset()
     extra_max_delay_by_model: dict[str, int] = {}
     global_extra_max_delay = 0
+    extra_max_half_gap_by_model: dict[str, float] = {}
+    global_extra_max_half_gap = 0.0
     base_body = str(binding.get("base_body") or "")
     root_body = catalog.root_body
 
@@ -1626,6 +1703,18 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                 model_names=actuator_model_names,
                 field_name=f"randomization.{name}",
             )
+            if dr_spec.half_gap_range is not None:
+                for model in actuator_models or ():
+                    if dr_spec.actuator_model_name not in (None, model.name):
+                        continue
+                    if model.backlash is not None and model.backlash.half_gap_by_joint:
+                        raise SpecRejected(
+                            "UNSUPPORTED_BY_ENGINE",
+                            f"randomization.{name}.half_gap_range cannot be combined with "
+                            f"half_gap_by_joint on actuator model {model.name!r} "
+                            "(per-joint gaps are not sampled per episode)",
+                            f"randomization.{name}.half_gap_range",
+                        )
             if dr_spec.delay_steps_range is not None:
                 if dr_spec.actuator_model_name is not None:
                     prev = extra_max_delay_by_model.get(dr_spec.actuator_model_name, 0)
@@ -1634,6 +1723,16 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                     )
                 else:
                     global_extra_max_delay = max(global_extra_max_delay, dr_spec.delay_steps_range[1])
+            if dr_spec.half_gap_range is not None:
+                if dr_spec.actuator_model_name is not None:
+                    prev_gap = extra_max_half_gap_by_model.get(dr_spec.actuator_model_name, 0.0)
+                    extra_max_half_gap_by_model[dr_spec.actuator_model_name] = max(
+                        prev_gap, dr_spec.half_gap_range[1]
+                    )
+                else:
+                    global_extra_max_half_gap = max(
+                        global_extra_max_half_gap, dr_spec.half_gap_range[1]
+                    )
             event_key = _unique_key(events, name, prefix="rand")
             events[event_key] = EventTermCfg(
                 func=actuator_dynamics_randomize,
@@ -1645,6 +1744,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                     "voltage_range": dr_spec.voltage_range,
                     "friction_scale_range": dr_spec.friction_scale_range,
                     "delay_steps_range": dr_spec.delay_steps_range,
+                    "half_gap_range": dr_spec.half_gap_range,
                     "entity_name": _ROBOT_ENTITY,
                 },
             )
@@ -1725,6 +1825,8 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
             decimation=decimation,
             extra_max_delay_by_model=extra_max_delay_by_model,
             global_extra_max_delay=global_extra_max_delay,
+            extra_max_half_gap_by_model=extra_max_half_gap_by_model,
+            global_extra_max_half_gap=global_extra_max_half_gap,
         )
     }
     obstacles = scene.get("obstacles") or []
