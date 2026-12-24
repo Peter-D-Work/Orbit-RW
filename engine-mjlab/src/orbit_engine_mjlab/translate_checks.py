@@ -398,6 +398,7 @@ def resolve_decimation(task_revision: dict[str, Any], *, timestep: float) -> int
 def reject_unsupported_scene_fields(scene: dict[str, Any]) -> None:
     """Validate scene numerics/randomization ranges, reject scene.target, and constrain ground.friction."""
     parse_scene_randomization(scene)
+    parse_scene_terrain(scene)
 
     if scene.get("target") is not None:
         raise SpecRejected(
@@ -1111,6 +1112,212 @@ def _parse_torque_speed_curve(raw: Any, *, field_name: str) -> tuple[tuple[float
         prev_speed = speed
         points.append((speed, torque))
     return tuple(points)
+
+
+TERRAIN_KINDS = (
+    "plane",
+    "hf_random_uniform",
+    "hf_pyramid_sloped",
+    "hf_perlin_noise",
+    "hf_wave",
+    "box_random_grid",
+)
+# Keep in sync with orbit_backend.tasks.scene.TERRAIN_* (control plane cannot import the engine).
+_TERRAIN_FIELDS = frozenset(
+    {
+        "kind",
+        "size_x",
+        "size_y",
+        "num_rows",
+        "num_cols",
+        "border_width",
+        "horizontal_scale",
+        "vertical_scale",
+        "platform_width",
+        "amplitude_range",
+        "slope_range",
+        "difficulty_range",
+        "seed",
+        "num_waves",
+        "grid_width",
+    }
+)
+_TERRAIN_MIN_PATCH_SIZE_M = 1.0
+_TERRAIN_MAX_PATCH_SIZE_M = 20.0
+_TERRAIN_MAX_ROWS = 16
+_TERRAIN_MAX_COLS = 16
+_TERRAIN_MAX_PATCHES = 64
+_TERRAIN_HORIZONTAL_SCALE = (0.02, 1.0)
+_TERRAIN_VERTICAL_SCALE = (1e-4, 0.1)
+_TERRAIN_MAX_TOTAL_HFIELD_CELLS = 2_000_000
+_TERRAIN_MAX_TOTAL_BOX_GEOMS = 4096
+_TERRAIN_MAX_ABS_AMPLITUDE_M = 2.0
+_TERRAIN_MAX_SLOPE = 1.5
+_TERRAIN_MAX_WAVES = 16
+_TERRAIN_GRID_WIDTH = (0.05, 2.0)
+_TERRAIN_MAX_SEED = 2**31 - 1
+_TERRAIN_MAX_HEIGHT_UNITS = 30000
+_TERRAIN_DEFAULT_BOX_BORDER_WIDTH_M = 0.25
+
+
+@dataclass(frozen=True)
+class TerrainSpec:
+    """Validated procedural terrain parameters (only for non-plane terrains)."""
+
+    kind: str
+    size_x: float
+    size_y: float
+    num_rows: int
+    num_cols: int
+    border_width: float
+    horizontal_scale: float
+    vertical_scale: float
+    platform_width: float
+    amplitude_range: tuple[float, float] | None
+    slope_range: tuple[float, float] | None
+    difficulty_range: tuple[float, float]
+    seed: int | None
+    num_waves: int
+    grid_width: float
+
+
+def _terrain_reject(message: str, field: str) -> SpecRejected:
+    return SpecRejected("UNSUPPORTED_BY_ENGINE", message, f"scene.terrain.{field}")
+
+
+def _terrain_float(raw: dict[str, Any], key: str, default: float, lo: float, hi: float) -> float:
+    value = _finite_float(
+        raw.get(key, default), field_name=f"scene.terrain.{key}", target=f"scene.terrain.{key}"
+    )
+    if not (lo <= value <= hi):
+        raise _terrain_reject(f"scene.terrain.{key} must be in [{lo}, {hi}] (got {value})", key)
+    return value
+
+
+def _terrain_int(raw: dict[str, Any], key: str, default: int, lo: int, hi: int) -> int:
+    value = raw.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _terrain_reject(f"scene.terrain.{key} must be an integer (got {value!r})", key)
+    if not (lo <= value <= hi):
+        raise _terrain_reject(f"scene.terrain.{key} must be in [{lo}, {hi}] (got {value})", key)
+    return value
+
+
+def parse_scene_terrain(scene: dict[str, Any]) -> TerrainSpec | None:
+    """Parse and strictly validate ``scene.terrain``.
+
+    Returns ``None`` when the terrain is absent or ``kind == "plane"`` (legacy flat-plane path).
+    """
+    raw = scene.get("terrain")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise _terrain_reject("scene.terrain must be an object or null", "kind")
+    unknown = sorted(set(raw) - _TERRAIN_FIELDS)
+    if unknown:
+        raise _terrain_reject(f"scene.terrain has unsupported fields: {', '.join(unknown)}", unknown[0])
+    kind = raw.get("kind", "plane")
+    if kind not in TERRAIN_KINDS:
+        raise _terrain_reject(f"scene.terrain.kind {kind!r} is not one of {list(TERRAIN_KINDS)}", "kind")
+    if kind == "plane":
+        return None
+
+    size_x = _terrain_float(raw, "size_x", 8.0, _TERRAIN_MIN_PATCH_SIZE_M, _TERRAIN_MAX_PATCH_SIZE_M)
+    size_y = _terrain_float(raw, "size_y", 8.0, _TERRAIN_MIN_PATCH_SIZE_M, _TERRAIN_MAX_PATCH_SIZE_M)
+    num_rows = _terrain_int(raw, "num_rows", 1, 1, _TERRAIN_MAX_ROWS)
+    num_cols = _terrain_int(raw, "num_cols", 1, 1, _TERRAIN_MAX_COLS)
+    patches = num_rows * num_cols
+    if patches > _TERRAIN_MAX_PATCHES:
+        raise _terrain_reject(f"num_rows * num_cols must be <= {_TERRAIN_MAX_PATCHES}", "num_rows")
+    border_width = _terrain_float(raw, "border_width", 0.0, 0.0, _TERRAIN_MAX_PATCH_SIZE_M)
+    horizontal_scale = _terrain_float(raw, "horizontal_scale", 0.1, *_TERRAIN_HORIZONTAL_SCALE)
+    vertical_scale = _terrain_float(raw, "vertical_scale", 0.005, *_TERRAIN_VERTICAL_SCALE)
+    platform_width = _terrain_float(raw, "platform_width", 1.0, 0.0, _TERRAIN_MAX_PATCH_SIZE_M)
+    num_waves = _terrain_int(raw, "num_waves", 1, 1, _TERRAIN_MAX_WAVES)
+    grid_width = _terrain_float(raw, "grid_width", 0.25, *_TERRAIN_GRID_WIDTH)
+
+    def _pair(key: str, lo: float, hi: float) -> tuple[float, float] | None:
+        value = raw.get(key)
+        if value is None:
+            return None
+        low, high = validate_range_pair(
+            value, field_name=f"scene.terrain.{key}", target=f"scene.terrain.{key}"
+        )
+        if low < lo or high > hi:
+            raise _terrain_reject(f"scene.terrain.{key} must lie within [{lo}, {hi}]", key)
+        return (low, high)
+
+    amplitude_range = _pair("amplitude_range", -_TERRAIN_MAX_ABS_AMPLITUDE_M, _TERRAIN_MAX_ABS_AMPLITUDE_M)
+    slope_range = _pair("slope_range", 0.0, _TERRAIN_MAX_SLOPE)
+    difficulty_range = _pair("difficulty_range", 0.0, 1.0) or (0.0, 1.0)
+    seed = raw.get("seed")
+    if seed is not None:
+        seed = _terrain_int(raw, "seed", 0, 0, _TERRAIN_MAX_SEED)
+
+    if kind == "hf_pyramid_sloped":
+        if slope_range is None:
+            raise _terrain_reject("slope_range is required for kind 'hf_pyramid_sloped'", "slope_range")
+        if amplitude_range is not None:
+            raise _terrain_reject("amplitude_range is not valid for kind 'hf_pyramid_sloped'", "amplitude_range")
+    else:
+        if amplitude_range is None:
+            raise _terrain_reject(f"amplitude_range is required for kind {kind!r}", "amplitude_range")
+        if slope_range is not None:
+            raise _terrain_reject("slope_range is only valid for kind 'hf_pyramid_sloped'", "slope_range")
+    if kind in {"hf_pyramid_sloped", "box_random_grid"} and platform_width > min(size_x, size_y):
+        raise _terrain_reject("platform_width must be <= min(size_x, size_y)", "platform_width")
+
+    if kind == "box_random_grid":
+        if size_x != size_y:
+            raise _terrain_reject("box_random_grid requires size_x == size_y", "size_y")
+        border = border_width if border_width > 0 else _TERRAIN_DEFAULT_BOX_BORDER_WIDTH_M
+        per_axis = int((size_x - 2 * border) / grid_width)
+        if per_axis < 1 or size_x - per_axis * grid_width <= 0:
+            raise _terrain_reject("grid_width/border_width leave no room for a box grid", "grid_width")
+        if patches * per_axis * per_axis + 4 * patches > _TERRAIN_MAX_TOTAL_BOX_GEOMS:
+            raise _terrain_reject(
+                f"box_random_grid would create too many geoms (limit {_TERRAIN_MAX_TOTAL_BOX_GEOMS})",
+                "grid_width",
+            )
+    else:
+        cells = int(size_x / horizontal_scale) * int(size_y / horizontal_scale) * patches
+        if cells > _TERRAIN_MAX_TOTAL_HFIELD_CELLS:
+            raise _terrain_reject(
+                f"heightfield grid too large: {cells} cells exceeds {_TERRAIN_MAX_TOTAL_HFIELD_CELLS}",
+                "horizontal_scale",
+            )
+        if border_width > 0:
+            if border_width < horizontal_scale:
+                raise _terrain_reject("border_width must be 0 or >= horizontal_scale", "border_width")
+            if 2 * border_width >= min(size_x, size_y) - 2 * horizontal_scale:
+                raise _terrain_reject("border_width is too large for the patch size", "border_width")
+        if kind == "hf_pyramid_sloped":
+            assert slope_range is not None
+            peak_units = slope_range[1] * size_x / 2.0 / vertical_scale
+        else:
+            assert amplitude_range is not None
+            low, high = amplitude_range
+            peak_units = max(abs(low), abs(high), high - low) / vertical_scale
+        if peak_units > _TERRAIN_MAX_HEIGHT_UNITS:
+            raise _terrain_reject("terrain height / vertical_scale exceeds the heightfield range", "vertical_scale")
+
+    return TerrainSpec(
+        kind=kind,
+        size_x=size_x,
+        size_y=size_y,
+        num_rows=num_rows,
+        num_cols=num_cols,
+        border_width=border_width,
+        horizontal_scale=horizontal_scale,
+        vertical_scale=vertical_scale,
+        platform_width=platform_width,
+        amplitude_range=amplitude_range,
+        slope_range=slope_range,
+        difficulty_range=difficulty_range,
+        seed=seed,
+        num_waves=num_waves,
+        grid_width=grid_width,
+    )
 
 
 def parse_scene_actuator_models(

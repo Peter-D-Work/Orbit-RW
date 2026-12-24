@@ -265,4 +265,39 @@ describe("sceneDraft lossless round-trip and validation", () => {
     const preview = previewSceneFromDraft(base, editedDraft);
     expect(preview.actuator_models).toEqual(actuatorModels);
   });
+
+  it("losslessly preserves terrain across scene edits", () => {
+    const terrain = {
+      kind: "hf_pyramid_sloped",
+      size_x: 4.0,
+      size_y: 4.0,
+      num_rows: 2,
+      num_cols: 2,
+      border_width: 0.2,
+      horizontal_scale: 0.1,
+      vertical_scale: 0.005,
+      platform_width: 1.0,
+      slope_range: [0.05, 0.25],
+      difficulty_range: [0.5, 0.5],
+      seed: 7,
+    };
+    const base: TaskScene = { ...richRoughScene(), terrain };
+    const editedDraft = {
+      ...draftFromScene(base),
+      robotHeight: "0.45",
+    };
+    const saved = sceneFromDraft(base, editedDraft);
+    expect(saved.robot_init.position.z).toBe(0.45);
+    expect(saved.terrain).toEqual(terrain);
+    expect(saved.terrain).not.toBe(terrain);
+
+    const preview = previewSceneFromDraft(base, editedDraft);
+    expect(preview.terrain).toEqual(terrain);
+  });
+
+  it("does not introduce a terrain key for legacy scenes", () => {
+    const base = richRoughScene();
+    expect("terrain" in sceneFromDraft(base, draftFromScene(base))).toBe(false);
+    expect("terrain" in previewSceneFromDraft(base, draftFromScene(base))).toBe(false);
+  });
 });

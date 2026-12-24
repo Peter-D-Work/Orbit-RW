@@ -40,7 +40,6 @@ UNSUPPORTED_SCENE_KEYS = frozenset(
         "hfield",
         "backlash",
         "gear_backlash",
-        "terrain",
     }
 )
 

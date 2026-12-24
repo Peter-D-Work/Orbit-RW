@@ -48,7 +48,15 @@ from mjlab.tasks.velocity.mdp import (
     track_angular_velocity,
     track_linear_velocity,
 )
-from mjlab.terrains import TerrainEntityCfg
+from mjlab.terrains import (
+    BoxRandomGridTerrainCfg,
+    HfPerlinNoiseTerrainCfg,
+    HfPyramidSlopedTerrainCfg,
+    HfRandomUniformTerrainCfg,
+    HfWaveTerrainCfg,
+    TerrainEntityCfg,
+    TerrainGeneratorCfg,
+)
 from mjlab.utils.lab_api.math import quat_apply_inverse
 from mjlab.viewer import ViewerConfig
 
@@ -85,7 +93,9 @@ from orbit_engine_mjlab.translate_checks import (
     parse_quat,
     parse_reward_weight_curriculum,
     parse_scale_range,
+    TerrainSpec,
     parse_scene_actuator_models,
+    parse_scene_terrain,
     parse_scene_randomization,
     parse_uniform_vector_params,
     parse_vec3,
@@ -807,6 +817,81 @@ class _WarpMujocoCfg(MujocoCfg):
                     return
 
 
+def _build_terrain_entity_cfg(terrain: TerrainSpec | None, *, env_spacing: float) -> TerrainEntityCfg:
+    """Translate ``scene.terrain`` into a TerrainEntityCfg (flat plane when unset/"plane").
+
+    The generator centers the patch grid on the world origin and returns each patch's spawn
+    origin at the patch center, at the highest surface point, so ``scene.robot_init.position``
+    (applied relative to ``env_origins``) always starts above the terrain.
+    """
+    if terrain is None:
+        return TerrainEntityCfg(terrain_type="plane", env_spacing=env_spacing)
+
+    sub: Any
+    if terrain.kind == "hf_random_uniform":
+        assert terrain.amplitude_range is not None
+        inner = min(terrain.size_x, terrain.size_y) - 2 * terrain.border_width
+        sub = HfRandomUniformTerrainCfg(
+            noise_range=terrain.amplitude_range,
+            noise_step=max(0.005, terrain.vertical_scale),
+            downsampled_scale=max(terrain.horizontal_scale, min(0.25, inner / 5.0)),
+            horizontal_scale=terrain.horizontal_scale,
+            vertical_scale=terrain.vertical_scale,
+            border_width=terrain.border_width,
+        )
+    elif terrain.kind == "hf_pyramid_sloped":
+        assert terrain.slope_range is not None
+        sub = HfPyramidSlopedTerrainCfg(
+            slope_range=terrain.slope_range,
+            platform_width=terrain.platform_width,
+            border_width=terrain.border_width,
+            horizontal_scale=terrain.horizontal_scale,
+            vertical_scale=terrain.vertical_scale,
+        )
+    elif terrain.kind == "hf_perlin_noise":
+        assert terrain.amplitude_range is not None
+        sub = HfPerlinNoiseTerrainCfg(
+            height_range=terrain.amplitude_range,
+            horizontal_scale=terrain.horizontal_scale,
+            resolution=terrain.horizontal_scale,
+            border_width=terrain.border_width,
+        )
+    elif terrain.kind == "hf_wave":
+        assert terrain.amplitude_range is not None
+        sub = HfWaveTerrainCfg(
+            amplitude_range=terrain.amplitude_range,
+            num_waves=terrain.num_waves,
+            horizontal_scale=terrain.horizontal_scale,
+            vertical_scale=terrain.vertical_scale,
+            border_width=terrain.border_width,
+        )
+    elif terrain.kind == "box_random_grid":
+        assert terrain.amplitude_range is not None
+        sub = BoxRandomGridTerrainCfg(
+            grid_width=terrain.grid_width,
+            grid_height_range=terrain.amplitude_range,
+            platform_width=terrain.platform_width,
+            border_width=terrain.border_width if terrain.border_width > 0 else 0.25,
+        )
+    else:  # pragma: no cover - parse_scene_terrain rejects unknown kinds
+        raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported terrain kind {terrain.kind!r}", "scene.terrain.kind")
+
+    generator = TerrainGeneratorCfg(
+        seed=terrain.seed,
+        size=(terrain.size_x, terrain.size_y),
+        num_rows=terrain.num_rows,
+        num_cols=terrain.num_cols,
+        difficulty_range=terrain.difficulty_range,
+        curriculum=False,
+        sub_terrains={terrain.kind: sub},
+    )
+    return TerrainEntityCfg(
+        terrain_type="generator",
+        terrain_generator=generator,
+        env_spacing=env_spacing,
+    )
+
+
 def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
     """Build a ManagerBasedRlEnvCfg for the smoke / train entrypoint."""
     task = spec.task_revision
@@ -833,6 +918,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
     controlled_joints = list(binding.get("controlled_joints") or [])
     if not controlled_joints:
         controlled_joints = [act_map[a] for a in binding.get("actuators") or [] if a in act_map]
+    terrain_spec = parse_scene_terrain(scene)
     actuator_models = parse_scene_actuator_models(scene, controlled_joints=controlled_joints)
     actuator_model_names = frozenset(m.name for m in actuator_models) if actuator_models else frozenset()
     extra_max_delay_by_model: dict[str, int] = {}
@@ -1603,7 +1689,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
     return ManagerBasedRlEnvCfg(
         decimation=decimation,
         scene=SceneCfg(
-            terrain=TerrainEntityCfg(terrain_type="plane", env_spacing=env_spacing),
+            terrain=_build_terrain_entity_cfg(terrain_spec, env_spacing=env_spacing),
             entities=entities,
             sensors=tuple(sensors),
             num_envs=int(spec.num_envs),
