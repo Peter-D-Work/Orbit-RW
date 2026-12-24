@@ -1,0 +1,529 @@
+[
+  {
+    "id": "wave_platform_over_max",
+    "terrain": {
+      "size_x": 4.0,
+      "size_y": 4.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "kind": "hf_wave",
+      "amplitude_range": [
+        0.0,
+        0.05
+      ],
+      "platform_width": 25.0
+    },
+    "valid": false
+  },
+  {
+    "id": "wave_platform_at_max",
+    "terrain": {
+      "size_x": 4.0,
+      "size_y": 4.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "kind": "hf_wave",
+      "amplitude_range": [
+        0.0,
+        0.05
+      ],
+      "platform_width": 20.0
+    },
+    "valid": true
+  },
+  {
+    "id": "wave_border_over_max",
+    "terrain": {
+      "size_x": 4.0,
+      "size_y": 4.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "kind": "hf_wave",
+      "amplitude_range": [
+        0.0,
+        0.05
+      ],
+      "border_width": 25.0
+    },
+    "valid": false
+  },
+  {
+    "id": "wave_low_negative",
+    "terrain": {
+      "size_x": 4.0,
+      "size_y": 4.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "kind": "hf_wave",
+      "amplitude_range": [
+        -0.01,
+        0.05
+      ]
+    },
+    "valid": false
+  },
+  {
+    "id": "wave_low_zero",
+    "terrain": {
+      "size_x": 4.0,
+      "size_y": 4.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "kind": "hf_wave",
+      "amplitude_range": [
+        0.0,
+        0.05
+      ]
+    },
+    "valid": true
+  },
+  {
+    "id": "perlin_low_zero",
+    "terrain": {
+      "size_x": 4.0,
+      "size_y": 4.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "kind": "hf_perlin_noise",
+      "amplitude_range": [
+        0.0,
+        0.05
+      ]
+    },
+    "valid": false
+  },
+  {
+    "id": "perlin_low_negative",
+    "terrain": {
+      "size_x": 4.0,
+      "size_y": 4.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "kind": "hf_perlin_noise",
+      "amplitude_range": [
+        -0.05,
+        0.05
+      ]
+    },
+    "valid": false
+  },
+  {
+    "id": "perlin_low_positive",
+    "terrain": {
+      "size_x": 4.0,
+      "size_y": 4.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "kind": "hf_perlin_noise",
+      "amplitude_range": [
+        0.001,
+        0.05
+      ]
+    },
+    "valid": true
+  },
+  {
+    "id": "random_uniform_low_negative",
+    "terrain": {
+      "size_x": 4.0,
+      "size_y": 4.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "kind": "hf_random_uniform",
+      "amplitude_range": [
+        -0.02,
+        0.05
+      ]
+    },
+    "valid": false
+  },
+  {
+    "id": "random_uniform_low_zero",
+    "terrain": {
+      "size_x": 4.0,
+      "size_y": 4.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "kind": "hf_random_uniform",
+      "amplitude_range": [
+        0.0,
+        0.05
+      ]
+    },
+    "valid": true
+  },
+  {
+    "id": "random_uniform_flat",
+    "terrain": {
+      "size_x": 4.0,
+      "size_y": 4.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "kind": "hf_random_uniform",
+      "amplitude_range": [
+        0.0,
+        0.0
+      ]
+    },
+    "valid": true
+  },
+  {
+    "id": "box_low_zero",
+    "terrain": {
+      "size_x": 4.0,
+      "size_y": 4.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "kind": "box_random_grid",
+      "amplitude_range": [
+        0.0,
+        0.05
+      ],
+      "grid_width": 0.5
+    },
+    "valid": false
+  },
+  {
+    "id": "box_low_positive",
+    "terrain": {
+      "size_x": 4.0,
+      "size_y": 4.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "kind": "box_random_grid",
+      "amplitude_range": [
+        0.01,
+        0.05
+      ],
+      "grid_width": 0.5
+    },
+    "valid": true
+  },
+  {
+    "id": "box_platform_zero",
+    "terrain": {
+      "size_x": 4.0,
+      "size_y": 4.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "kind": "box_random_grid",
+      "amplitude_range": [
+        0.01,
+        0.05
+      ],
+      "grid_width": 0.5,
+      "platform_width": 0.0
+    },
+    "valid": false
+  },
+  {
+    "id": "box_platform_over_size",
+    "terrain": {
+      "size_x": 4.0,
+      "size_y": 4.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "kind": "box_random_grid",
+      "amplitude_range": [
+        0.01,
+        0.05
+      ],
+      "grid_width": 0.5,
+      "platform_width": 4.5
+    },
+    "valid": false
+  },
+  {
+    "id": "box_geoms_with_platform_over_limit",
+    "terrain": {
+      "size_x": 4.5,
+      "size_y": 4.5,
+      "num_rows": 6,
+      "num_cols": 10,
+      "kind": "box_random_grid",
+      "amplitude_range": [
+        0.01,
+        0.05
+      ],
+      "grid_width": 0.5
+    },
+    "valid": false
+  },
+  {
+    "id": "box_geoms_with_platform_under_limit",
+    "terrain": {
+      "size_x": 4.5,
+      "size_y": 4.5,
+      "num_rows": 6,
+      "num_cols": 9,
+      "kind": "box_random_grid",
+      "amplitude_range": [
+        0.01,
+        0.05
+      ],
+      "grid_width": 0.5
+    },
+    "valid": true
+  },
+  {
+    "id": "hf_samples_at_min",
+    "terrain": {
+      "size_x": 4.0,
+      "size_y": 4.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "kind": "hf_wave",
+      "amplitude_range": [
+        0.0,
+        0.05
+      ],
+      "horizontal_scale": 0.5
+    },
+    "valid": true
+  },
+  {
+    "id": "hf_samples_below_min",
+    "terrain": {
+      "size_x": 4.0,
+      "size_y": 4.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "kind": "hf_wave",
+      "amplitude_range": [
+        0.0,
+        0.05
+      ],
+      "horizontal_scale": 0.6
+    },
+    "valid": false
+  },
+  {
+    "id": "hf_samples_border_below_min",
+    "terrain": {
+      "size_x": 4.0,
+      "size_y": 4.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "kind": "hf_pyramid_sloped",
+      "slope_range": [
+        0.0,
+        0.2
+      ],
+      "horizontal_scale": 0.25,
+      "border_width": 1.25
+    },
+    "valid": false
+  },
+  {
+    "id": "hf_samples_border_at_min",
+    "terrain": {
+      "size_x": 4.0,
+      "size_y": 4.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "kind": "hf_pyramid_sloped",
+      "slope_range": [
+        0.0,
+        0.2
+      ],
+      "horizontal_scale": 0.25,
+      "border_width": 1.0
+    },
+    "valid": true
+  },
+  {
+    "id": "random_uniform_coarse_min",
+    "terrain": {
+      "size_x": 1.0,
+      "size_y": 1.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "kind": "hf_random_uniform",
+      "amplitude_range": [
+        0.0,
+        0.05
+      ],
+      "horizontal_scale": 0.125
+    },
+    "valid": true
+  },
+  {
+    "id": "random_uniform_samples_below_min",
+    "terrain": {
+      "size_x": 1.0,
+      "size_y": 1.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "kind": "hf_random_uniform",
+      "amplitude_range": [
+        0.0,
+        0.05
+      ],
+      "horizontal_scale": 0.15
+    },
+    "valid": false
+  },
+  {
+    "id": "pyramid_platform_over_size",
+    "terrain": {
+      "size_x": 4.0,
+      "size_y": 4.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "kind": "hf_pyramid_sloped",
+      "slope_range": [
+        0.0,
+        0.2
+      ],
+      "platform_width": 5.0
+    },
+    "valid": false
+  },
+  {
+    "id": "pyramid_slope_at_max",
+    "terrain": {
+      "size_x": 4.0,
+      "size_y": 4.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "kind": "hf_pyramid_sloped",
+      "slope_range": [
+        0.0,
+        1.5
+      ]
+    },
+    "valid": true
+  },
+  {
+    "id": "pyramid_slope_over_max",
+    "terrain": {
+      "size_x": 4.0,
+      "size_y": 4.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "kind": "hf_pyramid_sloped",
+      "slope_range": [
+        0.0,
+        1.6
+      ]
+    },
+    "valid": false
+  },
+  {
+    "id": "patches_at_max",
+    "terrain": {
+      "size_x": 4.0,
+      "size_y": 4.0,
+      "num_rows": 8,
+      "num_cols": 8,
+      "kind": "hf_wave",
+      "amplitude_range": [
+        0.0,
+        0.05
+      ]
+    },
+    "valid": true
+  },
+  {
+    "id": "patches_over_max",
+    "terrain": {
+      "size_x": 4.0,
+      "size_y": 4.0,
+      "num_rows": 8,
+      "num_cols": 9,
+      "kind": "hf_wave",
+      "amplitude_range": [
+        0.0,
+        0.05
+      ]
+    },
+    "valid": false
+  },
+  {
+    "id": "hfield_cells_over_max",
+    "terrain": {
+      "size_x": 20.0,
+      "size_y": 20.0,
+      "num_rows": 3,
+      "num_cols": 1,
+      "kind": "hf_wave",
+      "amplitude_range": [
+        0.0,
+        0.05
+      ],
+      "horizontal_scale": 0.02
+    },
+    "valid": false
+  },
+  {
+    "id": "hfield_cells_at_max",
+    "terrain": {
+      "size_x": 20.0,
+      "size_y": 20.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "kind": "hf_wave",
+      "amplitude_range": [
+        0.0,
+        0.05
+      ],
+      "horizontal_scale": 0.02
+    },
+    "valid": true
+  },
+  {
+    "id": "height_units_over_max",
+    "terrain": {
+      "kind": "hf_pyramid_sloped",
+      "size_x": 8.0,
+      "size_y": 8.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "slope_range": [
+        0.0,
+        1.5
+      ],
+      "vertical_scale": 0.0001
+    },
+    "valid": false
+  },
+  {
+    "id": "border_below_hscale",
+    "terrain": {
+      "size_x": 4.0,
+      "size_y": 4.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "kind": "hf_wave",
+      "amplitude_range": [
+        0.0,
+        0.05
+      ],
+      "border_width": 0.05
+    },
+    "valid": false
+  },
+  {
+    "id": "plane_ignores_params",
+    "terrain": {
+      "kind": "plane"
+    },
+    "valid": true
+  },
+  {
+    "id": "height_units_at_max",
+    "terrain": {
+      "kind": "hf_pyramid_sloped",
+      "size_x": 4.0,
+      "size_y": 4.0,
+      "num_rows": 1,
+      "num_cols": 1,
+      "slope_range": [
+        0.0,
+        1.5
+      ],
+      "vertical_scale": 0.0001
+    },
+    "valid": true
+  }
+]

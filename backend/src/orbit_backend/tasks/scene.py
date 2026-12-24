@@ -63,6 +63,39 @@ TERRAIN_MAX_SEED = 2**31 - 1
 # mjlab stores heightfield samples as int16.
 TERRAIN_MAX_HEIGHT_UNITS = 30000
 TERRAIN_DEFAULT_BOX_BORDER_WIDTH_M = 0.25
+# Minimum heightfield samples per axis inside the border (generator stability).
+TERRAIN_MIN_HFIELD_SAMPLES_PER_AXIS = 8
+# hf_random_uniform interpolates a coarse grid with a cubic spline (needs > 3 points per axis).
+TERRAIN_MIN_RANDOM_UNIFORM_COARSE_SAMPLES = 4
+TERRAIN_RANDOM_UNIFORM_MAX_COARSE_SCALE_M = 0.25
+TERRAIN_RANDOM_UNIFORM_COARSE_DIVISOR = 8.0
+
+
+def terrain_hfield_inner_pixels(size: float, border_width: float, horizontal_scale: float) -> int:
+    """Heightfield samples along one axis inside the border, mirroring mjlab 1.3.0."""
+    return int(size / horizontal_scale) - 2 * int(border_width / horizontal_scale)
+
+
+def terrain_random_uniform_coarse_scale(
+    size_x: float, size_y: float, border_width: float, horizontal_scale: float
+) -> float:
+    """Downsampled spacing the engine passes to mjlab for ``hf_random_uniform``."""
+    inner = min(size_x, size_y) - 2 * border_width
+    return max(
+        horizontal_scale,
+        min(TERRAIN_RANDOM_UNIFORM_MAX_COARSE_SCALE_M, inner / TERRAIN_RANDOM_UNIFORM_COARSE_DIVISOR),
+    )
+
+
+def terrain_random_uniform_coarse_samples(
+    size: float, border_width: float, horizontal_scale: float, coarse_scale: float
+) -> int:
+    """Coarse random samples along one axis, mirroring mjlab 1.3.0 HfRandomUniformTerrainCfg."""
+    if int(border_width / horizontal_scale) > 0:
+        inner_size = terrain_hfield_inner_pixels(size, border_width, horizontal_scale) * horizontal_scale
+    else:
+        inner_size = size
+    return int(inner_size / coarse_scale)
 
 ALLOWED_CALIBRATION_KEYS: frozenset[str] = frozenset(
     {
@@ -431,8 +464,17 @@ class SceneTerrain(DomainModel):
 
     Units: sizes, ``border_width``, ``platform_width``, ``horizontal_scale``, ``vertical_scale``,
     ``grid_width`` and ``amplitude_range`` are meters; ``slope_range`` is rise/run.
-    ``amplitude_range`` is the peak-height range used by ``hf_random_uniform`` (noise range),
-    ``hf_perlin_noise`` (height range), ``hf_wave`` and ``box_random_grid`` (cell-height bound).
+
+    ``amplitude_range`` ``[low, high]`` (within +/-2 m) means, per kind:
+    - ``hf_random_uniform``: range of sampled noise heights; requires ``low >= 0``.
+    - ``hf_perlin_noise``: peak surface height, interpolated by difficulty; requires ``low > 0``.
+    - ``hf_wave``: wave amplitude, interpolated by difficulty; requires ``low >= 0``.
+    - ``box_random_grid``: cell-height bound (cells in ``[-h, +h]``); requires ``low > 0``
+      and ``platform_width > 0``.
+    ``hf_pyramid_sloped`` uses ``slope_range`` (in ``[0, 1.5]``) instead.
+
+    Every heightfield kind needs at least 8 samples per axis inside the border
+    (``int(size / horizontal_scale) - 2 * int(border_width / horizontal_scale)``).
     """
 
     kind: TerrainKind = "plane"
@@ -479,8 +521,8 @@ class SceneTerrain(DomainModel):
     @classmethod
     def _valid_non_negative(cls, value: Any, info: ValidationInfo) -> float:
         numeric = _finite_number(value, field_name=str(info.field_name))
-        if numeric < 0.0:
-            raise ValueError(f"{info.field_name} must be >= 0")
+        if not (0.0 <= numeric <= TERRAIN_MAX_PATCH_SIZE_M):
+            raise ValueError(f"{info.field_name} must be in [0.0, {TERRAIN_MAX_PATCH_SIZE_M}] m")
         return numeric
 
     @field_validator("horizontal_scale", mode="before")
@@ -562,25 +604,35 @@ class SceneTerrain(DomainModel):
                 raise ValueError("slope_range is required for kind 'hf_pyramid_sloped'")
             if self.amplitude_range is not None:
                 raise ValueError("amplitude_range is not valid for kind 'hf_pyramid_sloped'")
-        elif self.amplitude_range is None:
-            raise ValueError(f"amplitude_range is required for kind {self.kind!r}")
-        if self.kind != "hf_pyramid_sloped" and self.slope_range is not None:
-            raise ValueError("slope_range is only valid for kind 'hf_pyramid_sloped'")
+        else:
+            if self.amplitude_range is None:
+                raise ValueError(f"amplitude_range is required for kind {self.kind!r}")
+            if self.slope_range is not None:
+                raise ValueError("slope_range is only valid for kind 'hf_pyramid_sloped'")
+            low = self.amplitude_range[0]
+            if self.kind in {"hf_perlin_noise", "box_random_grid"} and low <= 0.0:
+                raise ValueError(f"amplitude_range low must be > 0 for kind {self.kind!r}")
+            if self.kind in {"hf_random_uniform", "hf_wave"} and low < 0.0:
+                raise ValueError(f"amplitude_range low must be >= 0 for kind {self.kind!r}")
         if self.kind in {"hf_pyramid_sloped", "box_random_grid"} and self.platform_width > min(
             self.size_x, self.size_y
         ):
             raise ValueError("platform_width must be <= min(size_x, size_y)")
 
         if self.kind == "box_random_grid":
+            if self.platform_width <= 0.0:
+                raise ValueError("platform_width must be > 0 for kind 'box_random_grid'")
             if self.size_x != self.size_y:
                 raise ValueError("box_random_grid requires size_x == size_y (square patches)")
             border = self.border_width if self.border_width > 0 else TERRAIN_DEFAULT_BOX_BORDER_WIDTH_M
             per_axis = int((self.size_x - 2 * border) / self.grid_width)
             if per_axis < 1 or self.size_x - per_axis * self.grid_width <= 0:
                 raise ValueError("grid_width/border_width leave no room for a box grid in size_x")
-            if patches * per_axis * per_axis + 4 * patches > TERRAIN_MAX_TOTAL_BOX_GEOMS:
+            # Per patch: grid cells + 4 border walls + 1 center platform.
+            geoms = patches * (per_axis * per_axis + 5)
+            if geoms > TERRAIN_MAX_TOTAL_BOX_GEOMS:
                 raise ValueError(
-                    f"box_random_grid would create too many geoms (limit {TERRAIN_MAX_TOTAL_BOX_GEOMS})"
+                    f"box_random_grid would create {geoms} geoms (limit {TERRAIN_MAX_TOTAL_BOX_GEOMS})"
                 )
             return self
 
@@ -590,11 +642,32 @@ class SceneTerrain(DomainModel):
             raise ValueError(
                 f"heightfield grid too large: {nx * ny * patches} cells exceeds {TERRAIN_MAX_TOTAL_HFIELD_CELLS}"
             )
-        if self.border_width > 0:
-            if self.border_width < self.horizontal_scale:
-                raise ValueError("border_width must be 0 or >= horizontal_scale")
-            if 2 * self.border_width >= min(self.size_x, self.size_y) - 2 * self.horizontal_scale:
-                raise ValueError("border_width is too large for the patch size")
+        if self.border_width > 0 and self.border_width < self.horizontal_scale:
+            raise ValueError("border_width must be 0 or >= horizontal_scale")
+        for size in (self.size_x, self.size_y):
+            if (
+                terrain_hfield_inner_pixels(size, self.border_width, self.horizontal_scale)
+                < TERRAIN_MIN_HFIELD_SAMPLES_PER_AXIS
+            ):
+                raise ValueError(
+                    "heightfield needs at least "
+                    f"{TERRAIN_MIN_HFIELD_SAMPLES_PER_AXIS} samples per axis inside the border "
+                    "(reduce horizontal_scale/border_width or enlarge the patch)"
+                )
+        if self.kind == "hf_random_uniform":
+            coarse = terrain_random_uniform_coarse_scale(
+                self.size_x, self.size_y, self.border_width, self.horizontal_scale
+            )
+            for size in (self.size_x, self.size_y):
+                if (
+                    terrain_random_uniform_coarse_samples(size, self.border_width, self.horizontal_scale, coarse)
+                    < TERRAIN_MIN_RANDOM_UNIFORM_COARSE_SAMPLES
+                ):
+                    raise ValueError(
+                        "hf_random_uniform needs at least "
+                        f"{TERRAIN_MIN_RANDOM_UNIFORM_COARSE_SAMPLES} coarse samples per axis "
+                        "(reduce horizontal_scale or enlarge the patch)"
+                    )
         if self.kind == "hf_pyramid_sloped":
             assert self.slope_range is not None
             peak_units = self.slope_range[1] * self.size_x / 2.0 / self.vertical_scale
@@ -607,7 +680,6 @@ class SceneTerrain(DomainModel):
             if peak / self.vertical_scale > TERRAIN_MAX_HEIGHT_UNITS:
                 raise ValueError("amplitude_range / vertical_scale exceeds the heightfield height range")
         return self
-
 
 class TaskScene(DomainModel):
     ground: SceneGround = Field(default_factory=SceneGround)

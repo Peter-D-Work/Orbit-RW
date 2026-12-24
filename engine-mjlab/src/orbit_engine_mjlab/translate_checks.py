@@ -1158,6 +1158,37 @@ _TERRAIN_GRID_WIDTH = (0.05, 2.0)
 _TERRAIN_MAX_SEED = 2**31 - 1
 _TERRAIN_MAX_HEIGHT_UNITS = 30000
 _TERRAIN_DEFAULT_BOX_BORDER_WIDTH_M = 0.25
+_TERRAIN_MIN_HFIELD_SAMPLES_PER_AXIS = 8
+_TERRAIN_MIN_RANDOM_UNIFORM_COARSE_SAMPLES = 4
+_TERRAIN_RANDOM_UNIFORM_MAX_COARSE_SCALE_M = 0.25
+_TERRAIN_RANDOM_UNIFORM_COARSE_DIVISOR = 8.0
+
+
+def terrain_hfield_inner_pixels(size: float, border_width: float, horizontal_scale: float) -> int:
+    """Heightfield samples along one axis inside the border, mirroring mjlab 1.3.0."""
+    return int(size / horizontal_scale) - 2 * int(border_width / horizontal_scale)
+
+
+def terrain_random_uniform_coarse_scale(
+    size_x: float, size_y: float, border_width: float, horizontal_scale: float
+) -> float:
+    """Downsampled spacing passed to mjlab ``HfRandomUniformTerrainCfg.downsampled_scale``."""
+    inner = min(size_x, size_y) - 2 * border_width
+    return max(
+        horizontal_scale,
+        min(_TERRAIN_RANDOM_UNIFORM_MAX_COARSE_SCALE_M, inner / _TERRAIN_RANDOM_UNIFORM_COARSE_DIVISOR),
+    )
+
+
+def terrain_random_uniform_coarse_samples(
+    size: float, border_width: float, horizontal_scale: float, coarse_scale: float
+) -> int:
+    """Coarse random samples along one axis, mirroring mjlab 1.3.0 HfRandomUniformTerrainCfg."""
+    if int(border_width / horizontal_scale) > 0:
+        inner_size = terrain_hfield_inner_pixels(size, border_width, horizontal_scale) * horizontal_scale
+    else:
+        inner_size = size
+    return int(inner_size / coarse_scale)
 
 
 @dataclass(frozen=True)
@@ -1264,19 +1295,28 @@ def parse_scene_terrain(scene: dict[str, Any]) -> TerrainSpec | None:
             raise _terrain_reject(f"amplitude_range is required for kind {kind!r}", "amplitude_range")
         if slope_range is not None:
             raise _terrain_reject("slope_range is only valid for kind 'hf_pyramid_sloped'", "slope_range")
+        amp_low = amplitude_range[0]
+        if kind in {"hf_perlin_noise", "box_random_grid"} and amp_low <= 0.0:
+            raise _terrain_reject(f"amplitude_range low must be > 0 for kind {kind!r}", "amplitude_range")
+        if kind in {"hf_random_uniform", "hf_wave"} and amp_low < 0.0:
+            raise _terrain_reject(f"amplitude_range low must be >= 0 for kind {kind!r}", "amplitude_range")
     if kind in {"hf_pyramid_sloped", "box_random_grid"} and platform_width > min(size_x, size_y):
         raise _terrain_reject("platform_width must be <= min(size_x, size_y)", "platform_width")
 
     if kind == "box_random_grid":
+        if platform_width <= 0.0:
+            raise _terrain_reject("platform_width must be > 0 for kind 'box_random_grid'", "platform_width")
         if size_x != size_y:
             raise _terrain_reject("box_random_grid requires size_x == size_y", "size_y")
         border = border_width if border_width > 0 else _TERRAIN_DEFAULT_BOX_BORDER_WIDTH_M
         per_axis = int((size_x - 2 * border) / grid_width)
         if per_axis < 1 or size_x - per_axis * grid_width <= 0:
             raise _terrain_reject("grid_width/border_width leave no room for a box grid", "grid_width")
-        if patches * per_axis * per_axis + 4 * patches > _TERRAIN_MAX_TOTAL_BOX_GEOMS:
+        # Per patch: grid cells + 4 border walls + 1 center platform.
+        geoms = patches * (per_axis * per_axis + 5)
+        if geoms > _TERRAIN_MAX_TOTAL_BOX_GEOMS:
             raise _terrain_reject(
-                f"box_random_grid would create too many geoms (limit {_TERRAIN_MAX_TOTAL_BOX_GEOMS})",
+                f"box_random_grid would create {geoms} geoms (limit {_TERRAIN_MAX_TOTAL_BOX_GEOMS})",
                 "grid_width",
             )
     else:
@@ -1286,11 +1326,27 @@ def parse_scene_terrain(scene: dict[str, Any]) -> TerrainSpec | None:
                 f"heightfield grid too large: {cells} cells exceeds {_TERRAIN_MAX_TOTAL_HFIELD_CELLS}",
                 "horizontal_scale",
             )
-        if border_width > 0:
-            if border_width < horizontal_scale:
-                raise _terrain_reject("border_width must be 0 or >= horizontal_scale", "border_width")
-            if 2 * border_width >= min(size_x, size_y) - 2 * horizontal_scale:
-                raise _terrain_reject("border_width is too large for the patch size", "border_width")
+        if border_width > 0 and border_width < horizontal_scale:
+            raise _terrain_reject("border_width must be 0 or >= horizontal_scale", "border_width")
+        for size in (size_x, size_y):
+            if terrain_hfield_inner_pixels(size, border_width, horizontal_scale) < _TERRAIN_MIN_HFIELD_SAMPLES_PER_AXIS:
+                raise _terrain_reject(
+                    f"heightfield needs at least {_TERRAIN_MIN_HFIELD_SAMPLES_PER_AXIS} samples per axis "
+                    "inside the border (reduce horizontal_scale/border_width or enlarge the patch)",
+                    "horizontal_scale",
+                )
+        if kind == "hf_random_uniform":
+            coarse = terrain_random_uniform_coarse_scale(size_x, size_y, border_width, horizontal_scale)
+            for size in (size_x, size_y):
+                if (
+                    terrain_random_uniform_coarse_samples(size, border_width, horizontal_scale, coarse)
+                    < _TERRAIN_MIN_RANDOM_UNIFORM_COARSE_SAMPLES
+                ):
+                    raise _terrain_reject(
+                        f"hf_random_uniform needs at least {_TERRAIN_MIN_RANDOM_UNIFORM_COARSE_SAMPLES} "
+                        "coarse samples per axis (reduce horizontal_scale or enlarge the patch)",
+                        "horizontal_scale",
+                    )
         if kind == "hf_pyramid_sloped":
             assert slope_range is not None
             peak_units = slope_range[1] * size_x / 2.0 / vertical_scale

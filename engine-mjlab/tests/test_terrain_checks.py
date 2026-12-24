@@ -19,7 +19,7 @@ _KIND_PARAMS = {
     "hf_pyramid_sloped": {"slope_range": [0.0, 0.3]},
     "hf_perlin_noise": {"amplitude_range": [0.01, 0.1]},
     "hf_wave": {"amplitude_range": [0.0, 0.05], "num_waves": 2},
-    "box_random_grid": {"amplitude_range": [0.0, 0.05], "grid_width": 0.5},
+    "box_random_grid": {"amplitude_range": [0.01, 0.05], "grid_width": 0.5},
 }
 
 
@@ -94,3 +94,21 @@ def test_kind_specific_requirements() -> None:
 def test_capabilities_json_declares_scene_terrain() -> None:
     caps = json.loads((Path(__file__).resolve().parents[1] / "capabilities.json").read_text(encoding="utf-8"))
     assert "scene.terrain" in caps["scene"]["supported"]
+
+
+_BOUNDARY_CASES = json.loads(
+    (
+        Path(__file__).resolve().parents[2] / "backend" / "tests" / "fixtures" / "terrain_boundary_cases.json"
+    ).read_text(encoding="utf-8")
+)
+
+
+@pytest.mark.parametrize("case", _BOUNDARY_CASES, ids=[c["id"] for c in _BOUNDARY_CASES])
+def test_boundary_cases_match_shared_expectation(case) -> None:
+    # backend/tests/test_terrain_scene.py asserts the same expectations for the control-plane
+    # validator, so both validators must agree on every case.
+    if case["valid"]:
+        parse_scene_terrain({"terrain": case["terrain"]})
+    else:
+        with pytest.raises(SpecRejected):
+            parse_scene_terrain({"terrain": case["terrain"]})

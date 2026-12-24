@@ -96,6 +96,7 @@ from orbit_engine_mjlab.translate_checks import (
     TerrainSpec,
     parse_scene_actuator_models,
     parse_scene_terrain,
+    terrain_random_uniform_coarse_scale,
     parse_scene_randomization,
     parse_uniform_vector_params,
     parse_vec3,
@@ -817,12 +818,51 @@ class _WarpMujocoCfg(MujocoCfg):
                     return
 
 
+_SURFACE_SAFE_SUB_TERRAINS: dict[type, type] = {}
+
+
+def _surface_safe(base: type) -> type:
+    """Subclass an mjlab heightfield sub-terrain so its spawn origin sits on the surface top.
+
+    mjlab 1.3.0 places some heightfield origins below the local surface (``hf_random_uniform``
+    uses ``mean(noise_range)`` although the field is shifted so its minimum is z=0;
+    ``hf_wave`` uses z=0 although the field spans ``[-h/2, +h/2]``). The wrapper raises the
+    origin z to the top of the generated heightfield's bounding box (geom z + hfield max
+    height), which is at or above every surface point of the patch, including spline overshoot.
+    """
+    cached = _SURFACE_SAFE_SUB_TERRAINS.get(base)
+    if cached is not None:
+        return cached
+
+    @dataclass(kw_only=True)
+    class _SurfaceSafe(base):  # type: ignore[misc, valid-type]
+        def function(self, difficulty, spec, rng):  # type: ignore[no-untyped-def]
+            output = super().function(difficulty, spec, rng)
+            tops = [
+                float(geom.geom.pos[2]) + float(geom.hfield.size[2])
+                for geom in output.geometries
+                if geom.geom is not None and geom.hfield is not None
+            ]
+            if tops and float(output.origin[2]) < max(tops):
+                origin = output.origin.copy()
+                origin[2] = max(tops)
+                output.origin = origin
+            return output
+
+    _SurfaceSafe.__name__ = _SurfaceSafe.__qualname__ = f"SurfaceSafe{base.__name__}"
+    _SURFACE_SAFE_SUB_TERRAINS[base] = _SurfaceSafe
+    return _SurfaceSafe
+
+
 def _build_terrain_entity_cfg(terrain: TerrainSpec | None, *, env_spacing: float) -> TerrainEntityCfg:
     """Translate ``scene.terrain`` into a TerrainEntityCfg (flat plane when unset/"plane").
 
-    The generator centers the patch grid on the world origin and returns each patch's spawn
-    origin at the patch center, at the highest surface point, so ``scene.robot_init.position``
-    (applied relative to ``env_origins``) always starts above the terrain.
+    The generator centers the patch grid on the world origin and returns one spawn origin per
+    patch at the patch center. Heightfield origins are raised to the top of the patch's
+    heightfield (see ``_surface_safe``); ``box_random_grid`` origins are on the center platform.
+    Robots are only placed on these origins by a root reset event, which ``build_env_cfg``
+    always adds for non-plane terrain, and ``scene.robot_init.position`` is applied relative to
+    the origin.
     """
     if terrain is None:
         return TerrainEntityCfg(terrain_type="plane", env_spacing=env_spacing)
@@ -830,18 +870,19 @@ def _build_terrain_entity_cfg(terrain: TerrainSpec | None, *, env_spacing: float
     sub: Any
     if terrain.kind == "hf_random_uniform":
         assert terrain.amplitude_range is not None
-        inner = min(terrain.size_x, terrain.size_y) - 2 * terrain.border_width
-        sub = HfRandomUniformTerrainCfg(
+        sub = _surface_safe(HfRandomUniformTerrainCfg)(
             noise_range=terrain.amplitude_range,
             noise_step=max(0.005, terrain.vertical_scale),
-            downsampled_scale=max(terrain.horizontal_scale, min(0.25, inner / 5.0)),
+            downsampled_scale=terrain_random_uniform_coarse_scale(
+                terrain.size_x, terrain.size_y, terrain.border_width, terrain.horizontal_scale
+            ),
             horizontal_scale=terrain.horizontal_scale,
             vertical_scale=terrain.vertical_scale,
             border_width=terrain.border_width,
         )
     elif terrain.kind == "hf_pyramid_sloped":
         assert terrain.slope_range is not None
-        sub = HfPyramidSlopedTerrainCfg(
+        sub = _surface_safe(HfPyramidSlopedTerrainCfg)(
             slope_range=terrain.slope_range,
             platform_width=terrain.platform_width,
             border_width=terrain.border_width,
@@ -850,7 +891,7 @@ def _build_terrain_entity_cfg(terrain: TerrainSpec | None, *, env_spacing: float
         )
     elif terrain.kind == "hf_perlin_noise":
         assert terrain.amplitude_range is not None
-        sub = HfPerlinNoiseTerrainCfg(
+        sub = _surface_safe(HfPerlinNoiseTerrainCfg)(
             height_range=terrain.amplitude_range,
             horizontal_scale=terrain.horizontal_scale,
             resolution=terrain.horizontal_scale,
@@ -858,7 +899,7 @@ def _build_terrain_entity_cfg(terrain: TerrainSpec | None, *, env_spacing: float
         )
     elif terrain.kind == "hf_wave":
         assert terrain.amplitude_range is not None
-        sub = HfWaveTerrainCfg(
+        sub = _surface_safe(HfWaveTerrainCfg)(
             amplitude_range=terrain.amplitude_range,
             num_waves=terrain.num_waves,
             horizontal_scale=terrain.horizontal_scale,
@@ -1602,11 +1643,25 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
 
     # Scene-level randomization (only active when corresponding range is non-null)
     if scene_rand.robot_xy_range is not None and not has_reset_root_state:
+        has_reset_root_state = True
         events[_unique_key(events, "scene_robot_xy_randomize")] = EventTermCfg(
             func=reset_root_state_uniform,
             mode="reset",
             params={
                 "pose_range": dict(root_xy_pose_range),
+                "velocity_range": {},
+                "asset_cfg": SceneEntityCfg(_ROBOT_ENTITY),
+            },
+        )
+    # Procedural terrain: robots must be placed on their per-patch env_origins (which carry the
+    # terrain surface height). Only reset_root_state_uniform applies env_origins, so add a
+    # zero-range one when the task declared none. Plane/unset terrain keeps legacy behavior.
+    if terrain_spec is not None and not has_reset_root_state:
+        events[_unique_key(events, "terrain_root_origin_reset")] = EventTermCfg(
+            func=reset_root_state_uniform,
+            mode="reset",
+            params={
+                "pose_range": {},
                 "velocity_range": {},
                 "asset_cfg": SceneEntityCfg(_ROBOT_ENTITY),
             },

@@ -80,27 +80,76 @@ _TERRAINS: dict[str, dict[str, Any]] = {
         "num_rows": 2,
         "num_cols": 2,
         "grid_width": 0.5,
-        "amplitude_range": [0.0, 0.05],
+        "amplitude_range": [0.01, 0.05],
         "seed": 3,
     },
 }
 
 
-def _task_with_terrain(terrain: dict[str, Any] | None, **kwargs: Any) -> dict[str, Any]:
+_ROBOT_INIT_Z = 0.45  # _full_floating_task_revision robot_init.position.z
+_SPAWN_MARGIN = 0.4
+
+
+def _task_with_terrain(
+    terrain: dict[str, Any] | None, *, root_reset_event: bool = True, **kwargs: Any
+) -> dict[str, Any]:
     task = _full_floating_task_revision(action_type="joint_position", **kwargs)
+    assert task["scene"]["robot_init"]["position"]["z"] == _ROBOT_INIT_Z
     if terrain is not None:
         task["scene"]["terrain"] = copy.deepcopy(terrain)
+    if not root_reset_event:
+        task["events"] = [e for e in task["events"] if e["component_type"] != "reset_root_state"]
+        assert task["scene"]["randomization"]["robot_xy_range"] is None
     return task
 
 
-def _build_env(tmp_path: Path, terrain: dict[str, Any] | None, *, num_envs: int = 4):
+def _hfield_tops_under(env, xy: torch.Tensor) -> list[float]:
+    """Top z of every terrain heightfield whose footprint contains ``xy``."""
+    import mujoco
+
+    model = env.sim.mj_model
+    tops: list[float] = []
+    for gid in range(model.ngeom):
+        if int(model.geom_type[gid]) != int(mujoco.mjtGeom.mjGEOM_HFIELD):
+            continue
+        hid = int(model.geom_dataid[gid])
+        body = int(model.geom_bodyid[gid])
+        pos = model.geom_pos[gid] + model.body_pos[body]
+        half_x, half_y, top, _ = model.hfield_size[hid]
+        if abs(float(xy[0]) - pos[0]) <= half_x + 1e-6 and abs(float(xy[1]) - pos[1]) <= half_y + 1e-6:
+            tops.append(float(pos[2] + top))
+    return tops
+
+
+def _assert_spawned_on_origins(env, name: str) -> None:
+    origins = env.scene.env_origins
+    root_pos = env.scene["robot"].data.root_link_pos_w
+    assert bool(torch.isfinite(origins).all()) and bool(torch.isfinite(root_pos).all())
+    # Right after reset the root must sit at env_origin + robot_init.position, i.e. above the
+    # terrain surface the origin was computed from (not at world z=robot_init.z).
+    assert bool((root_pos[:, 2] >= origins[:, 2] + _SPAWN_MARGIN).all()), (name, root_pos, origins)
+    assert torch.allclose(root_pos[:, :2], origins[:, :2], atol=1e-4), (name, root_pos, origins)
+    if name.startswith("hf_"):
+        for env_id in range(origins.shape[0]):
+            tops = _hfield_tops_under(env, origins[env_id, :2].cpu())
+            assert tops, (name, env_id)
+            assert float(origins[env_id, 2]) >= max(tops) - 1e-5, (name, env_id, tops)
+
+
+def _build_env(
+    tmp_path: Path,
+    terrain: dict[str, Any] | None,
+    *,
+    num_envs: int = 4,
+    root_reset_event: bool = True,
+):
     pytest.importorskip("mjlab")
     from mjlab.envs import ManagerBasedRlEnv
     from orbit_engine_mjlab.translate import build_env_cfg
 
     spec = _smoke_spec(
         tmp_path,
-        _task_with_terrain(terrain),
+        _task_with_terrain(terrain, root_reset_event=root_reset_event),
         mjcf_xml=_floating_robot_mjcf(actuator_kind="position"),
         num_envs=num_envs,
     )
@@ -124,18 +173,42 @@ def test_ac2_terrain_kind_builds_resets_and_steps_finite(tmp_path: Path, name: s
         assert set(terrain_cfg.terrain_generator.sub_terrains) == {name}
         obs, _ = env.reset()
         assert _all_finite(obs)
-        origins = env.scene.env_origins
-        assert origins.shape == (4, 3) and bool(torch.isfinite(origins).all())
+        assert env.scene.env_origins.shape == (4, 3)
+        _assert_spawned_on_origins(env, name)
         for _ in range(8):
             action = torch.randn((4, 2), device=DEVICE) * 0.3
             obs, reward, terminated, truncated, _ = env.step(action)
             assert _all_finite(obs)
             assert bool(torch.isfinite(reward).all())
-        root_pos = env.scene["robot"].data.root_link_pos_w
-        assert bool(torch.isfinite(root_pos).all())
-        # Robot spawns relative to env_origins (patch center, at the highest terrain point) and
-        # must not be buried or thrown below the terrain after a few steps.
-        assert bool((root_pos[:, 2] > -0.2).all())
+        assert bool(torch.isfinite(env.scene["robot"].data.root_link_pos_w).all())
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("name", ["hf_pyramid_sloped", "hf_random_uniform", "box_random_grid"])
+def test_terrain_spawn_uses_env_origins_without_reset_root_event(tmp_path: Path, name: str) -> None:
+    """Without reset_root_state / robot_xy_range the translator must still place robots on the
+    terrain env_origins (steep pyramid: origin z ~1.2 m, far above robot_init.z)."""
+    terrain = copy.deepcopy(_TERRAINS[name])
+    if name == "hf_pyramid_sloped":
+        terrain.update(size_x=8.0, size_y=8.0, slope_range=[0.4, 0.4], border_width=0.0)
+    env = _build_env(tmp_path, terrain, root_reset_event=False)
+    try:
+        assert any(
+            "terrain_root_origin_reset" in key for key in env.cfg.events
+        ), list(env.cfg.events)
+        env.reset()
+        if name == "hf_pyramid_sloped":
+            assert bool((env.scene.env_origins[:, 2] > 1.0).all())
+        _assert_spawned_on_origins(env, name)
+    finally:
+        env.close()
+
+
+def test_plane_without_reset_root_event_adds_no_extra_event(tmp_path: Path) -> None:
+    env = _build_env(tmp_path, None, num_envs=2, root_reset_event=False)
+    try:
+        assert not any("terrain_root_origin_reset" in key for key in env.cfg.events)
     finally:
         env.close()
 
@@ -288,3 +361,50 @@ def test_ac2_ac3_ppo_smoke_and_protocol_eval_on_heightfield_scenes(tmp_path: Pat
     assert summary["cells"] == cells and summary["aggregates"] == result["aggregates"]
     for sid in ("rough_fixed", "slope_fixed", "flat"):
         assert (eval_out / f"cell_1_{sid}" / "trajectory.npz").is_file()
+
+
+_BOUNDARY_CASES = json.loads(
+    (
+        Path(__file__).resolve().parents[2] / "backend" / "tests" / "fixtures" / "terrain_boundary_cases.json"
+    ).read_text(encoding="utf-8")
+)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [c for c in _BOUNDARY_CASES if c["valid"] and c["terrain"].get("kind") != "plane"],
+    ids=lambda c: c["id"],
+)
+def test_accepted_boundary_configs_generate_in_mjlab(case: dict[str, Any]) -> None:
+    """Every config the validators accept must generate without raising in mjlab 1.3.0,
+    for both difficulty extremes, with each origin at/above its heightfield top."""
+    import mujoco
+    from mjlab.terrains.terrain_generator import TerrainGenerator
+    from orbit_engine_mjlab.translate import _build_terrain_entity_cfg
+    from orbit_engine_mjlab.translate_checks import parse_scene_terrain
+
+    spec = parse_scene_terrain({"terrain": {**case["terrain"], "seed": 0}})
+    assert spec is not None
+    for difficulty in (spec.difficulty_range[0], spec.difficulty_range[1]):
+        gen_cfg = _build_terrain_entity_cfg(spec, env_spacing=2.0).terrain_generator
+        assert gen_cfg is not None
+        gen_cfg.difficulty_range = (difficulty, difficulty)
+        mj_spec = mujoco.MjSpec()
+        generator = TerrainGenerator(gen_cfg)
+        generator.compile(mj_spec)
+        model = mj_spec.compile()
+        assert np_isfinite(generator.terrain_origins)
+        if spec.kind.startswith("hf_"):
+            top = max(
+                float(model.geom_pos[g][2] + model.hfield_size[int(model.geom_dataid[g])][2])
+                for g in range(model.ngeom)
+                if int(model.geom_type[g]) == int(mujoco.mjtGeom.mjGEOM_HFIELD)
+            )
+            assert float(generator.terrain_origins[..., 2].min()) >= -1e-6
+            assert float(generator.terrain_origins[..., 2].max()) <= top + 1e-6
+
+
+def np_isfinite(arr: Any) -> bool:
+    import numpy as np
+
+    return bool(np.isfinite(arr).all())

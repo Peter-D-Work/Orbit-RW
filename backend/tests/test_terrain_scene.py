@@ -46,7 +46,7 @@ _KIND_PARAMS: dict[str, dict[str, Any]] = {
     "hf_pyramid_sloped": {"slope_range": [0.0, 0.3]},
     "hf_perlin_noise": {"amplitude_range": [0.01, 0.1]},
     "hf_wave": {"amplitude_range": [0.0, 0.05], "num_waves": 2},
-    "box_random_grid": {"amplitude_range": [0.0, 0.05], "grid_width": 0.5},
+    "box_random_grid": {"amplitude_range": [0.01, 0.05], "grid_width": 0.5},
 }
 
 
@@ -265,3 +265,19 @@ def test_control_plane_terrain_code_has_no_gpu_imports() -> None:
             elif isinstance(node, ast.ImportFrom) and node.module:
                 names = [node.module.split(".")[0]]
             assert not (set(names) & banned), (rel, names)
+
+
+_BOUNDARY_CASES = json.loads(
+    (Path(__file__).resolve().parent / "fixtures" / "terrain_boundary_cases.json").read_text(encoding="utf-8")
+)
+
+
+@pytest.mark.parametrize("case", _BOUNDARY_CASES, ids=[c["id"] for c in _BOUNDARY_CASES])
+def test_boundary_cases_match_shared_expectation(case: dict[str, Any]) -> None:
+    # engine-mjlab/tests/test_terrain_checks.py asserts the same expectations for the engine
+    # validator, so both validators must agree on every case.
+    if case["valid"]:
+        SceneTerrain.model_validate(case["terrain"])
+    else:
+        with pytest.raises(ValidationError):
+            SceneTerrain.model_validate(case["terrain"])
