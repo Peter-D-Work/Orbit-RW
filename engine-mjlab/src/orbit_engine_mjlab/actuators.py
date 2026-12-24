@@ -58,20 +58,37 @@ def _resolve_env_ids_tensor(
     device: str | torch.device,
     env_ids: torch.Tensor | slice | None,
 ) -> torch.Tensor:
+    """Resolve any env index expression to a 1-D long tensor of env indices.
+
+    Uses PyTorch tensor indexing on ``arange(num_envs)`` so ints, negative ids,
+    slices (with steps/None bounds), lists, long tensors and bool masks all follow
+    PyTorch's own indexing semantics.
+    """
+    indices = torch.arange(num_envs, device=device, dtype=torch.long)
     if env_ids is None:
-        return torch.arange(num_envs, device=device, dtype=torch.long)
-    if isinstance(env_ids, slice):
-        return torch.arange(num_envs, device=device, dtype=torch.long)[env_ids]
-    return env_ids.to(device=device, dtype=torch.long)
+        return indices
+    if isinstance(env_ids, torch.Tensor):
+        index: Any = env_ids.to(device=device)
+    elif isinstance(env_ids, slice):
+        index = env_ids
+    else:
+        index = torch.as_tensor(env_ids, device=device)
+    resolved = indices[index]
+    if resolved.dim() == 0:
+        resolved = resolved.reshape(1)
+    return resolved.to(device=device, dtype=torch.long)
 
 
 def _install_action_target_hook(entity: Any, callback: Any) -> None:
-    """Invoke ``callback(env_ids)`` whenever mjlab writes joint position targets.
+    """Invoke ``callback(written_cells)`` whenever mjlab writes joint position targets.
 
-    Action terms write processed policy targets only through
+    ``written_cells`` is a boolean tensor shaped like
+    ``entity._data.joint_pos_target`` marking exactly the (env, joint) cells that the
+    entity write touched, computed with the same PyTorch indexing expression the
+    entity uses. Action terms write processed policy targets only through
     ``entity.set_joint_position_target(...)`` (called from ``apply_actions`` on every
     physics substep). Wrapping that method gives the actuator pipeline a precise
-    signal that a real action command arrived, separate from the zeroed targets that
+    signal that real action targets arrived, separate from the zeroed targets that
     mjlab writes during reset.
     """
     hooks = getattr(entity, "_orbit_action_target_hooks", None)
@@ -81,9 +98,27 @@ def _install_action_target_hook(entity: Any, callback: Any) -> None:
         original = entity.set_joint_position_target
 
         def _wrapped(position: Any, joint_ids: Any = None, env_ids: Any = None) -> None:
+            env_index = slice(None) if env_ids is None else env_ids
+            joint_index = slice(None) if joint_ids is None else joint_ids
+            written_cells: torch.Tensor | None = None
+            try:
+                target_ref = entity._data.joint_pos_target
+                written_cells = torch.zeros(
+                    target_ref.shape, dtype=torch.bool, device=target_ref.device
+                )
+                written_cells[env_index, joint_index] = True
+            except Exception:
+                # Let the entity write raise its own error (or succeed and skip the hook
+                # rather than failing with a different exception type).
+                written_cells = None
             original(position, joint_ids=joint_ids, env_ids=env_ids)
-            for hook in list(hooks):
-                hook(joint_ids, env_ids)
+            if written_cells is not None:
+                for hook in list(hooks):
+                    try:
+                        hook(written_cells)
+                    except Exception:
+                        # A hook must never turn a successful entity write into an error.
+                        continue
 
         setattr(entity, "set_joint_position_target", _wrapped)
     hooks.append(callback)
@@ -484,6 +519,15 @@ class BacklashStage(ActuatorPipelineStage):
         rows = self._pending_action[resolved]
         rows[:, target_sel] = False
         self._pending_action[resolved] = rows
+
+    def clear_written_targets(self, written_cells: torch.Tensor) -> None:
+        """Clear pending cells for the ``(env, target)`` boolean mask ``written_cells``."""
+        if self._pending_action is None:
+            return
+        mask = written_cells.to(device=self._device, dtype=torch.bool)
+        if mask.shape != self._pending_action.shape:
+            return
+        self._pending_action.copy_(self._pending_action & ~mask)
 
     def _extract_target(self, cmd: ActuatorCmd) -> torch.Tensor:
         return cmd.position_target
@@ -964,28 +1008,14 @@ class DelayedActuatorWrapper(Actuator[DelayedActuatorWrapperCfg]):
             # user-attached orthogonal pre-dynamics stages.
             self._pre_dynamics_stages.insert(0, self._backlash_stage)
         if self._backlash_stage is not None and not self._action_hook_installed:
-            def _on_action_targets_written(joint_ids: Any, env_ids: Any) -> None:
+            def _on_action_cells_written(written_cells: torch.Tensor) -> None:
                 stage = self._backlash_stage
-                if stage is None:
+                if stage is None or self._target_ids is None:
                     return
-                target_mask: torch.Tensor | None = None
-                if joint_ids is not None and self._target_ids is not None:
-                    if isinstance(joint_ids, slice):
-                        num_joints = len(getattr(self.entity, "joint_names", []))
-                        written = torch.arange(
-                            num_joints, device=self._device, dtype=torch.long
-                        )[joint_ids]
-                    elif isinstance(joint_ids, torch.Tensor):
-                        written = joint_ids.to(device=self._device, dtype=torch.long)
-                    else:
-                        written = torch.tensor(
-                            list(joint_ids), device=self._device, dtype=torch.long
-                        )
-                    own_ids = self._target_ids.to(device=self._device, dtype=torch.long)
-                    target_mask = torch.isin(own_ids, written)
-                stage.clear_action_pending(env_ids, target_mask=target_mask)
+                own_ids = self._target_ids.to(device=written_cells.device, dtype=torch.long)
+                stage.clear_written_targets(written_cells[:, own_ids])
 
-            _install_action_target_hook(self.entity, _on_action_targets_written)
+            _install_action_target_hook(self.entity, _on_action_cells_written)
             self._action_hook_installed = True
         for stage in self._pre_dynamics_stages:
             stage.initialize(data.nworld, len(self._target_names), device, default_target)

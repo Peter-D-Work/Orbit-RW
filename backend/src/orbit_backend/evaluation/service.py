@@ -62,6 +62,14 @@ def _utcnow_iso() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
+def _task_has_actuator_models(task: TaskRevision) -> bool:
+    """Only model-structure-dependent backlash checks need the MJCF compile."""
+    scene = task.scene
+    if isinstance(scene, dict):
+        return bool(scene.get("actuator_models"))
+    return bool(getattr(scene, "actuator_models", None))
+
+
 class EvaluationService:
     def __init__(
         self,
@@ -101,7 +109,9 @@ class EvaluationService:
         model = Repository(self._session, ModelRevision).get(str(payload.get("model_revision_id") or ""))
         if model is None:
             raise EvaluationConfigError("model revision missing")
-        model_structure = self._load_model_structure(model)
+        model_structure = (
+            self._load_model_structure(model) if _task_has_actuator_models(task) else None
+        )
         body = validate_protocol_payload(payload, task=task, model_structure=model_structure)
         protocol = EvaluationProtocol(project_id=project_id, **body)
         Repository(self._session, EvaluationProtocol).add(protocol)

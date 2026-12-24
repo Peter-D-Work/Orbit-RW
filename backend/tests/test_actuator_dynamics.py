@@ -813,3 +813,75 @@ def test_protocol_rejects_non_position_xml_backlash_static_and_dr(bad_field: str
         dr_payload, task=task_dr, model_structure=position_structure
     )["scenes"]
     assert validate_protocol_payload(dr_payload, task=task_dr)["scenes"]
+
+
+def test_create_protocol_loads_model_structure_only_when_actuator_models_present(client, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    from test_evaluation_api import _seed_checkpoint
+
+    from orbit_backend.db.engine import session_scope
+    from orbit_backend.db.repository import Repository
+    from orbit_backend.domain import ModelRevision, TaskRevision
+    from orbit_backend.evaluation.service import EvaluationService
+    from orbit_backend.mjcf.service import ModelImportService
+
+    ids = _seed_checkpoint(client, client.app.state.settings.workspace)
+    calls: list[tuple[str, str]] = []
+
+    def fake_validate_revision(self, *, model_id: str, revision_id: str, backend_id: str = "mujoco_cpu"):  # type: ignore[no-untyped-def]
+        del self, backend_id
+        calls.append((model_id, revision_id))
+        return {
+            "validation_status": "valid",
+            "structure": {
+                "joints": [{"name": "m1", "type": "hinge"}],
+                "actuators": [{"name": "m1", "target": "m1", "command_field": "position"}],
+            },
+        }
+
+    monkeypatch.setattr(ModelImportService, "validate_revision", fake_validate_revision)
+    scene = default_task_scene().model_dump(mode="json")
+
+    def payload(name: str) -> dict[str, Any]:
+        return {
+            "name": name,
+            "model_revision_id": ids["model_revision_id"],
+            "task_revision_id": ids["task_revision_id"],
+            "seeds": [0],
+            "scenes": [{"scene_id": "flat", "scene": scene}],
+            "num_episodes": 1,
+            "max_steps": 8,
+            "metrics": [
+                {"metric_id": "m_loco", "group": "locomotion", "kind": "mean_reward"},
+                {"metric_id": "m_rec", "group": "recovery", "kind": "survival_rate"},
+            ],
+            "regression_thresholds": {"m_loco": 0.2, "m_rec": 0.1},
+        }
+
+    factory = client.app.state.session_factory
+    with session_scope(factory) as session:
+        Repository(session, ModelRevision).update(ids["model_revision_id"], validation_status="valid")
+        service = EvaluationService(
+            session,
+            settings=client.app.state.settings,
+            artifact_store=client.app.state.artifact_store,
+            orchestrator=None,  # type: ignore[arg-type]
+        )
+        service.create_protocol(ids["project_id"], payload("no-actuator-models"))
+        assert calls == []
+
+        Repository(session, TaskRevision).update(
+            ids["task_revision_id"],
+            scene={
+                **scene,
+                "actuator_models": [
+                    {
+                        "name": "leg_xml",
+                        "target_names_expr": ["m1"],
+                        "kind": "xml",
+                        "backlash": {"half_gap_rad": 0.02},
+                    }
+                ],
+            },
+        )
+        service.create_protocol(ids["project_id"], payload("with-backlash"))
+        assert len(calls) == 1

@@ -1582,3 +1582,218 @@ def test_joint_ids_none_write_clears_all_pending_targets(tmp_path: Path) -> None
         assert not stage.pending_action.any()
     finally:
         env.close()
+
+
+def _six_joint_mjcf() -> str:
+    bodies = []
+    for i in range(6):
+        indent = "  " * (2 + i)
+        bodies.append(
+            f"""{indent}<body name="link{i}" pos="0 0 {0.1 if i == 0 else 0.05}">\n"""
+            f"""{indent}  <inertial pos="0 0 0" mass="0.2" diaginertia="0.0005 0.0005 0.0005"/>\n"""
+            f"""{indent}  <joint name="j{i}" type="hinge" axis="0 1 0" damping="0.2"/>\n"""
+            f"""{indent}  <geom name="g{i}" type="sphere" size="0.02"/>"""
+        )
+    closing = "".join("  " * (2 + i) + "</body>" for i in reversed(range(6)))
+    body_xml = "\n".join(bodies) + "\n" + closing
+    acts = "\n".join(
+        f'    <position name="a{i}_motor" joint="j{i}" kp="40" kv="2" ctrlrange="-1.5 1.5"/>'
+        for i in range(6)
+    )
+    return f"""<mujoco model="six_bot">
+  <worldbody>
+    <body name="base" pos="0 0 0.5">
+      <inertial pos="0 0 0" mass="2.0" diaginertia="0.02 0.02 0.02"/>
+      <freejoint name="root"/>
+      <geom name="torso_geom" type="box" size="0.1 0.1 0.05"/>
+      <site name="imu" pos="0 0 0" size="0.01"/>
+{body_xml}
+    </body>
+  </worldbody>
+  <actuator>
+{acts}
+  </actuator>
+  <sensor>
+    <jointpos name="j0_pos_sensor" joint="j0"/>
+    <gyro name="imu_gyro" site="imu"/>
+  </sensor>
+</mujoco>
+"""
+
+
+@pytest.fixture(scope="module")
+def six_joint_backlash_env(tmp_path_factory):
+    from mjlab.envs import ManagerBasedRlEnv
+    from orbit_engine_mjlab.actuators import BacklashStage, DelayedActuatorWrapper
+    from orbit_engine_mjlab.translate import build_env_cfg
+
+    joints = [f"j{i}" for i in range(6)]
+    actuators = [f"a{i}_motor" for i in range(6)]
+    task = _full_floating_task_revision(action_type="joint_position")
+    task["scene"]["robot_init"]["joint_positions"] = {f"j{i}": round(0.1 * (i + 1), 2) for i in range(6)}
+    task["scene"]["actuator_models"] = [
+        {
+            "name": "mA",
+            "target_names_expr": ["j0", "j1", "j3", "j4"],
+            "kind": "xml",
+            "backlash": {"half_gap_rad": 0.05},
+        },
+        {
+            "name": "mB",
+            "target_names_expr": ["j2", "j5"],
+            "kind": "xml",
+            "backlash": {"half_gap_rad": 0.05},
+        },
+    ]
+    task["events"] = [e for e in task["events"] if e["component_type"] != "reset_joints"]
+    task["role_binding"] = {
+        **task["role_binding"],
+        "controlled_joints": joints,
+        "actuators": actuators,
+        "contact_bodies": ["base"],
+        "pose_sensors": ["j0_pos_sensor", "imu_gyro"],
+    }
+    task["observations"] = [
+        {"name": "base_lin_vel", "component_type": "base_lin_vel", "params": {"body_name": "base"}, "weight": 1.0},
+        {"name": "joint_pos", "component_type": "joint_pos", "params": {"joint_names": joints}, "weight": 1.0},
+        {"name": "foot_contact", "component_type": "contact", "params": {"body_names": ["base"]}, "weight": 1.0},
+        {
+            "name": "imu_and_joint",
+            "component_type": "sensor_reading",
+            "params": {"sensor_names": ["j0_pos_sensor", "imu_gyro"]},
+            "weight": 1.0,
+        },
+    ]
+    task["rewards"] = [
+        {"name": "torque_pen", "component_type": "joint_torques_l2", "params": {"actuator_names": actuators}, "weight": -0.01},
+        {"name": "bad_contact_pen", "component_type": "undesired_contacts", "params": {"body_names": ["base"]}, "weight": -1.0},
+        {"name": "alive", "component_type": "constant_reward", "params": {"value": 1.0}, "weight": 1.0},
+    ]
+    task["terminations"] = [
+        {"name": "timeout", "component_type": "time_out", "params": {"max_episode_steps": 100}, "weight": 1.0},
+        {"name": "illegal", "component_type": "illegal_contact", "params": {"body_names": ["base"]}, "weight": 1.0},
+    ]
+    task["randomization"] = []
+    task["actions"] = [
+        {
+            "name": "act",
+            "component_type": "joint_position",
+            "params": {"actuator_names": actuators, "scale": 0.5},
+            "weight": 1.0,
+        }
+    ]
+    run_dir = tmp_path_factory.mktemp("six_joint")
+    env = ManagerBasedRlEnv(
+        build_env_cfg(_smoke_spec(run_dir, task, mjcf_xml=_six_joint_mjcf(), num_envs=4)),
+        device=DEVICE,
+    )
+    robot = env.scene["robot"]
+    wrappers = {
+        a.model_name: a
+        for a in robot.actuators
+        if isinstance(a, DelayedActuatorWrapper) and a.model_name in {"mA", "mB"}
+    }
+    assert set(wrappers) == {"mA", "mB"}
+    stages = {name: w.backlash_stage for name, w in wrappers.items()}
+    assert all(isinstance(stage, BacklashStage) for stage in stages.values())
+    assert wrappers["mA"]._target_ids.tolist() == [0, 1, 3, 4]
+    assert wrappers["mB"]._target_ids.tolist() == [2, 5]
+    assert len(robot.joint_names) == 6
+    try:
+        yield env, robot, wrappers, stages
+    finally:
+        env.close()
+
+
+def _index_on_device(value: Any) -> Any:
+    if isinstance(value, torch.Tensor):
+        return value.to(DEVICE)
+    return value
+
+
+_BOOL_MASK_6 = [True, False, False, True, False, True]
+_ACTION_TARGET_CASES: list[tuple[str, Any, Any]] = [
+    ("bool_mask_tensor_j", torch.tensor(_BOOL_MASK_6, dtype=torch.bool), None),
+    ("bool_mask_list_j", _BOOL_MASK_6, None),
+    ("neg_id_tensor_j", torch.tensor([-1], dtype=torch.long), None),
+    ("neg_id_list_j", [-1], None),
+    ("int_id_j", 0, None),
+    ("scalar_tensor_j", torch.tensor(0, dtype=torch.long), None),
+    ("slice_step_j", slice(1, 5, 2), None),
+    ("slice_none_step_j", slice(None, None, 2), None),
+    ("slice_neg_bounds_j", slice(-2, None), None),
+    ("slice_empty_j", slice(1, 1), None),
+    ("slice_none_j", slice(None), None),
+    ("empty_list_j", [], None),
+    ("env_list_tensor_j", torch.tensor([3], dtype=torch.long), [1, 3]),
+    (
+        "env_bool_tensor_j",
+        torch.tensor([3], dtype=torch.long),
+        torch.tensor([True, False, True, False], dtype=torch.bool),
+    ),
+    ("env_slice_step_j", torch.tensor([3], dtype=torch.long), slice(0, 4, 2)),
+    (
+        "paired_tensor_env_joint",
+        torch.tensor([3, 5], dtype=torch.long),
+        torch.tensor([1, 3], dtype=torch.long),
+    ),
+    ("none_none", None, None),
+]
+
+
+@pytest.mark.parametrize(
+    ("joint_ids", "env_ids"),
+    [pytest.param(j, e, id=label) for label, j, e in _ACTION_TARGET_CASES],
+)
+def test_action_target_hook_masks_match_entity_indexing_semantics(
+    six_joint_backlash_env: Any,
+    joint_ids: Any,
+    env_ids: Any,
+) -> None:
+    """Pending masks must equal the exact (env, joint) cells written by
+    entity.set_joint_position_target for every PyTorch index style on a 6-joint robot
+    with two backlash models on non-prefix joint subsets."""
+    _env, robot, wrappers, stages = six_joint_backlash_env
+    joint_index = _index_on_device(joint_ids)
+    env_index = _index_on_device(env_ids)
+    robot.reset()
+    for stage in stages.values():
+        assert stage.pending_action.all()
+    probe = torch.zeros_like(robot._data.joint_pos_target)
+    selected_shape = probe[slice(None) if env_index is None else env_index, slice(None) if joint_index is None else joint_index].shape
+    pos = torch.full(selected_shape, 0.123, device=DEVICE)
+    robot.set_joint_position_target(pos, joint_ids=joint_ids, env_ids=env_ids)
+
+    ref_written = torch.zeros_like(robot._data.joint_pos_target, dtype=torch.bool)
+    ref_written[
+        slice(None) if env_index is None else env_index,
+        slice(None) if joint_index is None else joint_index,
+    ] = True
+    for name, wrapper in wrappers.items():
+        own = wrapper._target_ids.to(device=DEVICE, dtype=torch.long)
+        expected = ~ref_written[:, own]
+        assert torch.equal(stages[name].pending_action, expected), (
+            name,
+            stages[name].pending_action.cpu(),
+            expected.cpu(),
+        )
+
+
+def test_action_target_hook_invalid_index_preserves_pending_and_error_type(
+    six_joint_backlash_env: Any,
+) -> None:
+    _env, robot, _wrappers, stages = six_joint_backlash_env
+    robot.reset()
+    invalid_joint_ids = torch.tensor([1.5], device=DEVICE)  # float indices are invalid
+    pos = torch.zeros((4, 1), device=DEVICE)
+    try:
+        probe = torch.zeros_like(robot._data.joint_pos_target)
+        probe[slice(None), invalid_joint_ids] = 0.0
+    except Exception as ref_exc:  # noqa: BLE001
+        expected_exc_type = type(ref_exc)
+    else:  # pragma: no cover
+        raise AssertionError("reference indexing unexpectedly succeeded")
+    with pytest.raises(expected_exc_type):
+        robot.set_joint_position_target(pos, joint_ids=invalid_joint_ids)
+    for stage in stages.values():
+        assert stage.pending_action.all()
