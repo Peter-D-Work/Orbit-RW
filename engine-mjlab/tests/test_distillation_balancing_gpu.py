@@ -73,6 +73,8 @@ def _run(tmp_path: Path, hyperparameters: dict | None = None, *, iterations: int
                 self.alg.desired_kl = 1e-12  # every mini-batch exceeds 2x the target, so PPO divides its LR
 
         module.MjlabOnPolicyRunner = _Runner
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
     restore = _force_rare_routing() if rare else (lambda: None)
     try:
         result = DistillationAdapter().train(
@@ -94,6 +96,7 @@ def _state(result: dict) -> dict:
 
 
 def test_explicit_default_modes_are_bit_identical_to_a_run_without_the_new_fields(tmp_path: Path) -> None:
+    _run(tmp_path / "warmup", None, iterations=1, rare=False)  # the first run in a process differs (kernel/graph warmup)
     result_a, rows_a, out_a = _run(tmp_path / "a", None, iterations=4, rare=False)
     result_b, rows_b, out_b = _run(
         tmp_path / "b",
