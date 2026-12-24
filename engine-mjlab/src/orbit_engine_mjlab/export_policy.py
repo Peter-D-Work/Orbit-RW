@@ -25,6 +25,7 @@ import numpy as np
 
 from orbit_engine_mjlab.deployment_adapter import (
     DEPLOYMENT_EXTENSIONS_KEY,
+    PROTECTED_EXPORT_FILES,
     DeploymentAdapterError,
     parse_deployment_adapter_spec,
     run_configured_deployment_adapter,
@@ -247,6 +248,77 @@ def _compare_pt_onnx(
     )
 
 
+def _snapshot_output_tree(output_dir: Path) -> tuple[set[str], set[str]]:
+    root = output_dir.resolve()
+    files: set[str] = set()
+    dirs: set[str] = set()
+    try:
+        entries = list(root.rglob("*"))
+    except OSError:
+        return files, dirs
+    for path in entries:
+        try:
+            rel = path.relative_to(root).as_posix()
+        except ValueError:
+            continue
+        if path.is_dir() and not path.is_symlink():
+            dirs.add(rel)
+        else:
+            files.add(rel)
+    return files, dirs
+
+
+def _cleanup_failed_deployment(
+    output_dir: Path,
+    manifest_path: Path,
+    before_files: set[str],
+    before_dirs: set[str],
+) -> None:
+    """Remove adapter-created files/dirs and invalidate the base manifest.
+
+    Never removes pre-existing core artifacts (policy.onnx / policy.pt) or any
+    file that existed before the adapter ran.
+    """
+    root = output_dir.resolve()
+    try:
+        entries = list(root.rglob("*"))
+    except OSError:
+        entries = []
+    for path in entries:
+        if path.is_dir() and not path.is_symlink():
+            continue
+        try:
+            rel = path.relative_to(root).as_posix()
+        except ValueError:
+            continue
+        if rel in before_files or rel in PROTECTED_EXPORT_FILES:
+            continue
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    for path in sorted(
+        (p for p in entries if p.is_dir() and not p.is_symlink()),
+        key=lambda item: len(item.parts),
+        reverse=True,
+    ):
+        try:
+            rel = path.relative_to(root).as_posix()
+        except ValueError:
+            continue
+        if rel in before_dirs:
+            continue
+        try:
+            path.rmdir()
+        except OSError:
+            pass
+    try:
+        if manifest_path.is_file() or manifest_path.is_symlink():
+            manifest_path.unlink()
+    except OSError:
+        pass
+
+
 def _apply_deployment_adapter(
     *,
     raw: dict[str, Any],
@@ -255,21 +327,29 @@ def _apply_deployment_adapter(
     manifest_path: Path,
     onnx_path: Path,
     task_revision: dict[str, Any],
-    workspace_root: Path | None = None,
+    workspace_root: Path,
 ) -> dict[str, Any] | None:
     """Run the configured deployment adapter and atomically extend manifest.json.
 
     Returns ``None`` (and leaves ``manifest.json`` byte-identical in shape) when no
-    ``deployment_adapter`` is configured.
+    ``deployment_adapter`` is configured. On adapter failure, adapter-created
+    files and the base ``manifest.json`` are removed so a partial export cannot
+    be mistaken for a successful one (pre-existing policy.onnx / policy.pt are
+    never touched).
     """
-    extension = run_configured_deployment_adapter(
-        spec_raw=raw.get("deployment_adapter"),
-        workspace_root=workspace_root,
-        output_dir=output_dir,
-        manifest=manifest,
-        onnx_path=onnx_path,
-        task_revision=task_revision,
-    )
+    before_files, before_dirs = _snapshot_output_tree(output_dir)
+    try:
+        extension = run_configured_deployment_adapter(
+            spec_raw=raw.get("deployment_adapter"),
+            workspace_root=workspace_root,
+            output_dir=output_dir,
+            manifest=manifest,
+            onnx_path=onnx_path,
+            task_revision=task_revision,
+        )
+    except DeploymentAdapterError:
+        _cleanup_failed_deployment(output_dir, manifest_path, before_files, before_dirs)
+        raise
     if extension is None:
         return None
     extended = dict(manifest)

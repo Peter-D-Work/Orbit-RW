@@ -140,7 +140,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--deployment-adapter",
         default=None,
-        help="Optional adapter name or JSON object (or @file.json) for deployment extensions",
+        help=(
+            "Optional deployment adapter name or JSON object "
+            '{"name": ..., "config": {...}} (or @file.json); named subprocess '
+            "adapters are configured server-side"
+        ),
     )
 
     p = sub.add_parser("get-export", aliases=["get_export"])

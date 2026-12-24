@@ -1,8 +1,14 @@
 """Pure configuration validation for deployment export adapters (ORW-62).
 
-Control-plane only: mirrors the engine-mjlab adapter config contract without
-importing torch / mjlab / warp or the engine package. Invalid configurations are
-rejected at API time, before any export job is launched.
+Control-plane only: mirrors the engine-mjlab adapter request contract without
+importing torch / mjlab / warp or the engine package.
+
+Requests (API / MCP / CLI / export spec) may only reference an adapter by safe
+name plus an optional JSON ``config`` object. Request-supplied subprocess
+commands are rejected. Named subprocess adapters are configured server-side in
+``<workspace_root>/deployment_adapters.json`` (or the file named by the
+``ORBIT_DEPLOYMENT_ADAPTER_ALLOWLIST`` environment variable); that file is the
+trust boundary for external processes and must not be writable through the API.
 """
 
 from __future__ import annotations
@@ -10,7 +16,9 @@ from __future__ import annotations
 import copy
 import json
 import math
+import os
 import re
+import shutil
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -21,15 +29,22 @@ DEFAULT_SUBPROCESS_TIMEOUT_S = 60.0
 MAX_SUBPROCESS_TIMEOUT_S = 600.0
 MAX_COMMAND_ARGS = 64
 MAX_COMMAND_ARG_LENGTH = 1024
-_ALLOWED_SPEC_KEYS: frozenset[str] = frozenset(
-    {"kind", "name", "entry_point", "command", "timeout_seconds", "config"}
-)
-_ADAPTER_KINDS: frozenset[str] = frozenset(
-    {"auto", "registered", "entry_point", "subprocess"}
+MAX_ALLOWLIST_ENTRIES = 256
+MAX_ENV_ALLOW_ENTRIES = 64
+DEPLOYMENT_ADAPTER_ALLOWLIST_ENV = "ORBIT_DEPLOYMENT_ADAPTER_ALLOWLIST"
+DEPLOYMENT_ADAPTER_ALLOWLIST_FILENAME = "deployment_adapters.json"
+_ALLOWED_REQUEST_KEYS: frozenset[str] = frozenset({"name", "config"})
+_ALLOWED_ALLOWLIST_ENTRY_KEYS: frozenset[str] = frozenset(
+    {"command", "timeout_seconds", "env_allow"}
 )
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SCRIPT_SUFFIXES: frozenset[str] = frozenset(
     {".py", ".sh", ".bash", ".js", ".mjs", ".cjs", ".rb", ".pl", ".ps1"}
+)
+_REQUEST_COMMAND_MESSAGE = (
+    "request-supplied subprocess commands are not allowed; reference a named "
+    "adapter from the server-side allowlist (deployment_adapters.json)"
 )
 
 
@@ -88,8 +103,35 @@ def _validate_config_value(raw: Any) -> dict[str, Any]:
     return config
 
 
-def _validate_command_element(idx: int, item: Any) -> str:
-    field_name = f"deployment_adapter.command[{idx}]"
+def _validate_env_allow(raw: Any, *, adapter_name: str) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise DeploymentAdapterConfigError(
+            f"allowlist entry '{adapter_name}'.env_allow must be a list of env var names"
+        )
+    if len(raw) > MAX_ENV_ALLOW_ENTRIES:
+        raise DeploymentAdapterConfigError(
+            f"allowlist entry '{adapter_name}'.env_allow has too many entries"
+        )
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or len(item) > 128 or not _ENV_NAME_RE.match(item):
+            raise DeploymentAdapterConfigError(
+                f"allowlist entry '{adapter_name}'.env_allow contains an invalid env var name"
+            )
+        if item in seen:
+            raise DeploymentAdapterConfigError(
+                f"allowlist entry '{adapter_name}'.env_allow contains duplicate '{item}'"
+            )
+        seen.add(item)
+        out.append(item)
+    return out
+
+
+def _validate_command_element(idx: int, item: Any, *, adapter_name: str) -> str:
+    field_name = f"allowlist entry '{adapter_name}'.command[{idx}]"
     if not isinstance(item, str) or not item.strip():
         raise DeploymentAdapterConfigError(f"{field_name} must be a non-empty string")
     if (
@@ -98,40 +140,46 @@ def _validate_command_element(idx: int, item: Any) -> str:
         or "\n" in item
         or "\r" in item
     ):
-        raise DeploymentAdapterConfigError(
-            f"{field_name} contains forbidden control characters"
-        )
+        raise DeploymentAdapterConfigError(f"{field_name} contains forbidden control characters")
     if _has_traversal_segment(item):
-        raise DeploymentAdapterConfigError(
-            f"{field_name} must not contain '..' path segments"
-        )
+        raise DeploymentAdapterConfigError(f"{field_name} must not contain '..' path segments")
     return item
 
 
-def _validate_subprocess_command(raw: Any, *, workspace_root: Path) -> list[str]:
+def _validate_subprocess_command(
+    raw: Any, *, adapter_name: str, workspace_root: Path
+) -> list[str]:
     if not isinstance(raw, (list, tuple)) or not raw:
         raise DeploymentAdapterConfigError(
-            "deployment_adapter.command must be a non-empty argv list"
+            f"allowlist entry '{adapter_name}'.command must be a non-empty argv list"
         )
     if len(raw) > MAX_COMMAND_ARGS:
         raise DeploymentAdapterConfigError(
-            f"deployment_adapter.command must have at most {MAX_COMMAND_ARGS} entries"
+            f"allowlist entry '{adapter_name}'.command must have at most {MAX_COMMAND_ARGS} entries"
         )
     root = workspace_root.expanduser().resolve()
     out: list[str] = []
     for idx, item in enumerate(raw):
-        value = _validate_command_element(idx, item)
+        value = _validate_command_element(idx, item, adapter_name=adapter_name)
         if idx == 0:
             if "/" in value or "\\" in value:
                 exe = Path(value)
                 if not exe.is_absolute():
                     raise DeploymentAdapterConfigError(
-                        "deployment_adapter.command[0] path must be absolute"
+                        f"allowlist entry '{adapter_name}'.command[0] path must be absolute"
                     )
                 if not exe.is_file():
                     raise DeploymentAdapterConfigError(
-                        f"deployment_adapter.command[0] executable missing: {exe}"
+                        f"allowlist entry '{adapter_name}'.command[0] executable missing: {exe}"
                     )
+                if not os.access(exe, os.X_OK):
+                    raise DeploymentAdapterConfigError(
+                        f"allowlist entry '{adapter_name}'.command[0] is not executable: {exe}"
+                    )
+            elif shutil.which(value) is None:
+                raise DeploymentAdapterConfigError(
+                    f"allowlist entry '{adapter_name}'.command[0] not found on PATH: {value}"
+                )
             out.append(value)
             continue
         if value.startswith("-"):
@@ -146,14 +194,100 @@ def _validate_subprocess_command(raw: Any, *, workspace_root: Path) -> list[str]
                 resolved.relative_to(root)
             except ValueError as exc:
                 raise DeploymentAdapterConfigError(
-                    f"adapter script escapes workspace root: {value}"
+                    f"allowlist entry '{adapter_name}' script escapes workspace root: {value}"
                 ) from exc
             if not resolved.is_file():
-                raise DeploymentAdapterConfigError(f"adapter script missing: {resolved}")
+                raise DeploymentAdapterConfigError(
+                    f"allowlist entry '{adapter_name}' script missing: {resolved}"
+                )
             out.append(str(resolved))
             continue
         out.append(value)
     return out
+
+
+def resolve_allowlist_path(workspace_root: Path) -> Path:
+    raw = os.environ.get(DEPLOYMENT_ADAPTER_ALLOWLIST_ENV)
+    if raw is not None and raw.strip():
+        candidate = Path(raw.strip()).expanduser()
+        if not candidate.is_absolute():
+            candidate = workspace_root / candidate
+        return candidate.resolve()
+    return (workspace_root / DEPLOYMENT_ADAPTER_ALLOWLIST_FILENAME).resolve()
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise DeploymentAdapterConfigError(
+                f"deployment adapter allowlist contains duplicate key: {key}"
+            )
+        out[key] = value
+    return out
+
+
+def load_subprocess_allowlist(workspace_root: Path) -> dict[str, dict[str, Any]]:
+    """Load and strictly validate the server-side named subprocess allowlist."""
+    path = resolve_allowlist_path(workspace_root)
+    if not path.exists():
+        return {}
+    if not path.is_file():
+        raise DeploymentAdapterConfigError(
+            f"deployment adapter allowlist is not a regular file: {path}"
+        )
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise DeploymentAdapterConfigError(
+            f"unable to read deployment adapter allowlist: {path}: {exc}"
+        ) from exc
+    try:
+        raw = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
+    except DeploymentAdapterConfigError:
+        raise
+    except json.JSONDecodeError as exc:
+        raise DeploymentAdapterConfigError(
+            f"deployment adapter allowlist is not valid JSON: {path}: {exc}"
+        ) from exc
+    if not isinstance(raw, Mapping):
+        raise DeploymentAdapterConfigError(
+            "deployment adapter allowlist root must be a JSON object mapping adapter names to entries"
+        )
+    if len(raw) > MAX_ALLOWLIST_ENTRIES:
+        raise DeploymentAdapterConfigError(
+            f"deployment adapter allowlist has more than {MAX_ALLOWLIST_ENTRIES} entries"
+        )
+    entries: dict[str, dict[str, Any]] = {}
+    for name, entry in raw.items():
+        safe_name = _validate_name(name)
+        if not isinstance(entry, Mapping):
+            raise DeploymentAdapterConfigError(
+                f"allowlist entry '{safe_name}' must be an object"
+            )
+        unknown = sorted(set(entry.keys()) - _ALLOWED_ALLOWLIST_ENTRY_KEYS)
+        if unknown:
+            raise DeploymentAdapterConfigError(
+                f"allowlist entry '{safe_name}' has unsupported keys: "
+                + ", ".join(map(str, unknown))
+            )
+        if entry.get("command") is None:
+            raise DeploymentAdapterConfigError(
+                f"allowlist entry '{safe_name}'.command is required"
+            )
+        command = _validate_subprocess_command(
+            entry.get("command"), adapter_name=safe_name, workspace_root=workspace_root
+        )
+        timeout_seconds = _validate_timeout(
+            entry.get("timeout_seconds", DEFAULT_SUBPROCESS_TIMEOUT_S)
+        )
+        env_allow = _validate_env_allow(entry.get("env_allow"), adapter_name=safe_name)
+        entries[safe_name] = {
+            "command": command,
+            "timeout_seconds": timeout_seconds,
+            "env_allow": env_allow,
+        }
+    return entries
 
 
 def validate_deployment_adapter_config(
@@ -163,82 +297,46 @@ def validate_deployment_adapter_config(
 ) -> dict[str, Any] | None:
     """Validate and normalize a request ``deployment_adapter`` payload.
 
-    Returns ``None`` when unset so callers omit the field entirely from export
-    specs and responses (legacy export payloads stay byte-identical).
+    Only ``name`` and optional ``config`` are accepted. Returns ``None`` when
+    unset so callers omit the field entirely from export specs and responses.
     """
     if raw is None:
         return None
     if isinstance(raw, str):
-        return {"kind": "auto", "name": _validate_name(raw)}
-    if not isinstance(raw, Mapping):
-        raise DeploymentAdapterConfigError(
-            "deployment_adapter must be an adapter name string or an object"
-        )
-    unknown_keys = sorted(set(raw.keys()) - _ALLOWED_SPEC_KEYS)
-    if unknown_keys:
-        raise DeploymentAdapterConfigError(
-            "deployment_adapter has unsupported keys: " + ", ".join(map(str, unknown_keys))
-        )
-
-    config = _validate_config_value(raw.get("config"))
-    timeout_seconds = _validate_timeout(
-        raw.get("timeout_seconds", DEFAULT_SUBPROCESS_TIMEOUT_S)
-    )
-    raw_kind = raw.get("kind")
-    if raw_kind is None:
-        kind = "subprocess" if raw.get("command") is not None else "auto"
-    elif isinstance(raw_kind, str) and raw_kind in _ADAPTER_KINDS:
-        kind = raw_kind
+        name = _validate_name(raw)
+        config: dict[str, Any] = {}
+    elif isinstance(raw, Mapping):
+        if "command" in raw:
+            raise DeploymentAdapterConfigError(_REQUEST_COMMAND_MESSAGE)
+        unknown_keys = sorted(set(raw.keys()) - _ALLOWED_REQUEST_KEYS)
+        if unknown_keys:
+            raise DeploymentAdapterConfigError(
+                "deployment_adapter only accepts 'name' and 'config'; named subprocess "
+                "adapters are configured server-side in deployment_adapters.json "
+                "(unsupported keys: " + ", ".join(map(str, unknown_keys)) + ")"
+            )
+        name = _validate_name(raw.get("name"))
+        config = _validate_config_value(raw.get("config"))
     else:
         raise DeploymentAdapterConfigError(
-            "deployment_adapter.kind must be one of: auto, registered, entry_point, subprocess"
+            "deployment_adapter must be an adapter name string or an object "
+            "with 'name' and optional 'config'"
         )
-
-    name_value = raw.get("name")
-    entry_point_value = raw.get("entry_point")
-    if entry_point_value is not None:
-        if name_value is not None and name_value != entry_point_value:
-            raise DeploymentAdapterConfigError(
-                "deployment_adapter.name and entry_point disagree"
-            )
-        name_value = entry_point_value
-    command_raw = raw.get("command")
-
-    if kind == "subprocess":
-        if name_value is not None:
-            raise DeploymentAdapterConfigError(
-                "deployment_adapter.name is not allowed for subprocess adapters"
-            )
-        if command_raw is None:
-            raise DeploymentAdapterConfigError(
-                "deployment_adapter.command is required for subprocess adapters"
-            )
-        command = _validate_subprocess_command(command_raw, workspace_root=workspace_root)
-        return {
-            "kind": "subprocess",
-            "command": command,
-            "timeout_seconds": timeout_seconds,
-            "config": config,
-        }
-
-    if command_raw is not None:
-        raise DeploymentAdapterConfigError(
-            "deployment_adapter.command is only allowed for subprocess adapters"
-        )
-    if name_value is None:
-        raise DeploymentAdapterConfigError(
-            "deployment_adapter.name is required for Python adapters"
-        )
-    return {
-        "kind": kind,
-        "name": _validate_name(name_value),
-        "timeout_seconds": timeout_seconds,
-        "config": config,
-    }
+    # Strictly validate any server-side allowlist file present in the workspace
+    # so malformed allowlists fail before an export job is launched.
+    load_subprocess_allowlist(workspace_root)
+    normalized: dict[str, Any] = {"name": name}
+    if config:
+        normalized["config"] = config
+    return normalized
 
 
 __all__ = [
     "DEFAULT_SUBPROCESS_TIMEOUT_S",
+    "DEPLOYMENT_ADAPTER_ALLOWLIST_ENV",
+    "DEPLOYMENT_ADAPTER_ALLOWLIST_FILENAME",
     "MAX_SUBPROCESS_TIMEOUT_S",
+    "load_subprocess_allowlist",
+    "resolve_allowlist_path",
     "validate_deployment_adapter_config",
 ]

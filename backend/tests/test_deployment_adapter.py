@@ -203,39 +203,30 @@ def _base_manifest(task_revision: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+REQUEST_SIDE_COMMAND_PAYLOADS: list[Any] = [
+    {"kind": "subprocess", "command": ["/bin/sh", "-c", "id"]},
+    {"command": ["/usr/bin/python3", "-c", "print(1)"]},
+    {"command": ["/bin/cat", "/etc/passwd"]},
+    {"kind": "registered", "name": "mock-adapter"},
+    {"name": "mock-adapter", "timeout_seconds": 5},
+    {"name": "mock-adapter", "entry_point": "mock-adapter"},
+]
+
+
 def test_validate_deployment_adapter_config_normalizes_and_rejects(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
-    script = workspace / "adapters" / "mock_adapter.py"
-    script.parent.mkdir(parents=True)
-    script.write_text("print('{}')\n", encoding="utf-8")
-    outside = tmp_path / "outside.py"
-    outside.write_text("print('{}')\n", encoding="utf-8")
+    workspace.mkdir()
 
     assert validate_deployment_adapter_config(None, workspace_root=workspace) is None
     assert validate_deployment_adapter_config("mock-adapter", workspace_root=workspace) == {
-        "kind": "auto",
-        "name": "mock-adapter",
+        "name": "mock-adapter"
     }
-    registered = validate_deployment_adapter_config(
-        {"kind": "registered", "name": "mock.v1", "config": {"k": 1}},
-        workspace_root=workspace,
-    )
-    assert registered == {
-        "kind": "registered",
-        "name": "mock.v1",
-        "timeout_seconds": 60.0,
-        "config": {"k": 1},
-    }
-    subprocess_cfg = validate_deployment_adapter_config(
-        {"command": [sys.executable, "adapters/mock_adapter.py"], "timeout_seconds": 5},
-        workspace_root=workspace,
-    )
-    assert subprocess_cfg == {
-        "kind": "subprocess",
-        "command": [sys.executable, str(script.resolve())],
-        "timeout_seconds": 5.0,
-        "config": {},
-    }
+    assert validate_deployment_adapter_config(
+        {"name": "mock.v1", "config": {"k": 1}}, workspace_root=workspace
+    ) == {"name": "mock.v1", "config": {"k": 1}}
+    assert validate_deployment_adapter_config(
+        {"name": "mock.v1"}, workspace_root=workspace
+    ) == {"name": "mock.v1"}
 
     invalid_payloads: list[Any] = [
         "../escape",
@@ -244,28 +235,75 @@ def test_validate_deployment_adapter_config_normalizes_and_rejects(tmp_path: Pat
         "x..y",
         "-bad",
         "bad name",
-        {"kind": "bogus", "name": "ok"},
+        {"name": "../evil"},
         {"name": "ok", "unknown": True},
-        {"kind": "subprocess"},
-        {"kind": "subprocess", "command": []},
-        {"kind": "subprocess", "command": [sys.executable, "../outside.py"]},
-        {"kind": "subprocess", "command": [sys.executable, str(outside)]},
-        {"kind": "subprocess", "name": "x", "command": [sys.executable]},
-        {"kind": "registered"},
-        {"kind": "registered", "name": "ok", "command": [sys.executable]},
-        {"name": "ok", "timeout_seconds": 0},
-        {"name": "ok", "timeout_seconds": float("inf")},
-        {"name": "ok", "timeout_seconds": True},
-        {"name": "ok", "timeout_seconds": 10_000},
         {"name": "ok", "config": ["bad"]},
         {"name": "ok", "config": {"bad": float("nan")}},
-        {"name": "ok", "entry_point": "other"},
+        {"name": "ok", "timeout_seconds": 5},
         123,
     ]
     for payload in invalid_payloads:
         with pytest.raises(DeploymentAdapterConfigError) as excinfo:
             validate_deployment_adapter_config(payload, workspace_root=workspace)
         assert excinfo.value.code == "EXPORT_ADAPTER_INVALID_CONFIG", payload
+
+    # Parity with engine parser: request-supplied argv is never accepted.
+    for payload in REQUEST_SIDE_COMMAND_PAYLOADS:
+        with pytest.raises(DeploymentAdapterConfigError) as excinfo:
+            validate_deployment_adapter_config(payload, workspace_root=workspace)
+        assert excinfo.value.code == "EXPORT_ADAPTER_INVALID_CONFIG", payload
+        if isinstance(payload, dict) and "command" in payload:
+            assert "allowlist" in str(excinfo.value)
+
+
+def test_validate_deployment_adapter_config_checks_allowlist_file(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    script = workspace / "adapters" / "mock_adapter.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("print('{}')\n", encoding="utf-8")
+    allowlist = workspace / "deployment_adapters.json"
+    allowlist.write_text(
+        json.dumps(
+            {
+                "named-subprocess": {
+                    "command": [sys.executable, "adapters/mock_adapter.py"],
+                    "timeout_seconds": 12,
+                    "env_allow": ["MOCK_FLAG"],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert validate_deployment_adapter_config(
+        {"name": "named-subprocess", "config": {"k": 1}}, workspace_root=workspace
+    ) == {"name": "named-subprocess", "config": {"k": 1}}
+
+    outside = tmp_path / "outside.py"
+    outside.write_text("print('{}')\n", encoding="utf-8")
+    invalid_allowlists: list[Any] = [
+        "{not json",
+        "[]",
+        {"bad/name": {"command": [sys.executable]}},
+        {"x": "not-an-object"},
+        {"x": {"command": [sys.executable, "adapters/missing.py"]}},
+        {"x": {"command": ["definitely-not-a-real-binary-xyz"]}},
+        {"x": {"command": [sys.executable, str(outside)]}},
+        {"x": {"command": [sys.executable], "extra": 1}},
+        {"x": {"command": [sys.executable], "timeout_seconds": 0}},
+        {"x": {"command": [sys.executable], "env_allow": ["bad-name"]}},
+        {"x": {"command": [sys.executable], "env_allow": "PATH"}},
+        {"x": {"command": [sys.executable], "env_allow": ["PATH", "PATH"]}},
+        '{"x": {"command": ["/bin/sh"]}, "x": {"command": ["/bin/sh"]}}',
+    ]
+    for content in invalid_allowlists:
+        if isinstance(content, str):
+            allowlist.write_text(content, encoding="utf-8")
+        else:
+            allowlist.write_text(json.dumps(content), encoding="utf-8")
+        with pytest.raises(DeploymentAdapterConfigError) as excinfo:
+            validate_deployment_adapter_config("any-name", workspace_root=workspace)
+        assert excinfo.value.code == "EXPORT_ADAPTER_INVALID_CONFIG", content
 
 
 def _manifest_with_extension(**overrides: Any) -> dict[str, Any]:
@@ -336,9 +374,24 @@ def test_manifest_deployment_extensions_validation() -> None:
             generated_files=[{"name": "../escape.json", "sha256": "c" * 64, "size_bytes": 1}]
         )
     )
+    for protected in ("policy.onnx", "bundle.zip", "export_spec.json"):
+        assert validate_manifest(
+            _manifest_with_extension(
+                generated_files=[{"name": protected, "sha256": "c" * 64, "size_bytes": 1}]
+            )
+        )
     assert validate_manifest(
         _manifest_with_extension(
-            generated_files=[{"name": "policy.onnx", "sha256": "c" * 64, "size_bytes": 1}]
+            generated_files=[
+                {"name": "x" * 513, "sha256": "c" * 64, "size_bytes": 1}
+            ]
+        )
+    )
+    assert validate_manifest(
+        _manifest_with_extension(
+            generated_files=[
+                {"name": "x" * 256 + ".txt", "sha256": "c" * 64, "size_bytes": 1}
+            ]
         )
     )
     assert validate_manifest(
@@ -361,7 +414,12 @@ def test_manifest_deployment_extensions_validation() -> None:
     )
 
 
-def _write_fake_export_worker(workspace: Path, task_revision: dict[str, Any]) -> Path:
+def _write_fake_export_worker(
+    workspace: Path,
+    task_revision: dict[str, Any],
+    *,
+    corrupt_hash: str | None = None,
+) -> Path:
     script = workspace / "adapters" / "fake_export.py"
     script.parent.mkdir(parents=True, exist_ok=True)
     base_manifest = json.dumps(_base_manifest(_task_revision("trev_placeholder")))
@@ -380,7 +438,7 @@ manifest["task_revision_id"] = spec["task_revision"]["id"]
 manifest["task_revision"] = spec["task_revision"]
 content = json.dumps({{
     "task_id": spec["task_revision"]["task_id"],
-    "adapter_config": spec.get("deployment_adapter", {{}}).get("config"),
+    "adapter_config": (spec.get("deployment_adapter") or {{}}).get("config"),
 }}).encode("utf-8")
 target = out / "deployment" / "contract.json"
 target.parent.mkdir(parents=True, exist_ok=True)
@@ -396,8 +454,17 @@ manifest["deployment_extensions"] = {{
     "preflight": {{"passed": True, "checks": [{{"name": "contract", "ok": True}}], "errors": []}},
     "metadata": {{"runtime": "mock"}},
 }}
-(out / "policy.onnx").write_bytes(b"onnx")
-(out / "policy.pt").write_bytes(Path(spec["checkpoint_path"]).read_bytes())
+onnx_bytes = b"onnx"
+pt_bytes = Path(spec["checkpoint_path"]).read_bytes()
+(out / "policy.onnx").write_bytes(onnx_bytes)
+(out / "policy.pt").write_bytes(pt_bytes)
+manifest["files"] = {{
+    "policy.onnx": {{"name": "policy.onnx", "sha256": hashlib.sha256(onnx_bytes).hexdigest(), "size_bytes": len(onnx_bytes)}},
+    "policy.pt": {{"name": "policy.pt", "sha256": hashlib.sha256(pt_bytes).hexdigest(), "size_bytes": len(pt_bytes)}},
+}}
+CORRUPT = {corrupt_hash!r}
+if CORRUPT:
+    manifest["files"][CORRUPT]["sha256"] = "0" * 64
 (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\\n", encoding="utf-8")
 (out / "result.json").write_text(json.dumps({{"ok": True, "max_abs_error": 1e-6}}), encoding="utf-8")
 print(json.dumps({{"ok": True}}))
@@ -417,6 +484,17 @@ def test_export_api_with_deployment_adapter_persists_and_returns_outputs(client)
     ids = _seed_checkpoint(client)
     task = _task_revision(ids["task_revision_id"])
     script = _write_fake_export_worker(workspace, task)
+    (workspace / "deployment_adapters.json").write_text(
+        json.dumps(
+            {
+                "named-subprocess": {
+                    "command": [sys.executable, "adapters/fake_export.py"],
+                    "timeout_seconds": 20,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
     captured: dict[str, Any] = {}
 
     def _argv(self, *, module: str, spec_path: Path, output_dir: Path) -> list[str]:  # noqa: ANN001
@@ -431,18 +509,17 @@ def test_export_api_with_deployment_adapter_persists_and_returns_outputs(client)
             json={
                 "prefer_gpu": False,
                 "deployment_adapter": {
-                    "kind": "subprocess",
-                    "command": [sys.executable, str(script)],
-                    "timeout_seconds": 20,
+                    "name": "named-subprocess",
                     "config": {"flavor": "test"},
                 },
             },
         )
         assert response.status_code == 201, response.text
         export_id = response.json()["id"]
-        assert captured["spec"]["deployment_adapter"]["kind"] == "subprocess"
-        assert captured["spec"]["deployment_adapter"]["config"] == {"flavor": "test"}
-        assert captured["spec"]["deployment_adapter"]["command"] == [sys.executable, str(script.resolve())]
+        assert captured["spec"]["deployment_adapter"] == {
+            "name": "named-subprocess",
+            "config": {"flavor": "test"},
+        }
 
         result = _wait_status(
             lambda: client.get(f"/api/v1/exports/{export_id}").json(),
@@ -492,18 +569,20 @@ def test_export_api_with_deployment_adapter_persists_and_returns_outputs(client)
         service_mod.EvaluationService._build_engine_argv = original  # type: ignore[method-assign]
 
 
-def test_export_api_rejects_invalid_adapter_config(client) -> None:  # type: ignore[no-untyped-def]
+@pytest.mark.parametrize("payload", REQUEST_SIDE_COMMAND_PAYLOADS)
+def test_export_api_rejects_request_supplied_command(client, payload: Any) -> None:  # type: ignore[no-untyped-def]
     workspace = client.app.state.settings.workspace
     workspace.mkdir(parents=True, exist_ok=True)
     ids = _seed_checkpoint(client)
     response = client.post(
         f"/api/v1/checkpoints/{ids['checkpoint_id']}/exports",
-        json={"prefer_gpu": False, "deployment_adapter": {"kind": "subprocess", "command": ["python", "../escape.py"]}},
+        json={"prefer_gpu": False, "deployment_adapter": payload},
     )
     assert response.status_code == 400, response.text
     body = response.json()
     assert body["error"]["code"] == "EXPORT_ADAPTER_INVALID_CONFIG"
-    assert ".." in body["error"]["message"]
+    if isinstance(payload, dict) and "command" in payload:
+        assert "allowlist" in body["error"]["message"]
 
 
 def test_export_api_maps_adapter_preflight_failure_to_structured_error(client) -> None:  # type: ignore[no-untyped-def]
@@ -547,7 +626,7 @@ sys.exit(6)
             f"/api/v1/checkpoints/{ids['checkpoint_id']}/exports",
             json={
                 "prefer_gpu": False,
-                "deployment_adapter": {"kind": "subprocess", "command": [sys.executable, str(script)]},
+                "deployment_adapter": "failing-adapter",
             },
         )
         assert response.status_code == 201, response.text
@@ -567,6 +646,38 @@ sys.exit(6)
         service_mod.EvaluationService._build_engine_argv = original  # type: ignore[method-assign]
 
 
+@pytest.mark.parametrize("corrupt", ["policy.onnx", "policy.pt"])
+def test_finalize_rejects_core_artifact_hash_mismatch(client, corrupt: str) -> None:  # type: ignore[no-untyped-def]
+    from orbit_backend.evaluation import service as service_mod
+
+    workspace = client.app.state.settings.workspace
+    workspace.mkdir(parents=True, exist_ok=True)
+    ids = _seed_checkpoint(client)
+    script = _write_fake_export_worker(
+        workspace, _task_revision(ids["task_revision_id"]), corrupt_hash=corrupt
+    )
+
+    def _argv(self, *, module: str, spec_path: Path, output_dir: Path) -> list[str]:  # noqa: ANN001
+        return [sys.executable, str(script), "--spec", str(spec_path), "--output-dir", str(output_dir)]
+
+    original = service_mod.EvaluationService._build_engine_argv
+    service_mod.EvaluationService._build_engine_argv = _argv  # type: ignore[method-assign]
+    try:
+        response = client.post(
+            f"/api/v1/checkpoints/{ids['checkpoint_id']}/exports",
+            json={"prefer_gpu": False},
+        )
+        assert response.status_code == 201, response.text
+        export_id = response.json()["id"]
+        result = _wait_status(
+            lambda: client.get(f"/api/v1/exports/{export_id}").json(),
+            want="failed",
+        )
+        assert f"export file hash mismatch: {corrupt}" in result["error"]
+    finally:
+        service_mod.EvaluationService._build_engine_argv = original  # type: ignore[method-assign]
+
+
 def test_cli_export_policy_forwards_deployment_adapter() -> None:
     captured: dict[str, Any] = {}
 
@@ -581,7 +692,7 @@ def test_cli_export_policy_forwards_deployment_adapter() -> None:
 
     client = _RecorderClient()
     out = io.StringIO()
-    adapter_cfg = {"kind": "registered", "name": "mock-adapter", "config": {"k": 1}}
+    adapter_cfg = {"name": "mock-adapter", "config": {"k": 1}}
     assert (
         run_cli(
             [

@@ -214,15 +214,54 @@ def test_real_checkpoint_eval_and_onnx_export(tmp_path: Path) -> None:
         "seed": 0,
         "num_envs": 1,
         "max_iterations": 1,
-        "deployment_adapter": {
-            "kind": "registered",
-            "name": "gpu-mock-deployment",
-            "config": {"flavor": "gpu-smoke"},
-        },
     }
     export_spec_path = export_out / "export_spec.json"
     export_spec_path.write_text(json.dumps(export_spec, indent=2) + "\n", encoding="utf-8")
     smoke_export, raw_export = _load_export_as_smoke(export_spec_path)
+    export_result = run_export(smoke=smoke_export, raw=raw_export, output_dir=export_out)
+
+    assert export_result["ok"] is True
+    assert float(export_result["max_abs_error"]) < 1e-5
+    assert "deployment_extensions" not in export_result
+    assert (export_out / "policy.onnx").is_file()
+    assert (export_out / "policy.pt").is_file()
+    manifest = json.loads((export_out / "manifest.json").read_text(encoding="utf-8"))
+    assert "balance_config" not in manifest["task_revision"]
+    assert "deployment_extensions" not in manifest
+    assert manifest["consistency"]["passed"] is True
+    assert float(manifest["consistency"]["max_abs_error"]) < 1e-5
+
+    import onnxruntime as ort
+
+    session = ort.InferenceSession(str(export_out / "policy.onnx"), providers=["CPUExecutionProvider"])
+    onnx_input_dim = int(session.get_inputs()[0].shape[-1])
+    assert manifest["observation_dim"] == onnx_input_dim == 2
+    assert manifest["action_dim"] == 2
+    assert manifest["action_clip"] == {"a": {"shoulder": [-0.5, 0.5], "elbow": [-1.0, 1.0]}}
+    assert manifest["task_revision"]["actions"][0]["params"]["clip"] == {
+        "shoulder": [-0.5, 0.5],
+        "elbow": [-1.0, 1.0],
+    }
+
+    # Second export with a registered mock deployment adapter on the same
+    # checkpoint (CPU export path; keeps GPU usage small).
+    export_out_adapter = artifacts / "export_adapter"
+    export_out_adapter.mkdir()
+    ckpt_adapter = export_out_adapter / "checkpoint.pt"
+    shutil.copy2(checkpoint, ckpt_adapter)
+    adapter_spec = {
+        **export_spec,
+        "checkpoint_path": str(ckpt_adapter.resolve()),
+        "export_id": "xprt_gpu_smoke_adapter",
+        "output_dir": str(export_out_adapter.resolve()),
+        "deployment_adapter": {
+            "name": "gpu-mock-deployment",
+            "config": {"flavor": "gpu-smoke"},
+        },
+    }
+    adapter_spec_path = export_out_adapter / "export_spec.json"
+    adapter_spec_path.write_text(json.dumps(adapter_spec, indent=2) + "\n", encoding="utf-8")
+    smoke_adapter, raw_adapter = _load_export_as_smoke(adapter_spec_path)
     from orbit_engine_mjlab.deployment_adapter import (
         register_deployment_adapter,
         unregister_deployment_adapter,
@@ -257,34 +296,20 @@ def test_real_checkpoint_eval_and_onnx_export(tmp_path: Path) -> None:
 
     register_deployment_adapter("gpu-mock-deployment", _MockDeploymentAdapter)
     try:
-        export_result = run_export(smoke=smoke_export, raw=raw_export, output_dir=export_out)
+        adapter_export_result = run_export(
+            smoke=smoke_adapter, raw=raw_adapter, output_dir=export_out_adapter
+        )
     finally:
         unregister_deployment_adapter("gpu-mock-deployment")
 
-    assert export_result["ok"] is True
-    assert float(export_result["max_abs_error"]) < 1e-5
-    assert (export_out / "policy.onnx").is_file()
-    assert (export_out / "policy.pt").is_file()
-    manifest = json.loads((export_out / "manifest.json").read_text(encoding="utf-8"))
-    assert "balance_config" not in manifest["task_revision"]
-    assert manifest["consistency"]["passed"] is True
-    assert float(manifest["consistency"]["max_abs_error"]) < 1e-5
-
-    import onnxruntime as ort
-
-    session = ort.InferenceSession(str(export_out / "policy.onnx"), providers=["CPUExecutionProvider"])
-    onnx_input_dim = int(session.get_inputs()[0].shape[-1])
-    assert manifest["observation_dim"] == onnx_input_dim == 2
-    assert manifest["action_dim"] == 2
-    assert manifest["action_clip"] == {"a": {"shoulder": [-0.5, 0.5], "elbow": [-1.0, 1.0]}}
-    assert manifest["task_revision"]["actions"][0]["params"]["clip"] == {
-        "shoulder": [-0.5, 0.5],
-        "elbow": [-1.0, 1.0],
-    }
-    extension = manifest["deployment_extensions"]
+    assert adapter_export_result["ok"] is True
+    adapter_manifest = json.loads(
+        (export_out_adapter / "manifest.json").read_text(encoding="utf-8")
+    )
+    extension = adapter_manifest["deployment_extensions"]
     assert extension["adapter_id"] == "mock-deployment"
     assert extension["preflight"]["passed"] is True
-    exec_path = export_out / "deployment" / "execution.json"
+    exec_path = export_out_adapter / "deployment" / "execution.json"
     assert extension["generated_files"] == [
         {
             "name": "deployment/execution.json",
@@ -292,11 +317,11 @@ def test_real_checkpoint_eval_and_onnx_export(tmp_path: Path) -> None:
             "size_bytes": exec_path.stat().st_size,
         }
     ]
-    assert export_result["deployment_extensions"] == extension
+    assert adapter_export_result["deployment_extensions"] == extension
     exec_payload = json.loads(exec_path.read_text(encoding="utf-8"))
     assert exec_payload["task_id"] == "tsk_gpu_eval"
     assert exec_payload["control_dt"] == 0.02
-    assert exec_payload["action_clip"] == manifest["action_clip"]
+    assert exec_payload["action_clip"] == adapter_manifest["action_clip"]
     assert exec_payload["config"] == {"flavor": "gpu-smoke"}
 
 

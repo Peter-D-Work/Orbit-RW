@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import time
@@ -183,8 +184,16 @@ def _fake_export_worker(tmp_path: Path, *, task_revision: dict) -> Path:
         observation_dim=2,
         action_dim=2,
         files={
-            "policy.onnx": {"sha256": "a" * 64, "size_bytes": 4},
-            "policy.pt": {"sha256": "b" * 64, "size_bytes": 4},
+            "policy.onnx": {
+                "name": "policy.onnx",
+                "sha256": hashlib.sha256(b"onnx").hexdigest(),
+                "size_bytes": 4,
+            },
+            "policy.pt": {
+                "name": "policy.pt",
+                "sha256": hashlib.sha256(b"ptpt").hexdigest(),
+                "size_bytes": 4,
+            },
         },
         consistency={
             "max_abs_error": 1e-6,

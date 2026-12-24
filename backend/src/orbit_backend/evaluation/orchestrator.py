@@ -376,7 +376,8 @@ class EvaluationOrchestrator:
             if not path.is_file():
                 raise RuntimeError(f"export missing {path.name}")
 
-        manifest = json.loads(manifest_src.read_text(encoding="utf-8"))
+        manifest_bytes = manifest_src.read_bytes()
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
         problems = validate_manifest(manifest)
         if problems:
             raise RuntimeError("manifest invalid: " + "; ".join(problems))
@@ -387,6 +388,13 @@ class EvaluationOrchestrator:
                 f"PT/ONNX max_abs_error {max_err} exceeds {ONNX_MAX_ABS_ERROR_THRESHOLD}"
             )
 
+        onnx_bytes = onnx_src.read_bytes()
+        pt_bytes = pt_src.read_bytes()
+        for name, data in (("policy.onnx", onnx_bytes), ("policy.pt", pt_bytes)):
+            recorded = manifest["files"][name].get("sha256")
+            if hashlib.sha256(data).hexdigest() != recorded:
+                raise RuntimeError(f"export file hash mismatch: {name}")
+
         # Path containment: all registered paths must stay under project/exports/<id>/
         prefix = f"{project_id}/exports/{export_id}/"
         onnx_rel = prefix + "policy.onnx"
@@ -394,14 +402,14 @@ class EvaluationOrchestrator:
         manifest_rel = prefix + "manifest.json"
         bundle_rel = prefix + "bundle.zip"
 
-        onnx_stored = self._artifact_store.write_bytes_atomic(onnx_rel, onnx_src.read_bytes())
-        pt_stored = self._artifact_store.write_bytes_atomic(pt_rel, pt_src.read_bytes())
+        onnx_stored = self._artifact_store.write_bytes_atomic(onnx_rel, onnx_bytes)
+        pt_stored = self._artifact_store.write_bytes_atomic(pt_rel, pt_bytes)
         manifest_stored = self._artifact_store.write_bytes_atomic(
-            manifest_rel, manifest_src.read_bytes()
+            manifest_rel, manifest_bytes
         )
 
         deployment_extensions = manifest.get("deployment_extensions")
-        deployment_stored: list[tuple[str, Any, Path]] = []
+        deployment_stored: list[tuple[str, Any, bytes]] = []
         if deployment_extensions is not None:
             if not isinstance(deployment_extensions, dict):
                 raise RuntimeError("deployment_extensions must be an object")
@@ -424,15 +432,15 @@ class EvaluationOrchestrator:
                 ):
                     raise RuntimeError(f"deployment file hash mismatch: {rel}")
                 stored = self._artifact_store.write_bytes_atomic(prefix + rel, data)
-                deployment_stored.append((rel, stored, resolved))
+                deployment_stored.append((rel, stored, data))
 
         bundle_tmp = output_dir / "bundle.zip"
         with zipfile.ZipFile(bundle_tmp, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            archive.write(onnx_src, "policy.onnx")
-            archive.write(pt_src, "policy.pt")
-            archive.write(manifest_src, "manifest.json")
-            for rel, _stored, resolved in deployment_stored:
-                archive.write(resolved, rel)
+            archive.writestr("policy.onnx", onnx_bytes)
+            archive.writestr("policy.pt", pt_bytes)
+            archive.writestr("manifest.json", manifest_bytes)
+            for rel, _stored, data in deployment_stored:
+                archive.writestr(rel, data)
         bundle_stored = self._artifact_store.write_bytes_atomic(bundle_rel, bundle_tmp.read_bytes())
 
         with session_scope(self._session_factory) as session:
@@ -466,7 +474,7 @@ class EvaluationOrchestrator:
             Repository(session, Artifact).add(bundle_art)
             Repository(session, Artifact).add(pt_art)
             deployment_artifacts: dict[str, dict[str, Any]] = {}
-            for rel, stored, _resolved in deployment_stored:
+            for rel, stored, _data in deployment_stored:
                 dep_art = Artifact(
                     kind="deployment_file",
                     relative_path=stored.relative_path,

@@ -176,7 +176,14 @@ def validate_manifest(manifest: dict[str, Any]) -> list[str]:
 
 
 _PROTECTED_DEPLOYMENT_FILES = frozenset(
-    {"policy.onnx", "policy.pt", "manifest.json", "result.json"}
+    {
+        "policy.onnx",
+        "policy.pt",
+        "manifest.json",
+        "result.json",
+        "bundle.zip",
+        "export_spec.json",
+    }
 )
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
