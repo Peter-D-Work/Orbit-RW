@@ -45,6 +45,14 @@ BUILTIN_COMPONENT_TYPES: frozenset[str] = frozenset(
         "actuator_dynamics_randomize",
         "action_scale_randomize",
         "reward_weight_curriculum",
+        "reset_pose_mixture",
+        "push_root_velocity",
+        "event_param_curriculum",
+        "orientation_progress",
+        "height_progress",
+        "upward_velocity",
+        "state_condition_penalty",
+        "recovery_success_bonus",
     }
 )
 
@@ -168,6 +176,8 @@ class MjcfNameCatalog:
     sites: set[str]
     actuator_targets: dict[str, str]
     root_body: str | None = None
+    non_scalar_joints: frozenset[str] = frozenset()
+    has_free_joint: bool = False
 
 
 def extract_mjcf_names(compiled_mjcf_path: Path) -> MjcfNameCatalog:
@@ -195,14 +205,21 @@ def extract_mjcf_names(compiled_mjcf_path: Path) -> MjcfNameCatalog:
         name = body.get("name")
         if name:
             bodies.add(name)
+    non_scalar_joints: set[str] = set()
+    has_free_joint = any(True for _ in root.iter("freejoint")) or any(
+        joint.get("type") == "free" for joint in root.iter("joint")
+    )
     for joint in root.iter("joint"):
         name = joint.get("name")
         if name:
             joints.add(name)
+            if joint.get("type", "hinge") not in ("hinge", "slide"):
+                non_scalar_joints.add(name)
     for freejoint in root.iter("freejoint"):
         name = freejoint.get("name")
         if name:
             joints.add(name)
+            non_scalar_joints.add(name)
     for site in root.iter("site"):
         name = site.get("name")
         if name:
@@ -233,6 +250,8 @@ def extract_mjcf_names(compiled_mjcf_path: Path) -> MjcfNameCatalog:
         sensors=sensors,
         sites=sites,
         actuator_targets=actuator_targets,
+        non_scalar_joints=frozenset(non_scalar_joints),
+        has_free_joint=has_free_joint,
         root_body=root_body,
     )
 

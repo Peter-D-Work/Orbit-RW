@@ -61,6 +61,26 @@ from mjlab.utils.lab_api.math import quat_apply_inverse
 from mjlab.utils.mujoco import detect_command_field
 from mjlab.viewer import ViewerConfig
 
+from orbit_engine_mjlab.mdp_terms import (
+    event_param_curriculum,
+    height_progress,
+    orientation_progress,
+    push_root_velocity,
+    reset_pose_mixture,
+    state_condition,
+    upward_velocity,
+)
+from orbit_engine_mjlab.recovery_checks import (
+    check_recovery_task_graph,
+    parse_event_param_curriculum,
+    parse_height_progress,
+    parse_orientation_progress,
+    parse_push_root_velocity,
+    parse_recovery_success_bonus,
+    parse_reset_pose_mixture,
+    parse_state_condition_penalty,
+    parse_upward_velocity,
+)
 from orbit_engine_mjlab.terrain_height import terrain_relative_height_below_minimum
 from orbit_engine_mjlab.actuators import (
     actuator_dynamics_randomize,
@@ -651,6 +671,74 @@ def _robot_asset_cfg(
     if joint_names is not None:
         return SceneEntityCfg(_ROBOT_ENTITY, joint_names=tuple(joint_names))
     return SceneEntityCfg(_ROBOT_ENTITY)
+
+
+def _require_free_joint_root(catalog: Any, component_type: str) -> None:
+    if not catalog.has_free_joint:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{component_type} requires a floating-base robot (the MJCF declares no free joint)",
+            f"{component_type}.body_name",
+        )
+
+
+def _recovery_reward_term(
+    ctype: str,
+    params: dict[str, Any],
+    *,
+    name: str,
+    weight: float,
+    base_body: str,
+    bodies: Any,
+) -> RewardTermCfg:
+    """Build one of the recovery rewards (ORW-59); params are validated by ``recovery_checks``."""
+    field = f"rewards.{name}"
+    if ctype == "orientation_progress":
+        spec: Any = parse_orientation_progress(params, field_name=field)
+        extra: dict[str, Any] = {
+            "active_below_upright": spec.active_below_upright,
+            "max_delta": spec.max_delta,
+        }
+        func: Any = orientation_progress
+    elif ctype == "height_progress":
+        spec = parse_height_progress(params, field_name=field)
+        extra = {
+            "target_height": spec.target_height,
+            "min_height": spec.min_height,
+            "max_delta": spec.max_delta,
+        }
+        func = height_progress
+    elif ctype == "upward_velocity":
+        spec = parse_upward_velocity(params, field_name=field)
+        extra = {
+            "max_height": spec.max_height,
+            "min_tilt_rad": spec.min_tilt_rad,
+            "max_velocity": spec.max_velocity,
+        }
+        func = upward_velocity
+    else:
+        parser = parse_state_condition_penalty if ctype == "state_condition_penalty" else parse_recovery_success_bonus
+        spec = parser(params, field_name=field)
+        extra = {
+            "upright_below": spec.upright_below,
+            "upright_above": spec.upright_above,
+            "height_below": spec.height_below,
+            "height_above": spec.height_above,
+            "hold_steps": spec.hold_steps,
+            "mode": "continuous" if ctype == "state_condition_penalty" else spec.mode,
+        }
+        func = state_condition
+    target_body = resolve_target_body(
+        params,
+        base_body=base_body,
+        bodies=bodies,
+        component_type=ctype,
+    )
+    return RewardTermCfg(
+        func=func,
+        weight=weight,
+        params={"asset_cfg": _robot_asset_cfg(body_name=target_body), **extra},
+    )
 
 
 def _first_velocity_command_name(commands: dict[str, Any]) -> str | None:
@@ -1466,6 +1554,51 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
             )
         elif ctype == "termination_penalty":
             rewards[name] = RewardTermCfg(func=is_terminated, weight=weight)
+        elif ctype == "orientation_progress":
+            rewards[name] = _recovery_reward_term(
+                ctype,
+                params,
+                name=name,
+                weight=weight,
+                base_body=base_body,
+                bodies=catalog.bodies,
+            )
+        elif ctype == "height_progress":
+            rewards[name] = _recovery_reward_term(
+                ctype,
+                params,
+                name=name,
+                weight=weight,
+                base_body=base_body,
+                bodies=catalog.bodies,
+            )
+        elif ctype == "upward_velocity":
+            rewards[name] = _recovery_reward_term(
+                ctype,
+                params,
+                name=name,
+                weight=weight,
+                base_body=base_body,
+                bodies=catalog.bodies,
+            )
+        elif ctype == "state_condition_penalty":
+            rewards[name] = _recovery_reward_term(
+                ctype,
+                params,
+                name=name,
+                weight=weight,
+                base_body=base_body,
+                bodies=catalog.bodies,
+            )
+        elif ctype == "recovery_success_bonus":
+            rewards[name] = _recovery_reward_term(
+                ctype,
+                params,
+                name=name,
+                weight=weight,
+                base_body=base_body,
+                bodies=catalog.bodies,
+            )
         else:
             raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported reward: {ctype}", ctype)
 
@@ -1573,6 +1706,10 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
         terminations["time_out"] = TerminationTermCfg(func=time_out, time_out=True)
 
     # Events
+    check_recovery_task_graph(
+        _component_items(task, "events"),
+        robot_xy_range_set=scene_rand.robot_xy_range is not None,
+    )
     events: dict[str, EventTermCfg] = {}
     has_reset_root_state = False
     root_xy_pose_range: dict[str, tuple[float, float]] = (
@@ -1617,6 +1754,47 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                     "velocity_range": (0.0, 0.0),
                     "asset_cfg": _robot_asset_cfg(joint_names=joint_names),
                 },
+            )
+        elif ctype == "reset_pose_mixture":
+            mixture = parse_reset_pose_mixture(params, field_name=f"events.{name}")
+            resolve_reset_root_body(
+                params,
+                base_body=base_body,
+                root_body=root_body,
+                bodies=catalog.bodies,
+                component_type="reset_pose_mixture",
+            )
+            _require_free_joint_root(catalog, ctype)
+            for mode in mixture.modes:
+                for joint_name, _ in mode.joint_offsets:
+                    if joint_name not in catalog.joints or joint_name in catalog.non_scalar_joints:
+                        raise SpecRejected(
+                            "NAME_MISSING",
+                            f"reset_pose_mixture mode {mode.name!r} joint_position_offset joint is not a "
+                            f"hinge/slide joint in the compiled model: {joint_name}",
+                            f"events.{name}.params.modes",
+                        )
+            has_reset_root_state = True
+            events[name] = EventTermCfg(
+                func=reset_pose_mixture,
+                mode="reset",
+                params={"modes": mixture.modes, "asset_cfg": _robot_asset_cfg()},
+            )
+        elif ctype == "push_root_velocity":
+            push = parse_push_root_velocity(params, field_name=f"events.{name}")
+            resolve_reset_root_body(
+                params,
+                base_body=base_body,
+                root_body=root_body,
+                bodies=catalog.bodies,
+                component_type="push_root_velocity",
+            )
+            _require_free_joint_root(catalog, ctype)
+            events[name] = EventTermCfg(
+                func=push_root_velocity,
+                mode="interval",
+                interval_range_s=push.interval_range_s,
+                params={"velocity_range": push.velocity_range, "asset_cfg": _robot_asset_cfg()},
             )
         elif ctype == "action_scale_randomize":
             asr = parse_action_scale_randomize(params, field_name=f"events.{name}")
@@ -1811,6 +1989,29 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                     "end_weight": schedule.end_weight,
                     "start_step": schedule.start_step,
                     "end_step": schedule.end_step,
+                },
+            )
+        elif ctype == "event_param_curriculum":
+            curriculum_spec = parse_event_param_curriculum(
+                params,
+                events=_component_items(task, "events"),
+                steps_per_iteration=steps_per_iteration,
+                field_name=f"curriculum.{name}",
+            )
+            if curriculum_spec.target_event not in events:
+                raise SpecRejected(
+                    "NAME_MISSING",
+                    f"event_param_curriculum target_event not translated: {curriculum_spec.target_event}",
+                    f"curriculum.{name}.params.target_event",
+                )
+            curriculum[name] = CurriculumTermCfg(
+                func=event_param_curriculum,
+                params={
+                    "target_event": curriculum_spec.target_event,
+                    "parameter": curriculum_spec.parameter,
+                    "interpolation": curriculum_spec.interpolation,
+                    "stages": curriculum_spec.stages,
+                    "mode_names": curriculum_spec.mode_names,
                 },
             )
         else:

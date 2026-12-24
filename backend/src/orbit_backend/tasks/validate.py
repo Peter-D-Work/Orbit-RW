@@ -22,6 +22,12 @@ from orbit_backend.tasks.scene import (
     MAX_ACTUATOR_DELAY_STEPS,
     SceneActuatorBacklash,
 )
+from orbit_backend.tasks.recovery_params import (
+    RECOVERY_COMPONENT_TYPES,
+    check_recovery_component,
+    check_recovery_event_graph,
+    mixture_joint_offset_names,
+)
 from orbit_backend.tasks.registry import (
     BuiltinComponent,
     ParamSpec,
@@ -121,6 +127,7 @@ def validate_task_against_model(
 
     _validate_task_timing(task, diagnostics=diagnostics)
     _validate_scene_actuator_models(task, catalog=catalog, diagnostics=diagnostics)
+    _validate_recovery_event_graph(task, diagnostics=diagnostics)
 
     from orbit_backend.tasks.observations import student_observation_fields
 
@@ -190,6 +197,17 @@ def validate_task_against_model(
                 _validate_actuator_dynamics_randomize(
                     task,
                     params,
+                    target=target,
+                    diagnostics=diagnostics,
+                )
+
+            if resolved.component_type in RECOVERY_COMPONENT_TYPES:
+                _validate_recovery_component(
+                    task,
+                    resolved.component_type,
+                    dict(component.params),
+                    catalog=catalog,
+                    role_binding=effective_binding,
                     target=target,
                     diagnostics=diagnostics,
                 )
@@ -437,6 +455,9 @@ class _ModelCatalog:
     def __init__(self, structure: dict[str, Any], *, role_binding: Any = None) -> None:
         self.bodies = _named_set(structure.get("bodies"))
         self.joints = _named_set(structure.get("joints"))
+        self.joint_items: list[dict[str, Any]] = [
+            item for item in structure.get("joints") or [] if isinstance(item, dict)
+        ]
         self.hinge_joints = {
             str(item.get("name") or "")
             for item in structure.get("joints") or []
@@ -703,6 +724,109 @@ def _validate_params(
         target=target,
         diagnostics=diagnostics,
     )
+
+
+def _scene_robot_xy_range_set(task: TaskRevision) -> bool:
+    scene = task.scene
+    randomization = scene.get("randomization") if isinstance(scene, dict) else scene.randomization
+    if isinstance(randomization, dict):
+        return randomization.get("robot_xy_range") is not None
+    return getattr(randomization, "robot_xy_range", None) is not None
+
+
+def _event_items(task: TaskRevision) -> list[dict[str, Any]]:
+    return [
+        {"name": item.name, "component_type": item.component_type, "params": dict(item.params)}
+        for item in task.events
+    ]
+
+
+def _validate_recovery_event_graph(
+    task: TaskRevision,
+    *,
+    diagnostics: list[ValidationItem],
+) -> None:
+    for index, issue in check_recovery_event_graph(
+        _event_items(task), robot_xy_range_set=_scene_robot_xy_range_set(task)
+    ):
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code=issue.code,
+                message=issue.message,
+                target=f"events[{index}].{task.events[index].name}",
+            )
+        )
+
+
+def _validate_recovery_component(
+    task: TaskRevision,
+    component_type: str,
+    params: dict[str, Any],
+    *,
+    catalog: _ModelCatalog,
+    role_binding: Any,
+    target: str,
+    diagnostics: list[ValidationItem],
+) -> None:
+    for issue in check_recovery_component(component_type, params, events=_event_items(task)):
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code=issue.code,
+                message=issue.message,
+                target=f"{target}.params.{issue.path}" if issue.path else f"{target}.params",
+            )
+        )
+    if component_type == "event_param_curriculum":
+        return
+    if params.get("body_name") is None:
+        base_body = (
+            role_binding.get("base_body")
+            if isinstance(role_binding, dict)
+            else getattr(role_binding, "base_body", None)
+        )
+        if not isinstance(base_body, str) or not base_body.strip():
+            diagnostics.append(
+                ValidationItem(
+                    level="ERROR",
+                    code="binding_incomplete",
+                    message=f"{component_type} requires body_name or role_binding.base_body",
+                    target=f"{target}.params.body_name",
+                )
+            )
+        elif base_body not in catalog.bodies:
+            diagnostics.append(
+                ValidationItem(
+                    level="ERROR",
+                    code="unknown_body",
+                    message=f"body {base_body!r} does not exist on the bound ModelRevision",
+                    target=f"{target}.params.body_name",
+                )
+            )
+    if component_type == "reset_pose_mixture":
+        scalar_joints = {
+            str(item.get("name") or "")
+            for item in (_joint_items(catalog))
+            if item.get("type") in {"hinge", "slide"}
+        }
+        for joint in mixture_joint_offset_names(params):
+            if joint not in scalar_joints:
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code="unknown_joint",
+                        message=(
+                            f"joint {joint!r} in joint_position_offset is not a hinge/slide joint "
+                            "on the bound ModelRevision"
+                        ),
+                        target=f"{target}.params.modes",
+                    )
+                )
+
+
+def _joint_items(catalog: _ModelCatalog) -> list[dict[str, Any]]:
+    return catalog.joint_items
 
 
 def _validate_action_clip(

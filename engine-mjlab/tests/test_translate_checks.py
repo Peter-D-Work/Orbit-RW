@@ -35,6 +35,14 @@ from orbit_engine_mjlab.translate_checks import (
 
 ALL_BUILTIN_COMPONENTS = frozenset(
     {
+        "reset_pose_mixture",
+        "push_root_velocity",
+        "event_param_curriculum",
+        "orientation_progress",
+        "height_progress",
+        "upward_velocity",
+        "state_condition_penalty",
+        "recovery_success_bonus",
         "joint_pos",
         "joint_position",
         "joint_effort",

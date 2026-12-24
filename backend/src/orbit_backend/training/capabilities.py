@@ -15,6 +15,11 @@ from typing import Any
 from pydantic import ValidationError
 
 from orbit_backend.envdiag.service import resolve_engine_root
+from orbit_backend.tasks.recovery_params import (
+    RECOVERY_COMPONENT_TYPES,
+    check_recovery_component,
+    check_recovery_event_graph,
+)
 from orbit_backend.tasks.registry import BUILTIN_COMPONENTS, TASK_SECTIONS
 from orbit_backend.tasks.action_clip import ActionClipError, parse_action_clip, resolve_action_clip
 from orbit_backend.tasks.scene import (
@@ -486,6 +491,10 @@ def check_task_capabilities(
                     target=f"{ctype}.weight",
                 )
             params = item.get("params")
+            if ctype in RECOVERY_COMPONENT_TYPES:
+                rej = _check_recovery_item(ctype, params, task_snapshot=task_snapshot)
+                if rej is not None:
+                    return rej
             if section == "commands":
                 cmd_name = str(item.get("name") or ctype)
                 if cmd_name in declared_commands:
@@ -690,6 +699,10 @@ def check_task_capabilities(
                                 target="time_out.max_episode_steps",
                             )
                         timeout_steps = raw_steps
+
+    rej = _check_recovery_event_graph(task_snapshot)
+    if rej is not None:
+        return rej
 
     defaults = default_task_scene()
     timestep: float = float(defaults.physics.timestep)
@@ -979,6 +992,56 @@ def check_task_capabilities(
                 target="control_dt",
             )
 
+    return None
+
+
+def _snapshot_events(task_snapshot: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = task_snapshot.get("events") or []
+    return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+
+
+def _check_recovery_item(
+    ctype: str,
+    params: Any,
+    *,
+    task_snapshot: dict[str, Any],
+) -> CapabilityRejection | None:
+    """Recovery / disturbance components (ORW-59): shared rules from ``tasks.recovery_params``."""
+    params_obj = {} if params is None else params
+    issues = check_recovery_component(ctype, params_obj, events=_snapshot_events(task_snapshot))
+    if issues:
+        issue = issues[0]
+        target = f"{ctype}.{issue.path}" if issue.path else ctype
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message=f"{ctype}: {issue.message}",
+            target=target,
+        )
+    if ctype != "event_param_curriculum" and params_obj.get("body_name") is None:
+        binding = task_snapshot.get("role_binding")
+        base_body = binding.get("base_body") if isinstance(binding, dict) else None
+        if not isinstance(base_body, str) or not base_body.strip():
+            return CapabilityRejection(
+                code="UNSUPPORTED_BY_ENGINE",
+                message=f"{ctype} requires body_name or role_binding.base_body",
+                target=f"{ctype}.body_name",
+            )
+    return None
+
+
+def _check_recovery_event_graph(task_snapshot: dict[str, Any]) -> CapabilityRejection | None:
+    scene = task_snapshot.get("scene")
+    randomization = scene.get("randomization") if isinstance(scene, dict) else None
+    xy_set = isinstance(randomization, dict) and randomization.get("robot_xy_range") is not None
+    problems = check_recovery_event_graph(_snapshot_events(task_snapshot), robot_xy_range_set=xy_set)
+    if problems:
+        index, issue = problems[0]
+        name = _snapshot_events(task_snapshot)[index].get("name")
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message=issue.message,
+            target=f"events.{name}",
+        )
     return None
 
 
