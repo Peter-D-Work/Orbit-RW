@@ -60,6 +60,7 @@ from mjlab.terrains import (
 from mjlab.utils.lab_api.math import quat_apply_inverse
 from mjlab.viewer import ViewerConfig
 
+from orbit_engine_mjlab.terrain_height import terrain_relative_height_below_minimum
 from orbit_engine_mjlab.actuators import (
     actuator_dynamics_randomize,
     build_actuator_cfgs,
@@ -1464,16 +1465,25 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
             field_name="scene.reset.fall_height",
         )
         is_root, fall_asset_cfg = _resolve_body_binding({}, component_type="fall_height")
-        terminations.setdefault(
-            "fall_height",
-            TerminationTermCfg(
+        if terrain_spec is not None:
+            # Procedural terrain: height above the local ground, not absolute world Z.
+            fall_term = TerminationTermCfg(
+                func=terrain_relative_height_below_minimum,
+                params={
+                    "minimum_height": fall_height,
+                    "asset_cfg": fall_asset_cfg,
+                    "use_root": is_root,
+                },
+            )
+        else:
+            fall_term = TerminationTermCfg(
                 func=root_height_below_minimum if is_root else body_height_below_minimum,
                 params={
                     "minimum_height": fall_height,
                     "asset_cfg": fall_asset_cfg,
                 },
-            ),
-        )
+            )
+        terminations.setdefault("fall_height", fall_term)
 
     has_time_out = any(term.time_out for term in terminations.values())
     if isinstance(reset, dict) and reset.get("max_episode_steps") is not None and not has_time_out:
