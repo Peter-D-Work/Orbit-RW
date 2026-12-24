@@ -593,33 +593,26 @@ def _play_reference(inputs: list[float], half_gap: float) -> list[float]:
 
 
 def test_ac2_backlash_transmits_play_operator_output_for_every_actuator_kind(tmp_path: Path) -> None:
-    """For xml, ideal_pd, dc_motor and parametric_servo with delay_steps=2, the stage input is the
-    delayed command and the transmitted target reproduces the play operator over that input,
-    including dead travel when the command reverses inside the gap."""
+    """For xml, ideal_pd, dc_motor and parametric_servo (delay 2 and delay 0 variants), the
+    stage input is the delayed command and the transmitted target reproduces the play operator
+    over that input, including dead travel when the command reverses inside the gap."""
     from orbit_engine_mjlab.actuators import BacklashStage, DelayedActuatorWrapper
 
     half_gap = 0.05
-    delay = 2
     actions = [2.0, 2.0, 2.0, 1.2, 1.2, 0.4, 0.4, 0.0]
     targets = [0.5 * a for a in actions]  # scale 0.5, default joint position 0
-    expected_inputs = [0.0] * delay + targets[: len(actions) - delay]
-    expected_outputs = _play_reference(expected_inputs, half_gap)
-    assert expected_outputs[5] != expected_inputs[5]  # reversal inside the gap is visible
 
-    configs: list[tuple[str, dict[str, Any]]] = [
-        (
-            "xml",
-            {
+    def _model(kind: str, delay: int) -> dict[str, Any]:
+        if kind == "xml":
+            return {
                 "name": "m_xml",
                 "target_names_expr": ["hip", "knee"],
                 "kind": "xml",
                 "delay_steps": delay,
                 "backlash": {"half_gap_rad": half_gap},
-            },
-        ),
-        (
-            "ideal_pd",
-            {
+            }
+        if kind == "ideal_pd":
+            return {
                 "name": "m_pd",
                 "target_names_expr": ["hip", "knee"],
                 "kind": "ideal_pd",
@@ -628,11 +621,9 @@ def test_ac2_backlash_transmits_play_operator_output_for_every_actuator_kind(tmp
                 "effort_limit": 10.0,
                 "delay_steps": delay,
                 "backlash": {"half_gap_rad": half_gap},
-            },
-        ),
-        (
-            "dc_motor",
-            {
+            }
+        if kind == "dc_motor":
+            return {
                 "name": "m_dc",
                 "target_names_expr": ["hip", "knee"],
                 "kind": "dc_motor",
@@ -643,15 +634,28 @@ def test_ac2_backlash_transmits_play_operator_output_for_every_actuator_kind(tmp
                 "velocity_limit": 12.0,
                 "delay_steps": delay,
                 "backlash": {"half_gap_rad": half_gap},
-            },
-        ),
-        (
-            "parametric_servo",
-            _servo_model(delay_steps=delay, backlash={"half_gap_rad": half_gap}),
-        ),
+            }
+        return _servo_model(delay_steps=delay, backlash={"half_gap_rad": half_gap})
+
+    configs: list[tuple[str, int]] = [
+        ("xml", 2),
+        ("ideal_pd", 2),
+        ("dc_motor", 2),
+        ("parametric_servo", 2),
+        ("ideal_pd_d0", 0),
+        ("dc_motor_d0", 0),
+        ("parametric_servo_d0", 0),
     ]
 
-    for label, model in configs:
+    for label, delay in configs:
+        kind = label.replace("_d0", "")
+        model = _model(kind, delay)
+        expected_inputs = [0.0] * delay + targets[: len(actions) - delay]
+        expected_outputs = _play_reference(expected_inputs, half_gap)
+        if delay == 2:
+            assert expected_outputs[5] != expected_inputs[5]  # reversal inside the gap
+        else:
+            assert expected_outputs[2] != expected_inputs[2]
         run_dir = tmp_path / label
         run_dir.mkdir(parents=True, exist_ok=True)
         env = _build_floating_env(run_dir, actuator_models=[model], num_envs=2)
@@ -1240,3 +1244,220 @@ def test_build_rejects_range_dr_combined_with_per_joint_overrides(tmp_path: Path
     with pytest.raises(SpecRejected) as excinfo:
         build_env_cfg(spec)
     assert "cannot be combined with half_gap_by_joint" in excinfo.value.message
+
+
+def test_reset_invariant_survives_intermediate_computes_and_other_env_resets(tmp_path: Path) -> None:
+    """After any reset, each env keeps (offset 0, last_input = default target) until the first
+    real action write arrives, regardless of repeated resets/write_data_to_sim calls on other envs."""
+    from orbit_engine_mjlab.actuators import BacklashStage, DelayedActuatorWrapper
+
+    offsets = {"hip": 0.5, "knee": -0.3}
+    nominal = torch.tensor([0.5, -0.3], device=DEVICE).expand(4, 2)
+    model = {
+        "name": "leg_xml",
+        "target_names_expr": ["hip", "knee"],
+        "kind": "xml",
+        "backlash": {"half_gap_rad": 0.05},
+    }
+    zero = torch.zeros((4, 2), device=DEVICE)
+
+    def _fresh(subdir: str) -> Any:
+        run_dir = tmp_path / subdir
+        run_dir.mkdir(parents=True, exist_ok=True)
+        return _build_floating_env(run_dir, actuator_models=[model], num_envs=4, joint_positions=offsets)
+
+    # Plain single reset.
+    env = _fresh("single")
+    try:
+        env.reset()
+        stage = env.scene["robot"].actuators[0].backlash_stage
+        assert isinstance(stage, BacklashStage)
+        assert torch.allclose(stage.offset, torch.zeros((4, 2), device=DEVICE), atol=1e-7)
+        assert torch.allclose(stage.last_input, nominal, atol=1e-6)
+        assert torch.allclose(env.sim.data.ctrl[:, :2], torch.zeros((4, 2), device=DEVICE), atol=1e-6)
+        env.step(zero)
+        assert torch.allclose(env.sim.data.ctrl[:, :2], nominal, atol=1e-5)
+    finally:
+        env.close()
+
+    # Two complementary partial resets before any action.
+    env = _fresh("split_reset")
+    try:
+        env.reset(env_ids=torch.tensor([0, 1], device=DEVICE))
+        env.reset(env_ids=torch.tensor([2, 3], device=DEVICE))
+        env.step(zero)
+        assert torch.allclose(env.sim.data.ctrl[:, :2], nominal, atol=1e-5)
+    finally:
+        env.close()
+
+    # Full reset followed by another partial reset.
+    env = _fresh("full_then_partial")
+    try:
+        env.reset()
+        env.reset(env_ids=torch.tensor([0, 1], device=DEVICE))
+        env.step(zero)
+        assert torch.allclose(env.sim.data.ctrl[:, :2], nominal, atol=1e-5)
+    finally:
+        env.close()
+
+    # Per-env reset loop after hysteresis is active.
+    env = _fresh("per_env_loop")
+    try:
+        env.reset()
+        env.step(torch.full((4, 2), 1.0, device=DEVICE))  # target = default + 0.5
+        assert torch.allclose(
+            env.sim.data.ctrl[:, :2],
+            torch.tensor([0.95, 0.15], device=DEVICE).expand(4, 2),
+            atol=1e-5,
+        )
+        for idx in range(4):
+            env.reset(env_ids=torch.tensor([idx], device=DEVICE))
+        env.step(zero)
+        assert torch.allclose(env.sim.data.ctrl[:, :2], nominal, atol=1e-5)
+    finally:
+        env.close()
+
+
+def test_reset_invariant_after_partial_auto_reset_then_other_env_reset(tmp_path: Path) -> None:
+    """Auto-reset of envs [0,1] inside step() followed by env.reset([2,3]) in the same step:
+    all four envs must emit the nominal target after the next zero-action step."""
+    from orbit_engine_mjlab.actuators import BacklashStage
+
+    offsets = {"hip": 0.5, "knee": -0.3}
+    nominal = torch.tensor([0.5, -0.3], device=DEVICE).expand(4, 2)
+    run_dir = tmp_path / "auto_then_manual"
+    run_dir.mkdir()
+    env = _build_floating_env(
+        run_dir,
+        actuator_models=[
+            {
+                "name": "leg_xml",
+                "target_names_expr": ["hip", "knee"],
+                "kind": "xml",
+                "backlash": {"half_gap_rad": 0.05},
+            }
+        ],
+        num_envs=4,
+        joint_positions=offsets,
+    )
+    try:
+        env.reset()
+        env.step(torch.full((4, 2), 1.0, device=DEVICE))
+        env.episode_length_buf[:2] = env.max_episode_length
+        zero = torch.zeros((4, 2), device=DEVICE)
+        env.step(zero)  # auto-resets envs 0,1 at end of step
+        env.reset(env_ids=torch.tensor([2, 3], device=DEVICE))
+        stage = env.scene["robot"].actuators[0].backlash_stage
+        assert isinstance(stage, BacklashStage)
+        assert torch.allclose(stage.offset, torch.zeros((4, 2), device=DEVICE), atol=1e-7)
+        env.step(zero)
+        assert torch.allclose(env.sim.data.ctrl[:, :2], nominal, atol=1e-5)
+    finally:
+        env.close()
+
+
+def test_reset_invariant_with_half_gap_range_dr_repeated_resets(tmp_path: Path) -> None:
+    from orbit_engine_mjlab.actuators import BacklashStage
+
+    offsets = {"hip": 0.5, "knee": -0.3}
+    nominal = torch.tensor([0.5, -0.3], device=DEVICE).expand(4, 2)
+    run_dir = tmp_path / "dr_repeat"
+    run_dir.mkdir()
+    env = _build_floating_env(
+        run_dir,
+        actuator_models=[
+            {
+                "name": "leg_xml",
+                "target_names_expr": ["hip", "knee"],
+                "kind": "xml",
+                "backlash": {"half_gap_rad": 0.0, "half_gap_range": [0.03, 0.06]},
+            }
+        ],
+        num_envs=4,
+        joint_positions=offsets,
+    )
+    try:
+        env.reset()
+        env.reset(env_ids=torch.tensor([0, 1], device=DEVICE))
+        stage = env.scene["robot"].actuators[0].backlash_stage
+        assert isinstance(stage, BacklashStage)
+        assert torch.all(stage.half_gap >= 0.03 - 1e-6) and torch.all(stage.half_gap <= 0.06 + 1e-6)
+        assert torch.allclose(stage.offset, torch.zeros((4, 2), device=DEVICE), atol=1e-7)
+        env.step(torch.zeros((4, 2), device=DEVICE))
+        assert torch.allclose(env.sim.data.ctrl[:, :2], nominal, atol=1e-5)
+    finally:
+        env.close()
+
+
+def test_first_real_command_after_reset_is_not_masked(tmp_path: Path) -> None:
+    """A legitimate command (default + 0.1) right after reset goes through the play operator."""
+    from orbit_engine_mjlab.actuators import BacklashStage
+
+    offsets = {"hip": 0.5, "knee": -0.3}
+    run_dir = tmp_path / "first_cmd"
+    run_dir.mkdir()
+    env = _build_floating_env(
+        run_dir,
+        actuator_models=[
+            {
+                "name": "leg_xml",
+                "target_names_expr": ["hip", "knee"],
+                "kind": "xml",
+                "backlash": {"half_gap_rad": 0.05},
+            }
+        ],
+        num_envs=4,
+        joint_positions=offsets,
+    )
+    try:
+        env.reset()
+        stage = env.scene["robot"].actuators[0].backlash_stage
+        assert isinstance(stage, BacklashStage)
+        env.step(torch.full((4, 2), 0.2, device=DEVICE))  # target = default + 0.1
+        expected = torch.tensor([0.55, -0.25], device=DEVICE).expand(4, 2)
+        assert torch.allclose(env.sim.data.ctrl[:, :2], expected, atol=1e-5)
+    finally:
+        env.close()
+
+
+def test_build_rejects_dr_half_gap_range_on_non_position_xml(tmp_path: Path) -> None:
+    """DR-sourced backlash (targeted and global) must pass the same position-only check."""
+    from orbit_engine_mjlab.smoke_spec import SpecRejected
+    from orbit_engine_mjlab.translate import build_env_cfg
+
+    for label, params in (
+        ("targeted", {"actuator_model_name": "leg_xml", "half_gap_range": [0.0, 0.05]}),
+        ("global", {"half_gap_range": [0.0, 0.05]}),
+    ):
+        run_dir = tmp_path / label
+        run_dir.mkdir()
+        task = _full_floating_task_revision(action_type="joint_position")
+        task["scene"]["actuator_models"] = [
+            {"name": "leg_xml", "target_names_expr": ["hip", "knee"], "kind": "xml"}
+        ]
+        task["randomization"] = [
+            {"name": "backlash_dr", "component_type": "actuator_dynamics_randomize", "params": params}
+        ]
+        spec = _smoke_spec(run_dir, task, mjcf_xml=_floating_robot_mjcf(actuator_kind="motor"), num_envs=2)
+        with pytest.raises(SpecRejected) as excinfo:
+            build_env_cfg(spec)
+        assert "requires a position command" in excinfo.value.message, label
+        assert "effort" in excinfo.value.message, label
+
+    # Position-controlled XML with DR half_gap_range is accepted and builds the stage.
+    ok_dir = tmp_path / "position_ok"
+    ok_dir.mkdir()
+    task = _full_floating_task_revision(action_type="joint_position")
+    task["scene"]["actuator_models"] = [
+        {"name": "leg_xml", "target_names_expr": ["hip", "knee"], "kind": "xml"}
+    ]
+    task["randomization"] = [
+        {
+            "name": "backlash_dr",
+            "component_type": "actuator_dynamics_randomize",
+            "params": {"actuator_model_name": "leg_xml", "half_gap_range": [0.0, 0.05]},
+        }
+    ]
+    spec = _smoke_spec(ok_dir, task, mjcf_xml=_floating_robot_mjcf(actuator_kind="position"), num_envs=2)
+    cfg = build_env_cfg(spec)
+    assert cfg is not None

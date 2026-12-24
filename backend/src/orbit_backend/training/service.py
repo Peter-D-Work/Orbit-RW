@@ -979,6 +979,7 @@ class ExperimentService:
                 cap_rej = check_task_capabilities(
                     task_snap,
                     engine_root=self._settings.engine_root,
+                    model_structure=structure,
                 )
                 if cap_rej is not None:
                     return cap_rej
@@ -1029,6 +1030,7 @@ class ExperimentService:
         cap_rejection = check_task_capabilities(
             task_snap,
             engine_root=self._settings.engine_root,
+            model_structure=structure,
         )
         if cap_rejection is not None:
             return cap_rejection

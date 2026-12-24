@@ -388,8 +388,14 @@ def check_task_capabilities(
     *,
     engine_root: Path | None = None,
     capabilities_path: Path | None = None,
+    model_structure: dict[str, Any] | None = None,
 ) -> CapabilityRejection | None:
-    """Validate that a task snapshot only uses components and scene fields executed by mjlab."""
+    """Validate that a task snapshot only uses components and scene fields executed by mjlab.
+
+    ``model_structure`` is optional; when supplied it is used for checks that need the
+    model (e.g. XML actuator command field). Without it, unresolved backlash cases are
+    rejected conservatively.
+    """
     try:
         caps = load_engine_capabilities(
             engine_root=engine_root,
@@ -850,6 +856,8 @@ def check_task_capabilities(
             rej = _check_scene_actuator_models(
                 scene["actuator_models"],
                 role_binding=task_snapshot.get("role_binding"),
+                task_snapshot=task_snapshot,
+                model_structure=model_structure,
             )
             if rej is not None:
                 return rej
@@ -994,6 +1002,8 @@ def _check_scene_actuator_models(
     raw_models: Any,
     *,
     role_binding: Any = None,
+    task_snapshot: dict[str, Any] | None = None,
+    model_structure: dict[str, Any] | None = None,
 ) -> CapabilityRejection | None:
     if not isinstance(raw_models, list) or not raw_models:
         return CapabilityRejection(
@@ -1021,13 +1031,33 @@ def _check_scene_actuator_models(
         seen_names.add(model.name)
         parsed_models.append(model)
 
-    # Necessary condition that holds even without controlled_joints: every per-joint
-    # override key must be matched by one of the model's target expressions.
+    controlled_joints: list[str] = []
+    if isinstance(role_binding, dict):
+        raw_joints = role_binding.get("controlled_joints")
+        if isinstance(raw_joints, list):
+            controlled_joints = [j for j in raw_joints if isinstance(j, str) and j]
+    if not controlled_joints and isinstance(model_structure, dict):
+        controlled_joints = [
+            str(item.get("name"))
+            for item in model_structure.get("joints") or []
+            if isinstance(item, dict)
+            and item.get("name")
+            and item.get("type") == "hinge"
+        ]
+
+    # Per-joint override keys must resolve against real joints. Without controlled_joints
+    # (and model structure), regex wildcards cannot be resolved, so require a literal match.
     for idx, model in enumerate(parsed_models):
         if model.backlash is None or not model.backlash.half_gap_by_joint:
             continue
         for joint_key in model.backlash.half_gap_by_joint:
-            if not any(re.fullmatch(expr, joint_key) for expr in model.target_names_expr):
+            if controlled_joints:
+                resolved = joint_key in controlled_joints and any(
+                    re.fullmatch(expr, joint_key) for expr in model.target_names_expr
+                )
+            else:
+                resolved = joint_key in model.target_names_expr
+            if not resolved:
                 return CapabilityRejection(
                     code="UNSUPPORTED_BY_ENGINE",
                     message=(
@@ -1036,6 +1066,64 @@ def _check_scene_actuator_models(
                     ),
                     target=f"scene.actuator_models[{idx}].backlash.half_gap_by_joint",
                 )
+
+    # Position-command rule applies to every model receiving backlash, whether from a
+    # static config or from actuator_dynamics_randomize.half_gap_range (incl. global DR).
+    command_fields: dict[str, str] = {}
+    if isinstance(model_structure, dict):
+        for item in model_structure.get("actuators") or []:
+            if isinstance(item, dict) and item.get("target") and item.get("command_field"):
+                command_fields.setdefault(str(item["target"]), str(item["command_field"]))
+    all_names = {model.name for model in parsed_models}
+    static_names = {model.name for model in parsed_models if model.backlash is not None}
+    dr_names: set[str] = set()
+    raw_randomization = (task_snapshot or {}).get("randomization") or []
+    if isinstance(raw_randomization, list):
+        for item in raw_randomization:
+            if not isinstance(item, dict):
+                continue
+            if item.get("component_type") != "actuator_dynamics_randomize":
+                continue
+            params = item.get("params")
+            if not isinstance(params, dict) or params.get("half_gap_range") is None:
+                continue
+            target_name = params.get("actuator_model_name")
+            if isinstance(target_name, str) and target_name:
+                dr_names.add(target_name)
+            else:
+                dr_names.update(all_names)
+    backlash_names = static_names | dr_names
+    for idx, model in enumerate(parsed_models):
+        if model.name not in backlash_names or model.kind != "xml":
+            continue
+        if not command_fields:
+            if model.name in dr_names:
+                return CapabilityRejection(
+                    code="UNSUPPORTED_BY_ENGINE",
+                    message=(
+                        f"scene.actuator_models[{idx}].backlash from half_gap_range requires a "
+                        "position command; cannot verify XML command field without model structure"
+                    ),
+                    target=f"scene.actuator_models[{idx}].backlash",
+                )
+            continue
+        matched: list[str] = []
+        for expr in model.target_names_expr:
+            matched.extend(
+                j for j in controlled_joints if re.fullmatch(expr, j) and j not in matched
+            )
+        for joint in matched:
+            field = command_fields.get(joint)
+            if field is None or field == "position":
+                continue
+            return CapabilityRejection(
+                code="UNSUPPORTED_BY_ENGINE",
+                message=(
+                    f"scene.actuator_models[{idx}].backlash requires a position command; "
+                    f"joint {joint!r} XML actuator resolves to command_field {field!r}"
+                ),
+                target=f"scene.actuator_models[{idx}].backlash",
+            )
 
     if isinstance(role_binding, dict):
         raw_joints = role_binding.get("controlled_joints")

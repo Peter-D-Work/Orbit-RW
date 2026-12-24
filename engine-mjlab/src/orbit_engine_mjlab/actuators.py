@@ -58,9 +58,35 @@ def _resolve_env_ids_tensor(
     device: str | torch.device,
     env_ids: torch.Tensor | slice | None,
 ) -> torch.Tensor:
-    if env_ids is None or isinstance(env_ids, slice):
+    if env_ids is None:
         return torch.arange(num_envs, device=device, dtype=torch.long)
+    if isinstance(env_ids, slice):
+        return torch.arange(num_envs, device=device, dtype=torch.long)[env_ids]
     return env_ids.to(device=device, dtype=torch.long)
+
+
+def _install_action_target_hook(entity: Any, callback: Any) -> None:
+    """Invoke ``callback(env_ids)`` whenever mjlab writes joint position targets.
+
+    Action terms write processed policy targets only through
+    ``entity.set_joint_position_target(...)`` (called from ``apply_actions`` on every
+    physics substep). Wrapping that method gives the actuator pipeline a precise
+    signal that a real action command arrived, separate from the zeroed targets that
+    mjlab writes during reset.
+    """
+    hooks = getattr(entity, "_orbit_action_target_hooks", None)
+    if hooks is None:
+        hooks = []
+        setattr(entity, "_orbit_action_target_hooks", hooks)
+        original = entity.set_joint_position_target
+
+        def _wrapped(position: Any, joint_ids: Any = None, env_ids: Any = None) -> None:
+            original(position, joint_ids=joint_ids, env_ids=env_ids)
+            for hook in list(hooks):
+                hook(env_ids)
+
+        setattr(entity, "set_joint_position_target", _wrapped)
+    hooks.append(callback)
 
 
 class ActuatorPipelineStage(ABC):
@@ -301,12 +327,14 @@ class BacklashStage(ActuatorPipelineStage):
 
     Reset contract:
         ``reset(env_ids)`` sets ``offset = 0`` and ``last_input = default_target`` for
-        ``env_ids`` only, and marks those envs so that their next ``apply()`` is a
-        pass-through. mjlab calls ``write_data_to_sim()`` right after ``reset`` (in
-        ``ManagerBasedRlEnv.reset`` and in the auto-reset branch of ``step``). At that
-        point the joint targets were just zeroed by ``clear_state``, so the command
-        is not a real command. The pass-through keeps the reset state intact and
-        emits the command unchanged, so reset-time ctrl carries no half-gap bias.
+        ``env_ids`` only and marks those envs as waiting for a real action command.
+        Until that action arrives, every ``apply()`` on those envs passes the command
+        through unchanged and leaves the hysteresis state untouched, no matter how
+        many reset-time ``write_data_to_sim()`` calls occur (mjlab zeroes joint
+        targets with ``clear_state`` before writing controls, so those commands are
+        not real commands). The wait flag is cleared per env only when mjlab writes
+        new action targets via ``entity.set_joint_position_target`` (the action term
+        path), so a legitimate first command after reset is processed normally.
     """
 
     def __init__(
@@ -366,7 +394,7 @@ class BacklashStage(ActuatorPipelineStage):
         self._last_input: torch.Tensor | None = None
         self._offset: torch.Tensor | None = None
         self._half_gap: torch.Tensor | None = None
-        self._skip_next: torch.Tensor | None = None
+        self._pending_action: torch.Tensor | None = None
 
     @property
     def offset(self) -> torch.Tensor:
@@ -396,7 +424,7 @@ class BacklashStage(ActuatorPipelineStage):
         self._default_target = default_target.to(device=device, dtype=torch.float32).clone()
         self._last_input = self._default_target.clone()
         self._offset = torch.zeros_like(self._default_target)
-        self._skip_next = torch.zeros(num_envs, dtype=torch.bool, device=device)
+        self._pending_action = torch.zeros(num_envs, dtype=torch.bool, device=device)
         if self._per_target_gap is not None and len(self._per_target_gap) == num_targets:
             base = torch.tensor(self._per_target_gap, device=device, dtype=torch.float32)
         else:
@@ -421,6 +449,18 @@ class BacklashStage(ActuatorPipelineStage):
         else:
             self._half_gap[env_ids] = values
 
+    def clear_action_pending(self, env_ids: torch.Tensor | slice | None = None) -> None:
+        """Mark a real action command as available for ``env_ids`` (all when None)."""
+        if self._pending_action is None:
+            return
+        if env_ids is None:
+            self._pending_action.zero_()
+        elif isinstance(env_ids, slice):
+            self._pending_action[env_ids] = False
+        else:
+            resolved = env_ids.to(device=self._device, dtype=torch.long)
+            self._pending_action[resolved] = False
+
     def _extract_target(self, cmd: ActuatorCmd) -> torch.Tensor:
         return cmd.position_target
 
@@ -432,18 +472,17 @@ class BacklashStage(ActuatorPipelineStage):
             self._offset is None
             or self._last_input is None
             or self._half_gap is None
-            or self._skip_next is None
+            or self._pending_action is None
         ):
             return cmd
         target = self._extract_target(cmd)
-        skip = self._skip_next.unsqueeze(-1)
+        skip = self._pending_action.unsqueeze(-1)
         prev_output = self._last_input + self._offset
         delta = prev_output - target
         new_offset = torch.minimum(torch.maximum(delta, -self._half_gap), self._half_gap)
         transmitted = torch.where(skip, target, target + new_offset)
         self._offset.copy_(torch.where(skip, self._offset, new_offset))
         self._last_input.copy_(torch.where(skip, self._last_input, target))
-        self._skip_next.zero_()
         return self._replace_target(cmd, transmitted)
 
     def reset(
@@ -456,7 +495,7 @@ class BacklashStage(ActuatorPipelineStage):
             self._offset is None
             or self._last_input is None
             or self._default_target is None
-            or self._skip_next is None
+            or self._pending_action is None
         ):
             return
         if default_target is not None:
@@ -468,7 +507,7 @@ class BacklashStage(ActuatorPipelineStage):
             return
         self._offset[resolved] = 0.0
         self._last_input[resolved] = self._default_target[resolved]
-        self._skip_next[resolved] = True
+        self._pending_action[resolved] = True
         if self.half_gap_range is not None and self._half_gap is not None:
             lo, hi = self.half_gap_range
             sampled = lo + (hi - lo) * torch.rand(
@@ -765,6 +804,7 @@ class DelayedActuatorWrapper(Actuator[DelayedActuatorWrapperCfg]):
         self._initialized: bool = False
         self._num_envs: int = 0
         self._device: str = "cpu"
+        self._action_hook_installed: bool = False
 
     @property
     def inner_actuator(self) -> Actuator[Any]:
@@ -899,6 +939,14 @@ class DelayedActuatorWrapper(Actuator[DelayedActuatorWrapperCfg]):
             # Built-in backlash runs immediately after the delay FIFO and before any
             # user-attached orthogonal pre-dynamics stages.
             self._pre_dynamics_stages.insert(0, self._backlash_stage)
+        if self._backlash_stage is not None and not self._action_hook_installed:
+            _install_action_target_hook(
+                self.entity,
+                lambda env_ids: self._backlash_stage.clear_action_pending(env_ids)
+                if self._backlash_stage is not None
+                else None,
+            )
+            self._action_hook_installed = True
         for stage in self._pre_dynamics_stages:
             stage.initialize(data.nworld, len(self._target_names), device, default_target)
         for post_stage in self._post_dynamics_stages:

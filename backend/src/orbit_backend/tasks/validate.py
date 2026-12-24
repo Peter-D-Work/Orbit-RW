@@ -858,6 +858,7 @@ def _validate_scene_actuator_models(
             )
         )
     _validate_backlash_command_fields(
+        task,
         raw_models,
         catalog=catalog,
         controlled_joints=controlled_joints,
@@ -865,26 +866,67 @@ def _validate_scene_actuator_models(
     )
 
 
+def _backlash_source_model_names(task: TaskRevision, raw_models: Any) -> set[str]:
+    """Model names that receive backlash from static config or DR half_gap_range."""
+    names: set[str] = set()
+    all_names: set[str] = set()
+    for idx, model in enumerate(raw_models or []):
+        name = (
+            str(model.get("name") or f"actuator_{idx}")
+            if isinstance(model, dict)
+            else model.name
+        )
+        all_names.add(name)
+        backlash = (
+            model.get("backlash") if isinstance(model, dict) else getattr(model, "backlash", None)
+        )
+        if backlash is not None:
+            names.add(name)
+    raw_randomization = getattr(task, "randomization", None) or []
+    items = raw_randomization.values() if isinstance(raw_randomization, dict) else raw_randomization
+    for component in items:
+        ctype = (
+            component.get("component_type")
+            if isinstance(component, dict)
+            else getattr(component, "component_type", None)
+        )
+        if ctype != "actuator_dynamics_randomize":
+            continue
+        params = (
+            component.get("params")
+            if isinstance(component, dict)
+            else getattr(component, "params", None)
+        ) or {}
+        if params.get("half_gap_range") is None:
+            continue
+        target_name = params.get("actuator_model_name")
+        if isinstance(target_name, str) and target_name:
+            names.add(target_name)
+        else:
+            names.update(all_names)
+    return names
+
+
 def _validate_backlash_command_fields(
+    task: TaskRevision,
     raw_models: Any,
     *,
     catalog: _ModelCatalog,
     controlled_joints: list[str],
     diagnostics: list[ValidationItem],
 ) -> None:
-    """Reject backlash on XML actuators whose MJCF command field is not position."""
+    """Reject backlash (static or DR half_gap_range) on non-position XML actuators."""
+    backlash_names = _backlash_source_model_names(task, raw_models)
     for idx, model in enumerate(raw_models):
         if isinstance(model, dict):
             name = str(model.get("name") or f"actuator_{idx}")
             kind = model.get("kind") or "xml"
-            backlash = model.get("backlash")
             exprs = list(model.get("target_names_expr") or [])
         else:
             name = model.name
             kind = model.kind
-            backlash = model.backlash
             exprs = list(model.target_names_expr)
-        if backlash is None or kind != "xml":
+        if name not in backlash_names or kind != "xml":
             continue
         matched: list[str] = []
         for expr in exprs:
@@ -1056,9 +1098,6 @@ def _validate_actuator_dynamics_randomize(
                         target=f"{target}.params.half_gap_range",
                     )
                 )
-
-    half_gap_range = params.get("half_gap_range")
-    if half_gap_range is not None:
         for model_item in raw_models or []:
             item_name = (
                 str(model_item.get("name")) if isinstance(model_item, dict) else model_item.name

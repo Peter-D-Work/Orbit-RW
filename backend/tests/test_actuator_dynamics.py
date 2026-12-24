@@ -517,12 +517,6 @@ def test_control_plane_modules_never_import_gpu_stack() -> None:
                 assert node.module.split(".")[0] not in banned, f"{rel} imports {node.module}"
 
 
-def _xml_model(**overrides: Any) -> dict[str, Any]:
-    base: dict[str, Any] = {"name": "leg_xml", "target_names_expr": ["hip", "knee"], "kind": "xml"}
-    base.update(overrides)
-    return base
-
-
 def test_backlash_rejects_per_joint_overrides_combined_with_range() -> None:
     with pytest.raises(ValidationError):
         SceneActuatorModel.model_validate(
@@ -628,3 +622,80 @@ def test_unset_actuator_models_is_omitted_from_scene_payload() -> None:
 
     assert "actuator_models" not in TaskScene().model_dump(mode="json")
     assert "actuator_models" not in TaskScene().model_dump()
+
+
+def test_validate_and_capabilities_reject_dr_backlash_on_non_position_xml() -> None:
+    velocity_structure = {
+        **MODEL_STRUCTURE,
+        "actuators": [
+            {"name": "a_hip", "target": "hip", "command_field": "velocity"},
+            {"name": "a_knee", "target": "knee", "command_field": "position"},
+        ],
+    }
+    position_structure = {
+        **MODEL_STRUCTURE,
+        "actuators": [
+            {"name": "a_hip", "target": "hip", "command_field": "position"},
+            {"name": "a_knee", "target": "knee", "command_field": "position"},
+        ],
+    }
+    scene = TaskScene(
+        actuator_models=[
+            SceneActuatorModel.model_validate(
+                _xml_model(name="leg_xml", target_names_expr=["hip", "knee"])
+            )
+        ]
+    )
+    for params in (
+        {"actuator_model_name": "leg_xml", "half_gap_range": [0.0, 0.05]},
+        {"half_gap_range": [0.0, 0.05]},  # global DR applies to all models
+    ):
+        task = _make_task(
+            scene=scene,
+            randomization=[
+                TaskComponentRef(
+                    name="backlash_dr",
+                    component_type="actuator_dynamics_randomize",
+                    params=params,
+                )
+            ],
+        )
+        res = validate_task_against_model(task, velocity_structure)
+        assert res.status == "invalid", params
+        assert any(d.code == "backlash_requires_position_command" for d in res.diagnostics)
+        snapshot = task_revision_snapshot(task)
+        cap_with = check_task_capabilities(snapshot, model_structure=velocity_structure)
+        assert cap_with is not None, params
+        assert "requires a position command" in cap_with.message
+        # Without model structure the command field cannot be verified: reject conservatively.
+        assert check_task_capabilities(snapshot) is not None, params
+
+        assert validate_task_against_model(task, position_structure).status == "valid"
+        assert check_task_capabilities(snapshot, model_structure=position_structure) is None
+
+
+@pytest.mark.parametrize(
+    ("exprs", "joint_key", "expect_reject"),
+    [
+        (["h.*"], "hello", True),
+        ([".*"], "missing_joint", True),
+        (["hip", "knee"], "hip", False),
+    ],
+)
+def test_capabilities_wildcard_backlash_joint_without_controlled_joints(
+    exprs: list[str], joint_key: str, expect_reject: bool
+) -> None:
+    scene = TaskScene(
+        actuator_models=[
+            SceneActuatorModel.model_validate(
+                _parametric_servo_model(
+                    target_names_expr=exprs,
+                    backlash={"half_gap_by_joint": {joint_key: 0.02}},
+                )
+            )
+        ]
+    )
+    snapshot = task_revision_snapshot(_make_task(scene=scene))
+    snapshot["role_binding"]["controlled_joints"] = []
+    rej = check_task_capabilities(snapshot)
+    assert (rej is not None) is expect_reject

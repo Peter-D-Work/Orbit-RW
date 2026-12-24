@@ -937,18 +937,47 @@ def _build_terrain_entity_cfg(terrain: TerrainSpec | None, *, env_spacing: float
         terrain_generator=generator,
         env_spacing=env_spacing,
     )
+def _backlash_source_model_names(
+    task_revision: dict[str, Any],
+    actuator_models: tuple[ActuatorModelSpec, ...],
+) -> set[str]:
+    """Model names receiving backlash from static config or DR ``half_gap_range``.
+
+    DR sources include an explicit ``actuator_model_name`` and global DR (no name),
+    which applies to every configured model.
+    """
+    all_names = {m.name for m in actuator_models}
+    names = {m.name for m in actuator_models if m.backlash is not None}
+    for item in _component_items(task_revision, "randomization"):
+        if item.get("component_type") != "actuator_dynamics_randomize":
+            continue
+        params = item.get("params")
+        if not isinstance(params, dict) or params.get("half_gap_range") is None:
+            continue
+        target_name = params.get("actuator_model_name")
+        if isinstance(target_name, str) and target_name:
+            names.add(target_name)
+        else:
+            names.update(all_names)
+    return names
+
+
 def _check_xml_backlash_command_fields(
     spec: SmokeSpec,
+    task_revision: dict[str, Any],
     actuator_models: tuple[ActuatorModelSpec, ...] | None,
 ) -> None:
-    """Reject backlash on XML actuators whose MJCF command field is not position.
+    """Reject backlash (static or DR half_gap_range) on non-position XML actuators.
 
-    Only consulted when an ``xml`` actuator model carries backlash, so legacy tasks never
-    load the MJCF here.
+    Only consulted when an ``xml`` actuator model ends up with backlash, so legacy tasks
+    never load the MJCF here.
     """
     if not actuator_models:
         return
-    xml_models = [m for m in actuator_models if m.kind == "xml" and m.backlash is not None]
+    backlash_names = _backlash_source_model_names(task_revision, actuator_models)
+    xml_models = [
+        m for m in actuator_models if m.kind == "xml" and m.name in backlash_names
+    ]
     if not xml_models:
         return
     assets = collect_mjcf_assets(
@@ -1007,7 +1036,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
         controlled_joints = [act_map[a] for a in binding.get("actuators") or [] if a in act_map]
     terrain_spec = parse_scene_terrain(scene)
     actuator_models = parse_scene_actuator_models(scene, controlled_joints=controlled_joints)
-    _check_xml_backlash_command_fields(spec, actuator_models)
+    _check_xml_backlash_command_fields(spec, task, actuator_models)
     actuator_model_names = frozenset(m.name for m in actuator_models) if actuator_models else frozenset()
     extra_max_delay_by_model: dict[str, int] = {}
     global_extra_max_delay = 0
