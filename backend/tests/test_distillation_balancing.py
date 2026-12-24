@@ -112,3 +112,20 @@ def test_invalid_new_fields_reject_before_launch(client, monkeypatch, hyperparam
     assert error["code"] == "UNSUPPORTED_BY_ENGINE"
     assert error["target"] == f"algorithm.hyperparameters.{target}"
     assert started == []
+
+
+def test_expert_weights_naming_a_rule_expert_that_is_not_a_selected_teacher_matches_the_engine(client, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    ids = _seed_distillation(client, hyperparameters={"expert_weights": {"extra_rule_expert": {"bc_weight": 2.0}}})
+    rules = _rules()
+    rules["experts"].append({**rules["experts"][1], "expert_id": "extra_rule_expert", "priority": 5})
+    run, started = _start(
+        client,
+        ids,
+        monkeypatch,
+        {"kind": "smoke", "created_by": "gui", "teachers": ids["teachers"], "expert_rule_config": rules},
+    )
+    assert run["status"] == "failed" and started == []
+    error = run["spec_snapshot"]["error"]
+    # Same code and target as orbit_engine_mjlab.distillation_config.check_distillation_expert_ids.
+    assert error["code"] == "UNSUPPORTED_BY_ENGINE"
+    assert error["target"] == "algorithm.hyperparameters.expert_weights.extra_rule_expert"

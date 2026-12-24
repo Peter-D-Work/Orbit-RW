@@ -46,7 +46,16 @@ DISTILL_OPTIMIZER_KEYS = (
     "updates_per_iteration",
 )
 DEFAULT_MIN_EXPERT_SAMPLES = 1
+"""Floor on the virtual per-expert sample count in ``balanced_oversample`` when the config sets none."""
 DEFAULT_MAX_OVERSAMPLE_RATIO = 10.0
+"""Cap on the per-expert amplification in ``balanced_oversample`` when the config sets none.
+
+An expert with n samples next to a largest expert with n_max is amplified by
+min(ratio, n_max / n). The cap keeps a single rare sample from dominating the gradient;
+10 lets a 1% expert reach 10x its natural weight without full 99x balancing.
+"""
+DEFAULT_DISTILL_WEIGHT = 1.0
+"""Per-expert ``bc_weight`` / ``distill_weight`` when an expert or a weight key is not listed."""
 # Finite upper bounds keep accepted configs numerically safe in float32 training.
 MAX_EXPERT_WEIGHT = 1.0e6
 MAX_OVERSAMPLE_RATIO_BOUND = 1.0e6
@@ -276,6 +285,55 @@ def check_distillation_expert_ids(resolved: Mapping[str, Any], expert_ids: Seque
                 f"expert_weights references unknown expert_id {expert_id!r}",
                 f"algorithm.hyperparameters.expert_weights.{expert_id}",
             )
+
+
+def effective_distillation_settings(
+    hparams: Mapping[str, Any],
+    *,
+    default_updates_per_iteration: int,
+    default_max_grad_norm: float,
+) -> dict[str, Any]:
+    """Fully resolved values of the PET-153 keys the config sets, defaults filled in.
+
+    Contains a section only when the corresponding key is present in ``hparams``, so a run
+    without new keys has no record at all and stays byte-identical. The user-supplied
+    config is never modified; this is a separate, derived record.
+    """
+    effective: dict[str, Any] = {}
+    if "expert_weights" in hparams:
+        effective["expert_weights"] = {
+            expert_id: {
+                key: float(dict(entry).get(key, DEFAULT_DISTILL_WEIGHT)) for key in EXPERT_WEIGHT_KEYS
+            }
+            for expert_id, entry in dict(hparams["expert_weights"]).items()
+        }
+    if "sample_balancing" in hparams:
+        raw = dict(hparams["sample_balancing"])
+        mode = str(raw.get("mode", "global_mean"))
+        section: dict[str, Any] = {"mode": mode}
+        if mode == "balanced_oversample":
+            section["min_expert_samples_per_minibatch"] = int(
+                raw.get("min_expert_samples_per_minibatch", DEFAULT_MIN_EXPERT_SAMPLES)
+            )
+            section["max_oversample_ratio"] = float(raw.get("max_oversample_ratio", DEFAULT_MAX_OVERSAMPLE_RATIO))
+        effective["sample_balancing"] = section
+    if "distill_optimizer" in hparams:
+        raw = dict(hparams["distill_optimizer"])
+        mode = str(raw.get("mode", "shared"))
+        section = {"mode": mode}
+        if mode == "decoupled":
+            schedule = str(raw.get("lr_schedule", "constant"))
+            section.update(
+                learning_rate=float(raw["learning_rate"]),
+                lr_schedule=schedule,
+                weight_decay=float(raw.get("weight_decay", 0.0)),
+                max_grad_norm=float(raw.get("max_grad_norm", default_max_grad_norm)),
+                updates_per_iteration=int(raw.get("updates_per_iteration", default_updates_per_iteration)),
+            )
+            if schedule != "constant":
+                section["min_learning_rate"] = float(raw.get("min_learning_rate", 0.0))
+        effective["distill_optimizer"] = section
+    return effective
 
 
 def distill_learning_rate(optimizer: Mapping[str, Any], step: int, total_steps: int) -> float:

@@ -14,6 +14,7 @@ import pytest
 
 from orbit_engine_mjlab.algorithms.registry import DISTILLATION_HYPERPARAMETER_KEYS
 from orbit_engine_mjlab.distillation_config import (
+    effective_distillation_settings,
     check_distillation_expert_ids,
     distill_learning_rate,
     student_ppo_algorithm,
@@ -284,3 +285,34 @@ def test_rare_expert_loss_is_drowned_by_global_mean_but_not_by_new_modes() -> No
     # With per-expert reduction the rare expert gets an equal share of the gradient.
     assert per_expert_rare < 0.5 * control_rare
     assert oversample_rare < 0.5 * control_rare
+
+
+# -- effective defaults record ----------------------------------------------------
+
+
+def test_effective_settings_fill_defaults_only_for_present_keys() -> None:
+    kwargs = dict(default_updates_per_iteration=20, default_max_grad_norm=1.0)
+    assert effective_distillation_settings({"distill_coef": 1.0}, **kwargs) == {}
+    assert effective_distillation_settings({"sample_balancing": {"mode": "per_expert_mean"}}, **kwargs) == {
+        "sample_balancing": {"mode": "per_expert_mean"}
+    }
+    implicit = effective_distillation_settings(
+        {"sample_balancing": {"mode": "balanced_oversample"},
+         "distill_optimizer": {"mode": "decoupled", "learning_rate": 1e-3, "lr_schedule": "cosine"},
+         "expert_weights": {"expert_a": {"bc_weight": 3}}},
+        **kwargs,
+    )
+    explicit = effective_distillation_settings(
+        {"sample_balancing": {"mode": "balanced_oversample", "min_expert_samples_per_minibatch": 1,
+                              "max_oversample_ratio": 10.0},
+         "distill_optimizer": {"mode": "decoupled", "learning_rate": 1e-3, "lr_schedule": "cosine",
+                               "min_learning_rate": 0.0, "weight_decay": 0.0, "max_grad_norm": 1.0,
+                               "updates_per_iteration": 20},
+         "expert_weights": {"expert_a": {"bc_weight": 3.0, "distill_weight": 1.0}}},
+        **kwargs,
+    )
+    assert implicit == explicit
+    assert implicit["expert_weights"] == {"expert_a": {"bc_weight": 3.0, "distill_weight": 1.0}}
+    assert implicit["distill_optimizer"]["min_learning_rate"] == 0.0
+    shared = effective_distillation_settings({"distill_optimizer": {"mode": "shared"}}, **kwargs)
+    assert shared == {"distill_optimizer": {"mode": "shared"}}

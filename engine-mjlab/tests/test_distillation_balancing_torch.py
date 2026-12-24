@@ -229,3 +229,58 @@ def test_extreme_accepted_settings_stay_finite() -> None:
     for _ in range(50):
         opt.step(_loss(actor) * 1e6)
     assert all(torch.isfinite(p).all() for p in actor.parameters())
+
+
+def test_non_finite_rows_that_are_excluded_cannot_reach_sums_or_gradients() -> None:
+    values = torch.tensor([1.0, 2.0, float("nan"), 4.0], requires_grad=True)
+    idx = torch.tensor([0, 1, -1, 1])
+    supervised = torch.ones(4, dtype=torch.bool)
+    expected = reference([1.0, 2.0, 0.0, 4.0], [0, 1, -1, 1], [True] * 4, num_experts=2, mode="global_mean")
+    for mode in MODES:
+        out = reduce_per_expert(values, idx, supervised, num_experts=2, weights=torch.ones(2), mode=mode)
+        assert out.sums.tolist() == expected["sums"] == [1.0, 6.0]
+        assert out.counts.tolist() == [1.0, 2.0]
+        assert torch.isfinite(out.loss)
+        values.grad = None
+        out.loss.backward()
+        assert torch.isfinite(values.grad).all() and values.grad[2].item() == 0.0
+    inf_row = torch.tensor([1.0, float("inf")])
+    out = reduce_per_expert(inf_row, torch.tensor([0, 0]), torch.tensor([True, False]), num_experts=1,
+                            weights=torch.ones(1), mode="per_expert_mean")
+    assert out.loss.item() == 1.0
+
+
+def test_only_the_raw_std_parameter_is_clamped_never_log_std() -> None:
+    class Scalar(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.distribution = torch.nn.Module()
+            self.distribution.std_param = torch.nn.Parameter(torch.ones(2))
+
+    class LogStd(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.distribution = torch.nn.Module()
+            self.distribution.log_std_param = torch.nn.Parameter(torch.full((2,), -2.0))
+
+    cfg = {"mode": "decoupled", "learning_rate": 1.0}
+    scalar, log_std = Scalar(), LogStd()
+    for module, param in ((scalar, scalar.distribution.std_param), (log_std, log_std.distribution.log_std_param)):
+        opt = DistillOptimizer(module, cfg, total_steps=3, fallback_max_grad_norm=1e6)
+        opt.step(param.sum() * 1e3)  # large push downwards
+    assert (scalar.distribution.std_param > 0).all()
+    assert scalar.distribution.std_param.min().item() == pytest.approx(1e-6)
+    # A log-std of -2 moved by Adam (lr 1) lands near -3, nowhere near the 1e-6 clamp value.
+    assert torch.allclose(log_std.distribution.log_std_param, torch.full((2,), -3.0), atol=0.05)
+
+
+def test_updates_are_spread_evenly_and_a_single_update_is_centered() -> None:
+    pytest.importorskip("mjlab")
+    from orbit_engine_mjlab.distillation import _distill_updates_for_minibatch as spread
+
+    for minibatches in (1, 4, 20):
+        for updates in (1, 3, 7, 20, 40, 10000):
+            counts = [spread(i, updates, minibatches) for i in range(minibatches)]
+            assert sum(counts) == updates and min(counts) >= 0
+            assert max(counts) - min(counts) <= 1 + updates // minibatches
+    assert [spread(i, 1, 20) for i in range(20)].index(1) == 9

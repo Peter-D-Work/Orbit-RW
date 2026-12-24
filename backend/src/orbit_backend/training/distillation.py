@@ -221,8 +221,10 @@ def check_distillation_start(
 
     experts = expert_rule_config.get("experts") or []
     rule_ids = {str(item.get("expert_id") or "") for item in experts if isinstance(item, dict)}
+    # Same ids and rejection as the engine: expert_weights may only name selected teachers.
     unknown_weight = check_distillation_expert_weight_ids(
-        dict((algo_snap or {}).get("hyperparameters") or {}), rule_ids
+        dict((algo_snap or {}).get("hyperparameters") or {}),
+        [str(item.get("expert_id") or "") for item in teachers if isinstance(item, dict)],
     )
     if unknown_weight is not None:
         return unknown_weight, None

@@ -60,6 +60,10 @@ def _run(tmp_path: Path, hyperparameters: dict | None = None, *, iterations: int
     from orbit_engine_mjlab.translate import build_env_cfg
 
     tmp_path.mkdir(parents=True, exist_ok=True)
+    # Seed before _setup_run: it draws the teacher weights from the global RNG, so an unseeded
+    # setup would give every run different teachers.
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
     smoke, task, teachers, rules, out, warm_spec, _, _ = _setup_run(tmp_path, with_transforms=False, warm=warm)
     algorithm = deepcopy(smoke.algorithm)
     algorithm["hyperparameters"] = {**algorithm["hyperparameters"], **(hyperparameters or {})}
@@ -73,8 +77,6 @@ def _run(tmp_path: Path, hyperparameters: dict | None = None, *, iterations: int
                 self.alg.desired_kl = 1e-12  # every mini-batch exceeds 2x the target, so PPO divides its LR
 
         module.MjlabOnPolicyRunner = _Runner
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
     restore = _force_rare_routing() if rare else (lambda: None)
     try:
         result = DistillationAdapter().train(
@@ -96,7 +98,6 @@ def _state(result: dict) -> dict:
 
 
 def test_explicit_default_modes_are_bit_identical_to_a_run_without_the_new_fields(tmp_path: Path) -> None:
-    _run(tmp_path / "warmup", None, iterations=1, rare=False)  # the first run in a process differs (kernel/graph warmup)
     result_a, rows_a, out_a = _run(tmp_path / "a", None, iterations=4, rare=False)
     result_b, rows_b, out_b = _run(
         tmp_path / "b",
@@ -176,7 +177,7 @@ def test_shared_mode_still_follows_the_ppo_learning_rate(tmp_path: Path) -> None
 
 
 def test_decoupled_updates_per_iteration_and_constant_schedule(tmp_path: Path) -> None:
-    for updates in (1, 7, 40):  # fewer than, uneven with, and more than the 20 mini-batches per iteration
+    for updates in (1, 7, 40):  # fewer than, uneven with, and more than the 8 mini-batches per iteration
         cfg = {"mode": "decoupled", "learning_rate": 5e-4, "updates_per_iteration": updates}
         result, rows, _ = _run(tmp_path / f"u{updates}", {"distill_optimizer": cfg}, iterations=2)
         assert result["finite"] is True
@@ -239,3 +240,29 @@ def test_unknown_expert_weight_id_is_rejected_before_any_environment_is_built(tm
     with pytest.raises(SpecRejected) as info:
         _run(tmp_path, {"expert_weights": {"not_a_teacher": {"bc_weight": 1.0}}})
     assert info.value.target == "algorithm.hyperparameters.expert_weights.not_a_teacher"
+
+
+def test_effective_settings_are_recorded_only_when_new_keys_are_present(tmp_path: Path) -> None:
+    _, _, out_default = _run(tmp_path / "default", None, iterations=1, rare=False)
+    manifest = json.loads((out_default / "run_manifest.json").read_text(encoding="utf-8")) \
+        if (out_default / "run_manifest.json").exists() else {}
+    lineage = json.loads((out_default / "distillation_lineage.json").read_text(encoding="utf-8"))
+    assert "effective_settings" not in lineage and "distillation_effective_settings" not in manifest
+    assert "expert_weights" not in lineage["algorithm"]["hyperparameters"]
+
+    implicit = {"sample_balancing": {"mode": "balanced_oversample"},
+                "distill_optimizer": {"mode": "decoupled", "learning_rate": 1e-3, "lr_schedule": "linear"}}
+    explicit = {"sample_balancing": {"mode": "balanced_oversample", "min_expert_samples_per_minibatch": 1,
+                                     "max_oversample_ratio": 10.0},
+                "distill_optimizer": {"mode": "decoupled", "learning_rate": 1e-3, "lr_schedule": "linear",
+                                      "min_learning_rate": 0.0, "weight_decay": 0.0, "max_grad_norm": 1.0,
+                                      "updates_per_iteration": 8}}
+    _, _, out_a = _run(tmp_path / "implicit", implicit, iterations=1, rare=False)
+    _, _, out_b = _run(tmp_path / "explicit", explicit, iterations=1, rare=False)
+    lineage_a = json.loads((out_a / "distillation_lineage.json").read_text(encoding="utf-8"))
+    lineage_b = json.loads((out_b / "distillation_lineage.json").read_text(encoding="utf-8"))
+    assert lineage_a["effective_settings"] == lineage_b["effective_settings"]
+    assert lineage_a["effective_settings"]["distill_optimizer"]["updates_per_iteration"] == 8  # epochs * mini-batches of the run
+    assert lineage_a["effective_settings"]["sample_balancing"]["max_oversample_ratio"] == 10.0
+    # The user-supplied config stays exactly as given.
+    assert lineage_a["algorithm"]["hyperparameters"]["sample_balancing"] == {"mode": "balanced_oversample"}

@@ -24,6 +24,7 @@ from tensordict import TensorDict
 from orbit_engine_mjlab.distillation_config import (
     BALANCING_HYPERPARAMETER_KEYS,
     DEFAULT_MAX_OVERSAMPLE_RATIO,
+    effective_distillation_settings,
     DEFAULT_MIN_EXPERT_SAMPLES,
     check_distillation_expert_ids,
     field_layouts_from_terms,
@@ -205,8 +206,15 @@ class _BalancingRuntime:
 
 
 def _distill_updates_for_minibatch(index: int, total_updates: int, num_minibatches: int) -> int:
-    """Spread ``total_updates`` distill steps over the mini-batches of one iteration."""
-    return ((index + 1) * total_updates) // num_minibatches - (index * total_updates) // num_minibatches
+    """Spread ``total_updates`` distill steps evenly over the mini-batches of one iteration.
+
+    Uses round-half-up cumulative counts, c(i) = floor((2 i u + M) / (2 M)), so the counts
+    telescope to exactly ``total_updates`` and a single update lands mid-iteration instead
+    of on the last mini-batch.
+    """
+    m = num_minibatches
+    u = total_updates
+    return (2 * (index + 1) * u + m) // (2 * m) - (2 * index * u + m) // (2 * m)
 
 
 def _build_balancing_runtime(
@@ -879,6 +887,15 @@ def run_distillation(
     except Exception:
         env.close()
         raise
+    effective_settings: dict[str, Any] = {}
+    if balancing is not None:
+        effective_settings = effective_distillation_settings(
+            resolved["hyperparameters"],
+            default_updates_per_iteration=int(runner.alg.num_learning_epochs) * int(runner.alg.num_mini_batches),
+            default_max_grad_norm=float(runner.alg.max_grad_norm),
+        )
+        manifest["distillation_effective_settings"] = effective_settings
+        _atomic_write_json(run_manifest_path, manifest)
     runner.alg.train_mode()
     vector_rules.enable_cuda_graph(obs)
     last_coverage = {str(item["expert_id"]): 0.0 for item in loaded_teachers}
@@ -1058,6 +1075,8 @@ def run_distillation(
             "after": teacher_hashes_after,
         },
     }
+    if effective_settings:
+        lineage["effective_settings"] = effective_settings
     if warm_start_report is not None:
         lineage["warm_start"] = warm_start_report
     _atomic_write_json(output_dir / "distillation_lineage.json", lineage)

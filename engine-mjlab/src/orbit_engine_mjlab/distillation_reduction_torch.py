@@ -28,17 +28,15 @@ class ExpertReduction(NamedTuple):
     counts: torch.Tensor  # (E,) per-expert supervised sample count (float)
 
 
-def supervised_one_hot(
+def supervised_membership(
     expert_idx: torch.Tensor,
     supervised: torch.Tensor,
     num_experts: int,
-    dtype: torch.dtype,
 ) -> torch.Tensor:
-    """(N, E) membership matrix of supervised samples. Unsupervised or invalid rows are all zero."""
+    """(N, E) bool membership of supervised samples. Unsupervised or invalid rows are all False."""
     valid = supervised.to(torch.bool) & (expert_idx >= 0) & (expert_idx < num_experts)
     safe = expert_idx.clamp(0, max(num_experts - 1, 0))
-    onehot = torch.nn.functional.one_hot(safe, num_experts).to(dtype)
-    return onehot * valid.unsqueeze(1).to(dtype)
+    return torch.nn.functional.one_hot(safe, num_experts).to(torch.bool) & valid.unsqueeze(1)
 
 
 def reduce_per_expert(
@@ -52,15 +50,18 @@ def reduce_per_expert(
     min_expert_samples: int = DEFAULT_MIN_EXPERT_SAMPLES,
     max_oversample_ratio: float = DEFAULT_MAX_OVERSAMPLE_RATIO,
 ) -> ExpertReduction:
-    """Reduce finite per-sample losses (N,) to a scalar.
+    """Reduce per-sample losses (N,) to a scalar.
 
     Masked sums over clamped counts keep an empty expert at exactly 0 with a
-    finite gradient. ``per_sample`` must be finite on every row, including
-    unsupervised ones (callers sanitize inputs before computing it).
+    finite gradient. Rows that are unsupervised, or whose expert index is out of
+    range, are excluded exactly: their value (even NaN or inf) never reaches the
+    loss or the gradient. Supervised rows must be finite.
     """
-    onehot = supervised_one_hot(expert_idx, supervised, num_experts, per_sample.dtype)
-    counts = onehot.sum(dim=0)
-    sums = (onehot * per_sample.unsqueeze(1)).sum(dim=0)
+    member = supervised_membership(expert_idx, supervised, num_experts)
+    counts = member.to(per_sample.dtype).sum(dim=0)
+    # torch.where, not a 0/1 multiply: an excluded row contributes exactly 0 (forward and backward)
+    # even if its per-sample value is NaN or inf, which 0 * NaN would turn into NaN.
+    sums = torch.where(member, per_sample.unsqueeze(1), torch.zeros_like(per_sample).unsqueeze(1)).sum(dim=0)
     safe_counts = counts.clamp_min(1.0)
     weights = weights.to(dtype=per_sample.dtype)
     if mode == "global_mean":
@@ -121,7 +122,10 @@ class DistillOptimizer:
         self.params = list(module.parameters())
         # A raw (non-log) std parameter must stay positive: torch.normal rejects a negative scale,
         # and one large Adam step can cross zero. Log-parameterized std needs no guard.
-        self._std_params = [p for name, p in module.named_parameters() if name.endswith("std_param")]
+        # Match the raw parameter only: "log_std_param" holds a log and must never be clamped.
+        self._std_params = [
+            p for name, p in module.named_parameters() if name.split(".")[-1] == "std_param"
+        ]
         self.max_grad_norm = float(self.settings.get("max_grad_norm", fallback_max_grad_norm))
         self.optimizer = torch.optim.Adam(
             self.params,
@@ -132,6 +136,12 @@ class DistillOptimizer:
         self.last_lr = self.learning_rate_at(0)
 
     def learning_rate_at(self, step: int) -> float:
+        """Rate applied by update number ``step`` (0-based).
+
+        Progress is ``step / total_steps``, so the last applied update has step
+        ``total_steps - 1`` and never reaches ``min_learning_rate`` (or 0 for cosine
+        without a floor). The floor is reached only at ``step == total_steps``.
+        """
         return distill_learning_rate(self.settings, step, self.total_steps)
 
     def step(self, loss: torch.Tensor) -> float:
