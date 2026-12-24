@@ -282,12 +282,26 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "export_policy",
-        "description": "[Compute] Export PT/ONNX + manifest bundle and run PT/ONNX numerical consistency verification.",
+        "description": "[Compute] Export PT/ONNX + manifest bundle and run PT/ONNX numerical consistency verification, optionally invoking a server-configured named deployment export adapter (name + optional JSON config only) with preflight validation.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "checkpoint_id": {"type": "string"},
                 "prefer_gpu": {"type": "boolean", "default": False},
+                "deployment_adapter": {
+                    "oneOf": [
+                        {"type": "string"},
+                        {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "config": {"type": "object"},
+                            },
+                            "required": ["name"],
+                            "additionalProperties": False,
+                        },
+                    ]
+                },
             },
             "required": ["checkpoint_id"],
             "additionalProperties": False,

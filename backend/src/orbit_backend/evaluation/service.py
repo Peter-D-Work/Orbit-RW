@@ -28,6 +28,7 @@ from orbit_backend.domain import (
     TaskRevision,
 )
 from orbit_backend.envdiag.service import resolve_engine_root
+from orbit_backend.evaluation.deployment_adapter import validate_deployment_adapter_config
 from orbit_backend.evaluation.errors import (
     CheckpointNotFound,
     EvaluationConfigError,
@@ -424,8 +425,13 @@ class EvaluationService:
         *,
         checkpoint_id: str,
         prefer_gpu: bool = False,
+        deployment_adapter: Any = None,
         argv_override: list[str] | None = None,
     ) -> dict[str, Any]:
+        normalized_adapter = validate_deployment_adapter_config(
+            deployment_adapter,
+            workspace_root=self._settings.workspace,
+        )
         ctx = self._checkpoint_context(checkpoint_id)
         self._require_snapshot_algorithm(ctx.get("algorithm"))
         export_id = new_id("xprt")
@@ -459,6 +465,8 @@ class EvaluationService:
             "device": device,
             "seed": 0,
         }
+        if normalized_adapter is not None:
+            spec["deployment_adapter"] = normalized_adapter
         spec_path = output_dir / "export_spec.json"
         spec_path.write_text(json.dumps(spec, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
 

@@ -73,6 +73,7 @@ ArtifactKind = Literal[
     "trajectory",
     "export_bundle",
     "eval_forensics",
+    "deployment_file",
 ]
 BackendId = Literal["mujoco_cpu", "mjlab_warp"]
 ParameterTargetType = Literal["body", "joint", "geom", "site", "actuator", "sensor", "option"]

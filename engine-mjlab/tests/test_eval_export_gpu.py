@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -221,10 +222,12 @@ def test_real_checkpoint_eval_and_onnx_export(tmp_path: Path) -> None:
 
     assert export_result["ok"] is True
     assert float(export_result["max_abs_error"]) < 1e-5
+    assert "deployment_extensions" not in export_result
     assert (export_out / "policy.onnx").is_file()
     assert (export_out / "policy.pt").is_file()
     manifest = json.loads((export_out / "manifest.json").read_text(encoding="utf-8"))
     assert "balance_config" not in manifest["task_revision"]
+    assert "deployment_extensions" not in manifest
     assert manifest["consistency"]["passed"] is True
     assert float(manifest["consistency"]["max_abs_error"]) < 1e-5
 
@@ -239,6 +242,87 @@ def test_real_checkpoint_eval_and_onnx_export(tmp_path: Path) -> None:
         "shoulder": [-0.5, 0.5],
         "elbow": [-1.0, 1.0],
     }
+
+    # Second export with a registered mock deployment adapter on the same
+    # checkpoint (CPU export path; keeps GPU usage small).
+    export_out_adapter = artifacts / "export_adapter"
+    export_out_adapter.mkdir()
+    ckpt_adapter = export_out_adapter / "checkpoint.pt"
+    shutil.copy2(checkpoint, ckpt_adapter)
+    adapter_spec = {
+        **export_spec,
+        "checkpoint_path": str(ckpt_adapter.resolve()),
+        "export_id": "xprt_gpu_smoke_adapter",
+        "output_dir": str(export_out_adapter.resolve()),
+        "deployment_adapter": {
+            "name": "gpu-mock-deployment",
+            "config": {"flavor": "gpu-smoke"},
+        },
+    }
+    adapter_spec_path = export_out_adapter / "export_spec.json"
+    adapter_spec_path.write_text(json.dumps(adapter_spec, indent=2) + "\n", encoding="utf-8")
+    smoke_adapter, raw_adapter = _load_export_as_smoke(adapter_spec_path)
+    from orbit_engine_mjlab.deployment_adapter import (
+        register_deployment_adapter,
+        unregister_deployment_adapter,
+    )
+
+    class _MockDeploymentAdapter:
+        adapter_id = "mock-deployment"
+        adapter_version = "0.1.0"
+
+        def export(self, context):  # noqa: ANN001, ANN201
+            target = context.output_dir / "deployment" / "execution.json"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "task_id": context.task_revision.get("task_id"),
+                "control_dt": context.manifest["task_revision"]["control_dt"],
+                "action_clip": context.manifest["action_clip"],
+                "config": context.adapter_config,
+                "onnx_sha256": context.manifest["files"]["policy.onnx"]["sha256"],
+            }
+            target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            return {
+                "adapter_id": self.adapter_id,
+                "adapter_version": self.adapter_version,
+                "generated_files": ["deployment/execution.json"],
+                "preflight": {
+                    "passed": True,
+                    "checks": [{"name": "contract", "ok": True}],
+                    "errors": [],
+                },
+                "metadata": {"runtime": "mock"},
+            }
+
+    register_deployment_adapter("gpu-mock-deployment", _MockDeploymentAdapter)
+    try:
+        adapter_export_result = run_export(
+            smoke=smoke_adapter, raw=raw_adapter, output_dir=export_out_adapter
+        )
+    finally:
+        unregister_deployment_adapter("gpu-mock-deployment")
+
+    assert adapter_export_result["ok"] is True
+    adapter_manifest = json.loads(
+        (export_out_adapter / "manifest.json").read_text(encoding="utf-8")
+    )
+    extension = adapter_manifest["deployment_extensions"]
+    assert extension["adapter_id"] == "mock-deployment"
+    assert extension["preflight"]["passed"] is True
+    exec_path = export_out_adapter / "deployment" / "execution.json"
+    assert extension["generated_files"] == [
+        {
+            "name": "deployment/execution.json",
+            "sha256": hashlib.sha256(exec_path.read_bytes()).hexdigest(),
+            "size_bytes": exec_path.stat().st_size,
+        }
+    ]
+    assert adapter_export_result["deployment_extensions"] == extension
+    exec_payload = json.loads(exec_path.read_text(encoding="utf-8"))
+    assert exec_payload["task_id"] == "tsk_gpu_eval"
+    assert exec_payload["control_dt"] == 0.02
+    assert exec_payload["action_clip"] == adapter_manifest["action_clip"]
+    assert exec_payload["config"] == {"flavor": "gpu-smoke"}
 
 
 MULTI_BODY_MULTI_SENSOR_XML = """<mujoco model="passive_and_sensors_gpu">

@@ -18,6 +18,22 @@ def _load_json_arg(raw: str) -> Any:
     return json.loads(raw)
 
 
+def _load_deployment_adapter_arg(raw: str) -> Any:
+    """Parse --deployment-adapter: JSON object (or @file), else treat as a name."""
+    if raw.startswith("@"):
+        try:
+            return _load_json_arg(raw)
+        except (OSError, ValueError, RecursionError):
+            return raw
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, RecursionError):
+        return raw
+    if isinstance(parsed, (dict, str)):
+        return parsed
+    return raw
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="orw",
@@ -137,6 +153,18 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("export-policy", aliases=["export_policy"])
     p.add_argument("--checkpoint-id", required=True)
     p.add_argument("--prefer-gpu", action="store_true")
+    p.add_argument(
+        "--deployment-adapter",
+        default=None,
+        help=(
+            "Optional deployment adapter name or JSON object "
+            '{"name": ..., "config": {...}} (or @file.json); named subprocess '
+            "adapters are configured server-side"
+        ),
+    )
+
+    p = sub.add_parser("get-export", aliases=["get_export"])
+    p.add_argument("--export-id", required=True)
 
     p = sub.add_parser("create-evaluation-protocol", aliases=["create_evaluation_protocol"])
     p.add_argument("--project-id", required=True)
@@ -299,10 +327,18 @@ def dispatch(args: argparse.Namespace, client: OrbitApiClient) -> Any:
             prefer_gpu=not bool(args.cpu),
         )
     if cmd == "export-policy":
+        deployment_adapter = (
+            _load_deployment_adapter_arg(args.deployment_adapter)
+            if args.deployment_adapter is not None
+            else None
+        )
         return client.export_policy(
             checkpoint_id=args.checkpoint_id,
             prefer_gpu=bool(args.prefer_gpu),
+            deployment_adapter=deployment_adapter,
         )
+    if cmd == "get-export":
+        return client.get_export(export_id=args.export_id)
     if cmd == "create-evaluation-protocol":
         return client.create_evaluation_protocol(
             project_id=args.project_id,

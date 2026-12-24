@@ -35,3 +35,10 @@
 - Isaac Lab + Newton / MuJoCo Playground 仿真后端实现（已通过 `SimulationBackendAdapter` 预留接口）。
 - 多租户账户体系、云端计费与多人协作。
 - Node Graph 节点式任务编辑器。
+
+---
+
+## 部署导出适配器信任边界（ORW-62）
+
+- 部署导出适配器（`deployment_adapters.json` 服务器端白名单）以服务器用户身份运行，属于受信任代码；`deployment_adapters.json` 是信任边界，只能列出受信任的适配器。
+- 适配器不得派生脱离进程组的后台进程（如 `os.setsid`）；进程组终止（`killpg`）仅为尽力而为，脱离进程组的孙进程可能在适配器返回、核心产物复验之后继续改写 `policy.onnx` / `manifest.json`。
