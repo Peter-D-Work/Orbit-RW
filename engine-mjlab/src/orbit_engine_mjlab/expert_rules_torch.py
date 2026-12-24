@@ -111,8 +111,12 @@ def _sqrt(v: torch.Tensor) -> torch.Tensor:
     refined: of the estimate and its two neighbours, pick the one whose exact
     residual ``v - c*c`` (Dekker product) is smallest.
     """
+    # Dekker products overflow when c*c is within ~3e-8 of DBL_MAX, and underflow for tiny v.
+    # Scaling v by an even power of two is exact and sqrt(v * 2**2k) = sqrt(v) * 2**k exactly,
+    # so rounding is unaffected: large v is scaled down by 2**1000, tiny v up by 2**1000.
     small = (v > 0) & (v < 2.0**-900)
-    v = torch.where(small, v * 2.0**1000, v)  # sqrt(v) = sqrt(v * 2**1000) * 2**-500, exact scaling
+    large = torch.isfinite(v) & (v >= 2.0**900)
+    v = torch.where(small, v * 2.0**1000, torch.where(large, v * 2.0**-1000, v))
     est = torch.sqrt(v)
     best = est
     best_res = None
@@ -126,7 +130,7 @@ def _sqrt(v: torch.Tensor) -> torch.Tensor:
             best = torch.where(better, cand, best)
             best_res = torch.where(better, residual, best_res)
     result = torch.where(torch.isfinite(v) & (v > 0), best, est)
-    return torch.where(small, result * 2.0**-500, result)
+    return torch.where(small, result * 2.0**-500, torch.where(large, result * 2.0**500, result))
 
 
 def _pow2_scale(exponent: torch.Tensor) -> torch.Tensor:
@@ -195,6 +199,9 @@ def _reduce(x: torch.Tensor, reduction: str) -> torch.Tensor:
         return _hypot(columns[0], columns[1])
     if reduction == "mean":
         return _py_sum(columns) / torch.full_like(columns[0], float(len(columns)))
+    # min/max: the reduced value may differ from Python's only in the sign of a zero when
+    # 0.0 and -0.0 are mixed (torch.amin/amax keep either). Comparisons treat them as equal,
+    # so selection, masks and coverage are unaffected.
     if reduction == "min":
         return x.amin(dim=-1)
     return x.amax(dim=-1)
@@ -412,11 +419,14 @@ class ErrorTracker:
             return
         sentinel = torch.iinfo(torch.int64).max
         key = torch.where(self._step >= 0, self._step * self._num_envs + self._env, torch.full_like(self._step, sentinel))
-        first = int(key.min().item())
+        first_key = key.min()
+        first_env = torch.remainder(first_key, self._num_envs).clamp(max=self._num_envs - 1)
+        # One host sync: the earliest key and its error code are fetched together.
+        first, code = torch.stack([first_key, self._code[first_env].to(torch.int64)]).tolist()
         if first == sentinel:
             return
-        step, env = divmod(first, self._num_envs)
-        _raise_code(int(self._code[env].item()), f"steps[{step}].samples[{env}]")
+        step, env = divmod(int(first), self._num_envs)
+        _raise_code(int(code), f"steps[{step}].samples[{env}]")
 
 
 def _raise_code(code: int, target: str) -> None:

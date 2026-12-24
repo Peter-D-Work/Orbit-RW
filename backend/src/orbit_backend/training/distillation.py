@@ -227,7 +227,6 @@ def check_distillation_start(
     observation_mappings_out: list[dict[str, Any]] = []
     seen_artifacts: set[str] = set()
     seen_experts: set[str] = set()
-    teacher_norm_modes: dict[str, str] = {}
     student_payload = policy_input_contract(task, policy_id="student")
     student_action = _task_action(task, policy_id=str(student.policy_id or "student"), action_dim=int(action_dim or 0))
     if action_dim is not None and int(action_dim) > 0 and student_action.dimension != int(action_dim):
@@ -408,7 +407,6 @@ def check_distillation_start(
                 None,
             )
 
-        teacher_norm_modes[expert_id] = str(dict(artifact.normalization or {}).get("mode") or "none")
         weight_path = store.resolve(artifact.checkpoint_relative_path)
         if not weight_path.is_file():
             return _reject("TEACHER_NOT_FOUND", "teacher weight file is missing", f"{target}.policy_artifact_id"), None
@@ -445,24 +443,10 @@ def check_distillation_start(
             None,
         )
 
-    for index, item in enumerate(expert_rule_config.get("teacher_input_transforms") or []):
-        if not isinstance(item, dict) or item.get("stage") != "post_norm":
-            continue
-        expert_id = str(item.get("expert_id") or "")
-        if teacher_norm_modes.get(expert_id) == "none":
-            # The artifact records no external normalization, so the checkpoint may normalize
-            # inside the model, where post_norm cannot be honored. Use pre_norm.
-            return (
-                _reject(
-                    "EXPERT_RULE_POST_NORM_INTERNAL_NORMALIZATION",
-                    (
-                        f"teacher {expert_id!r} has no artifact normalization and may normalize "
-                        "inside the model; stage post_norm cannot be honored, use pre_norm"
-                    ),
-                    f"expert_rule_config.teacher_input_transforms[{index}].stage",
-                ),
-                None,
-            )
+    # `post_norm` on a teacher that normalizes inside its model is rejected by the engine at
+    # startup (EXPERT_RULE_POST_NORM_INTERNAL_NORMALIZATION). The artifact does not record
+    # whether the checkpoint carries obs_normalizer.* state, and the control plane does not
+    # read checkpoint tensors, so this check is deferred to the engine.
 
     # Student-only warm start (including teacher-artifact rejection) is enforced
     # by the existing checkpoint validator before any process can be launched.
@@ -551,18 +535,6 @@ def _check_warm_start_teacher(
             None,
         )
     student_hparams = dict((algo_snap or {}).get("hyperparameters") or {})
-    teacher_external_norm = str(dict(artifact.normalization or {}).get("mode") or "none") == "independent"
-    if bool(student_hparams.get("obs_normalization", False)) and teacher_external_norm:
-        # A student actor with obs_normalization has obs_normalizer.* state that an
-        # externally normalized teacher actor does not carry.
-        return (
-            _reject(
-                "WARM_START_TEACHER_INCOMPATIBLE",
-                "student actor uses obs_normalization but the teacher artifact is externally normalized",
-                target,
-            ),
-            None,
-        )
     student_net = _actor_network(student_hparams)
     teacher_net = _actor_network(dict(artifact.network_architecture or {}))
     if student_net != teacher_net:

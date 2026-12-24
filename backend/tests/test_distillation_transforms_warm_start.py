@@ -266,28 +266,24 @@ def test_padded_ids_and_out_of_range_priority_rejected_in_preflight(client, monk
         assert started == []
 
 
-def test_post_norm_rejected_for_teacher_without_artifact_normalization(client, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+def test_post_norm_for_none_mode_teacher_is_left_to_the_engine(client, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """The control plane cannot see checkpoint keys, so it must not reject post_norm on mode none."""
     ids = _seed_distillation(client)
     with session_scope(client.app.state.session_factory) as session:
         Repository(session, PolicyArtifact).update(
             ids["recovery_teacher_id"], normalization={"mode": "none", "mean": [], "std": [], "count": 0}
         )
-    post = _rules_with(_transform(stage="post_norm"))
-    run, started = _start(client, ids, monkeypatch, _body(ids, post))
-    assert run["status"] == "failed"
-    assert run["spec_snapshot"]["error"]["code"] == "EXPERT_RULE_POST_NORM_INTERNAL_NORMALIZATION"
-    assert started == []
-    run, started = _start(client, ids, monkeypatch, _body(ids, _rules_with(_transform(stage="pre_norm"))))
-    assert run["status"] != "failed", run["spec_snapshot"]
-    assert started
+    for stage in ("post_norm", "pre_norm"):
+        run, started = _start(client, ids, monkeypatch, _body(ids, _rules_with(_transform(stage=stage))))
+        assert run["status"] != "failed", run["spec_snapshot"]
+        assert started
 
 
-def test_warm_start_rejects_student_obs_normalization_with_external_teacher_normalization(client, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+def test_warm_start_with_student_obs_normalization_and_independent_teacher_passes_preflight(client, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """Engine strips obs_normalizer.* for externally normalized teachers, so this pairing is valid."""
     ids = _seed_distillation(
         client, hyperparameters={"actor_hidden_dims": [32, 32], "critic_hidden_dims": [32, 32], "obs_normalization": True}
     )
     run, started = _start(client, ids, monkeypatch, _body(ids, _rules(), warm_start_teacher_artifact_id=ids["walk_teacher_id"]))
-    assert run["status"] == "failed"
-    assert run["spec_snapshot"]["error"]["code"] == "WARM_START_TEACHER_INCOMPATIBLE"
-    assert "obs_normalization" in run["spec_snapshot"]["error"]["message"]
-    assert started == []
+    assert run["status"] != "failed", run["spec_snapshot"]
+    assert started

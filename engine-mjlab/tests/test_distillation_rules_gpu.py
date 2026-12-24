@@ -111,14 +111,14 @@ def test_rule_routing_2048_envs_budget_and_no_host_sync() -> None:
 # -- frozen teacher warm start ---------------------------------------------------
 
 
-def _mlp(obs_dim: int, action_dim: int, hidden: tuple[int, ...], group: str):
+def _mlp(obs_dim: int, action_dim: int, hidden: tuple[int, ...], group: str, *, obs_normalization: bool = False):
     from rsl_rl.models import MLPModel
     from tensordict import TensorDict
 
     dummy = TensorDict({group: torch.zeros(1, obs_dim)}, batch_size=[1])
     return MLPModel(
         dummy, {"actor": [group]}, "actor", action_dim, hidden_dims=hidden, activation="elu",
-        obs_normalization=False,
+        obs_normalization=obs_normalization,
         distribution_cfg={"class_name": "GaussianDistribution", "init_std": 1.0, "std_type": "scalar"},
     )
 
@@ -407,3 +407,48 @@ def test_invalid_rule_value_persists_nothing_from_the_invalid_iteration(tmp_path
     assert not (out / "distillation_lineage.json").exists()
     assert not (out / "checkpoint.pt").exists()
     assert not list((out / "rsl_rl").glob("model_*.pt"))
+
+
+def test_warm_start_independent_normalization_teacher_with_student_obs_normalization(tmp_path: Path) -> None:
+    """Real checkpoints: both actors carry obs_normalizer.* state, so the pairing must load."""
+    pytest.importorskip("mjlab")
+    from orbit_engine_mjlab.distillation import _warm_start_from_frozen_teacher
+
+    teacher_actor = _mlp(4, 2, (32, 32), "actor", obs_normalization=True)
+
+    path = tmp_path / "teacher.pt"
+    torch.save({"actor_state_dict": teacher_actor.state_dict()}, path)
+    assert any(k.startswith("obs_normalizer.") for k in teacher_actor.state_dict())
+    before = hashlib.sha256(path.read_bytes()).hexdigest()
+    student = _mlp(4, 2, (32, 32), "actor", obs_normalization=True)
+    critic = _mlp(4, 1, (32, 32), "critic", obs_normalization=True)
+    runner = SimpleNamespace(alg=SimpleNamespace(actor=student, critic=critic), current_learning_iteration=5)
+    report = _warm_start_from_frozen_teacher(runner, SimpleNamespace(common_step_counter=3), _spec(path), output_dir=tmp_path)
+    assert report["actor_loaded"] is True
+    for key, value in teacher_actor.state_dict().items():
+        assert torch.equal(student.state_dict()[key], value)
+    assert runner.current_learning_iteration == 0
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == before
+
+    # A teacher without obs_normalizer.* state is a real structural mismatch the engine still rejects.
+    plain = tmp_path / "plain.pt"
+    torch.save({"actor_state_dict": _mlp(4, 2, (32, 32), "actor").state_dict()}, plain)
+    with pytest.raises(SpecRejected) as info:
+        _warm_start_from_frozen_teacher(runner, SimpleNamespace(common_step_counter=0), _spec(plain), output_dir=tmp_path)
+    assert info.value.code == "WARM_START_TEACHER_INCOMPATIBLE"
+
+
+def test_none_mode_teacher_post_norm_depends_on_real_internal_normalizer(tmp_path: Path) -> None:
+    pytest.importorskip("mjlab")
+    smoke, task, teachers, rules, out, _, _, (walk_path, _) = _setup_run(tmp_path, with_transforms=False, warm=False)
+    teachers[0]["normalization"] = {"mode": "none", "mean": [], "std": [], "count": 0}
+    base = {"expert_id": "walk_teacher", "fields": ["joint_pos"], "op": "zero", "stage": "post_norm"}
+    post = deepcopy(rules)
+    post["teacher_input_transforms"] = [base]
+    # plain weights, mode none: accepted
+    assert _train(smoke, task, teachers, post, out, None)["finite"] is True
+    # same configuration with an internal normalizer in the checkpoint: rejected
+    teachers[0]["file_hash"] = _write_internal_norm_teacher(walk_path, obs_dim=1, action_dim=2, group="teacher_walk_teacher")
+    with pytest.raises(SpecRejected) as info:
+        _train(smoke, task, teachers, post, out, None)
+    assert info.value.code == "EXPERT_RULE_POST_NORM_INTERNAL_NORMALIZATION"
