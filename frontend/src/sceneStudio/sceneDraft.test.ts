@@ -230,4 +230,39 @@ describe("sceneDraft lossless round-trip and validation", () => {
     expect(preview.robot_init.position.z).toBe(base.robot_init.position.z);
     expect(preview.obstacles).toHaveLength(5);
   });
+
+  it("losslessly preserves actuator_models across scene edits", () => {
+    const actuatorModels = [
+      {
+        name: "leg_servos",
+        target_names_expr: ["hip", "knee"],
+        kind: "parametric_servo",
+        stiffness: 25.0,
+        damping: 1.0,
+        effort_limit: 8.0,
+        nominal_voltage: 12.0,
+        voltage_sag_resistance: 0.25,
+        delay_steps: 3,
+        torque_speed_curve: [
+          [0.0, 8.0],
+          [8.0, 0.0],
+        ],
+      },
+    ];
+    const base: TaskScene = {
+      ...richRoughScene(),
+      actuator_models: actuatorModels,
+    };
+    const editedDraft = {
+      ...draftFromScene(base),
+      robotHeight: "0.45",
+    };
+    const saved = sceneFromDraft(base, editedDraft);
+    expect(saved.robot_init.position.z).toBe(0.45);
+    expect(saved.actuator_models).toEqual(actuatorModels);
+    expect(saved.actuator_models).not.toBe(actuatorModels);
+
+    const preview = previewSceneFromDraft(base, editedDraft);
+    expect(preview.actuator_models).toEqual(actuatorModels);
+  });
 });

@@ -8,13 +8,16 @@ items (level/code/message/target) without launching GPU simulation.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 from orbit_backend.domain import TaskComponentRef, TaskRevision
 from orbit_backend.mjcf.structure import Diagnostic
+from orbit_backend.tasks.action_clip import ActionClipError, parse_action_clip, resolve_action_clip
 from orbit_backend.tasks.plugins import PluginLoadError, load_plugin_ref
+from orbit_backend.tasks.scene import MAX_ACTUATOR_DELAY_STEPS
 from orbit_backend.tasks.registry import (
     BuiltinComponent,
     ParamSpec,
@@ -37,7 +40,13 @@ _RANGE_PAIR_PARAMS: dict[tuple[str, str], bool] = {
     ("reset_joints", "position_range"): False,
     ("joint_friction_randomize", "friction_scale"): True,
     ("actuator_gain_randomize", "gain_scale"): True,
+    ("action_scale_randomize", "scale_range"): False,
+    ("actuator_dynamics_randomize", "kp_scale_range"): True,
+    ("actuator_dynamics_randomize", "kd_scale_range"): True,
+    ("actuator_dynamics_randomize", "voltage_range"): True,
+    ("actuator_dynamics_randomize", "friction_scale_range"): True,
 }
+_CLIP_COMPONENTS: frozenset[str] = frozenset({"joint_position", "joint_effort"})
 
 _POSITIVE_FLOAT_PARAMS: frozenset[tuple[str, str]] = frozenset(
     {
@@ -106,6 +115,7 @@ def validate_task_against_model(
     vector_command_dims: dict[str, int] = {}
 
     _validate_task_timing(task, diagnostics=diagnostics)
+    _validate_scene_actuator_models(task, catalog=catalog, diagnostics=diagnostics)
 
     from orbit_backend.tasks.observations import student_observation_fields
 
@@ -155,6 +165,29 @@ def validate_task_against_model(
                 target=target,
                 diagnostics=diagnostics,
             )
+
+            if resolved.component_type in _CLIP_COMPONENTS and params.get("clip") is not None:
+                _validate_action_clip(
+                    params["clip"],
+                    catalog=catalog,
+                    actuator_names=resolved_refs.get("actuator_names", []),
+                    target=f"{target}.params.clip",
+                    diagnostics=diagnostics,
+                )
+            if resolved.component_type == "action_scale_randomize":
+                _validate_action_scale_randomize(
+                    params,
+                    action_names=[item.name for item in task.actions],
+                    target=target,
+                    diagnostics=diagnostics,
+                )
+            if resolved.component_type == "actuator_dynamics_randomize":
+                _validate_actuator_dynamics_randomize(
+                    task,
+                    params,
+                    target=target,
+                    diagnostics=diagnostics,
+                )
 
             dim = _compute_dim(
                 resolved,
@@ -662,6 +695,275 @@ def _validate_params(
     )
 
 
+def _validate_action_clip(
+    value: Any,
+    *,
+    catalog: _ModelCatalog,
+    actuator_names: list[str],
+    target: str,
+    diagnostics: list[ValidationItem],
+) -> None:
+    try:
+        clip = parse_action_clip(value)
+        joint_pool = list(catalog.role_lists.get("joint") or sorted(catalog.hinge_joints))
+        joint_pool.extend(name for name in actuator_names if name not in joint_pool)
+        resolve_action_clip(clip, joint_pool)
+    except ActionClipError as exc:
+        diagnostics.append(ValidationItem(level="ERROR", code=exc.code, message=exc.message, target=target))
+
+
+def _validate_scene_actuator_models(
+    task: TaskRevision,
+    *,
+    catalog: _ModelCatalog,
+    diagnostics: list[ValidationItem],
+) -> None:
+    scene = task.scene
+    raw_models = scene.get("actuator_models") if isinstance(scene, dict) else scene.actuator_models
+    if raw_models is None:
+        return
+    if not isinstance(raw_models, list) or not raw_models:
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code="invalid_actuator_models",
+                message="scene.actuator_models must be null or a non-empty list",
+                target="scene.actuator_models",
+            )
+        )
+        return
+
+    controlled_joints = list(catalog.role_lists.get("joint") or sorted(catalog.hinge_joints))
+    covered_by: dict[str, str] = {}
+    for idx, model in enumerate(raw_models):
+        model_name = (
+            str(model.get("name") or f"actuator_{idx}")
+            if isinstance(model, dict)
+            else model.name
+        )
+        exprs = (
+            list(model.get("target_names_expr") or [])
+            if isinstance(model, dict)
+            else list(model.target_names_expr)
+        )
+        target_prefix = f"scene.actuator_models[{idx}]"
+        model_matched_any = False
+        for expr_idx, expr in enumerate(exprs):
+            try:
+                pattern = re.compile(expr)
+            except re.error as exc:
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code="invalid_actuator_target_expr",
+                        message=f"invalid regex {expr!r}: {exc}",
+                        target=f"{target_prefix}.target_names_expr[{expr_idx}]",
+                    )
+                )
+                continue
+            matched = [j for j in controlled_joints if pattern.fullmatch(j)]
+            if not matched:
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code="actuator_model_unmatched_target",
+                        message=(
+                            f"actuator model {model_name!r} expression {expr!r} "
+                            "does not match any controlled joint on the model"
+                        ),
+                        target=f"{target_prefix}.target_names_expr[{expr_idx}]",
+                    )
+                )
+                continue
+            model_matched_any = True
+            for joint_name in matched:
+                prev = covered_by.get(joint_name)
+                if prev is not None:
+                    diagnostics.append(
+                        ValidationItem(
+                            level="ERROR",
+                            code="actuator_model_duplicate_target",
+                            message=(
+                                f"joint {joint_name!r} is covered by multiple actuator models "
+                                f"({prev!r} and {model_name!r})"
+                            ),
+                            target=f"{target_prefix}.target_names_expr[{expr_idx}]",
+                        )
+                    )
+                else:
+                    covered_by[joint_name] = model_name
+        if not model_matched_any and exprs:
+            # Already emitted unmatched error per expr; nothing further needed.
+            pass
+
+    uncovered = [j for j in controlled_joints if j not in covered_by]
+    if uncovered:
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code="actuator_model_uncovered_joint",
+                message=(
+                    "controlled joints not covered by scene.actuator_models: "
+                    + ", ".join(uncovered)
+                ),
+                target="scene.actuator_models",
+            )
+        )
+
+
+def _validate_actuator_dynamics_randomize(
+    task: TaskRevision,
+    params: dict[str, Any],
+    *,
+    target: str,
+    diagnostics: list[ValidationItem],
+) -> None:
+    scene = task.scene
+    raw_models = scene.get("actuator_models") if isinstance(scene, dict) else scene.actuator_models
+    if not raw_models:
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code="actuator_models_required",
+                message="actuator_dynamics_randomize requires scene.actuator_models to be configured",
+                target=target,
+            )
+        )
+        model_names: set[str] = set()
+    else:
+        model_names = {
+            str(m.get("name")) if isinstance(m, dict) else m.name for m in raw_models
+        }
+
+    model_name = params.get("actuator_model_name")
+    if isinstance(model_name, str) and model_name and model_names and model_name not in model_names:
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code="unknown_actuator_model",
+                message=(
+                    f"actuator_model_name {model_name!r} does not match any entry "
+                    "in scene.actuator_models"
+                ),
+                target=f"{target}.params.actuator_model_name",
+            )
+        )
+
+    dr_keys = (
+        "kp_scale_range",
+        "kd_scale_range",
+        "voltage_range",
+        "friction_scale_range",
+        "delay_steps_range",
+    )
+    if not any(params.get(key) is not None for key in dr_keys):
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code="missing_param",
+                message=(
+                    "actuator_dynamics_randomize requires at least one of "
+                    "kp_scale_range, kd_scale_range, voltage_range, "
+                    "friction_scale_range, or delay_steps_range"
+                ),
+                target=f"{target}.params",
+            )
+        )
+
+    for strict_pos_key in ("kp_scale_range", "voltage_range"):
+        raw = params.get(strict_pos_key)
+        if (
+            isinstance(raw, list)
+            and len(raw) == 2
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in raw)
+            and all(math.isfinite(float(v)) for v in raw)
+            and float(raw[0]) <= 0.0
+        ):
+            diagnostics.append(
+                ValidationItem(
+                    level="ERROR",
+                    code="invalid_range",
+                    message=f"{strict_pos_key} low ({float(raw[0])}) must be > 0.0",
+                    target=f"{target}.params.{strict_pos_key}",
+                )
+            )
+
+    delay_range = params.get("delay_steps_range")
+    if delay_range is not None:
+        if (
+            not isinstance(delay_range, list)
+            or len(delay_range) != 2
+            or any(isinstance(v, bool) or not isinstance(v, int) for v in delay_range)
+        ):
+            diagnostics.append(
+                ValidationItem(
+                    level="ERROR",
+                    code="invalid_range",
+                    message="delay_steps_range must be a [min_lag, max_lag] pair of integers",
+                    target=f"{target}.params.delay_steps_range",
+                )
+            )
+        else:
+            lo, hi = delay_range[0], delay_range[1]
+            if lo < 0 or hi > MAX_ACTUATOR_DELAY_STEPS or lo > hi:
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code="invalid_range",
+                        message=(
+                            f"delay_steps_range must satisfy 0 <= min_lag <= max_lag <= "
+                            f"{MAX_ACTUATOR_DELAY_STEPS} (got [{lo}, {hi}])"
+                        ),
+                        target=f"{target}.params.delay_steps_range",
+                    )
+                )
+
+
+def _validate_action_scale_randomize(
+    params: dict[str, Any],
+    *,
+    action_names: list[str],
+    target: str,
+    diagnostics: list[ValidationItem],
+) -> None:
+    action_name = params.get("action_name")
+    if isinstance(action_name, str) and action_name:
+        if action_name not in action_names:
+            diagnostics.append(
+                ValidationItem(
+                    level="ERROR",
+                    code="unknown_action",
+                    message=f"action_name {action_name!r} does not match any task action",
+                    target=f"{target}.params.action_name",
+                )
+            )
+    elif not action_names:
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code="unknown_action",
+                message="action_scale_randomize requires at least one task action",
+                target=f"{target}.params.action_name",
+            )
+        )
+    scale_range = params.get("scale_range")
+    if (
+        isinstance(scale_range, list)
+        and len(scale_range) == 2
+        and all(isinstance(item, (int, float)) and not isinstance(item, bool) for item in scale_range)
+        and all(math.isfinite(float(item)) for item in scale_range)
+        and float(scale_range[0]) <= 0.0
+    ):
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code="invalid_range",
+                message=f"scale_range low ({float(scale_range[0])}) must be > 0.0",
+                target=f"{target}.params.scale_range",
+            )
+        )
+
+
 def _check_param_type(
     spec: ParamSpec,
     value: Any,
@@ -685,6 +987,8 @@ def _check_param_type(
         )
     elif expected == "string_list":
         ok = isinstance(value, list) and all(isinstance(item, str) and item for item in value)
+    elif expected == "json":
+        ok = True
     if not ok:
         diagnostics.append(
             ValidationItem(

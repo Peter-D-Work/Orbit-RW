@@ -64,6 +64,8 @@ ALL_BUILTIN_COMPONENTS = frozenset(
         "reset_joints",
         "joint_friction_randomize",
         "actuator_gain_randomize",
+        "actuator_dynamics_randomize",
+        "action_scale_randomize",
         "reward_weight_curriculum",
     }
 )

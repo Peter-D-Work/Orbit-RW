@@ -203,6 +203,7 @@ class ActionContract(DomainModel):
     dimension: int = Field(ge=0)
     semantic: str
     joint_actuator_mapping: list[ActionJointActuatorMap] = Field(default_factory=list)
+    action_clip: dict[str, list[float]] | None = None
 
 
 def _default_task_scene() -> Any:

@@ -1,0 +1,498 @@
+"""WSL2 + CUDA tests for configurable physical actuator dynamics pipeline (PET-149).
+
+Covers:
+- AC2: Fixed delay_steps=3 step response + subset environment reset isolation
+- AC3: Voltage / voltage-sag / low kp_scale monotonic torque & velocity attenuation,
+       torque-speed curve saturation, and per-env actuator_dynamics_randomize DR
+- AC4: PPO training smoke + ONNX export (max_abs_error < 1e-5) + EvaluationProtocol
+       nominal vs stress-scene (low voltage / low kp_scale) override evaluation
+- AC5: Orthogonal pre-dynamics stage hook (reserved for PET-147 backlash)
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import shutil
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+pytestmark = [
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA / WSL2+GPU required"),
+]
+
+from test_translate_env_cfg_gpu import (  # noqa: E402
+    _floating_robot_mjcf,
+    _full_floating_task_revision,
+    _smoke_spec,
+)
+
+DEVICE = "cuda:0"
+FIXTURE_ARM = (
+    Path(__file__).resolve().parents[2]
+    / "backend"
+    / "tests"
+    / "fixtures"
+    / "mjcf"
+    / "arm"
+    / "robot.xml"
+)
+
+
+def _servo_model(
+    *,
+    name: str = "leg_servos",
+    target_names_expr: list[str] | None = None,
+    **overrides: Any,
+) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "name": name,
+        "target_names_expr": target_names_expr or ["hip", "knee"],
+        "kind": "parametric_servo",
+        "stiffness": 25.0,
+        "damping": 0.5,
+        "effort_limit": 10.0,
+        "velocity_limit": 12.0,
+        "nominal_voltage": 12.0,
+        "operating_voltage": 12.0,
+        "voltage_sag_resistance": 0.0,
+        "back_emf_gain": 0.2,
+        "friction_viscous": 0.02,
+        "friction_coulomb": 0.05,
+        "delay_steps": 0,
+    }
+    base.update(overrides)
+    return base
+
+
+def _build_floating_env(
+    tmp_path: Path,
+    *,
+    actuator_models: list[dict[str, Any]],
+    randomization: list[dict[str, Any]] | None = None,
+    num_envs: int = 4,
+):
+    pytest.importorskip("mjlab")
+    from mjlab.envs import ManagerBasedRlEnv
+    from orbit_engine_mjlab.translate import build_env_cfg
+
+    task = _full_floating_task_revision(action_type="joint_position")
+    task["scene"]["actuator_models"] = actuator_models
+    task["events"] = [e for e in task["events"] if e["component_type"] != "reset_joints"]
+    if randomization is not None:
+        task["randomization"] = list(randomization)
+    spec = _smoke_spec(
+        tmp_path,
+        task,
+        mjcf_xml=_floating_robot_mjcf(actuator_kind="position"),
+        num_envs=num_envs,
+    )
+    cfg = build_env_cfg(spec)
+    return ManagerBasedRlEnv(cfg, device=DEVICE)
+
+
+def test_ac2_delay_queue_step_response_and_subset_reset(tmp_path: Path) -> None:
+    """AC2: delay_steps=3 holds initial target for steps 0..2 and responds at step 3;
+    resetting a subset of envs resets ONLY that subset's delay buffer."""
+    # Use xml actuator with delay_steps=3 so ctrl directly reflects the delayed position target.
+    env = _build_floating_env(
+        tmp_path,
+        actuator_models=[
+            {
+                "name": "delayed_xml",
+                "target_names_expr": ["hip", "knee"],
+                "kind": "xml",
+                "delay_steps": 3,
+            }
+        ],
+        num_envs=4,
+    )
+    try:
+        env.reset()
+        step_action = torch.ones((4, 2), device=DEVICE)  # scale=0.5 -> position target = 0.5
+        ctrl_history: list[torch.Tensor] = []
+        for _ in range(5):
+            env.step(step_action)
+            ctrl_history.append(env.sim.data.ctrl[:, :2].detach().clone())
+
+        # Steps 0, 1, 2 must hold initial target (0.0); step 3 and 4 must respond with 0.5.
+        for step_idx in (0, 1, 2):
+            assert torch.allclose(ctrl_history[step_idx], torch.zeros((4, 2), device=DEVICE), atol=1e-6), (
+                f"step {step_idx} should still hold initial target 0.0, got {ctrl_history[step_idx]}"
+            )
+        for step_idx in (3, 4):
+            assert torch.allclose(ctrl_history[step_idx], torch.full((4, 2), 0.5, device=DEVICE), atol=1e-6), (
+                f"step {step_idx} should respond with 0.5, got {ctrl_history[step_idx]}"
+            )
+
+        # Now apply a new step (action = -2.0 -> target = -1.0) for 2 steps, then reset ONLY envs [0, 1].
+        # After 2 steps of -1.0, FIFO has [-1.0, -1.0, 0.5] for all envs.
+        neg_action = -2.0 * torch.ones((4, 2), device=DEVICE)
+        env.step(neg_action)
+        env.step(neg_action)
+
+        # Subset reset of envs [0, 1] only!
+        env.reset(env_ids=torch.tensor([0, 1], device=DEVICE))
+
+        # Next step: envs [0, 1] were reset -> must emit initial target 0.0;
+        # envs [2, 3] were NOT reset -> must emit 0.5 (from 3 steps ago), and on the step after that -1.0!
+        env.step(neg_action)
+        ctrl_after_subset_1 = env.sim.data.ctrl[:, :2].detach().clone()
+        assert torch.allclose(ctrl_after_subset_1[:2], torch.zeros((2, 2), device=DEVICE), atol=1e-6)
+        assert torch.allclose(ctrl_after_subset_1[2:], torch.full((2, 2), 0.5, device=DEVICE), atol=1e-6)
+
+        env.step(neg_action)
+        ctrl_after_subset_2 = env.sim.data.ctrl[:, :2].detach().clone()
+        assert torch.allclose(ctrl_after_subset_2[:2], torch.zeros((2, 2), device=DEVICE), atol=1e-6)
+        assert torch.allclose(ctrl_after_subset_2[2:], torch.full((2, 2), -1.0, device=DEVICE), atol=1e-6)
+    finally:
+        env.close()
+
+
+def test_ac3_voltage_sag_kp_scale_monotonic_attenuation_and_dr(tmp_path: Path) -> None:
+    """AC3: Lower voltage / voltage sag / lower kp_scale monotonically reduce torque & peak velocity;
+    actuator_dynamics_randomize samples independent per-env values strictly inside configured ranges."""
+    from orbit_engine_mjlab.actuators import DelayedActuatorWrapper, ParametricServoActuator
+
+    def _run_step_profile(subdir: str, **model_overrides: Any) -> tuple[float, float]:
+        run_dir = tmp_path / subdir
+        run_dir.mkdir(parents=True, exist_ok=True)
+        env = _build_floating_env(
+            run_dir,
+            actuator_models=[_servo_model(**model_overrides)],
+            num_envs=4,
+        )
+        try:
+            env.reset()
+            action = torch.full((4, 2), 2.0, device=DEVICE)  # target = 1.0 rad
+            peak_torque = 0.0
+            peak_vel = 0.0
+            for _ in range(10):
+                obs, rew, _, _, _ = env.step(action)
+                assert torch.isfinite(obs["actor"]).all()
+                assert torch.isfinite(rew).all()
+                ctrl = env.sim.data.ctrl[:, :2]
+                vel = env.scene["robot"].data.joint_vel[:, :2]
+                assert torch.isfinite(ctrl).all() and torch.isfinite(vel).all()
+                peak_torque = max(peak_torque, float(ctrl.abs().max().item()))
+                peak_vel = max(peak_vel, float(vel.abs().max().item()))
+            return peak_torque, peak_vel
+        finally:
+            env.close()
+
+    tau_nom, vel_nom = _run_step_profile("nom", operating_voltage=12.0, voltage_sag_resistance=0.0, kp_scale=1.0)
+    tau_low_v, vel_low_v = _run_step_profile("low_v", operating_voltage=6.0, voltage_sag_resistance=0.0, kp_scale=1.0)
+    tau_sag, _ = _run_step_profile("sag", operating_voltage=12.0, voltage_sag_resistance=0.6, kp_scale=1.0)
+    tau_low_kp, _ = _run_step_profile("low_kp", operating_voltage=12.0, voltage_sag_resistance=0.0, kp_scale=0.25)
+
+    assert tau_low_v < tau_nom, f"expected lower torque at 6V ({tau_low_v}) < 12V ({tau_nom})"
+    assert vel_low_v < vel_nom, f"expected lower peak velocity at 6V ({vel_low_v}) < 12V ({vel_nom})"
+    assert tau_sag < tau_nom, f"expected voltage sag torque ({tau_sag}) < nominal ({tau_nom})"
+    assert tau_low_kp < tau_nom, f"expected low kp_scale torque ({tau_low_kp}) < nominal ({tau_nom})"
+
+    # Also verify piecewise torque_speed_curve works cleanly on CUDA.
+    tau_curve, vel_curve = _run_step_profile(
+        "curve",
+        torque_speed_curve=[[0.0, 4.0], [3.0, 2.0], [6.0, 0.0]],
+        velocity_limit=None,
+    )
+    assert 0.0 < tau_curve <= 4.0 + 1e-4
+    assert vel_curve > 0.0
+
+    # Verify actuator_dynamics_randomize produces per-env independent values inside ranges.
+    dr_dir = tmp_path / "dr"
+    dr_dir.mkdir(parents=True, exist_ok=True)
+    dr_env = _build_floating_env(
+        dr_dir,
+        actuator_models=[_servo_model(delay_steps=0)],
+        randomization=[
+            {
+                "name": "servo_dr",
+                "component_type": "actuator_dynamics_randomize",
+                "params": {
+                    "actuator_model_name": "leg_servos",
+                    "kp_scale_range": [0.7, 1.3],
+                    "kd_scale_range": [0.5, 1.5],
+                    "voltage_range": [9.0, 12.6],
+                    "friction_scale_range": [0.5, 2.0],
+                    "delay_steps_range": [1, 5],
+                },
+            }
+        ],
+        num_envs=16,
+    )
+    try:
+        dr_env.reset()
+        wrapper = dr_env.scene["robot"].actuators[0]
+        assert isinstance(wrapper, DelayedActuatorWrapper)
+        inner = wrapper.inner_actuator
+        assert isinstance(inner, ParametricServoActuator)
+        assert wrapper.delay_stage is not None
+
+        assert (inner.kp_scale >= 0.7 - 1e-6).all() and (inner.kp_scale <= 1.3 + 1e-6).all()
+        assert (inner.kd_scale >= 0.5 - 1e-6).all() and (inner.kd_scale <= 1.5 + 1e-6).all()
+        assert (inner.voltage >= 9.0 - 1e-6).all() and (inner.voltage <= 12.6 + 1e-6).all()
+        assert (inner.friction_scale >= 0.5 - 1e-6).all() and (inner.friction_scale <= 2.0 + 1e-6).all()
+        lags = wrapper.delay_stage.delay_steps
+        assert (lags >= 1).all() and (lags <= 5).all()
+
+        # Verify independent variation across environments.
+        assert torch.unique(inner.kp_scale[:, 0]).numel() > 1
+        assert torch.unique(inner.voltage[:, 0]).numel() > 1
+        assert torch.unique(lags).numel() > 1
+    finally:
+        dr_env.close()
+
+
+def test_ac4_ppo_smoke_onnx_export_and_protocol_stress_eval(tmp_path: Path) -> None:
+    """AC4: Generic multi-body MJCF with parametric_servo + delay + DR completes PPO smoke,
+    ONNX export (<1e-5), and nominal vs low-voltage/low-kp_scale EvaluationProtocol override eval."""
+    os.environ["MUJOCO_GL"] = "egl"
+
+    from orbit_engine_mjlab.evaluate import _load_eval_as_smoke, run_evaluation
+    from orbit_engine_mjlab.export_policy import _load_export_as_smoke, run_export
+    from orbit_engine_mjlab.ppo import run_ppo
+    from orbit_engine_mjlab.smoke_spec import SmokeSpec
+    from orbit_engine_mjlab.translate import build_env_cfg
+
+    workspace = tmp_path / "workspace"
+    artifacts = workspace / "artifacts"
+    artifacts.mkdir(parents=True)
+    mjcf = artifacts / "arm.xml"
+    shutil.copy2(FIXTURE_ARM, mjcf)
+
+    def _arm_task(
+        *,
+        operating_voltage: float = 12.0,
+        kp_scale: float = 1.0,
+        delay_steps: int = 2,
+        include_dr: bool = True,
+    ) -> dict[str, Any]:
+        return {
+            "id": "trev_act_ac4",
+            "task_id": "tsk_act_ac4",
+            "revision_number": 1,
+            "control_dt": 0.02,
+            "decimation": 4,
+            "content_sha256": "a" * 64,
+            "scene": {
+                "ground": {"size_x": 4.0, "size_y": 4.0, "friction": 1.0},
+                "robot_init": {
+                    "position": {"x": 0.0, "y": 0.0, "z": 0.0},
+                    "orientation": {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0},
+                    "joint_positions": {},
+                },
+                "obstacles": [],
+                "physics": {"gravity": {"x": 0.0, "y": 0.0, "z": -9.81}, "timestep": 0.005},
+                "reset": {"fall_height": -0.5, "max_episode_steps": 32},
+                "actuator_models": [
+                    {
+                        "name": "arm_servos",
+                        "target_names_expr": ["shoulder", "elbow"],
+                        "kind": "parametric_servo",
+                        "stiffness": 20.0,
+                        "damping": 0.8,
+                        "effort_limit": 8.0,
+                        "velocity_limit": 10.0,
+                        "nominal_voltage": 12.0,
+                        "operating_voltage": operating_voltage,
+                        "voltage_sag_resistance": 0.2,
+                        "back_emf_gain": 0.15,
+                        "friction_viscous": 0.03,
+                        "friction_coulomb": 0.05,
+                        "kp_scale": kp_scale,
+                        "delay_steps": delay_steps,
+                    }
+                ],
+            },
+            "role_binding": {
+                "base_body": "base",
+                "controlled_joints": ["shoulder", "elbow"],
+                "actuators": ["shoulder_motor", "elbow_motor"],
+                "contact_bodies": [],
+                "pose_sensors": [],
+                "target_sites": [],
+            },
+            "commands": [],
+            "observations": [
+                {"name": "q", "component_type": "joint_pos", "params": {"joint_names": ["shoulder", "elbow"]}, "weight": 1.0},
+                {"name": "dq", "component_type": "joint_vel", "params": {"joint_names": ["shoulder", "elbow"]}, "weight": 1.0},
+            ],
+            "actions": [
+                {
+                    "name": "a",
+                    "component_type": "joint_position",
+                    "params": {"actuator_names": ["shoulder_motor", "elbow_motor"], "scale": 0.5},
+                    "weight": 1.0,
+                }
+            ],
+            "rewards": [
+                {"name": "alive", "component_type": "constant_reward", "params": {"value": 1.0}, "weight": 1.0}
+            ],
+            "terminations": [
+                {"name": "timeout", "component_type": "time_out", "params": {"max_episode_steps": 32}, "weight": 1.0}
+            ],
+            "events": [],
+            "randomization": (
+                [
+                    {
+                        "name": "servo_dr",
+                        "component_type": "actuator_dynamics_randomize",
+                        "params": {
+                            "actuator_model_name": "arm_servos",
+                            "kp_scale_range": [0.8, 1.2],
+                            "voltage_range": [10.0, 12.6],
+                            "delay_steps_range": [1, 3],
+                        },
+                    }
+                ]
+                if include_dr
+                else []
+            ),
+            "curriculum": [],
+        }
+
+    # 1. PPO smoke training
+    train_out = artifacts / "train"
+    train_out.mkdir()
+    smoke = SmokeSpec(
+        workspace_root=workspace.resolve(),
+        compiled_mjcf_path=mjcf.resolve(),
+        task_revision=_arm_task(include_dr=True),
+        num_envs=8,
+        max_iterations=1,
+        seed=0,
+        resume_checkpoint=None,
+        output_dir=train_out.resolve(),
+        plugin_hashes={},
+        raw={},
+    )
+    train_result = run_ppo(
+        env_cfg=build_env_cfg(smoke),
+        max_iterations=1,
+        seed=0,
+        output_dir=train_out,
+        resume_checkpoint=None,
+        device=DEVICE,
+    )
+    assert train_result["finite"] is True
+    checkpoint = Path(train_result["checkpoint_path"])
+    assert checkpoint.is_file()
+
+    # 2. ONNX export parity (< 1e-5)
+    export_out = artifacts / "export"
+    export_out.mkdir()
+    ckpt_export = export_out / "checkpoint.pt"
+    shutil.copy2(checkpoint, ckpt_export)
+    export_spec = {
+        "workspace_root": str(workspace.resolve()),
+        "compiled_mjcf_path": str(mjcf.resolve()),
+        "task_revision": _arm_task(include_dr=False),
+        "checkpoint_path": str(ckpt_export.resolve()),
+        "checkpoint_id": "ckpt_act_ac4",
+        "checkpoint_sha256": "b" * 64,
+        "model_revision_id": "mrev_act_ac4",
+        "export_id": "xprt_act_ac4",
+        "output_dir": str(export_out.resolve()),
+        "device": DEVICE,
+        "num_envs": 1,
+        "max_iterations": 1,
+        "seed": 0,
+    }
+    export_spec_path = export_out / "export_spec.json"
+    export_spec_path.write_text(json.dumps(export_spec, indent=2) + "\n", encoding="utf-8")
+    smoke_export, raw_export = _load_export_as_smoke(export_spec_path)
+    export_result = run_export(smoke=smoke_export, raw=raw_export, output_dir=export_out)
+    assert export_result["ok"] is True
+    assert float(export_result["max_abs_error"]) < 1e-5
+
+    # 3. EvaluationProtocol scene override: nominal vs low-voltage / low-kp_scale stress scene
+    eval_results: dict[str, dict[str, Any]] = {}
+    for label, task_rev in (
+        ("nominal", _arm_task(operating_voltage=12.0, kp_scale=1.0, delay_steps=2, include_dr=False)),
+        ("stress_low_v_kp", _arm_task(operating_voltage=6.5, kp_scale=0.5, delay_steps=4, include_dr=False)),
+    ):
+        eval_out = artifacts / f"eval_{label}"
+        eval_out.mkdir()
+        ckpt_local = eval_out / "checkpoint.pt"
+        shutil.copy2(checkpoint, ckpt_local)
+        eval_spec = {
+            "workspace_root": str(workspace.resolve()),
+            "compiled_mjcf_path": str(mjcf.resolve()),
+            "task_revision": task_rev,
+            "checkpoint_path": str(ckpt_local.resolve()),
+            "output_dir": str(eval_out.resolve()),
+            "num_episodes": 1,
+            "seed": 0,
+            "max_steps": 16,
+            "device": DEVICE,
+            "mujoco_gl": "egl",
+            "num_envs": 1,
+            "max_iterations": 1,
+        }
+        eval_spec_path = eval_out / "eval_spec.json"
+        eval_spec_path.write_text(json.dumps(eval_spec, indent=2) + "\n", encoding="utf-8")
+        smoke_eval, raw_eval = _load_eval_as_smoke(eval_spec_path)
+        res = run_evaluation(smoke=smoke_eval, raw=raw_eval, output_dir=eval_out)
+        assert res["ok"] is True
+        assert (eval_out / "trajectory.npz").is_file()
+        eval_results[label] = res
+
+    assert set(eval_results.keys()) == {"nominal", "stress_low_v_kp"}
+
+
+def test_ac5_orthogonal_pre_dynamics_stage_hook_runs_after_delay(tmp_path: Path) -> None:
+    """AC5: Custom pre-dynamics stage (e.g. future PET-147 backlash) composes cleanly
+    after CommandDelayStage and before electromechanical torque computation."""
+    from mjlab.actuator.actuator import ActuatorCmd
+    from orbit_engine_mjlab.actuators import ActuatorPipelineStage, DelayedActuatorWrapper
+
+    class _OffsetStage(ActuatorPipelineStage):
+        def __init__(self, offset: float) -> None:
+            self._offset = offset
+            self.calls = 0
+
+        def initialize(self, num_envs: int, num_targets: int, device: str, default_target: torch.Tensor) -> None:
+            del num_envs, num_targets, device, default_target
+
+        def apply(self, cmd: ActuatorCmd) -> ActuatorCmd:
+            self.calls += 1
+            return dataclasses.replace(cmd, position_target=cmd.position_target + self._offset)
+
+    env = _build_floating_env(
+        tmp_path,
+        actuator_models=[
+            {
+                "name": "hook_xml",
+                "target_names_expr": ["hip", "knee"],
+                "kind": "xml",
+                "delay_steps": 2,
+            }
+        ],
+        num_envs=2,
+    )
+    try:
+        wrapper = env.scene["robot"].actuators[0]
+        assert isinstance(wrapper, DelayedActuatorWrapper)
+        stage = _OffsetStage(offset=0.25)
+        wrapper.insert_pre_dynamics_stage(stage)
+        assert len(wrapper.pre_dynamics_stages) == 1
+
+        env.reset()
+        action = torch.ones((2, 2), device=DEVICE)  # target = 0.5
+        # Step 0 & 1: delayed target is 0.0 -> stage adds 0.25 -> ctrl = 0.25.
+        env.step(action)
+        assert torch.allclose(env.sim.data.ctrl[:, :2], torch.full((2, 2), 0.25, device=DEVICE), atol=1e-6)
+        env.step(action)
+        assert torch.allclose(env.sim.data.ctrl[:, :2], torch.full((2, 2), 0.25, device=DEVICE), atol=1e-6)
+        # Step 2: delayed target is 0.5 -> stage adds 0.25 -> ctrl = 0.75.
+        env.step(action)
+        assert torch.allclose(env.sim.data.ctrl[:, :2], torch.full((2, 2), 0.75, device=DEVICE), atol=1e-6)
+        assert stage.calls > 0
+    finally:
+        env.close()

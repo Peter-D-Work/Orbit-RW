@@ -23,7 +23,7 @@ TaskSection = Literal[
 ]
 
 RefKind = Literal["joint", "body", "sensor", "actuator", "geom", "site"]
-ParamType = Literal["float", "int", "bool", "string", "float_list", "string_list"]
+ParamType = Literal["float", "int", "bool", "string", "float_list", "string_list", "json"]
 DimMode = Literal["none", "fixed", "refs"]
 
 
@@ -258,6 +258,14 @@ def _build_registry() -> dict[str, BuiltinComponent]:
                 ),
                 "scale": _p("float", default=0.5, unit="rad"),
                 "use_default_offset": _p("bool", default=True),
+                "clip": _p(
+                    "json",
+                    unit="rad",
+                    description=(
+                        "Optional per-joint clamp on the final position target: scalar symmetric limit, "
+                        "[low, high] pair, or {joint_name_or_regex: [low, high]}"
+                    ),
+                ),
             },
             ref_params={"actuator_names": "actuator"},
             dim_mode="refs",
@@ -272,6 +280,14 @@ def _build_registry() -> dict[str, BuiltinComponent]:
             params_schema={
                 "actuator_names": _p("string_list", required=True, allow_star=True),
                 "scale": _p("float", default=1.0, unit="N·m"),
+                "clip": _p(
+                    "json",
+                    unit="N·m",
+                    description=(
+                        "Optional per-joint clamp on the final effort target: scalar symmetric limit, "
+                        "[low, high] pair, or {joint_name_or_regex: [low, high]}"
+                    ),
+                ),
             },
             ref_params={"actuator_names": "actuator"},
             dim_mode="refs",
@@ -402,6 +418,23 @@ def _build_registry() -> dict[str, BuiltinComponent]:
             ref_params={"body_name": "body"},
         ),
         BuiltinComponent(
+            component_type="action_scale_randomize",
+            section="events",
+            description="Resample the action scale multiplier per environment on every episode reset.",
+            params_schema={
+                "action_name": _p(
+                    "string",
+                    description="Target action term name (defaults to the first action item)",
+                ),
+                "scale_range": _p(
+                    "float_list",
+                    required=True,
+                    description="[low, high] multiplier range with 0 < low <= high",
+                ),
+                "per_joint": _p("bool", default=False),
+            },
+        ),
+        BuiltinComponent(
             component_type="joint_friction_randomize",
             section="randomization",
             description="Randomize joint friction loss within a scale range.",
@@ -420,6 +453,42 @@ def _build_registry() -> dict[str, BuiltinComponent]:
                 "gain_scale": _p("float_list", default=[0.8, 1.2]),
             },
             ref_params={"actuator_names": "actuator"},
+        ),
+        BuiltinComponent(
+            component_type="actuator_dynamics_randomize",
+            section="randomization",
+            description=(
+                "Randomize physical actuator dynamics parameters (kp/kd scales, supply voltage, "
+                "friction scale, and command delay steps) per environment on episode reset."
+            ),
+            params_schema={
+                "actuator_model_name": _p(
+                    "string",
+                    description="Optional SceneActuatorModel.name to target (defaults to all configured models)",
+                ),
+                "kp_scale_range": _p(
+                    "float_list",
+                    description="[low, high] stiffness scale multiplier with 0 < low <= high",
+                ),
+                "kd_scale_range": _p(
+                    "float_list",
+                    description="[low, high] damping scale multiplier with 0 <= low <= high",
+                ),
+                "voltage_range": _p(
+                    "float_list",
+                    unit="V",
+                    description="[low, high] supply voltage range with 0 < low <= high",
+                ),
+                "friction_scale_range": _p(
+                    "float_list",
+                    description="[low, high] friction scale multiplier with 0 <= low <= high",
+                ),
+                "delay_steps_range": _p(
+                    "json",
+                    unit="steps",
+                    description="[min_lag, max_lag] integer control-step delay range within [0, 16]",
+                ),
+            },
         ),
         BuiltinComponent(
             component_type="reward_weight_curriculum",

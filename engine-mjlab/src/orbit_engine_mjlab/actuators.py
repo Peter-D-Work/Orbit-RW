@@ -1,0 +1,876 @@
+"""Composable GPU-native physical actuator dynamics pipeline for mjlab.
+
+Pipeline execution order (per actuator group):
+    raw_cmd
+      -> CommandDelayStage (control-step FIFO delay queue)
+      -> pre_dynamics_stages (orthogonal hook reserved for PET-147 backlash)
+      -> inner electromechanical actuator (xml | ideal_pd | dc_motor | parametric_servo)
+      -> post_dynamics_stages (optional torque-level hook)
+
+All runtime math operates on batched ``(num_envs, num_targets)`` tensors with zero
+Python per-environment loops.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+import dataclasses
+from dataclasses import dataclass, field
+import math
+from typing import TYPE_CHECKING, Any, cast
+
+import mujoco
+import mujoco_warp as mjwarp
+import numpy as np
+import torch
+
+from mjlab.actuator.actuator import Actuator, ActuatorCfg, ActuatorCmd, CommandField, TransmissionType
+from mjlab.actuator.dc_actuator import DcMotorActuator, DcMotorActuatorCfg
+from mjlab.actuator.pd_actuator import IdealPdActuator, IdealPdActuatorCfg
+from mjlab.actuator.xml_actuator import XmlActuator, XmlActuatorCfg
+from mjlab.utils.mujoco import detect_command_field
+from mjlab.utils.spec import create_motor_actuator
+
+from orbit_engine_mjlab.translate_checks import ActuatorModelSpec, MAX_ACTUATOR_DELAY_STEPS
+
+if TYPE_CHECKING:
+    from mjlab.entity import Entity
+
+
+def _check_finite(value: float, *, name: str, min_value: float | None = None, strictly_positive: bool = False) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        raise ValueError(f"{name} must be a finite number (got {value!r})")
+    numeric = float(value)
+    if strictly_positive and numeric <= 0.0:
+        raise ValueError(f"{name} must be > 0.0 (got {numeric})")
+    if min_value is not None and numeric < min_value:
+        raise ValueError(f"{name} must be >= {min_value} (got {numeric})")
+
+
+def _resolve_env_ids_tensor(
+    num_envs: int,
+    device: str | torch.device,
+    env_ids: torch.Tensor | slice | None,
+) -> torch.Tensor:
+    if env_ids is None or isinstance(env_ids, slice):
+        return torch.arange(num_envs, device=device, dtype=torch.long)
+    return env_ids.to(device=device, dtype=torch.long)
+
+
+class ActuatorPipelineStage(ABC):
+    """Pre-dynamics command transformation stage in the actuator pipeline.
+
+    Designed for orthogonal composition: ``CommandDelayStage`` runs first, and
+    downstream features such as PET-147 (gear backlash) can insert a stage via
+    ``DelayedActuatorWrapper.insert_pre_dynamics_stage(...)`` without modifying
+    the electromechanical torque law.
+    """
+
+    @abstractmethod
+    def initialize(
+        self,
+        num_envs: int,
+        num_targets: int,
+        device: str,
+        default_target: torch.Tensor,
+    ) -> None:
+        """Allocate per-environment GPU state tensors."""
+
+    @abstractmethod
+    def apply(self, cmd: ActuatorCmd) -> ActuatorCmd:
+        """Transform an ``ActuatorCmd`` before electromechanical torque computation."""
+
+    def reset(
+        self,
+        env_ids: torch.Tensor | slice | None = None,
+        *,
+        default_target: torch.Tensor | None = None,
+    ) -> None:
+        """Reset stage state for ``env_ids`` only."""
+        del env_ids, default_target
+
+    def update(self, dt: float) -> None:
+        """Advance stage internal state after each physics substep."""
+        del dt
+
+
+class ActuatorTorqueStage(ABC):
+    """Optional post-dynamics torque transformation stage."""
+
+    @abstractmethod
+    def initialize(self, num_envs: int, num_targets: int, device: str) -> None:
+        """Allocate per-environment GPU state tensors."""
+
+    @abstractmethod
+    def apply(self, torque: torch.Tensor, cmd: ActuatorCmd) -> torch.Tensor:
+        """Transform computed actuator torque."""
+
+    def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+        """Reset stage state for ``env_ids`` only."""
+        del env_ids
+
+    def update(self, dt: float) -> None:
+        """Advance stage internal state after each physics substep."""
+        del dt
+
+
+class CommandDelayStage(ActuatorPipelineStage):
+    """GPU-native control-step FIFO delay queue with per-environment integer lag.
+
+    Units:
+        ``delay_steps``, ``max_delay_steps``, ``delay_steps_range`` are measured in
+        control steps (1 control step = ``decimation`` physics substeps).
+
+    Semantics:
+        - ``delay_steps == 0``: passes raw command through immediately.
+        - ``delay_steps == k > 0``: holds the reset initial target for control steps
+          ``0 .. k-1``, and emits the step-0 command starting at control step ``k``.
+        - ``update(dt)`` advances the FIFO once every ``decimation`` physics substeps,
+          so ``write_data_to_sim()`` calls during ``env.reset()`` never shift the FIFO
+          of running environments.
+        - ``reset(env_ids)`` resets ONLY the ``env_ids`` slice.
+    """
+
+    def __init__(
+        self,
+        *,
+        command_field: CommandField,
+        delay_steps: int = 0,
+        max_delay_steps: int = 0,
+        delay_steps_range: tuple[int, int] | None = None,
+        decimation: int = 1,
+    ) -> None:
+        if delay_steps < 0 or max_delay_steps < 0 or max_delay_steps > MAX_ACTUATOR_DELAY_STEPS:
+            raise ValueError(
+                f"delay_steps ({delay_steps}) / max_delay_steps ({max_delay_steps}) "
+                f"must be in [0, {MAX_ACTUATOR_DELAY_STEPS}]"
+            )
+        if delay_steps > max_delay_steps:
+            raise ValueError(f"delay_steps ({delay_steps}) must be <= max_delay_steps ({max_delay_steps})")
+        if decimation < 1:
+            raise ValueError(f"decimation must be >= 1 (got {decimation})")
+        if delay_steps_range is not None:
+            lo, hi = delay_steps_range
+            if lo < 0 or hi > max_delay_steps or lo > hi:
+                raise ValueError(
+                    f"delay_steps_range {delay_steps_range} must satisfy 0 <= lo <= hi <= {max_delay_steps}"
+                )
+
+        self.command_field: CommandField = command_field
+        self.initial_delay_steps: int = int(delay_steps)
+        self.max_delay_steps: int = int(max_delay_steps)
+        self.delay_steps_range: tuple[int, int] | None = delay_steps_range
+        self.decimation: int = int(decimation)
+
+        self._num_envs: int = 0
+        self._num_targets: int = 0
+        self._device: str = "cpu"
+        self._fifo: torch.Tensor | None = None
+        self._delay_steps: torch.Tensor | None = None
+        self._default_target: torch.Tensor | None = None
+        self._last_raw: torch.Tensor | None = None
+        self._substep_idx: int = 0
+
+    @property
+    def delay_steps(self) -> torch.Tensor:
+        assert self._delay_steps is not None
+        return self._delay_steps
+
+    def initialize(
+        self,
+        num_envs: int,
+        num_targets: int,
+        device: str,
+        default_target: torch.Tensor,
+    ) -> None:
+        self._num_envs = num_envs
+        self._num_targets = num_targets
+        self._device = device
+        self._default_target = default_target.to(device=device, dtype=torch.float32).clone()
+        self._delay_steps = torch.full(
+            (num_envs,),
+            self.initial_delay_steps,
+            dtype=torch.long,
+            device=device,
+        )
+        self._substep_idx = 0
+        if self.max_delay_steps > 0:
+            self._fifo = (
+                self._default_target.unsqueeze(1)
+                .expand(num_envs, self.max_delay_steps, num_targets)
+                .clone()
+            )
+            self._last_raw = self._default_target.clone()
+        else:
+            self._fifo = None
+            self._last_raw = None
+
+    def set_delay_steps(
+        self,
+        lags: torch.Tensor,
+        env_ids: torch.Tensor | slice | None = None,
+    ) -> None:
+        """Update per-environment integer delay steps for ``env_ids``."""
+        assert self._delay_steps is not None
+        clamped = torch.clamp(lags.to(device=self._device, dtype=torch.long), 0, self.max_delay_steps)
+        if env_ids is None:
+            self._delay_steps[:] = clamped
+        else:
+            self._delay_steps[env_ids] = clamped
+
+    def _extract_target(self, cmd: ActuatorCmd) -> torch.Tensor:
+        if self.command_field == "position":
+            return cmd.position_target
+        if self.command_field == "velocity":
+            return cmd.velocity_target
+        return cmd.effort_target
+
+    def _replace_target(self, cmd: ActuatorCmd, target: torch.Tensor) -> ActuatorCmd:
+        if self.command_field == "position":
+            return dataclasses.replace(cmd, position_target=target)
+        if self.command_field == "velocity":
+            return dataclasses.replace(cmd, velocity_target=target)
+        return dataclasses.replace(cmd, effort_target=target)
+
+    def apply(self, cmd: ActuatorCmd) -> ActuatorCmd:
+        if self.max_delay_steps == 0 or self._fifo is None or self._delay_steps is None:
+            return cmd
+        raw = self._extract_target(cmd)
+        assert self._last_raw is not None
+        self._last_raw.copy_(raw)
+        # candidates[:, 0, :] = current raw cmd; candidates[:, d, :] = cmd from d control steps ago.
+        candidates = torch.cat((raw.unsqueeze(1), self._fifo), dim=1)
+        gather_idx = self._delay_steps.view(-1, 1, 1).expand(-1, 1, self._num_targets)
+        delayed = torch.gather(candidates, dim=1, index=gather_idx).squeeze(1)
+        return self._replace_target(cmd, delayed)
+
+    def update(self, dt: float) -> None:
+        del dt
+        if self.max_delay_steps == 0 or self._fifo is None or self._last_raw is None:
+            return
+        self._substep_idx += 1
+        if self._substep_idx >= self.decimation:
+            self._substep_idx = 0
+            if self.max_delay_steps > 1:
+                self._fifo[:, 1:, :].copy_(self._fifo[:, :-1, :].clone())
+            self._fifo[:, 0, :].copy_(self._last_raw)
+
+    def reset(
+        self,
+        env_ids: torch.Tensor | slice | None = None,
+        *,
+        default_target: torch.Tensor | None = None,
+    ) -> None:
+        if self._default_target is None or self._delay_steps is None:
+            return
+        if default_target is not None:
+            self._default_target.copy_(default_target.to(device=self._device, dtype=torch.float32))
+        resolved = _resolve_env_ids_tensor(self._num_envs, self._device, env_ids)
+        if len(resolved) == 0:
+            return
+        if self._fifo is not None and self._last_raw is not None:
+            reset_val = self._default_target[resolved]
+            self._fifo[resolved] = reset_val.unsqueeze(1)
+            self._last_raw[resolved] = reset_val
+        if self.delay_steps_range is not None:
+            lo, hi = self.delay_steps_range
+            sampled = torch.randint(lo, hi + 1, (len(resolved),), device=self._device, dtype=torch.long)
+            self._delay_steps[resolved] = sampled
+
+
+@dataclass(kw_only=True)
+class ParametricServoActuatorCfg(ActuatorCfg):
+    """Generic GPU-vectorized electromechanical / servo actuator configuration.
+
+    All units are SI:
+    - ``stiffness`` (kp): N*m/rad (>= 0)
+    - ``damping`` (kd): N*m*s/rad (>= 0)
+    - ``effort_limit``: N*m (> 0)
+    - ``velocity_limit``: rad/s (> 0, optional)
+    - ``nominal_voltage``: V (> 0)
+    - ``operating_voltage``: V (> 0, defaults to ``nominal_voltage``)
+    - ``voltage_sag_resistance``: Ohm (>= 0)
+    - ``torque_constant``: N*m/A (> 0)
+    - ``back_emf_gain``: V*s/rad (>= 0)
+    - ``friction_viscous``: N*m*s/rad (>= 0)
+    - ``friction_coulomb``: N*m (>= 0)
+    - ``torque_speed_curve``: optional tuple of ``(speed_rad_s, max_torque_nm)`` points
+    """
+
+    stiffness: float
+    damping: float
+    effort_limit: float
+    velocity_limit: float | None = None
+    nominal_voltage: float = 12.0
+    operating_voltage: float | None = None
+    voltage_sag_resistance: float = 0.0
+    torque_constant: float = 1.0
+    back_emf_gain: float = 0.0
+    friction_viscous: float = 0.0
+    friction_coulomb: float = 0.0
+    kp_scale: float = 1.0
+    kd_scale: float = 1.0
+    friction_scale: float = 1.0
+    torque_speed_curve: tuple[tuple[float, float], ...] | None = None
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        _check_finite(self.stiffness, name="stiffness", min_value=0.0)
+        _check_finite(self.damping, name="damping", min_value=0.0)
+        _check_finite(self.effort_limit, name="effort_limit", strictly_positive=True)
+        if self.velocity_limit is not None:
+            _check_finite(self.velocity_limit, name="velocity_limit", strictly_positive=True)
+        _check_finite(self.nominal_voltage, name="nominal_voltage", strictly_positive=True)
+        if self.operating_voltage is None:
+            self.operating_voltage = self.nominal_voltage
+        _check_finite(self.operating_voltage, name="operating_voltage", strictly_positive=True)
+        _check_finite(self.voltage_sag_resistance, name="voltage_sag_resistance", min_value=0.0)
+        _check_finite(self.torque_constant, name="torque_constant", strictly_positive=True)
+        _check_finite(self.back_emf_gain, name="back_emf_gain", min_value=0.0)
+        _check_finite(self.friction_viscous, name="friction_viscous", min_value=0.0)
+        _check_finite(self.friction_coulomb, name="friction_coulomb", min_value=0.0)
+        _check_finite(self.kp_scale, name="kp_scale", strictly_positive=True)
+        _check_finite(self.kd_scale, name="kd_scale", min_value=0.0)
+        _check_finite(self.friction_scale, name="friction_scale", min_value=0.0)
+        if self.torque_speed_curve is not None:
+            if len(self.torque_speed_curve) < 2:
+                raise ValueError("torque_speed_curve must have at least 2 points")
+            prev = -1.0
+            for idx, (spd, trq) in enumerate(self.torque_speed_curve):
+                _check_finite(spd, name=f"torque_speed_curve[{idx}][0]", min_value=0.0)
+                _check_finite(trq, name=f"torque_speed_curve[{idx}][1]", min_value=0.0)
+                if idx > 0 and spd <= prev:
+                    raise ValueError("torque_speed_curve speeds must be strictly increasing")
+                prev = spd
+
+    def build(
+        self, entity: Entity, target_ids: list[int], target_names: list[str]
+    ) -> ParametricServoActuator:
+        return ParametricServoActuator(self, entity, target_ids, target_names)
+
+
+class ParametricServoActuator(Actuator[ParametricServoActuatorCfg]):
+    """GPU-vectorized parametric electromechanical servo actuator."""
+
+    @property
+    def command_field(self) -> CommandField:
+        return "position"
+
+    def __init__(
+        self,
+        cfg: ParametricServoActuatorCfg,
+        entity: Entity,
+        target_ids: list[int],
+        target_names: list[str],
+    ) -> None:
+        super().__init__(cfg, entity, target_ids, target_names)
+        self.kp_scale: torch.Tensor | None = None
+        self.kd_scale: torch.Tensor | None = None
+        self.voltage: torch.Tensor | None = None
+        self.friction_scale: torch.Tensor | None = None
+        self._curve_speeds: torch.Tensor | None = None
+        self._curve_torques: torch.Tensor | None = None
+
+    def edit_spec(self, spec: mujoco.MjSpec, target_names: list[str]) -> None:
+        for target_name in target_names:
+            actuator = create_motor_actuator(
+                spec,
+                target_name,
+                effort_limit=self.cfg.effort_limit,
+                armature=self.cfg.armature,
+                frictionloss=self.cfg.frictionloss,
+                viscous_damping=self.cfg.viscous_damping,
+                transmission_type=self.cfg.transmission_type,
+            )
+            self._mjs_actuators.append(actuator)
+
+    def initialize(
+        self,
+        mj_model: mujoco.MjModel,
+        model: mjwarp.Model,
+        data: mjwarp.Data,
+        device: str,
+    ) -> None:
+        super().initialize(mj_model, model, data, device)
+        num_envs = data.nworld
+        num_targets = len(self._target_names)
+        assert self.cfg.operating_voltage is not None
+
+        self.kp_scale = torch.full((num_envs, num_targets), self.cfg.kp_scale, dtype=torch.float32, device=device)
+        self.kd_scale = torch.full((num_envs, num_targets), self.cfg.kd_scale, dtype=torch.float32, device=device)
+        self.voltage = torch.full(
+            (num_envs, num_targets),
+            self.cfg.operating_voltage,
+            dtype=torch.float32,
+            device=device,
+        )
+        self.friction_scale = torch.full(
+            (num_envs, num_targets),
+            self.cfg.friction_scale,
+            dtype=torch.float32,
+            device=device,
+        )
+        if self.cfg.torque_speed_curve is not None:
+            self._curve_speeds = torch.tensor(
+                [pt[0] for pt in self.cfg.torque_speed_curve],
+                dtype=torch.float32,
+                device=device,
+            )
+            self._curve_torques = torch.tensor(
+                [pt[1] for pt in self.cfg.torque_speed_curve],
+                dtype=torch.float32,
+                device=device,
+            )
+
+    def _eval_torque_speed_curve(self, abs_vel: torch.Tensor, v_ratio: torch.Tensor) -> torch.Tensor:
+        assert self._curve_speeds is not None
+        assert self._curve_torques is not None
+        # Scale speed axis and torque axis proportionally to effective voltage ratio.
+        safe_v = torch.clamp(v_ratio, min=1e-6)
+        equiv_speed = abs_vel / safe_v
+        speeds = self._curve_speeds
+        torques = self._curve_torques
+        clamped_speed = torch.clamp(equiv_speed, min=speeds[0], max=speeds[-1])
+        idx_hi = torch.searchsorted(speeds, clamped_speed, right=True)
+        idx_hi = torch.clamp(idx_hi, min=1, max=speeds.numel() - 1)
+        idx_lo = idx_hi - 1
+        s0 = speeds[idx_lo]
+        s1 = speeds[idx_hi]
+        t0 = torques[idx_lo]
+        t1 = torques[idx_hi]
+        alpha = (clamped_speed - s0) / torch.clamp(s1 - s0, min=1e-9)
+        base_torque = t0 + alpha * (t1 - t0)
+        return torch.clamp(base_torque * v_ratio, min=0.0)
+
+    def compute(self, cmd: ActuatorCmd) -> torch.Tensor:
+        assert self.kp_scale is not None
+        assert self.kd_scale is not None
+        assert self.voltage is not None
+        assert self.friction_scale is not None
+
+        kp = self.cfg.stiffness * self.kp_scale
+        kd = self.cfg.damping * self.kd_scale
+        tau_raw = kp * (cmd.position_target - cmd.pos) + kd * (cmd.velocity_target - cmd.vel) + cmd.effort_target
+
+        # Current-induced supply voltage sag: V_eff = max(0, V_bus - (|tau_dem| / Kt) * R_sag).
+        effort_lim = self.cfg.effort_limit
+        i_est = torch.clamp(tau_raw.abs(), max=effort_lim) / self.cfg.torque_constant
+        v_eff = torch.clamp(self.voltage - i_est * self.cfg.voltage_sag_resistance, min=0.0)
+        v_ratio = v_eff / self.cfg.nominal_voltage
+        tau_lim_v = effort_lim * v_ratio
+
+        # Back-EMF speed attenuation: reduces available voltage headroom in motoring direction.
+        if self.cfg.back_emf_gain > 0.0:
+            pos_lim = torch.clamp(
+                effort_lim * torch.clamp((v_eff - self.cfg.back_emf_gain * cmd.vel) / self.cfg.nominal_voltage, min=0.0),
+                max=tau_lim_v,
+            )
+            neg_lim = -torch.clamp(
+                effort_lim * torch.clamp((v_eff + self.cfg.back_emf_gain * cmd.vel) / self.cfg.nominal_voltage, min=0.0),
+                max=tau_lim_v,
+            )
+        else:
+            pos_lim = tau_lim_v
+            neg_lim = -tau_lim_v
+
+        # Torque-speed envelope saturation (piecewise curve or linear DC envelope).
+        if self._curve_speeds is not None:
+            curve_lim = self._eval_torque_speed_curve(cmd.vel.abs(), v_ratio)
+            pos_lim = torch.minimum(pos_lim, curve_lim)
+            neg_lim = torch.maximum(neg_lim, -curve_lim)
+        elif self.cfg.velocity_limit is not None:
+            vel_eff = torch.clamp(self.cfg.velocity_limit * v_ratio, min=1e-6)
+            ts_pos = tau_lim_v * torch.clamp(1.0 - cmd.vel / vel_eff, min=0.0, max=1.0)
+            ts_neg = -tau_lim_v * torch.clamp(1.0 + cmd.vel / vel_eff, min=0.0, max=1.0)
+            pos_lim = torch.minimum(pos_lim, ts_pos)
+            neg_lim = torch.maximum(neg_lim, ts_neg)
+
+        tau_drive = torch.clamp(tau_raw, min=neg_lim, max=pos_lim)
+
+        # Viscous + smooth Coulomb friction opposing joint motion.
+        if self.cfg.friction_viscous > 0.0 or self.cfg.friction_coulomb > 0.0:
+            tau_fric = self.friction_scale * (
+                self.cfg.friction_viscous * cmd.vel
+                + self.cfg.friction_coulomb * torch.tanh(cmd.vel / 0.05)
+            )
+            tau_out = tau_drive - tau_fric
+        else:
+            tau_out = tau_drive
+
+        return torch.clamp(tau_out, min=-effort_lim, max=effort_lim)
+
+    def set_dynamics_params(
+        self,
+        env_ids: torch.Tensor | slice,
+        *,
+        kp_scale: torch.Tensor | None = None,
+        kd_scale: torch.Tensor | None = None,
+        voltage: torch.Tensor | None = None,
+        friction_scale: torch.Tensor | None = None,
+    ) -> None:
+        assert self.kp_scale is not None
+        assert self.kd_scale is not None
+        assert self.voltage is not None
+        assert self.friction_scale is not None
+        if kp_scale is not None:
+            self.kp_scale[env_ids] = kp_scale
+        if kd_scale is not None:
+            self.kd_scale[env_ids] = kd_scale
+        if voltage is not None:
+            self.voltage[env_ids] = voltage
+        if friction_scale is not None:
+            self.friction_scale[env_ids] = friction_scale
+
+
+@dataclass(kw_only=True)
+class DelayedActuatorWrapperCfg(ActuatorCfg):
+    """Composable pipeline wrapper around any inner ``ActuatorCfg``.
+
+    Pipeline stages:
+        ``raw_cmd -> CommandDelayStage -> pre_dynamics_stages -> inner -> post_dynamics_stages``
+    """
+
+    model_name: str
+    inner_cfg: ActuatorCfg
+    delay_steps: int = 0
+    max_delay_steps: int = 0
+    delay_steps_range: tuple[int, int] | None = None
+    decimation: int = 1
+    pre_dynamics_stages: tuple[ActuatorPipelineStage, ...] = field(default_factory=tuple)
+    post_dynamics_stages: tuple[ActuatorTorqueStage, ...] = field(default_factory=tuple)
+
+    def build(
+        self, entity: Entity, target_ids: list[int], target_names: list[str]
+    ) -> DelayedActuatorWrapper:
+        return DelayedActuatorWrapper(self, entity, target_ids, target_names)
+
+
+class DelayedActuatorWrapper(Actuator[DelayedActuatorWrapperCfg]):
+    """Wraps an inner ``Actuator`` with a control-step delay queue and composable stage hooks."""
+
+    def __init__(
+        self,
+        cfg: DelayedActuatorWrapperCfg,
+        entity: Entity,
+        target_ids: list[int],
+        target_names: list[str],
+    ) -> None:
+        super().__init__(cfg, entity, target_ids, target_names)
+        self.model_name: str = cfg.model_name
+        self._inner: Actuator[Any] = cfg.inner_cfg.build(entity, target_ids, target_names)
+        self._delay_stage: CommandDelayStage | None = None
+        self._pre_dynamics_stages: list[ActuatorPipelineStage] = list(cfg.pre_dynamics_stages)
+        self._post_dynamics_stages: list[ActuatorTorqueStage] = list(cfg.post_dynamics_stages)
+        self._initialized: bool = False
+        self._num_envs: int = 0
+        self._device: str = "cpu"
+
+    @property
+    def inner_actuator(self) -> Actuator[Any]:
+        return self._inner
+
+    @property
+    def delay_stage(self) -> CommandDelayStage | None:
+        return self._delay_stage
+
+    @property
+    def pre_dynamics_stages(self) -> tuple[ActuatorPipelineStage, ...]:
+        return tuple(self._pre_dynamics_stages)
+
+    @property
+    def post_dynamics_stages(self) -> tuple[ActuatorTorqueStage, ...]:
+        return tuple(self._post_dynamics_stages)
+
+    @property
+    def command_field(self) -> CommandField | None:
+        return self._inner.command_field
+
+    def insert_pre_dynamics_stage(self, stage: ActuatorPipelineStage) -> None:
+        """Attach an orthogonal command stage after delay and before electromechanical torque.
+
+        Reserved extension hook for PET-147 (gear backlash).
+        """
+        if self._initialized:
+            stage.initialize(
+                self._num_envs,
+                len(self._target_names),
+                self._device,
+                self._compute_default_target(self._num_envs, self._device),
+            )
+        self._pre_dynamics_stages.append(stage)
+
+    def insert_post_dynamics_stage(self, stage: ActuatorTorqueStage) -> None:
+        """Attach an optional torque-level stage after electromechanical torque computation."""
+        if self._initialized:
+            stage.initialize(self._num_envs, len(self._target_names), self._device)
+        self._post_dynamics_stages.append(stage)
+
+    def edit_spec(self, spec: mujoco.MjSpec, target_names: list[str]) -> None:
+        if isinstance(self._inner, XmlActuator):
+            # Support both batched and single-target calls from Entity._add_actuators(sort_actuators=True).
+            for tname in target_names:
+                found = self._inner._find_actuator_for_target(spec, tname)
+                if found is None:
+                    raise ValueError(
+                        f"No XML actuator found for target {tname!r} in model {self.model_name!r}"
+                    )
+                self._inner._mjs_actuators.append(found)
+                self._mjs_actuators.append(found)
+                detected = (
+                    self._inner.cfg.command_field
+                    if self._inner.cfg.command_field is not None
+                    else cast(CommandField, detect_command_field(found))
+                )
+                if self._inner._command_field is None:
+                    self._inner._command_field = detected
+                elif self._inner._command_field != detected:
+                    raise ValueError(
+                        f"Mixed XML actuator types in model {self.model_name!r}: "
+                        f"{self._inner._command_field!r} vs {detected!r}"
+                    )
+            return
+
+        # For non-XML actuators (ideal_pd, dc_motor, parametric_servo), remove any pre-existing
+        # XML actuator targeting the same joint so MuJoCo does not apply duplicate forces, while
+        # preserving the original actuator name for downstream rewards like joint_torques_l2.
+        for tname in target_names:
+            preserved_name: str | None = None
+            for existing in list(spec.actuators):
+                if existing.target == tname:
+                    if preserved_name is None:
+                        preserved_name = existing.name
+                    spec.delete(existing)
+            before_count = len(self._inner._mjs_actuators)
+            self._inner.edit_spec(spec, [tname])
+            for new_act in self._inner._mjs_actuators[before_count:]:
+                if preserved_name is not None:
+                    new_act.name = preserved_name
+                self._mjs_actuators.append(new_act)
+
+    def _compute_default_target(self, num_envs: int, device: str) -> torch.Tensor:
+        num_targets = len(self._target_names)
+        cf = self._inner.command_field or "position"
+        entity_data = getattr(self.entity, "_data", None)
+        if cf == "position" and entity_data is not None and self._target_ids is not None:
+            return entity_data.default_joint_pos[:, self._target_ids].to(device=device, dtype=torch.float32)
+        return torch.zeros((num_envs, num_targets), dtype=torch.float32, device=device)
+
+    def initialize(
+        self,
+        mj_model: mujoco.MjModel,
+        model: mjwarp.Model,
+        data: mjwarp.Data,
+        device: str,
+    ) -> None:
+        super().initialize(mj_model, model, data, device)
+        self._inner.initialize(mj_model, model, data, device)
+        self._num_envs = data.nworld
+        self._device = device
+        default_target = self._compute_default_target(data.nworld, device)
+        cf: CommandField = self._inner.command_field or "position"
+        self._delay_stage = CommandDelayStage(
+            command_field=cf,
+            delay_steps=self.cfg.delay_steps,
+            max_delay_steps=self.cfg.max_delay_steps,
+            delay_steps_range=self.cfg.delay_steps_range,
+            decimation=self.cfg.decimation,
+        )
+        self._delay_stage.initialize(data.nworld, len(self._target_names), device, default_target)
+        for stage in self._pre_dynamics_stages:
+            stage.initialize(data.nworld, len(self._target_names), device, default_target)
+        for post_stage in self._post_dynamics_stages:
+            post_stage.initialize(data.nworld, len(self._target_names), device)
+        self._initialized = True
+
+    def compute(self, cmd: ActuatorCmd) -> torch.Tensor:
+        if self._delay_stage is not None:
+            cmd = self._delay_stage.apply(cmd)
+        for stage in self._pre_dynamics_stages:
+            cmd = stage.apply(cmd)
+        torque = self._inner.compute(cmd)
+        for post_stage in self._post_dynamics_stages:
+            torque = post_stage.apply(torque, cmd)
+        return torque
+
+    def update(self, dt: float) -> None:
+        if self._delay_stage is not None:
+            self._delay_stage.update(dt)
+        for stage in self._pre_dynamics_stages:
+            stage.update(dt)
+        self._inner.update(dt)
+        for post_stage in self._post_dynamics_stages:
+            post_stage.update(dt)
+
+    def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+        super().reset(env_ids)
+        default_target = self._compute_default_target(self._num_envs, self._device)
+        if self._delay_stage is not None:
+            self._delay_stage.reset(env_ids, default_target=default_target)
+        for stage in self._pre_dynamics_stages:
+            stage.reset(env_ids, default_target=default_target)
+        self._inner.reset(env_ids)
+        for post_stage in self._post_dynamics_stages:
+            post_stage.reset(env_ids)
+
+
+def build_actuator_cfgs(
+    models: tuple[ActuatorModelSpec, ...],
+    *,
+    decimation: int,
+    extra_max_delay_by_model: dict[str, int] | None = None,
+    global_extra_max_delay: int = 0,
+) -> tuple[ActuatorCfg, ...]:
+    """Build mjlab ``ActuatorCfg`` tuple from validated ``ActuatorModelSpec`` entries."""
+    extra_map = extra_max_delay_by_model or {}
+    cfgs: list[ActuatorCfg] = []
+    for spec in models:
+        target_expr = tuple(spec.matched_joints)
+        model_max_delay = spec.delay_steps
+        if spec.delay_steps_range is not None:
+            model_max_delay = max(model_max_delay, spec.delay_steps_range[1])
+        max_delay = max(model_max_delay, extra_map.get(spec.name, 0), global_extra_max_delay)
+
+        inner_cfg: ActuatorCfg
+        if spec.kind == "xml":
+            inner_cfg = XmlActuatorCfg(
+                target_names_expr=target_expr,
+                armature=spec.armature,
+            )
+        elif spec.kind == "ideal_pd":
+            assert spec.stiffness is not None and spec.damping is not None
+            inner_cfg = IdealPdActuatorCfg(
+                target_names_expr=target_expr,
+                stiffness=spec.stiffness * spec.kp_scale,
+                damping=spec.damping * spec.kd_scale,
+                effort_limit=spec.effort_limit if spec.effort_limit is not None else float("inf"),
+                armature=spec.armature,
+                frictionloss=spec.friction_coulomb * spec.friction_scale if spec.friction_coulomb > 0.0 else None,
+                viscous_damping=spec.friction_viscous * spec.friction_scale if spec.friction_viscous > 0.0 else None,
+            )
+        elif spec.kind == "dc_motor":
+            assert spec.stiffness is not None and spec.damping is not None and spec.velocity_limit is not None
+            sat = spec.saturation_effort if spec.saturation_effort is not None else spec.effort_limit
+            eff = spec.effort_limit if spec.effort_limit is not None else sat
+            assert sat is not None and eff is not None
+            inner_cfg = DcMotorActuatorCfg(
+                target_names_expr=target_expr,
+                stiffness=spec.stiffness * spec.kp_scale,
+                damping=spec.damping * spec.kd_scale,
+                effort_limit=eff,
+                saturation_effort=sat,
+                velocity_limit=spec.velocity_limit,
+                armature=spec.armature,
+                frictionloss=spec.friction_coulomb * spec.friction_scale if spec.friction_coulomb > 0.0 else None,
+                viscous_damping=spec.friction_viscous * spec.friction_scale if spec.friction_viscous > 0.0 else None,
+            )
+        elif spec.kind == "parametric_servo":
+            assert spec.stiffness is not None and spec.damping is not None and spec.effort_limit is not None
+            inner_cfg = ParametricServoActuatorCfg(
+                target_names_expr=target_expr,
+                stiffness=spec.stiffness,
+                damping=spec.damping,
+                effort_limit=spec.effort_limit,
+                velocity_limit=spec.velocity_limit,
+                nominal_voltage=spec.nominal_voltage,
+                operating_voltage=spec.operating_voltage,
+                voltage_sag_resistance=spec.voltage_sag_resistance,
+                torque_constant=spec.torque_constant,
+                back_emf_gain=spec.back_emf_gain,
+                friction_viscous=spec.friction_viscous,
+                friction_coulomb=spec.friction_coulomb,
+                kp_scale=spec.kp_scale,
+                kd_scale=spec.kd_scale,
+                friction_scale=spec.friction_scale,
+                torque_speed_curve=spec.torque_speed_curve,
+                armature=spec.armature,
+            )
+        else:
+            raise ValueError(f"Unsupported actuator kind: {spec.kind!r}")
+
+        cfgs.append(
+            DelayedActuatorWrapperCfg(
+                model_name=spec.name,
+                target_names_expr=target_expr,
+                inner_cfg=inner_cfg,
+                delay_steps=spec.delay_steps,
+                max_delay_steps=max_delay,
+                delay_steps_range=spec.delay_steps_range,
+                decimation=decimation,
+            )
+        )
+    return tuple(cfgs)
+
+
+def actuator_dynamics_randomize(
+    env: Any,
+    env_ids: torch.Tensor | slice | None,
+    *,
+    actuator_model_name: str | None = None,
+    kp_scale_range: tuple[float, float] | None = None,
+    kd_scale_range: tuple[float, float] | None = None,
+    voltage_range: tuple[float, float] | None = None,
+    friction_scale_range: tuple[float, float] | None = None,
+    delay_steps_range: tuple[int, int] | None = None,
+    entity_name: str = "robot",
+) -> None:
+    """Reset event that samples per-environment actuator dynamics parameters in-place."""
+    entity: Entity = env.scene[entity_name]
+    resolved = _resolve_env_ids_tensor(env.num_envs, env.device, env_ids)
+    n_reset = len(resolved)
+    if n_reset == 0:
+        return
+
+    for act in entity.actuators:
+        if not isinstance(act, DelayedActuatorWrapper):
+            continue
+        if actuator_model_name is not None and act.model_name != actuator_model_name:
+            continue
+
+        num_targets = len(act.target_names)
+        inner = act.inner_actuator
+
+        if delay_steps_range is not None and act.delay_stage is not None:
+            lo_d, hi_d = int(delay_steps_range[0]), int(delay_steps_range[1])
+            lags = torch.randint(lo_d, hi_d + 1, (n_reset,), device=env.device, dtype=torch.long)
+            act.delay_stage.set_delay_steps(lags, resolved)
+
+        if isinstance(inner, ParametricServoActuator):
+            kp_s = None
+            if kp_scale_range is not None:
+                lo, hi = float(kp_scale_range[0]), float(kp_scale_range[1])
+                kp_s = lo + (hi - lo) * torch.rand((n_reset, num_targets), device=env.device, dtype=torch.float32)
+            kd_s = None
+            if kd_scale_range is not None:
+                lo, hi = float(kd_scale_range[0]), float(kd_scale_range[1])
+                kd_s = lo + (hi - lo) * torch.rand((n_reset, num_targets), device=env.device, dtype=torch.float32)
+            volt = None
+            if voltage_range is not None:
+                lo, hi = float(voltage_range[0]), float(voltage_range[1])
+                # Supply bus voltage is shared across joints of a given robot environment.
+                volt = (
+                    lo + (hi - lo) * torch.rand((n_reset, 1), device=env.device, dtype=torch.float32)
+                ).expand(n_reset, num_targets)
+            fric_s = None
+            if friction_scale_range is not None:
+                lo, hi = float(friction_scale_range[0]), float(friction_scale_range[1])
+                fric_s = lo + (hi - lo) * torch.rand((n_reset, num_targets), device=env.device, dtype=torch.float32)
+            inner.set_dynamics_params(
+                resolved,
+                kp_scale=kp_s,
+                kd_scale=kd_s,
+                voltage=volt,
+                friction_scale=fric_s,
+            )
+        elif isinstance(inner, IdealPdActuator):
+            assert inner.default_stiffness is not None and inner.default_damping is not None
+            kp_new = None
+            if kp_scale_range is not None:
+                lo, hi = float(kp_scale_range[0]), float(kp_scale_range[1])
+                kp_s = lo + (hi - lo) * torch.rand((n_reset, num_targets), device=env.device, dtype=torch.float32)
+                kp_new = inner.default_stiffness[resolved] * kp_s
+            kd_new = None
+            if kd_scale_range is not None:
+                lo, hi = float(kd_scale_range[0]), float(kd_scale_range[1])
+                kd_s = lo + (hi - lo) * torch.rand((n_reset, num_targets), device=env.device, dtype=torch.float32)
+                kd_new = inner.default_damping[resolved] * kd_s
+            inner.set_gains(resolved, kp=kp_new, kd=kd_new)

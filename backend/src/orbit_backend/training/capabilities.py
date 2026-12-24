@@ -7,13 +7,21 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from orbit_backend.envdiag.service import resolve_engine_root
 from orbit_backend.tasks.registry import BUILTIN_COMPONENTS, TASK_SECTIONS
-from orbit_backend.tasks.scene import default_task_scene
+from orbit_backend.tasks.action_clip import ActionClipError, parse_action_clip, resolve_action_clip
+from orbit_backend.tasks.scene import (
+    MAX_ACTUATOR_DELAY_STEPS,
+    SceneActuatorModel,
+    default_task_scene,
+)
 from orbit_backend.training.algorithms import (
     DISTILLATION_ALGORITHM_KIND,
     DISTILLATION_HYPERPARAMETER_KEYS,
@@ -41,6 +49,11 @@ _RANGE_PARAM_RULES: dict[tuple[str, str], bool] = {
     ("reset_joints", "position_range"): False,
     ("joint_friction_randomize", "friction_scale"): True,
     ("actuator_gain_randomize", "gain_scale"): True,
+    ("action_scale_randomize", "scale_range"): False,
+    ("actuator_dynamics_randomize", "kp_scale_range"): True,
+    ("actuator_dynamics_randomize", "kd_scale_range"): True,
+    ("actuator_dynamics_randomize", "voltage_range"): True,
+    ("actuator_dynamics_randomize", "friction_scale_range"): True,
 }
 _SCALE_PARAM_COMPONENTS: frozenset[str] = frozenset(
     {
@@ -520,6 +533,57 @@ def check_task_capabilities(
                             message=f"{ctype}.scale must be a finite number",
                             target=f"{ctype}.scale",
                         )
+                if ctype in {"joint_position", "joint_effort"} and params.get("clip") is not None:
+                    try:
+                        clip = parse_action_clip(params["clip"])
+                        binding = task_snapshot.get("role_binding")
+                        pool: list[str] = []
+                        if isinstance(binding, dict):
+                            for field in ("controlled_joints", "actuators"):
+                                raw_names = binding.get(field)
+                                if isinstance(raw_names, list):
+                                    pool.extend(n for n in raw_names if isinstance(n, str) and n not in pool)
+                        raw_actuators = params.get("actuator_names")
+                        if isinstance(raw_actuators, list):
+                            pool.extend(n for n in raw_actuators if isinstance(n, str) and n != "*" and n not in pool)
+                        if pool:
+                            resolve_action_clip(clip, pool)
+                    except ActionClipError as exc:
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message=f"{ctype}.clip: {exc.message}",
+                            target=f"{ctype}.clip",
+                        )
+                if ctype == "action_scale_randomize":
+                    raw_range = params.get("scale_range")
+                    if (
+                        isinstance(raw_range, (list, tuple))
+                        and len(raw_range) == 2
+                        and _is_finite_number(raw_range[0])
+                        and float(raw_range[0]) <= 0.0
+                    ):
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message="action_scale_randomize.scale_range low must be > 0.0",
+                            target="action_scale_randomize.scale_range",
+                        )
+                    if raw_range is None:
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message="action_scale_randomize.scale_range is required",
+                            target="action_scale_randomize.scale_range",
+                        )
+                    per_joint = params.get("per_joint")
+                    if per_joint is not None and not isinstance(per_joint, bool):
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message="action_scale_randomize.per_joint must be a boolean",
+                            target="action_scale_randomize.per_joint",
+                        )
+                if ctype == "actuator_dynamics_randomize":
+                    rej = _check_actuator_dynamics_randomize_params(params, task_snapshot=task_snapshot)
+                    if rej is not None:
+                        return rej
                 if ctype in {"track_lin_vel_xy", "track_ang_vel_z"}:
                     raw_std = params.get("std")
                     if raw_std is not None and not _is_positive_finite_number(raw_std):
@@ -755,6 +819,23 @@ def check_task_capabilities(
                 target="scene.target",
             )
 
+        if scene.get("actuator_models") is not None:
+            if (
+                "actuator_models" not in caps.scene_supported
+                and "scene.actuator_models" not in caps.scene_supported
+            ):
+                return CapabilityRejection(
+                    code="UNSUPPORTED_BY_ENGINE",
+                    message="mjlab engine does not execute scene.actuator_models",
+                    target="scene.actuator_models",
+                )
+            rej = _check_scene_actuator_models(
+                scene["actuator_models"],
+                role_binding=task_snapshot.get("role_binding"),
+            )
+            if rej is not None:
+                return rej
+
         reset = scene.get("reset")
         if isinstance(reset, dict) and reset.get("fall_height") is not None:
             if not _is_finite_number(reset["fall_height"]):
@@ -854,6 +935,166 @@ def check_task_capabilities(
                 target="control_dt",
             )
 
+    return None
+
+
+def _check_scene_actuator_models(
+    raw_models: Any,
+    *,
+    role_binding: Any = None,
+) -> CapabilityRejection | None:
+    if not isinstance(raw_models, list) or not raw_models:
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message="scene.actuator_models must be null or a non-empty list",
+            target="scene.actuator_models",
+        )
+    parsed_models: list[SceneActuatorModel] = []
+    seen_names: set[str] = set()
+    for idx, entry in enumerate(raw_models):
+        try:
+            model = SceneActuatorModel.model_validate(entry)
+        except ValidationError as exc:
+            return CapabilityRejection(
+                code="UNSUPPORTED_BY_ENGINE",
+                message=f"scene.actuator_models[{idx}] is invalid: {exc}",
+                target=f"scene.actuator_models[{idx}]",
+            )
+        if model.name in seen_names:
+            return CapabilityRejection(
+                code="UNSUPPORTED_BY_ENGINE",
+                message=f"duplicate actuator model name {model.name!r} in scene.actuator_models",
+                target=f"scene.actuator_models[{idx}].name",
+            )
+        seen_names.add(model.name)
+        parsed_models.append(model)
+
+    if isinstance(role_binding, dict):
+        raw_joints = role_binding.get("controlled_joints")
+        if isinstance(raw_joints, list) and raw_joints:
+            controlled_joints = [j for j in raw_joints if isinstance(j, str) and j]
+            covered_by: dict[str, str] = {}
+            for idx, model in enumerate(parsed_models):
+                for expr in model.target_names_expr:
+                    pattern = re.compile(expr)
+                    matched = [j for j in controlled_joints if pattern.fullmatch(j)]
+                    if not matched:
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message=(
+                                f"scene.actuator_models[{idx}] expression {expr!r} "
+                                "does not match any controlled joint"
+                            ),
+                            target=f"scene.actuator_models[{idx}].target_names_expr",
+                        )
+                    for joint_name in matched:
+                        if joint_name in covered_by:
+                            return CapabilityRejection(
+                                code="UNSUPPORTED_BY_ENGINE",
+                                message=(
+                                    f"joint {joint_name!r} is covered by multiple actuator models "
+                                    f"({covered_by[joint_name]!r} and {model.name!r})"
+                                ),
+                                target=f"scene.actuator_models[{idx}].target_names_expr",
+                            )
+                        covered_by[joint_name] = model.name
+            uncovered = [j for j in controlled_joints if j not in covered_by]
+            if uncovered:
+                return CapabilityRejection(
+                    code="UNSUPPORTED_BY_ENGINE",
+                    message=(
+                        "controlled joints not covered by scene.actuator_models: "
+                        + ", ".join(uncovered)
+                    ),
+                    target="scene.actuator_models",
+                )
+    return None
+
+
+def _check_actuator_dynamics_randomize_params(
+    params: dict[str, Any],
+    *,
+    task_snapshot: dict[str, Any],
+) -> CapabilityRejection | None:
+    scene = task_snapshot.get("scene")
+    raw_models = scene.get("actuator_models") if isinstance(scene, dict) else None
+    if not isinstance(raw_models, list) or not raw_models:
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message="actuator_dynamics_randomize requires scene.actuator_models to be configured",
+            target="actuator_dynamics_randomize",
+        )
+    model_names = {
+        str(item.get("name")) for item in raw_models if isinstance(item, dict) and item.get("name")
+    }
+    target_name = params.get("actuator_model_name")
+    if target_name is not None:
+        if not isinstance(target_name, str) or not target_name.strip():
+            return CapabilityRejection(
+                code="UNSUPPORTED_BY_ENGINE",
+                message="actuator_dynamics_randomize.actuator_model_name must be a non-empty string",
+                target="actuator_dynamics_randomize.actuator_model_name",
+            )
+        if target_name not in model_names:
+            return CapabilityRejection(
+                code="UNSUPPORTED_BY_ENGINE",
+                message=(
+                    f"actuator_dynamics_randomize.actuator_model_name {target_name!r} "
+                    "does not match any scene.actuator_models entry"
+                ),
+                target="actuator_dynamics_randomize.actuator_model_name",
+            )
+
+    dr_keys = (
+        "kp_scale_range",
+        "kd_scale_range",
+        "voltage_range",
+        "friction_scale_range",
+        "delay_steps_range",
+    )
+    if not any(params.get(key) is not None for key in dr_keys):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message="actuator_dynamics_randomize requires at least one randomization range",
+            target="actuator_dynamics_randomize",
+        )
+
+    for strict_pos_key in ("kp_scale_range", "voltage_range"):
+        raw = params.get(strict_pos_key)
+        if (
+            isinstance(raw, (list, tuple))
+            and len(raw) == 2
+            and _is_finite_number(raw[0])
+            and float(raw[0]) <= 0.0
+        ):
+            return CapabilityRejection(
+                code="UNSUPPORTED_BY_ENGINE",
+                message=f"actuator_dynamics_randomize.{strict_pos_key} low must be > 0.0",
+                target=f"actuator_dynamics_randomize.{strict_pos_key}",
+            )
+
+    raw_delay = params.get("delay_steps_range")
+    if raw_delay is not None:
+        if (
+            not isinstance(raw_delay, (list, tuple))
+            or len(raw_delay) != 2
+            or any(isinstance(v, bool) or not isinstance(v, int) for v in raw_delay)
+        ):
+            return CapabilityRejection(
+                code="UNSUPPORTED_BY_ENGINE",
+                message="actuator_dynamics_randomize.delay_steps_range must be a [min_lag, max_lag] integer pair",
+                target="actuator_dynamics_randomize.delay_steps_range",
+            )
+        lo, hi = int(raw_delay[0]), int(raw_delay[1])
+        if lo < 0 or hi > MAX_ACTUATOR_DELAY_STEPS or lo > hi:
+            return CapabilityRejection(
+                code="UNSUPPORTED_BY_ENGINE",
+                message=(
+                    f"actuator_dynamics_randomize.delay_steps_range must satisfy "
+                    f"0 <= min_lag <= max_lag <= {MAX_ACTUATOR_DELAY_STEPS}"
+                ),
+                target="actuator_dynamics_randomize.delay_steps_range",
+            )
     return None
 
 

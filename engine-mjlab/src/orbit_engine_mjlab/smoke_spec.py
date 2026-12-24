@@ -42,6 +42,8 @@ BUILTIN_COMPONENT_TYPES: frozenset[str] = frozenset(
         "reset_root_state",
         "joint_friction_randomize",
         "actuator_gain_randomize",
+        "actuator_dynamics_randomize",
+        "action_scale_randomize",
         "reward_weight_curriculum",
     }
 )

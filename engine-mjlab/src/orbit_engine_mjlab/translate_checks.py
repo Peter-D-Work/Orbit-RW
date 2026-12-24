@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -590,6 +591,112 @@ def parse_positive_float(value: Any, *, default: float, field_name: str) -> floa
     return numeric
 
 
+def _clip_pair(value: Any, *, field_name: str) -> tuple[float, float]:
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"{field_name} must be a [low, high] pair", field_name)
+    low = _finite_float(value[0], field_name=f"{field_name}[0]", target=field_name)
+    high = _finite_float(value[1], field_name=f"{field_name}[1]", target=field_name)
+    if low >= high:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} requires low < high (got [{low}, {high}])",
+            field_name,
+        )
+    return (low, high)
+
+
+def resolve_action_clip(
+    value: Any,
+    *,
+    joint_names: list[str],
+    field_name: str,
+) -> dict[str, tuple[float, float]] | None:
+    """Resolve an ORBIT ``clip`` param to explicit per-joint ``{joint_name: (low, high)}`` bounds.
+
+    Accepts a scalar symmetric limit, a ``[low, high]`` pair, or ``{joint_expr: [low, high]}``
+    (``re.fullmatch`` regexes). Rejects non-finite values, ``low >= high``, expressions that
+    match no controlled joint, and joints matched by more than one expression. Never drops a
+    configured clip silently.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"{field_name} must be a number, pair, or mapping", field_name)
+    rules: dict[str, tuple[float, float]]
+    if isinstance(value, (int, float)):
+        limit = _finite_float(value, field_name=field_name, target=field_name)
+        if limit <= 0.0:
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE", f"{field_name} scalar must be > 0.0 (got {limit})", field_name
+            )
+        rules = {".*": (-limit, limit)}
+    elif isinstance(value, (list, tuple)):
+        rules = {".*": _clip_pair(value, field_name=field_name)}
+    elif isinstance(value, dict):
+        if not value:
+            raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"{field_name} mapping must not be empty", field_name)
+        rules = {}
+        for expr, bounds in value.items():
+            if not isinstance(expr, str) or not expr:
+                raise SpecRejected(
+                    "UNSUPPORTED_BY_ENGINE", f"{field_name} keys must be non-empty strings", field_name
+                )
+            try:
+                re.compile(expr)
+            except re.error as exc:
+                raise SpecRejected(
+                    "UNSUPPORTED_BY_ENGINE", f"{field_name} expression {expr!r} is invalid: {exc}", field_name
+                ) from exc
+            rules[expr] = _clip_pair(bounds, field_name=f"{field_name}[{expr!r}]")
+    else:
+        raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"{field_name} must be a number, pair, or mapping", field_name)
+
+    resolved: dict[str, tuple[float, float]] = {}
+    for expr, bounds in rules.items():
+        matched = [name for name in joint_names if re.fullmatch(expr, name)]
+        if not matched:
+            raise SpecRejected(
+                "NAME_MISSING",
+                f"{field_name} expression {expr!r} does not match any controlled joint",
+                field_name,
+            )
+        for name in matched:
+            if name in resolved:
+                raise SpecRejected(
+                    "UNSUPPORTED_BY_ENGINE",
+                    f"{field_name}: joint {name!r} is matched by more than one clip expression",
+                    field_name,
+                )
+            resolved[name] = bounds
+    return resolved
+
+
+@dataclass(frozen=True)
+class ActionScaleRandomizeParams:
+    action_name: str | None
+    scale_range: tuple[float, float]
+    per_joint: bool
+
+
+def parse_action_scale_randomize(params: dict[str, Any], *, field_name: str) -> ActionScaleRandomizeParams:
+    """Validate ``action_scale_randomize`` params (``0 < low <= high``, finite)."""
+    raw_range = params.get("scale_range")
+    if raw_range is None:
+        raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"{field_name}.scale_range is required", field_name)
+    low, high = validate_range_pair(raw_range, field_name=f"{field_name}.scale_range", non_negative=True)
+    if low <= 0.0:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE", f"{field_name}.scale_range low ({low}) must be > 0.0", field_name
+        )
+    action_name = params.get("action_name")
+    if action_name is not None and (not isinstance(action_name, str) or not action_name):
+        raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"{field_name}.action_name must be a non-empty string", field_name)
+    per_joint = params.get("per_joint", False)
+    if not isinstance(per_joint, bool):
+        raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"{field_name}.per_joint must be a boolean", field_name)
+    return ActionScaleRandomizeParams(action_name=action_name, scale_range=(low, high), per_joint=per_joint)
+
+
 def resolve_target_body(
     params: dict[str, Any],
     *,
@@ -854,4 +961,505 @@ def check_constant_reward_gpu_params(params: dict[str, Any]) -> float:
         params.get("value", 0.0),
         field_name="constant_reward.value",
         target="constant_reward.value",
+    )
+
+
+MAX_ACTUATOR_DELAY_STEPS = 16
+ACTUATOR_MODEL_KINDS: frozenset[str] = frozenset(
+    {"xml", "ideal_pd", "dc_motor", "parametric_servo"}
+)
+_ALLOWED_ACTUATOR_MODEL_KEYS: frozenset[str] = frozenset(
+    {
+        "name",
+        "target_names_expr",
+        "kind",
+        "stiffness",
+        "damping",
+        "effort_limit",
+        "saturation_effort",
+        "velocity_limit",
+        "armature",
+        "friction_viscous",
+        "friction_coulomb",
+        "back_emf_gain",
+        "nominal_voltage",
+        "operating_voltage",
+        "voltage_sag_resistance",
+        "torque_constant",
+        "kp_scale",
+        "kd_scale",
+        "friction_scale",
+        "torque_speed_curve",
+        "calibration",
+        "delay_steps",
+        "delay_steps_range",
+    }
+)
+_ALLOWED_CALIBRATION_KEYS: frozenset[str] = frozenset(
+    {
+        "stiffness",
+        "damping",
+        "effort_limit",
+        "saturation_effort",
+        "velocity_limit",
+        "armature",
+        "friction_viscous",
+        "friction_coulomb",
+        "back_emf_gain",
+        "nominal_voltage",
+        "operating_voltage",
+        "voltage_sag_resistance",
+        "torque_constant",
+        "torque_speed_curve",
+    }
+)
+
+
+@dataclass(frozen=True)
+class ActuatorModelSpec:
+    """Validated pure-Python actuator model specification for the mjlab translator."""
+
+    name: str
+    target_names_expr: tuple[str, ...]
+    matched_joints: tuple[str, ...]
+    kind: str
+    stiffness: float | None = None
+    damping: float | None = None
+    effort_limit: float | None = None
+    saturation_effort: float | None = None
+    velocity_limit: float | None = None
+    armature: float | None = None
+    friction_viscous: float = 0.0
+    friction_coulomb: float = 0.0
+    back_emf_gain: float = 0.0
+    nominal_voltage: float = 12.0
+    operating_voltage: float = 12.0
+    voltage_sag_resistance: float = 0.0
+    torque_constant: float = 1.0
+    kp_scale: float = 1.0
+    kd_scale: float = 1.0
+    friction_scale: float = 1.0
+    torque_speed_curve: tuple[tuple[float, float], ...] | None = None
+    delay_steps: int = 0
+    delay_steps_range: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True)
+class ActuatorDynamicsRandomizeSpec:
+    """Validated pure-Python ``actuator_dynamics_randomize`` specification."""
+
+    actuator_model_name: str | None = None
+    kp_scale_range: tuple[float, float] | None = None
+    kd_scale_range: tuple[float, float] | None = None
+    voltage_range: tuple[float, float] | None = None
+    friction_scale_range: tuple[float, float] | None = None
+    delay_steps_range: tuple[int, int] | None = None
+
+
+def _parse_non_negative_float(value: Any, *, field_name: str) -> float:
+    num = _finite_float(value, field_name=field_name, target=field_name)
+    if num < 0.0:
+        raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"{field_name} must be >= 0.0 (got {num})", field_name)
+    return num
+
+
+def _parse_delay_int_pair(value: Any, *, field_name: str) -> tuple[int, int]:
+    if (
+        not isinstance(value, (list, tuple))
+        or len(value) != 2
+        or any(isinstance(v, bool) or not isinstance(v, int) for v in value)
+    ):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} must be a [min_lag, max_lag] integer pair",
+            field_name,
+        )
+    lo, hi = int(value[0]), int(value[1])
+    if lo < 0 or hi > MAX_ACTUATOR_DELAY_STEPS or lo > hi:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} must satisfy 0 <= min_lag <= max_lag <= {MAX_ACTUATOR_DELAY_STEPS} (got [{lo}, {hi}])",
+            field_name,
+        )
+    return (lo, hi)
+
+
+def _parse_torque_speed_curve(raw: Any, *, field_name: str) -> tuple[tuple[float, float], ...]:
+    if not isinstance(raw, (list, tuple)) or len(raw) < 2:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} must contain at least 2 [speed_rad_s, max_torque_nm] points",
+            field_name,
+        )
+    points: list[tuple[float, float]] = []
+    prev_speed = -1.0
+    for idx, entry in enumerate(raw):
+        if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"{field_name}[{idx}] must be a [speed_rad_s, max_torque_nm] pair",
+                field_name,
+            )
+        speed = _parse_non_negative_float(entry[0], field_name=f"{field_name}[{idx}][0]")
+        torque = _parse_non_negative_float(entry[1], field_name=f"{field_name}[{idx}][1]")
+        if idx > 0 and speed <= prev_speed:
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"{field_name} speeds must be strictly increasing",
+                field_name,
+            )
+        prev_speed = speed
+        points.append((speed, torque))
+    return tuple(points)
+
+
+def parse_scene_actuator_models(
+    scene: dict[str, Any],
+    *,
+    controlled_joints: list[str],
+) -> tuple[ActuatorModelSpec, ...] | None:
+    """Parse and strictly validate ``scene.actuator_models`` against ``controlled_joints``.
+
+    Returns ``None`` when ``scene.actuator_models`` is absent or ``None`` (legacy XmlActuatorCfg path).
+    """
+    raw_models = scene.get("actuator_models")
+    if raw_models is None:
+        return None
+    if not isinstance(raw_models, list) or not raw_models:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            "scene.actuator_models must be null or a non-empty list",
+            "scene.actuator_models",
+        )
+
+    parsed: list[ActuatorModelSpec] = []
+    seen_names: set[str] = set()
+    covered_by: dict[str, str] = {}
+
+    for idx, entry in enumerate(raw_models):
+        prefix = f"scene.actuator_models[{idx}]"
+        if not isinstance(entry, dict):
+            raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"{prefix} must be an object", prefix)
+        unknown = sorted(set(entry) - _ALLOWED_ACTUATOR_MODEL_KEYS)
+        if unknown:
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"{prefix} contains unsupported fields: {', '.join(unknown)}",
+                f"{prefix}.{unknown[0]}",
+            )
+
+        name = entry.get("name")
+        if not isinstance(name, str) or not name.strip() or len(name) > 64:
+            raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"{prefix}.name must be a non-empty string (<=64 chars)", f"{prefix}.name")
+        if name in seen_names:
+            raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"duplicate actuator model name {name!r}", f"{prefix}.name")
+        seen_names.add(name)
+
+        kind = entry.get("kind", "xml")
+        if not isinstance(kind, str) or kind not in ACTUATOR_MODEL_KINDS:
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"{prefix}.kind must be one of {sorted(ACTUATOR_MODEL_KINDS)} (got {kind!r})",
+                f"{prefix}.kind",
+            )
+
+        raw_exprs = entry.get("target_names_expr")
+        if not isinstance(raw_exprs, list) or not raw_exprs:
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"{prefix}.target_names_expr must be a non-empty list of strings",
+                f"{prefix}.target_names_expr",
+            )
+        exprs: list[str] = []
+        matched_for_model: list[str] = []
+        for expr_idx, expr in enumerate(raw_exprs):
+            if not isinstance(expr, str) or not expr.strip():
+                raise SpecRejected(
+                    "UNSUPPORTED_BY_ENGINE",
+                    f"{prefix}.target_names_expr[{expr_idx}] must be a non-empty string",
+                    f"{prefix}.target_names_expr",
+                )
+            try:
+                pattern = re.compile(expr)
+            except re.error as exc:
+                raise SpecRejected(
+                    "UNSUPPORTED_BY_ENGINE",
+                    f"{prefix}.target_names_expr[{expr_idx}] is invalid regex {expr!r}: {exc}",
+                    f"{prefix}.target_names_expr",
+                ) from exc
+            matched = [j for j in controlled_joints if pattern.fullmatch(j)]
+            if not matched:
+                raise SpecRejected(
+                    "NAME_MISSING",
+                    f"{prefix} expression {expr!r} does not match any controlled joint",
+                    f"{prefix}.target_names_expr",
+                )
+            for jname in matched:
+                prev = covered_by.get(jname)
+                if prev is not None:
+                    raise SpecRejected(
+                        "UNSUPPORTED_BY_ENGINE",
+                        f"joint {jname!r} is covered by multiple actuator models ({prev!r} and {name!r})",
+                        f"{prefix}.target_names_expr",
+                    )
+                covered_by[jname] = name
+                matched_for_model.append(jname)
+            exprs.append(expr)
+
+        raw_cal = entry.get("calibration")
+        cal: dict[str, Any] = {}
+        if raw_cal is not None:
+            if not isinstance(raw_cal, dict):
+                raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"{prefix}.calibration must be an object", f"{prefix}.calibration")
+            unknown_cal = sorted(set(raw_cal) - _ALLOWED_CALIBRATION_KEYS)
+            if unknown_cal:
+                raise SpecRejected(
+                    "UNSUPPORTED_BY_ENGINE",
+                    f"{prefix}.calibration contains unsupported keys: {', '.join(unknown_cal)}",
+                    f"{prefix}.calibration",
+                )
+            cal = dict(raw_cal)
+
+        def _get(key: str) -> Any:
+            val = entry.get(key)
+            return val if val is not None else cal.get(key)
+
+        stiffness = (
+            _parse_non_negative_float(_get("stiffness"), field_name=f"{prefix}.stiffness")
+            if _get("stiffness") is not None
+            else None
+        )
+        damping = (
+            _parse_non_negative_float(_get("damping"), field_name=f"{prefix}.damping")
+            if _get("damping") is not None
+            else None
+        )
+        effort_limit = (
+            parse_positive_float(_get("effort_limit"), default=1.0, field_name=f"{prefix}.effort_limit")
+            if _get("effort_limit") is not None
+            else None
+        )
+        saturation_effort = (
+            parse_positive_float(_get("saturation_effort"), default=1.0, field_name=f"{prefix}.saturation_effort")
+            if _get("saturation_effort") is not None
+            else None
+        )
+        velocity_limit = (
+            parse_positive_float(_get("velocity_limit"), default=1.0, field_name=f"{prefix}.velocity_limit")
+            if _get("velocity_limit") is not None
+            else None
+        )
+        armature = (
+            _parse_non_negative_float(_get("armature"), field_name=f"{prefix}.armature")
+            if _get("armature") is not None
+            else None
+        )
+        friction_viscous = (
+            _parse_non_negative_float(_get("friction_viscous"), field_name=f"{prefix}.friction_viscous")
+            if _get("friction_viscous") is not None
+            else 0.0
+        )
+        friction_coulomb = (
+            _parse_non_negative_float(_get("friction_coulomb"), field_name=f"{prefix}.friction_coulomb")
+            if _get("friction_coulomb") is not None
+            else 0.0
+        )
+        back_emf_gain = (
+            _parse_non_negative_float(_get("back_emf_gain"), field_name=f"{prefix}.back_emf_gain")
+            if _get("back_emf_gain") is not None
+            else 0.0
+        )
+        nominal_voltage = (
+            parse_positive_float(_get("nominal_voltage"), default=12.0, field_name=f"{prefix}.nominal_voltage")
+            if _get("nominal_voltage") is not None
+            else 12.0
+        )
+        operating_voltage = (
+            parse_positive_float(
+                _get("operating_voltage"),
+                default=nominal_voltage,
+                field_name=f"{prefix}.operating_voltage",
+            )
+            if _get("operating_voltage") is not None
+            else nominal_voltage
+        )
+        voltage_sag_resistance = (
+            _parse_non_negative_float(
+                _get("voltage_sag_resistance"),
+                field_name=f"{prefix}.voltage_sag_resistance",
+            )
+            if _get("voltage_sag_resistance") is not None
+            else 0.0
+        )
+        torque_constant = (
+            parse_positive_float(_get("torque_constant"), default=1.0, field_name=f"{prefix}.torque_constant")
+            if _get("torque_constant") is not None
+            else 1.0
+        )
+        kp_scale = (
+            parse_positive_float(entry.get("kp_scale"), default=1.0, field_name=f"{prefix}.kp_scale")
+            if entry.get("kp_scale") is not None
+            else 1.0
+        )
+        kd_scale = (
+            _parse_non_negative_float(entry.get("kd_scale"), field_name=f"{prefix}.kd_scale")
+            if entry.get("kd_scale") is not None
+            else 1.0
+        )
+        friction_scale = (
+            _parse_non_negative_float(entry.get("friction_scale"), field_name=f"{prefix}.friction_scale")
+            if entry.get("friction_scale") is not None
+            else 1.0
+        )
+        raw_curve = _get("torque_speed_curve")
+        curve = (
+            _parse_torque_speed_curve(raw_curve, field_name=f"{prefix}.torque_speed_curve")
+            if raw_curve is not None
+            else None
+        )
+
+        raw_delay = entry.get("delay_steps", 0)
+        if isinstance(raw_delay, bool) or not isinstance(raw_delay, int) or not (0 <= raw_delay <= MAX_ACTUATOR_DELAY_STEPS):
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"{prefix}.delay_steps must be an integer in [0, {MAX_ACTUATOR_DELAY_STEPS}]",
+                f"{prefix}.delay_steps",
+            )
+        delay_steps = int(raw_delay)
+        raw_delay_range = entry.get("delay_steps_range")
+        delay_steps_range = (
+            _parse_delay_int_pair(raw_delay_range, field_name=f"{prefix}.delay_steps_range")
+            if raw_delay_range is not None
+            else None
+        )
+        if delay_steps_range is not None and delay_steps > 0:
+            if not (delay_steps_range[0] <= delay_steps <= delay_steps_range[1]):
+                raise SpecRejected(
+                    "UNSUPPORTED_BY_ENGINE",
+                    f"{prefix}.delay_steps ({delay_steps}) must be inside delay_steps_range {list(delay_steps_range)}",
+                    f"{prefix}.delay_steps",
+                )
+
+        if kind in {"ideal_pd", "dc_motor", "parametric_servo"}:
+            if stiffness is None:
+                raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"{prefix}.stiffness is required for kind={kind!r}", f"{prefix}.stiffness")
+            if damping is None:
+                raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"{prefix}.damping is required for kind={kind!r}", f"{prefix}.damping")
+        if kind == "dc_motor":
+            if velocity_limit is None:
+                raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"{prefix}.velocity_limit is required for kind='dc_motor'", f"{prefix}.velocity_limit")
+            if saturation_effort is None and effort_limit is None:
+                raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"{prefix}.saturation_effort or effort_limit is required for kind='dc_motor'", f"{prefix}.effort_limit")
+        if kind == "parametric_servo":
+            if effort_limit is None and curve is None:
+                raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"{prefix}.effort_limit or torque_speed_curve is required for kind='parametric_servo'", f"{prefix}.effort_limit")
+            if effort_limit is None and curve is not None:
+                effort_limit = max(pt[1] for pt in curve)
+                if effort_limit <= 0.0:
+                    raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"{prefix}.torque_speed_curve max torque must be > 0", f"{prefix}.torque_speed_curve")
+
+        parsed.append(
+            ActuatorModelSpec(
+                name=name,
+                target_names_expr=tuple(exprs),
+                matched_joints=tuple(matched_for_model),
+                kind=kind,
+                stiffness=stiffness,
+                damping=damping,
+                effort_limit=effort_limit,
+                saturation_effort=saturation_effort,
+                velocity_limit=velocity_limit,
+                armature=armature,
+                friction_viscous=friction_viscous,
+                friction_coulomb=friction_coulomb,
+                back_emf_gain=back_emf_gain,
+                nominal_voltage=nominal_voltage,
+                operating_voltage=operating_voltage,
+                voltage_sag_resistance=voltage_sag_resistance,
+                torque_constant=torque_constant,
+                kp_scale=kp_scale,
+                kd_scale=kd_scale,
+                friction_scale=friction_scale,
+                torque_speed_curve=curve,
+                delay_steps=delay_steps,
+                delay_steps_range=delay_steps_range,
+            )
+        )
+
+    uncovered = [j for j in controlled_joints if j not in covered_by]
+    if uncovered:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            "controlled joints not covered by scene.actuator_models: " + ", ".join(uncovered),
+            "scene.actuator_models",
+        )
+    return tuple(parsed)
+
+
+def parse_actuator_dynamics_randomize(
+    params: dict[str, Any],
+    *,
+    model_names: set[str] | frozenset[str],
+    field_name: str,
+) -> ActuatorDynamicsRandomizeSpec:
+    """Validate ``actuator_dynamics_randomize`` params."""
+    if not model_names:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} requires scene.actuator_models to be configured",
+            field_name,
+        )
+    target_model = params.get("actuator_model_name")
+    if target_model is not None:
+        if not isinstance(target_model, str) or not target_model.strip():
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"{field_name}.actuator_model_name must be a non-empty string",
+                f"{field_name}.actuator_model_name",
+            )
+        if target_model not in model_names:
+            raise SpecRejected(
+                "NAME_MISSING",
+                f"{field_name}.actuator_model_name {target_model!r} not found in scene.actuator_models",
+                f"{field_name}.actuator_model_name",
+            )
+
+    kp_range = None
+    if params.get("kp_scale_range") is not None:
+        kp_range = validate_range_pair(params["kp_scale_range"], field_name=f"{field_name}.kp_scale_range", non_negative=True)
+        if kp_range[0] <= 0.0:
+            raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"{field_name}.kp_scale_range low must be > 0.0", f"{field_name}.kp_scale_range")
+
+    kd_range = None
+    if params.get("kd_scale_range") is not None:
+        kd_range = validate_range_pair(params["kd_scale_range"], field_name=f"{field_name}.kd_scale_range", non_negative=True)
+
+    voltage_range = None
+    if params.get("voltage_range") is not None:
+        voltage_range = validate_range_pair(params["voltage_range"], field_name=f"{field_name}.voltage_range", non_negative=True)
+        if voltage_range[0] <= 0.0:
+            raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"{field_name}.voltage_range low must be > 0.0", f"{field_name}.voltage_range")
+
+    friction_range = None
+    if params.get("friction_scale_range") is not None:
+        friction_range = validate_range_pair(params["friction_scale_range"], field_name=f"{field_name}.friction_scale_range", non_negative=True)
+
+    delay_range = None
+    if params.get("delay_steps_range") is not None:
+        delay_range = _parse_delay_int_pair(params["delay_steps_range"], field_name=f"{field_name}.delay_steps_range")
+
+    if not any(x is not None for x in (kp_range, kd_range, voltage_range, friction_range, delay_range)):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} requires at least one randomization range",
+            field_name,
+        )
+
+    return ActuatorDynamicsRandomizeSpec(
+        actuator_model_name=target_model,
+        kp_scale_range=kp_range,
+        kd_scale_range=kd_range,
+        voltage_range=voltage_range,
+        friction_scale_range=friction_range,
+        delay_steps_range=delay_range,
     )

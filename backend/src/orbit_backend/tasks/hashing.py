@@ -64,7 +64,10 @@ def task_content_sha256(
             item.model_dump(mode="json") for item in observation_mappings
         ]
     if action_contracts:
-        payload["action_contracts"] = [item.model_dump(mode="json") for item in action_contracts]
+        payload["action_contracts"] = [
+            item.model_dump(mode="json", exclude={"action_clip"} if item.action_clip is None else None)
+            for item in action_contracts
+        ]
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 

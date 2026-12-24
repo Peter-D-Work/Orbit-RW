@@ -307,6 +307,14 @@ function cloneRange(range: [number, number] | null): [number, number] | null {
   return range ? [range[0], range[1]] : null;
 }
 
+function cloneActuatorModels(
+  models: TaskScene["actuator_models"],
+): TaskScene["actuator_models"] {
+  if (models === undefined) return undefined;
+  if (models === null) return null;
+  return JSON.parse(JSON.stringify(models)) as Array<Record<string, unknown>>;
+}
+
 function parseVec3(draft: Vec3Draft): SceneVec3 {
   return {
     x: parseFiniteNumber(draft.x)!,
@@ -393,6 +401,9 @@ export function sceneFromDraft(base: TaskScene, draft: SceneDraft): TaskScene {
       gravity_z_range: cloneRange(base.randomization.gravity_z_range),
       robot_xy_range: cloneRange(base.randomization.robot_xy_range),
     },
+    ...(base.actuator_models !== undefined
+      ? { actuator_models: cloneActuatorModels(base.actuator_models) }
+      : {}),
   };
 }
 
@@ -453,5 +464,8 @@ export function previewSceneFromDraft(base: TaskScene, draft: SceneDraft): TaskS
       gravity_z_range: cloneRange(base.randomization.gravity_z_range),
       robot_xy_range: cloneRange(base.randomization.robot_xy_range),
     },
+    ...(base.actuator_models !== undefined
+      ? { actuator_models: cloneActuatorModels(base.actuator_models) }
+      : {}),
   };
 }
