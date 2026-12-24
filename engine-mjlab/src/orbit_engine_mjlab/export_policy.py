@@ -23,6 +23,12 @@ from typing import Any
 
 import numpy as np
 
+from orbit_engine_mjlab.deployment_adapter import (
+    DEPLOYMENT_EXTENSIONS_KEY,
+    DeploymentAdapterError,
+    parse_deployment_adapter_spec,
+    run_configured_deployment_adapter,
+)
 from orbit_engine_mjlab.observation_contracts import student_input_contract
 from orbit_engine_mjlab.smoke_spec import SmokeSpec, SpecRejected, ensure_within_root, load_smoke_spec
 
@@ -30,6 +36,7 @@ EXIT_OK = 0
 EXIT_INTERNAL = 1
 EXIT_SPEC = 4
 EXIT_CONSISTENCY = 5
+EXIT_ADAPTER = 6
 
 ONNX_MAX_ABS_ERROR_THRESHOLD = 1e-5
 MANIFEST_SCHEMA_VERSION = 1
@@ -240,8 +247,45 @@ def _compare_pt_onnx(
     )
 
 
+def _apply_deployment_adapter(
+    *,
+    raw: dict[str, Any],
+    output_dir: Path,
+    manifest: dict[str, Any],
+    manifest_path: Path,
+    onnx_path: Path,
+    task_revision: dict[str, Any],
+    workspace_root: Path | None = None,
+) -> dict[str, Any] | None:
+    """Run the configured deployment adapter and atomically extend manifest.json.
+
+    Returns ``None`` (and leaves ``manifest.json`` byte-identical in shape) when no
+    ``deployment_adapter`` is configured.
+    """
+    extension = run_configured_deployment_adapter(
+        spec_raw=raw.get("deployment_adapter"),
+        workspace_root=workspace_root,
+        output_dir=output_dir,
+        manifest=manifest,
+        onnx_path=onnx_path,
+        task_revision=task_revision,
+    )
+    if extension is None:
+        return None
+    extended = dict(manifest)
+    extended[DEPLOYMENT_EXTENSIONS_KEY] = extension
+    _atomic_write_json(manifest_path, extended)
+    return extension
+
+
 def run_export(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -> dict[str, Any]:
     os.environ.setdefault("MUJOCO_GL", "disabled")
+    if raw.get("deployment_adapter") is not None:
+        # Fail fast on invalid adapter config before touching the GPU stack.
+        parse_deployment_adapter_spec(
+            raw.get("deployment_adapter"),
+            workspace_root=smoke.workspace_root,
+        )
     import torch
     from mjlab.envs import ManagerBasedRlEnv
     from mjlab.rl import MjlabOnPolicyRunner, RslRlVecEnvWrapper
@@ -312,7 +356,16 @@ def run_export(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -> di
         }
         manifest_path = output_dir / "manifest.json"
         _atomic_write_json(manifest_path, manifest)
-        return {
+        deployment_extensions = _apply_deployment_adapter(
+            raw=raw,
+            output_dir=output_dir,
+            manifest=manifest,
+            manifest_path=manifest_path,
+            onnx_path=onnx_path,
+            task_revision=smoke.task_revision,
+            workspace_root=smoke.workspace_root,
+        )
+        result = {
             "ok": True,
             "max_abs_error": consistency["max_abs_error"],
             "passed": True,
@@ -320,6 +373,9 @@ def run_export(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -> di
             "pt_path": str(pt_path),
             "manifest_path": str(manifest_path),
         }
+        if deployment_extensions is not None:
+            result[DEPLOYMENT_EXTENSIONS_KEY] = deployment_extensions
+        return result
     finally:
         env.close()
 
@@ -348,6 +404,14 @@ def main(argv: list[str] | None = None) -> int:
         _atomic_write_json(output_dir / "result.json", payload)
         print(json.dumps(payload, ensure_ascii=True), flush=True)
         return EXIT_SPEC
+    except DeploymentAdapterError as exc:
+        payload = {"ok": False, "error": exc.as_error()}
+        try:
+            _atomic_write_json(output_dir / "result.json", payload)
+        except OSError:
+            pass
+        print(json.dumps(payload, ensure_ascii=True), flush=True)
+        return EXIT_ADAPTER
     except RuntimeError as exc:
         payload = {"ok": False, "error": {"code": "ONNX_CONSISTENCY", "message": str(exc)}}
         try:

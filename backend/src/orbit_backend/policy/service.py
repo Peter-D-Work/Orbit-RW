@@ -153,8 +153,9 @@ class PolicyService:
             evaluation=best_eval,
         )
         status = self._derive_status(evaluations=evaluations, downloads=downloads)
+        deployment_files = self._deployment_files_for_checkpoint(ctx["checkpoint_sha256"])
 
-        return {
+        row: dict[str, Any] = {
             "policy": policy,
             "status": status,
             "experiment_id": ctx["experiment_id"],
@@ -176,6 +177,48 @@ class PolicyService:
                 "exported": "exported",
             },
         }
+        if deployment_files:
+            row["deployment_files"] = deployment_files
+        return row
+
+    def _deployment_files_for_checkpoint(
+        self,
+        checkpoint_sha256: str,
+    ) -> list[dict[str, Any]]:
+        """Deployment adapter artifacts persisted by the latest matching export."""
+        arts = Repository(self._session, Artifact).find(limit=10_000)
+        export_pts = [
+            art
+            for art in arts
+            if art.owner_type == "export"
+            and art.kind == "checkpoint_pt"
+            and art.sha256 == checkpoint_sha256
+        ]
+        if not export_pts:
+            return []
+        export_pts.sort(key=lambda item: item.created_at, reverse=True)
+        owner_id = export_pts[0].owner_id
+        marker = f"/exports/{owner_id}/"
+        rows: list[dict[str, Any]] = []
+        for art in sorted(arts, key=lambda item: item.created_at):
+            if (
+                art.owner_type != "export"
+                or art.owner_id != owner_id
+                or art.kind != "deployment_file"
+            ):
+                continue
+            rel = art.relative_path
+            name = rel.split(marker, 1)[1] if marker in rel else rel.rsplit("/", 1)[-1]
+            rows.append(
+                {
+                    "name": name,
+                    "artifact_id": art.id,
+                    "sha256": art.sha256,
+                    "size_bytes": art.size_bytes,
+                    "url": f"/api/v1/artifacts/{art.id}/content",
+                }
+            )
+        return rows
 
     def _derive_status(
         self,

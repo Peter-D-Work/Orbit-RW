@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -82,6 +83,7 @@ def build_manifest(
     files: dict[str, dict[str, Any]],
     consistency: dict[str, Any],
     export_id: str,
+    deployment_extensions: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return a Manifest dict suitable for ``manifest.json``."""
     if "balance_config" in task_revision or "BALANCE_TASK_ID" in task_revision:
@@ -89,7 +91,7 @@ def build_manifest(
     threshold = float(consistency.get("threshold", ONNX_MAX_ABS_ERROR_THRESHOLD))
     max_err = float(consistency["max_abs_error"])
     passed = bool(consistency.get("passed", max_err < threshold))
-    return {
+    manifest = {
         "schema_version": MANIFEST_SCHEMA_VERSION,
         "created_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "export_id": export_id,
@@ -110,6 +112,9 @@ def build_manifest(
             "backend": consistency.get("backend", "onnxruntime"),
         },
     }
+    if deployment_extensions is not None:
+        manifest["deployment_extensions"] = deployment_extensions
+    return manifest
 
 
 def write_manifest(path: Path, manifest: dict[str, Any]) -> None:
@@ -166,4 +171,79 @@ def validate_manifest(manifest: dict[str, Any]) -> list[str]:
                 )
     else:
         problems.append("consistency must be an object")
+    _validate_deployment_extensions(manifest, problems)
     return problems
+
+
+_PROTECTED_DEPLOYMENT_FILES = frozenset(
+    {"policy.onnx", "policy.pt", "manifest.json", "result.json"}
+)
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _validate_deployment_extensions(manifest: dict[str, Any], problems: list[str]) -> None:
+    if "deployment_extensions" not in manifest:
+        return
+    extension = manifest.get("deployment_extensions")
+    if not isinstance(extension, dict):
+        problems.append("deployment_extensions must be an object")
+        return
+    for key in ("adapter_id", "adapter_version"):
+        value = extension.get(key)
+        if not isinstance(value, str) or not value.strip():
+            problems.append(f"deployment_extensions.{key} incomplete")
+    preflight = extension.get("preflight")
+    if not isinstance(preflight, dict):
+        problems.append("deployment_extensions.preflight must be an object")
+    else:
+        if preflight.get("passed") is not True:
+            problems.append("deployment_extensions.preflight did not pass")
+        if not isinstance(preflight.get("checks", []), list):
+            problems.append("deployment_extensions.preflight.checks must be a list")
+        if not isinstance(preflight.get("errors", []), list):
+            problems.append("deployment_extensions.preflight.errors must be a list")
+    generated = extension.get("generated_files")
+    if not isinstance(generated, list):
+        problems.append("deployment_extensions.generated_files must be a list")
+    else:
+        from orbit_backend.storage.errors import InvalidArtifactPath
+        from orbit_backend.storage.paths import validate_relative_path
+
+        seen: set[str] = set()
+        for item in generated:
+            if not isinstance(item, dict):
+                problems.append("deployment_extensions.generated_files entries must be objects")
+                continue
+            name = item.get("name")
+            if not isinstance(name, str):
+                problems.append("deployment_extensions generated file name invalid")
+                continue
+            try:
+                rel = validate_relative_path(name)
+            except InvalidArtifactPath:
+                problems.append(
+                    f"deployment_extensions generated file path unsafe: {name!r}"
+                )
+                continue
+            normalized = rel.as_posix()
+            if normalized in _PROTECTED_DEPLOYMENT_FILES:
+                problems.append(
+                    f"deployment_extensions must not overwrite protected file: {normalized}"
+                )
+            if normalized in seen:
+                problems.append(
+                    f"deployment_extensions generated file duplicated: {normalized}"
+                )
+            seen.add(normalized)
+            sha = item.get("sha256")
+            if not isinstance(sha, str) or not _SHA256_RE.match(sha):
+                problems.append(
+                    f"deployment_extensions generated file sha256 invalid: {normalized}"
+                )
+            size = item.get("size_bytes")
+            if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+                problems.append(
+                    f"deployment_extensions generated file size_bytes invalid: {normalized}"
+                )
+    if "metadata" in extension and not isinstance(extension.get("metadata"), dict):
+        problems.append("deployment_extensions.metadata must be an object")

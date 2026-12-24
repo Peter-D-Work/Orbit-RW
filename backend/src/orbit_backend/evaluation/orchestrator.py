@@ -178,7 +178,17 @@ class EvaluationOrchestrator:
                             if kind == "evaluation":
                                 self._fail_evaluation(job_id, job.last_error)
                             else:
-                                self._fail_export(job_id, job.last_error, meta)
+                                detail = _read_export_error_detail(output_dir, code)
+                                if detail is not None:
+                                    job.last_error = (
+                                        f"{detail['code']}: {detail['message']}"
+                                    )
+                                self._fail_export(
+                                    job_id,
+                                    job.last_error,
+                                    meta,
+                                    error_detail=detail,
+                                )
                     except Exception as exc:
                         job.status = "failed"
                         job.last_error = f"{type(exc).__name__}: {exc}"
@@ -210,9 +220,16 @@ class EvaluationOrchestrator:
                 summary_metrics=summary,
             )
 
-    def _fail_export(self, export_id: str, message: str, meta: dict[str, Any]) -> None:
+    def _fail_export(
+        self,
+        export_id: str,
+        message: str,
+        meta: dict[str, Any],
+        *,
+        error_detail: dict[str, Any] | None = None,
+    ) -> None:
         with self._lock:
-            self._export_results[export_id] = {
+            result: dict[str, Any] = {
                 "id": export_id,
                 "checkpoint_id": meta.get("checkpoint_id"),
                 "status": "failed",
@@ -222,6 +239,9 @@ class EvaluationOrchestrator:
                 "onnx_artifact_id": None,
                 "created_at": meta.get("created_at"),
             }
+            if error_detail is not None:
+                result["error_detail"] = error_detail
+            self._export_results[export_id] = result
 
     def _finalize_evaluation(
         self,
@@ -380,11 +400,39 @@ class EvaluationOrchestrator:
             manifest_rel, manifest_src.read_bytes()
         )
 
+        deployment_extensions = manifest.get("deployment_extensions")
+        deployment_stored: list[tuple[str, Any, Path]] = []
+        if deployment_extensions is not None:
+            if not isinstance(deployment_extensions, dict):
+                raise RuntimeError("deployment_extensions must be an object")
+            output_root = output_dir.resolve()
+            for entry in deployment_extensions.get("generated_files") or []:
+                rel = str(entry["name"])
+                resolved = (output_dir / rel).resolve()
+                try:
+                    resolved.relative_to(output_root)
+                except ValueError as exc:
+                    raise RuntimeError(
+                        f"deployment file escapes export output_dir: {rel}"
+                    ) from exc
+                if not resolved.is_file():
+                    raise RuntimeError(f"deployment file missing: {rel}")
+                data = resolved.read_bytes()
+                if (
+                    hashlib.sha256(data).hexdigest() != entry.get("sha256")
+                    or len(data) != entry.get("size_bytes")
+                ):
+                    raise RuntimeError(f"deployment file hash mismatch: {rel}")
+                stored = self._artifact_store.write_bytes_atomic(prefix + rel, data)
+                deployment_stored.append((rel, stored, resolved))
+
         bundle_tmp = output_dir / "bundle.zip"
         with zipfile.ZipFile(bundle_tmp, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             archive.write(onnx_src, "policy.onnx")
             archive.write(pt_src, "policy.pt")
             archive.write(manifest_src, "manifest.json")
+            for rel, _stored, resolved in deployment_stored:
+                archive.write(resolved, rel)
         bundle_stored = self._artifact_store.write_bytes_atomic(bundle_rel, bundle_tmp.read_bytes())
 
         with session_scope(self._session_factory) as session:
@@ -417,6 +465,25 @@ class EvaluationOrchestrator:
             Repository(session, Artifact).add(onnx_art)
             Repository(session, Artifact).add(bundle_art)
             Repository(session, Artifact).add(pt_art)
+            deployment_artifacts: dict[str, dict[str, Any]] = {}
+            for rel, stored, _resolved in deployment_stored:
+                dep_art = Artifact(
+                    kind="deployment_file",
+                    relative_path=stored.relative_path,
+                    size_bytes=stored.size_bytes,
+                    sha256=stored.sha256,
+                    owner_type="export",
+                    owner_id=export_id,
+                )
+                Repository(session, Artifact).add(dep_art)
+                deployment_artifacts[rel] = {
+                    "name": rel,
+                    "artifact_id": dep_art.id,
+                    "relative_path": stored.relative_path,
+                    "sha256": stored.sha256,
+                    "size_bytes": stored.size_bytes,
+                    "url": f"/api/v1/artifacts/{dep_art.id}/content",
+                }
             # Touch manifest path so containment tests see it indexed indirectly via bundle.
             _ = manifest_stored
             result = {
@@ -436,8 +503,39 @@ class EvaluationOrchestrator:
                     "manifest.json": file_entry(manifest_src),
                 },
             }
+            if deployment_extensions is not None:
+                result["deployment_extensions"] = deployment_extensions
+                result["deployment_files"] = deployment_artifacts
         with self._lock:
             self._export_results[export_id] = result
             job = self._jobs.get(export_id)
             if job is not None:
                 job.result = result
+
+
+def _read_export_error_detail(output_dir: Path, exit_code: int) -> dict[str, Any] | None:
+    """Read structured error details written by the export worker, if any."""
+    result_path = output_dir / "result.json"
+    if not result_path.is_file():
+        return None
+    try:
+        payload = json.loads(result_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return None
+    code = error.get("code")
+    message = error.get("message")
+    if not isinstance(code, str) or not isinstance(message, str):
+        return None
+    detail: dict[str, Any] = {
+        "code": code,
+        "message": message,
+        "exit_code": exit_code,
+    }
+    if isinstance(error.get("details"), dict):
+        detail["details"] = error["details"]
+    return detail

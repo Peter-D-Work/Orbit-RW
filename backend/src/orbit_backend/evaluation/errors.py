@@ -61,3 +61,8 @@ class OnnxConsistencyError(EvaluationError):
 class PathContainmentError(EvaluationError):
     code = "PATH_CONTAINMENT"
     http_status = 403
+
+
+class DeploymentAdapterConfigError(EvaluationError):
+    code = "EXPORT_ADAPTER_INVALID_CONFIG"
+    http_status = 400

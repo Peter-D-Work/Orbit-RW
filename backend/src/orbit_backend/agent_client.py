@@ -446,12 +446,19 @@ class OrbitApiClient:
         *,
         checkpoint_id: str,
         prefer_gpu: bool = False,
+        deployment_adapter: str | dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"prefer_gpu": prefer_gpu}
+        if deployment_adapter is not None:
+            payload["deployment_adapter"] = deployment_adapter
         return self._request(
             "POST",
             f"/api/v1/checkpoints/{checkpoint_id}/exports",
-            json_body={"prefer_gpu": prefer_gpu},
+            json_body=payload,
         )
+
+    def get_export(self, *, export_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/api/v1/exports/{export_id}")
 
     def import_teacher(
         self,

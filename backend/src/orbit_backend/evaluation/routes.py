@@ -32,6 +32,7 @@ class ExportCreateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     prefer_gpu: bool = False
+    deployment_adapter: str | dict[str, Any] | None = None
 
 
 class EvaluationProtocolCreateIn(BaseModel):
@@ -232,6 +233,7 @@ def create_export(
         result = _service(request, session).start_export(
             checkpoint_id=checkpoint_id,
             prefer_gpu=body.prefer_gpu,
+            deployment_adapter=body.deployment_adapter,
         )
         record_audit(
             session,
