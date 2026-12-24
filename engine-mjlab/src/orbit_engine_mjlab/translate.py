@@ -52,6 +52,10 @@ from mjlab.terrains import TerrainEntityCfg
 from mjlab.utils.lab_api.math import quat_apply_inverse
 from mjlab.viewer import ViewerConfig
 
+from orbit_engine_mjlab.actuators import (
+    actuator_dynamics_randomize,
+    build_actuator_cfgs,
+)
 from orbit_engine_mjlab.capabilities import (
     load_engine_capabilities,
     require_supported_component,
@@ -68,20 +72,25 @@ from orbit_engine_mjlab.smoke_spec import (
     extract_mjcf_names,
 )
 from orbit_engine_mjlab.translate_checks import (
+    ActuatorModelSpec,
     check_constant_reward_gpu_params,
     collect_mjcf_assets,
     compute_curriculum_weight,
     float_pair,
+    parse_action_scale_randomize,
+    parse_actuator_dynamics_randomize,
     parse_finite_float,
     parse_limit_angle,
     parse_positive_float,
     parse_quat,
     parse_reward_weight_curriculum,
     parse_scale_range,
+    parse_scene_actuator_models,
     parse_scene_randomization,
     parse_uniform_vector_params,
     parse_vec3,
     reject_unsupported_scene_fields,
+    resolve_action_clip,
     resolve_decimation,
     resolve_max_episode_steps,
     resolve_reset_root_body,
@@ -434,6 +443,50 @@ class scene_gravity_z_randomize:
         env.sim.model.opt.gravity[resolved_env_ids, 2] = gz
 
 
+class action_scale_randomize:
+    """Resample the action-term scale multiplier for the environments being reset.
+
+    The base action scale is captured once (lazily, because the EventManager is built before the
+    ActionManager) and converted to a per-env tensor; each reset multiplies the base scale by a
+    fresh uniform sample only for ``env_ids`` so non-reset environments are untouched.
+    """
+
+    def __init__(self, cfg: EventTermCfg, env: Any) -> None:
+        del cfg, env
+        self._base_scale: torch.Tensor | None = None
+
+    def _prepare(self, env: Any, term: Any) -> torch.Tensor:
+        if self._base_scale is None:
+            base = term._scale
+            if isinstance(base, torch.Tensor):
+                base_t = base.detach().clone().to(dtype=torch.float32)
+            else:
+                base_t = torch.full(
+                    (env.num_envs, term.action_dim), float(base), device=env.device, dtype=torch.float32
+                )
+            self._base_scale = base_t
+            term._scale = base_t.clone()
+        return self._base_scale
+
+    def __call__(
+        self,
+        env: Any,
+        env_ids: torch.Tensor | slice | None,
+        action_name: str,
+        scale_range: tuple[float, float],
+        per_joint: bool = False,
+    ) -> None:
+        term = env.action_manager.get_term(action_name)
+        base = self._prepare(env, term)
+        resolved_env_ids = _resolve_env_ids(env, env_ids)
+        low, high = float(scale_range[0]), float(scale_range[1])
+        width = term.action_dim if per_joint else 1
+        samples = low + (high - low) * torch.rand(
+            (len(resolved_env_ids), width), device=env.device, dtype=torch.float32
+        )
+        term._scale[resolved_env_ids] = base[resolved_env_ids] * samples
+
+
 class reward_weight_curriculum:
     """Linearly schedule a reward term's weight over ``[start_step, end_step]``."""
 
@@ -520,6 +573,18 @@ def _resolve_actuator_joint_targets(
     return joint_targets
 
 
+def _action_clip_cfg(
+    value: Any, joint_targets: list[str], *, name: str
+) -> dict[str, tuple[float, float]] | None:
+    """Translate an ORBIT ``clip`` param to the mjlab ``clip`` dict (regex key -> (low, high))."""
+    resolved = resolve_action_clip(
+        value, joint_names=list(joint_targets), field_name=f"actions.{name}.clip"
+    )
+    if resolved is None:
+        return None
+    return {re.escape(joint): bounds for joint, bounds in resolved.items()}
+
+
 def _unique_key(mapping: dict[str, Any], preferred: str, *, prefix: str | None = None) -> str:
     candidate = preferred if preferred not in mapping else (f"{prefix}__{preferred}" if prefix else preferred)
     if candidate not in mapping:
@@ -582,7 +647,14 @@ def _first_velocity_command_name(commands: dict[str, Any]) -> str | None:
     return None
 
 
-def _robot_entity_cfg(spec: SmokeSpec) -> EntityCfg:
+def _robot_entity_cfg(
+    spec: SmokeSpec,
+    *,
+    actuator_models: tuple[ActuatorModelSpec, ...] | None = None,
+    decimation: int = 4,
+    extra_max_delay_by_model: dict[str, int] | None = None,
+    global_extra_max_delay: int = 0,
+) -> EntityCfg:
     mjcf_path = spec.compiled_mjcf_path
     binding = _binding(spec.task_revision)
     controlled = list(binding.get("controlled_joints") or [])
@@ -635,6 +707,16 @@ def _robot_entity_cfg(spec: SmokeSpec) -> EntityCfg:
             return mujoco.MjSpec.from_file(str(mjcf_path), assets=assets)
         return mujoco.MjSpec.from_file(str(mjcf_path))
 
+    if actuator_models is None:
+        actuator_cfgs = (XmlActuatorCfg(target_names_expr=tuple(controlled)),)
+    else:
+        actuator_cfgs = build_actuator_cfgs(
+            actuator_models,
+            decimation=decimation,
+            extra_max_delay_by_model=extra_max_delay_by_model,
+            global_extra_max_delay=global_extra_max_delay,
+        )
+
     return EntityCfg(
         spec_fn=spec_fn,
         init_state=EntityCfg.InitialStateCfg(
@@ -644,7 +726,7 @@ def _robot_entity_cfg(spec: SmokeSpec) -> EntityCfg:
             joint_vel={".*": 0.0},
         ),
         articulation=EntityArticulationInfoCfg(
-            actuators=(XmlActuatorCfg(target_names_expr=tuple(controlled)),),
+            actuators=actuator_cfgs,
             soft_joint_pos_limit_factor=1.0,
         ),
         collisions=(),
@@ -751,6 +833,10 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
     controlled_joints = list(binding.get("controlled_joints") or [])
     if not controlled_joints:
         controlled_joints = [act_map[a] for a in binding.get("actuators") or [] if a in act_map]
+    actuator_models = parse_scene_actuator_models(scene, controlled_joints=controlled_joints)
+    actuator_model_names = frozenset(m.name for m in actuator_models) if actuator_models else frozenset()
+    extra_max_delay_by_model: dict[str, int] = {}
+    global_extra_max_delay = 0
     base_body = str(binding.get("base_body") or "")
     root_body = catalog.root_body
 
@@ -1002,11 +1088,13 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                 field_name=f"actions.{name}.scale",
             )
             use_default_offset = bool(params.get("use_default_offset", True))
+            clip_cfg = _action_clip_cfg(params.get("clip"), joint_targets, name=name)
             actions[name] = JointPositionActionCfg(
                 entity_name=_ROBOT_ENTITY,
                 actuator_names=tuple(joint_targets),
                 scale=scale,
                 use_default_offset=use_default_offset,
+                clip=clip_cfg,
             )
         elif ctype == "joint_effort":
             actuator_names = _string_list(
@@ -1025,10 +1113,12 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                 default=1.0,
                 field_name=f"actions.{name}.scale",
             )
+            clip_cfg = _action_clip_cfg(params.get("clip"), joint_targets, name=name)
             actions[name] = JointEffortActionCfg(
                 entity_name=_ROBOT_ENTITY,
                 actuator_names=tuple(joint_targets),
                 scale=scale,
+                clip=clip_cfg,
             )
         else:
             raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported action: {ctype}", ctype)
@@ -1314,6 +1404,24 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                     "asset_cfg": _robot_asset_cfg(joint_names=joint_names),
                 },
             )
+        elif ctype == "action_scale_randomize":
+            asr = parse_action_scale_randomize(params, field_name=f"events.{name}")
+            target_action = asr.action_name if asr.action_name is not None else next(iter(actions))
+            if target_action not in actions:
+                raise SpecRejected(
+                    "NAME_MISSING",
+                    f"action_scale_randomize action_name not found: {target_action}",
+                    target_action,
+                )
+            events[name] = EventTermCfg(
+                func=action_scale_randomize,
+                mode="reset",
+                params={
+                    "action_name": target_action,
+                    "scale_range": asr.scale_range,
+                    "per_joint": asr.per_joint,
+                },
+            )
         else:
             raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported event: {ctype}", ctype)
 
@@ -1375,6 +1483,34 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                     ),
                 },
             )
+        elif ctype == "actuator_dynamics_randomize":
+            dr_spec = parse_actuator_dynamics_randomize(
+                params,
+                model_names=actuator_model_names,
+                field_name=f"randomization.{name}",
+            )
+            if dr_spec.delay_steps_range is not None:
+                if dr_spec.actuator_model_name is not None:
+                    prev = extra_max_delay_by_model.get(dr_spec.actuator_model_name, 0)
+                    extra_max_delay_by_model[dr_spec.actuator_model_name] = max(
+                        prev, dr_spec.delay_steps_range[1]
+                    )
+                else:
+                    global_extra_max_delay = max(global_extra_max_delay, dr_spec.delay_steps_range[1])
+            event_key = _unique_key(events, name, prefix="rand")
+            events[event_key] = EventTermCfg(
+                func=actuator_dynamics_randomize,
+                mode="reset",
+                params={
+                    "actuator_model_name": dr_spec.actuator_model_name,
+                    "kp_scale_range": dr_spec.kp_scale_range,
+                    "kd_scale_range": dr_spec.kd_scale_range,
+                    "voltage_range": dr_spec.voltage_range,
+                    "friction_scale_range": dr_spec.friction_scale_range,
+                    "delay_steps_range": dr_spec.delay_steps_range,
+                    "entity_name": _ROBOT_ENTITY,
+                },
+            )
         else:
             raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported randomization: {ctype}", ctype)
 
@@ -1431,7 +1567,15 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
 
     episode_length_s = float(max_episode_steps) * timestep * float(decimation)
 
-    entities: dict[str, EntityCfg] = {_ROBOT_ENTITY: _robot_entity_cfg(spec)}
+    entities: dict[str, EntityCfg] = {
+        _ROBOT_ENTITY: _robot_entity_cfg(
+            spec,
+            actuator_models=actuator_models,
+            decimation=decimation,
+            extra_max_delay_by_model=extra_max_delay_by_model,
+            global_extra_max_delay=global_extra_max_delay,
+        )
+    }
     obstacles = scene.get("obstacles") or []
     if isinstance(obstacles, list):
         for idx, obstacle in enumerate(obstacles[:8]):

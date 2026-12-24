@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import sys
@@ -89,6 +90,24 @@ def _task_contract(task_revision: dict[str, Any]) -> dict[str, Any]:
     contract["observation_input"] = student
     contract["observations"] = list(student.get("fields") or contract["observations"])
     return contract
+
+
+def _action_clip_manifest(action_manager: Any) -> dict[str, dict[str, list[float]]]:
+    """Per action term, the resolved per-joint ``[low, high]`` clip actually applied by mjlab."""
+    result: dict[str, dict[str, list[float]]] = {}
+    for term_name in action_manager.active_terms:
+        term = action_manager.get_term(term_name)
+        if getattr(term.cfg, "clip", None) is None:
+            continue
+        bounds = term._clip[0].detach().cpu().tolist()
+        per_joint = {
+            str(joint): [float(lo), float(hi)]
+            for joint, (lo, hi) in zip(term.target_names, bounds)
+            if math.isfinite(lo) or math.isfinite(hi)
+        }
+        if per_joint:
+            result[str(term_name)] = per_joint
+    return result
 
 
 def _load_export_as_smoke(spec_path: Path) -> tuple[SmokeSpec, dict[str, Any]]:
@@ -242,6 +261,7 @@ def run_export(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -> di
     env_cfg = build_env_cfg(smoke)
     env_cfg.scene.num_envs = 1
     env = ManagerBasedRlEnv(cfg=env_cfg, device=device)
+    action_clip = _action_clip_manifest(env.action_manager)
     try:
         agent_cfg = build_ppo_runner_cfg(max_iterations=1, algorithm=smoke.algorithm, seed=int(raw.get("seed") or 0))
         env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
@@ -283,6 +303,7 @@ def run_export(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -> di
             "observation_dim": observation_dim,
             "observation_contract": student_input_contract(smoke.task_revision),
             "action_dim": action_dim,
+            "action_clip": action_clip,
             "files": {
                 "policy.onnx": _file_entry(onnx_path),
                 "policy.pt": _file_entry(pt_path),

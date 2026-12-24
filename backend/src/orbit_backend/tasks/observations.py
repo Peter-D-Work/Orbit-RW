@@ -19,6 +19,7 @@ from orbit_backend.domain import (
     TaskComponentRef,
     TaskRevision,
 )
+from orbit_backend.tasks.action_clip import ActionClipError, parse_action_clip
 from orbit_backend.tasks.registry import get_component
 
 
@@ -629,11 +630,21 @@ def derive_action_contract(
             for name in actuators:
                 if isinstance(name, str) and name:
                     mapping.append(ActionJointActuatorMap(joint=name, actuator=name))
+    action_clip: dict[str, list[float]] = {}
+    for item in actions:
+        raw_clip = item.params.get("clip")
+        if raw_clip is None:
+            continue
+        try:
+            action_clip.update(parse_action_clip(raw_clip))
+        except ActionClipError:
+            continue  # invalid clip is rejected by task validation, not by contract derivation
     return ActionContract(
         policy_id=policy_id,
         dimension=dimension,
         semantic=semantic,
         joint_actuator_mapping=mapping,
+        action_clip=action_clip or None,
     )
 
 

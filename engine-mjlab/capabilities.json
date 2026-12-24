@@ -31,6 +31,8 @@
     "reset_joints",
     "joint_friction_randomize",
     "actuator_gain_randomize",
+    "actuator_dynamics_randomize",
+    "action_scale_randomize",
     "reward_weight_curriculum"
   ],
   "plugins": false,
@@ -45,7 +47,8 @@
       "reset.fall_height",
       "scene.randomization.friction_range",
       "scene.randomization.robot_xy_range",
-      "scene.randomization.gravity_z_range"
+      "scene.randomization.gravity_z_range",
+      "scene.actuator_models"
     ],
     "max_box_obstacles": 8,
     "unsupported": [

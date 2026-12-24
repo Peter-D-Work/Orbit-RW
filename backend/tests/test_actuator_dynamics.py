@@ -1,0 +1,346 @@
+"""Control-plane tests for configurable actuator dynamics schema, validation, capabilities, and protocol (PET-149)."""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+from orbit_backend.domain import TaskComponentRef, TaskRevision
+from orbit_backend.evaluation.errors import EvaluationConfigError
+from orbit_backend.evaluation.protocol import overlay_scene, validate_protocol_payload
+from orbit_backend.tasks.binding import TaskRoleBinding
+from orbit_backend.tasks.hashing import task_content_sha256
+from orbit_backend.tasks.scene import (
+    MAX_ACTUATOR_DELAY_STEPS,
+    SceneActuatorModel,
+    TaskScene,
+    default_task_scene,
+    scene_to_hash_dict,
+)
+from orbit_backend.tasks.validate import validate_task_against_model
+from orbit_backend.training.capabilities import check_task_capabilities
+from orbit_backend.training.service import task_revision_snapshot
+
+SHA = "a" * 64
+
+MODEL_STRUCTURE: dict[str, Any] = {
+    "bodies": [{"name": "world"}, {"name": "base"}, {"name": "upper"}, {"name": "lower"}],
+    "joints": [
+        {"name": "root", "type": "free"},
+        {"name": "hip", "type": "hinge"},
+        {"name": "knee", "type": "hinge"},
+    ],
+    "actuators": [{"name": "a_hip"}, {"name": "a_knee"}],
+    "sensors": [],
+    "geoms": [],
+    "sites": [],
+}
+
+
+def _parametric_servo_model(
+    *,
+    name: str = "leg_servos",
+    target_names_expr: list[str] | None = None,
+    **overrides: Any,
+) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "name": name,
+        "target_names_expr": target_names_expr or ["hip", "knee"],
+        "kind": "parametric_servo",
+        "stiffness": 25.0,
+        "damping": 1.2,
+        "effort_limit": 8.0,
+        "velocity_limit": 10.0,
+        "nominal_voltage": 12.0,
+        "voltage_sag_resistance": 0.25,
+        "back_emf_gain": 0.4,
+        "friction_viscous": 0.05,
+        "friction_coulomb": 0.1,
+        "delay_steps": 3,
+    }
+    base.update(overrides)
+    return base
+
+
+def _make_task(
+    *,
+    scene: TaskScene | None = None,
+    randomization: list[TaskComponentRef] | None = None,
+) -> TaskRevision:
+    effective_scene = scene if scene is not None else default_task_scene()
+    return TaskRevision(
+        task_id="tsk_" + "0" * 26,
+        revision_number=1,
+        control_dt=0.02,
+        decimation=4,
+        commands=[],
+        observations=[
+            TaskComponentRef(name="q", component_type="joint_pos", params={"joint_names": ["hip", "knee"]}),
+            TaskComponentRef(name="dq", component_type="joint_vel", params={"joint_names": ["hip", "knee"]}),
+        ],
+        actions=[
+            TaskComponentRef(
+                name="act",
+                component_type="joint_position",
+                params={"actuator_names": ["a_hip", "a_knee"], "scale": 0.5},
+            )
+        ],
+        rewards=[
+            TaskComponentRef(name="alive", component_type="constant_reward", params={"value": 1.0}, weight=1.0)
+        ],
+        terminations=[
+            TaskComponentRef(name="timeout", component_type="time_out", params={"max_episode_steps": 100})
+        ],
+        events=[],
+        randomization=randomization or [],
+        curriculum=[],
+        scene=effective_scene,
+        role_binding=TaskRoleBinding(
+            base_body="base",
+            controlled_joints=["hip", "knee"],
+            actuators=["a_hip", "a_knee"],
+        ),
+        content_sha256=SHA,
+    )
+
+
+def test_legacy_scene_hash_unchanged_when_actuator_models_is_none() -> None:
+    scene = default_task_scene()
+    assert scene.actuator_models is None
+    hash_dict = scene_to_hash_dict(scene)
+    assert "actuator_models" not in hash_dict
+
+    h_default = task_content_sha256(
+        control_dt=0.02,
+        decimation=4,
+        commands=[],
+        observations=[],
+        actions=[],
+        rewards=[],
+        terminations=[],
+        events=[],
+        randomization=[],
+        curriculum=[],
+        scene=scene,
+    )
+    h_explicit_none = task_content_sha256(
+        control_dt=0.02,
+        decimation=4,
+        commands=[],
+        observations=[],
+        actions=[],
+        rewards=[],
+        terminations=[],
+        events=[],
+        randomization=[],
+        curriculum=[],
+        scene=TaskScene(actuator_models=None),
+    )
+    assert h_default == h_explicit_none
+
+    scene_with_models = TaskScene(actuator_models=[SceneActuatorModel.model_validate(_parametric_servo_model())])
+    h_with_models = task_content_sha256(
+        control_dt=0.02,
+        decimation=4,
+        commands=[],
+        observations=[],
+        actions=[],
+        rewards=[],
+        terminations=[],
+        events=[],
+        randomization=[],
+        curriculum=[],
+        scene=scene_with_models,
+    )
+    assert h_with_models != h_default
+
+
+@pytest.mark.parametrize(
+    "bad_kwargs",
+    [
+        {"voltage_sag_resistance": -0.1},
+        {"effort_limit": 0.0},
+        {"effort_limit": -5.0},
+        {"effort_limit": float("nan")},
+        {"stiffness": float("inf")},
+        {"nominal_voltage": -12.0},
+        {"friction_viscous": -0.01},
+        {"friction_coulomb": -0.01},
+        {"delay_steps": -1},
+        {"delay_steps": MAX_ACTUATOR_DELAY_STEPS + 1},
+        {"delay_steps_range": [5, 2]},
+        {"delay_steps_range": [0, MAX_ACTUATOR_DELAY_STEPS + 1]},
+        {"torque_speed_curve": [[0.0, 5.0]]},
+        {"torque_speed_curve": [[5.0, 5.0], [5.0, 2.0]]},
+        {"backlash": 0.02},  # PET-147 reserved — must be rejected until implemented
+        {"calibration": {"backlash": 0.02}},
+        {"calibration": {"effort_limit": float("nan")}},
+    ],
+)
+def test_actuator_model_schema_rejects_invalid_and_unsupported_fields(bad_kwargs: dict[str, Any]) -> None:
+    payload = _parametric_servo_model(**bad_kwargs)
+    with pytest.raises(ValidationError):
+        SceneActuatorModel.model_validate(payload)
+
+
+def test_actuator_model_accepts_calibration_table_and_torque_speed_curve() -> None:
+    model = SceneActuatorModel.model_validate(
+        {
+            "name": "calibrated_servo",
+            "target_names_expr": [".*"],
+            "kind": "parametric_servo",
+            "calibration": {
+                "stiffness": 20.0,
+                "damping": 0.8,
+                "effort_limit": 6.0,
+                "nominal_voltage": 7.4,
+                "voltage_sag_resistance": 0.15,
+                "torque_speed_curve": [[0.0, 6.0], [4.0, 4.0], [8.0, 0.0]],
+            },
+            "delay_steps": 2,
+        }
+    )
+    assert model.calibration is not None
+    assert model.delay_steps == 2
+
+
+def test_validate_task_rejects_duplicate_unmatched_and_uncovered_actuator_targets() -> None:
+    # Duplicate joint coverage
+    dup_scene = TaskScene(
+        actuator_models=[
+            SceneActuatorModel.model_validate(_parametric_servo_model(name="m1", target_names_expr=["hip", "knee"])),
+            SceneActuatorModel.model_validate(_parametric_servo_model(name="m2", target_names_expr=["knee"])),
+        ]
+    )
+    res_dup = validate_task_against_model(_make_task(scene=dup_scene), MODEL_STRUCTURE)
+    assert res_dup.status == "invalid"
+    assert any(d.code == "actuator_model_duplicate_target" for d in res_dup.diagnostics)
+
+    # Unmatched regex
+    unmatched_scene = TaskScene(
+        actuator_models=[
+            SceneActuatorModel.model_validate(_parametric_servo_model(name="m1", target_names_expr=["nonexistent"])),
+        ]
+    )
+    res_unmatched = validate_task_against_model(_make_task(scene=unmatched_scene), MODEL_STRUCTURE)
+    assert res_unmatched.status == "invalid"
+    assert any(d.code == "actuator_model_unmatched_target" for d in res_unmatched.diagnostics)
+
+    # Uncovered controlled joint
+    partial_scene = TaskScene(
+        actuator_models=[
+            SceneActuatorModel.model_validate(_parametric_servo_model(name="m1", target_names_expr=["hip"])),
+        ]
+    )
+    res_partial = validate_task_against_model(_make_task(scene=partial_scene), MODEL_STRUCTURE)
+    assert res_partial.status == "invalid"
+    assert any(d.code == "actuator_model_uncovered_joint" for d in res_partial.diagnostics)
+
+
+def test_validate_and_capabilities_accept_valid_actuator_models_and_dr() -> None:
+    scene = TaskScene(actuator_models=[SceneActuatorModel.model_validate(_parametric_servo_model())])
+    dr_ref = TaskComponentRef(
+        name="servo_dr",
+        component_type="actuator_dynamics_randomize",
+        params={
+            "actuator_model_name": "leg_servos",
+            "kp_scale_range": [0.8, 1.2],
+            "kd_scale_range": [0.7, 1.3],
+            "voltage_range": [9.5, 12.6],
+            "friction_scale_range": [0.5, 1.5],
+            "delay_steps_range": [1, 4],
+        },
+    )
+    task = _make_task(scene=scene, randomization=[dr_ref])
+    res = validate_task_against_model(task, MODEL_STRUCTURE)
+    assert res.status == "valid", res.diagnostics
+    assert check_task_capabilities(task_revision_snapshot(task)) is None
+
+
+def test_validate_and_capabilities_reject_invalid_actuator_dr() -> None:
+    # Missing scene.actuator_models
+    dr_ref = TaskComponentRef(
+        name="servo_dr",
+        component_type="actuator_dynamics_randomize",
+        params={"kp_scale_range": [0.8, 1.2]},
+    )
+    task_no_models = _make_task(scene=default_task_scene(), randomization=[dr_ref])
+    assert validate_task_against_model(task_no_models, MODEL_STRUCTURE).status == "invalid"
+    assert check_task_capabilities(task_revision_snapshot(task_no_models)) is not None
+
+    # Delay out of bounds
+    scene = TaskScene(actuator_models=[SceneActuatorModel.model_validate(_parametric_servo_model())])
+    bad_delay = TaskComponentRef(
+        name="servo_dr",
+        component_type="actuator_dynamics_randomize",
+        params={"delay_steps_range": [0, MAX_ACTUATOR_DELAY_STEPS + 1]},
+    )
+    task_bad_delay = _make_task(scene=scene, randomization=[bad_delay])
+    assert validate_task_against_model(task_bad_delay, MODEL_STRUCTURE).status == "invalid"
+    assert check_task_capabilities(task_revision_snapshot(task_bad_delay)) is not None
+
+
+def test_evaluation_protocol_allows_actuator_models_override_and_rejects_backlash() -> None:
+    task = _make_task(scene=TaskScene(actuator_models=[SceneActuatorModel.model_validate(_parametric_servo_model())]))
+    low_voltage_scene = {
+        "actuator_models": [
+            _parametric_servo_model(operating_voltage=7.5, kp_scale=0.6, delay_steps=4),
+        ]
+    }
+    payload = {
+        "name": "actuator-stress-protocol",
+        "model_revision_id": "mrev_" + "0" * 26,
+        "task_revision_id": task.id,
+        "seeds": [0],
+        "scenes": [
+            {"scene_id": "nominal", "scene": {"actuator_models": [_parametric_servo_model()]}},
+            {"scene_id": "low_voltage", "scene": low_voltage_scene},
+        ],
+        "num_episodes": 2,
+        "max_steps": 32,
+        "metrics": [
+            {"metric_id": "m_loco", "group": "locomotion", "kind": "mean_reward"},
+            {"metric_id": "m_rec", "group": "recovery", "kind": "survival_rate"},
+        ],
+        "regression_thresholds": {"m_loco": 0.2, "m_rec": 0.1},
+    }
+    normalized = validate_protocol_payload(payload, task=task)
+    assert len(normalized["scenes"]) == 2
+    overlaid = overlay_scene(task_revision_snapshot(task), normalized["scenes"][1]["scene"])
+    assert overlaid["scene"]["actuator_models"][0]["operating_voltage"] == 7.5
+    assert overlaid["scene"]["actuator_models"][0]["kp_scale"] == 0.6
+
+    # Backlash remains rejected in EvaluationProtocol scenes.
+    bad_payload = dict(payload)
+    bad_payload["scenes"] = [{"scene_id": "bad", "scene": {"backlash": 0.05}}]
+    with pytest.raises(EvaluationConfigError):
+        validate_protocol_payload(bad_payload, task=task)
+
+
+def test_control_plane_modules_never_import_gpu_stack() -> None:
+    banned = {"torch", "mjlab", "warp", "orbit_engine_mjlab"}
+    root = Path(__file__).resolve().parents[1] / "src" / "orbit_backend"
+    for rel in (
+        "tasks/scene.py",
+        "tasks/validate.py",
+        "training/capabilities.py",
+        "evaluation/protocol.py",
+    ):
+        tree = ast.parse((root / rel).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name.split(".")[0] not in banned, f"{rel} imports {alias.name}"
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert node.module.split(".")[0] not in banned, f"{rel} imports {node.module}"
+
+
+def test_unset_actuator_models_is_omitted_from_scene_payload() -> None:
+    from orbit_backend.tasks.scene import TaskScene
+
+    assert "actuator_models" not in TaskScene().model_dump(mode="json")
+    assert "actuator_models" not in TaskScene().model_dump()

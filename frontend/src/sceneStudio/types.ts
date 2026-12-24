@@ -30,6 +30,7 @@ export type TaskScene = {
     gravity_z_range: [number, number] | null;
     robot_xy_range: [number, number] | null;
   };
+  actuator_models?: Array<Record<string, unknown>> | null;
 };
 
 export type TaskRevision = {

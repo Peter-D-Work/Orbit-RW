@@ -20,7 +20,7 @@ from orbit_backend.domain import (
 )
 from orbit_backend.evaluation.errors import EvaluationConfigError
 from orbit_backend.tasks.observations import resolve_observation_contracts
-from orbit_backend.tasks.scene import TaskScene
+from orbit_backend.tasks.scene import TaskScene, scene_to_hash_dict
 from orbit_backend.training.capabilities import check_task_capabilities
 from orbit_backend.training.service import task_revision_snapshot
 
@@ -94,7 +94,7 @@ def _validate_scene(scene_id: str, raw_scene: Any) -> dict[str, Any]:
         parsed = TaskScene.model_validate(raw_scene)
     except ValidationError as exc:
         raise EvaluationConfigError(f"scene {scene_id!r} is invalid: {exc}") from exc
-    return parsed.model_dump(mode="json")
+    return scene_to_hash_dict(parsed)
 
 
 def _reject_unexecutable_scene(task: TaskRevision, scene_id: str, scene: dict[str, Any]) -> None:
@@ -251,7 +251,7 @@ def validate_protocol_payload(
 def overlay_scene(task_revision: dict[str, Any], scene: dict[str, Any]) -> dict[str, Any]:
     """Return an evaluation-only task snapshot with the protocol scene applied."""
     copied = json.loads(json.dumps(task_revision))
-    copied["scene"] = TaskScene.model_validate(scene).model_dump(mode="json")
+    copied["scene"] = scene_to_hash_dict(TaskScene.model_validate(scene))
     return copied
 
 
