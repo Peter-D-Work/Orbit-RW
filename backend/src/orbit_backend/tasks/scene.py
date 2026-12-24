@@ -60,8 +60,21 @@ TERRAIN_MAX_WAVES = 16
 TERRAIN_MIN_GRID_WIDTH = 0.05
 TERRAIN_MAX_GRID_WIDTH = 2.0
 TERRAIN_MAX_SEED = 2**31 - 1
-# mjlab stores heightfield samples as int16.
+# mjlab stores heightfield samples as int16 and computes (max - min) in int16, so the
+# height span in vertical_scale units must stay below 32767. Per-kind bounds on
+# (peak height / vertical_scale), verified against mjlab 1.3.0:
+# - hf_pyramid_sloped: span <= slope_high * size_x / 2 / vs, bounded by 30000.
+# - hf_wave: span = 4 * int(amp / 2 / vs) <= 2 * amp / vs, so amp / vs <= 16000 (<32000 units).
+# - hf_random_uniform: cubic-spline overshoot of the coarse random grid is up to ~2.9x the
+#   sample span (checkerboard worst case), so amplitude_high / vs <= 9000 (3.6x margin).
+# - hf_perlin_noise does not use int16 samples (normalized floats), so it has no such bound.
 TERRAIN_MAX_HEIGHT_UNITS = 30000
+TERRAIN_MAX_WAVE_AMPLITUDE_UNITS = 16000
+TERRAIN_MAX_RANDOM_UNIFORM_AMPLITUDE_UNITS = 9000
+# mjlab builds box_random_grid boxes with height 1.0 + noise, noise uniform in
+# [-grid_height, +grid_height], grid_height = low + difficulty * (high - low) <= high.
+# high must stay < 1.0 so a box can never reach non-positive height; keep a 1 cm margin.
+TERRAIN_MAX_BOX_GRID_HEIGHT_M = 0.99
 TERRAIN_DEFAULT_BOX_BORDER_WIDTH_M = 0.25
 # Minimum heightfield samples per axis inside the border (generator stability).
 TERRAIN_MIN_HFIELD_SAMPLES_PER_AXIS = 8
@@ -466,11 +479,13 @@ class SceneTerrain(DomainModel):
     ``grid_width`` and ``amplitude_range`` are meters; ``slope_range`` is rise/run.
 
     ``amplitude_range`` ``[low, high]`` (within +/-2 m) means, per kind:
-    - ``hf_random_uniform``: range of sampled noise heights; requires ``low >= 0``.
+    - ``hf_random_uniform``: range of sampled noise heights; requires ``low >= 0`` and
+      ``high / vertical_scale <= 9000``.
     - ``hf_perlin_noise``: peak surface height, interpolated by difficulty; requires ``low > 0``.
-    - ``hf_wave``: wave amplitude, interpolated by difficulty; requires ``low >= 0``.
-    - ``box_random_grid``: cell-height bound (cells in ``[-h, +h]``); requires ``low > 0``
-      and ``platform_width > 0``.
+    - ``hf_wave``: wave amplitude, interpolated by difficulty; requires ``low >= 0`` and
+      ``high / vertical_scale <= 16000``.
+    - ``box_random_grid``: cell-height bound (cells in ``[-h, +h]``); requires ``low > 0``,
+      ``high <= 0.99`` and ``platform_width > 0``.
     ``hf_pyramid_sloped`` uses ``slope_range`` (in ``[0, 1.5]``) instead.
 
     Every heightfield kind needs at least 8 samples per axis inside the border
@@ -614,6 +629,11 @@ class SceneTerrain(DomainModel):
                 raise ValueError(f"amplitude_range low must be > 0 for kind {self.kind!r}")
             if self.kind in {"hf_random_uniform", "hf_wave"} and low < 0.0:
                 raise ValueError(f"amplitude_range low must be >= 0 for kind {self.kind!r}")
+            if self.kind == "box_random_grid" and self.amplitude_range[1] > TERRAIN_MAX_BOX_GRID_HEIGHT_M:
+                raise ValueError(
+                    f"amplitude_range high must be <= {TERRAIN_MAX_BOX_GRID_HEIGHT_M} m for kind "
+                    "'box_random_grid' (boxes are 1.0 m + noise tall)"
+                )
         if self.kind in {"hf_pyramid_sloped", "box_random_grid"} and self.platform_width > min(
             self.size_x, self.size_y
         ):
@@ -673,12 +693,18 @@ class SceneTerrain(DomainModel):
             peak_units = self.slope_range[1] * self.size_x / 2.0 / self.vertical_scale
             if peak_units > TERRAIN_MAX_HEIGHT_UNITS:
                 raise ValueError("slope_range * size_x / vertical_scale exceeds the heightfield height range")
-        else:
+        elif self.kind in {"hf_wave", "hf_random_uniform"}:
             assert self.amplitude_range is not None
-            low, high = self.amplitude_range
-            peak = max(abs(low), abs(high), high - low)
-            if peak / self.vertical_scale > TERRAIN_MAX_HEIGHT_UNITS:
-                raise ValueError("amplitude_range / vertical_scale exceeds the heightfield height range")
+            limit = (
+                TERRAIN_MAX_WAVE_AMPLITUDE_UNITS
+                if self.kind == "hf_wave"
+                else TERRAIN_MAX_RANDOM_UNIFORM_AMPLITUDE_UNITS
+            )
+            if self.amplitude_range[1] / self.vertical_scale > limit:
+                raise ValueError(
+                    f"amplitude_range high / vertical_scale must be <= {limit} for kind {self.kind!r} "
+                    "(heightfield samples are int16)"
+                )
         return self
 
 class TaskScene(DomainModel):

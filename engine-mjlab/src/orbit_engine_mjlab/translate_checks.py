@@ -1157,6 +1157,9 @@ _TERRAIN_MAX_WAVES = 16
 _TERRAIN_GRID_WIDTH = (0.05, 2.0)
 _TERRAIN_MAX_SEED = 2**31 - 1
 _TERRAIN_MAX_HEIGHT_UNITS = 30000
+_TERRAIN_MAX_WAVE_AMPLITUDE_UNITS = 16000
+_TERRAIN_MAX_RANDOM_UNIFORM_AMPLITUDE_UNITS = 9000
+_TERRAIN_MAX_BOX_GRID_HEIGHT_M = 0.99
 _TERRAIN_DEFAULT_BOX_BORDER_WIDTH_M = 0.25
 _TERRAIN_MIN_HFIELD_SAMPLES_PER_AXIS = 8
 _TERRAIN_MIN_RANDOM_UNIFORM_COARSE_SAMPLES = 4
@@ -1300,6 +1303,12 @@ def parse_scene_terrain(scene: dict[str, Any]) -> TerrainSpec | None:
             raise _terrain_reject(f"amplitude_range low must be > 0 for kind {kind!r}", "amplitude_range")
         if kind in {"hf_random_uniform", "hf_wave"} and amp_low < 0.0:
             raise _terrain_reject(f"amplitude_range low must be >= 0 for kind {kind!r}", "amplitude_range")
+        if kind == "box_random_grid" and amplitude_range[1] > _TERRAIN_MAX_BOX_GRID_HEIGHT_M:
+            raise _terrain_reject(
+                f"amplitude_range high must be <= {_TERRAIN_MAX_BOX_GRID_HEIGHT_M} m for kind "
+                "'box_random_grid' (boxes are 1.0 m + noise tall)",
+                "amplitude_range",
+            )
     if kind in {"hf_pyramid_sloped", "box_random_grid"} and platform_width > min(size_x, size_y):
         raise _terrain_reject("platform_width must be <= min(size_x, size_y)", "platform_width")
 
@@ -1347,15 +1356,27 @@ def parse_scene_terrain(scene: dict[str, Any]) -> TerrainSpec | None:
                         "coarse samples per axis (reduce horizontal_scale or enlarge the patch)",
                         "horizontal_scale",
                     )
+        # mjlab stores heightfield samples as int16 and computes (max - min) in int16.
         if kind == "hf_pyramid_sloped":
             assert slope_range is not None
-            peak_units = slope_range[1] * size_x / 2.0 / vertical_scale
-        else:
+            if slope_range[1] * size_x / 2.0 / vertical_scale > _TERRAIN_MAX_HEIGHT_UNITS:
+                raise _terrain_reject(
+                    "slope_range * size_x / vertical_scale exceeds the heightfield height range",
+                    "vertical_scale",
+                )
+        elif kind in {"hf_wave", "hf_random_uniform"}:
             assert amplitude_range is not None
-            low, high = amplitude_range
-            peak_units = max(abs(low), abs(high), high - low) / vertical_scale
-        if peak_units > _TERRAIN_MAX_HEIGHT_UNITS:
-            raise _terrain_reject("terrain height / vertical_scale exceeds the heightfield range", "vertical_scale")
+            limit = (
+                _TERRAIN_MAX_WAVE_AMPLITUDE_UNITS
+                if kind == "hf_wave"
+                else _TERRAIN_MAX_RANDOM_UNIFORM_AMPLITUDE_UNITS
+            )
+            if amplitude_range[1] / vertical_scale > limit:
+                raise _terrain_reject(
+                    f"amplitude_range high / vertical_scale must be <= {limit} for kind {kind!r} "
+                    "(heightfield samples are int16)",
+                    "vertical_scale",
+                )
 
     return TerrainSpec(
         kind=kind,

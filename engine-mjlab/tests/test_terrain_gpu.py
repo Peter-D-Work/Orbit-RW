@@ -377,31 +377,36 @@ _BOUNDARY_CASES = json.loads(
 )
 def test_accepted_boundary_configs_generate_in_mjlab(case: dict[str, Any]) -> None:
     """Every config the validators accept must generate without raising in mjlab 1.3.0,
-    for both difficulty extremes, with each origin at/above its heightfield top."""
+    for both difficulty extremes and several seeds, with positive geom/hfield sizes."""
     import mujoco
     from mjlab.terrains.terrain_generator import TerrainGenerator
     from orbit_engine_mjlab.translate import _build_terrain_entity_cfg
     from orbit_engine_mjlab.translate_checks import parse_scene_terrain
 
-    spec = parse_scene_terrain({"terrain": {**case["terrain"], "seed": 0}})
-    assert spec is not None
-    for difficulty in (spec.difficulty_range[0], spec.difficulty_range[1]):
-        gen_cfg = _build_terrain_entity_cfg(spec, env_spacing=2.0).terrain_generator
-        assert gen_cfg is not None
-        gen_cfg.difficulty_range = (difficulty, difficulty)
-        mj_spec = mujoco.MjSpec()
-        generator = TerrainGenerator(gen_cfg)
-        generator.compile(mj_spec)
-        model = mj_spec.compile()
-        assert np_isfinite(generator.terrain_origins)
-        if spec.kind.startswith("hf_"):
-            top = max(
-                float(model.geom_pos[g][2] + model.hfield_size[int(model.geom_dataid[g])][2])
-                for g in range(model.ngeom)
-                if int(model.geom_type[g]) == int(mujoco.mjtGeom.mjGEOM_HFIELD)
-            )
-            assert float(generator.terrain_origins[..., 2].min()) >= -1e-6
-            assert float(generator.terrain_origins[..., 2].max()) <= top + 1e-6
+    for seed in range(5):
+        spec = parse_scene_terrain({"terrain": {**case["terrain"], "seed": seed}})
+        assert spec is not None
+        for difficulty in (0.0, 1.0):
+            gen_cfg = _build_terrain_entity_cfg(spec, env_spacing=2.0).terrain_generator
+            assert gen_cfg is not None
+            gen_cfg.difficulty_range = (difficulty, difficulty)
+            mj_spec = mujoco.MjSpec()
+            generator = TerrainGenerator(gen_cfg)
+            generator.compile(mj_spec)
+            model = mj_spec.compile()
+            assert np_isfinite(generator.terrain_origins)
+            if spec.kind == "box_random_grid":
+                assert float(model.geom_size[:, :3].min()) > 0.0
+            if spec.kind.startswith("hf_"):
+                hf_sizes = model.hfield_size
+                assert bool((hf_sizes[:, :3] > 0).all()) and bool((hf_sizes[:, 3] >= 0).all())
+                top = max(
+                    float(model.geom_pos[g][2] + model.hfield_size[int(model.geom_dataid[g])][2])
+                    for g in range(model.ngeom)
+                    if int(model.geom_type[g]) == int(mujoco.mjtGeom.mjGEOM_HFIELD)
+                )
+                assert float(generator.terrain_origins[..., 2].min()) >= -1e-6
+                assert float(generator.terrain_origins[..., 2].max()) <= top + 1e-6
 
 
 def np_isfinite(arr: Any) -> bool:
