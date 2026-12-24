@@ -1438,6 +1438,9 @@ def check_algorithm_profile(
         coef_rejection = _check_distillation_coefficients(hparams)
         if coef_rejection is not None:
             return coef_rejection
+        balancing_rejection = check_distillation_balancing(hparams)
+        if balancing_rejection is not None:
+            return balancing_rejection
 
     if not registered.implemented:
         return CapabilityRejection(
@@ -1446,6 +1449,233 @@ def check_algorithm_profile(
             target="algorithm.algorithm",
         )
 
+    return None
+
+
+# PET-153 / ORW-61 per-expert balancing and decoupled distillation optimizer.
+# Mirrors orbit_engine_mjlab.distillation_config.validate_balancing_hyperparameters;
+# backend/tests/fixtures/distillation_balancing_cases.json pins both validators.
+_EXPERT_WEIGHT_KEYS = ("bc_weight", "distill_weight")
+_SAMPLE_BALANCING_MODES = ("global_mean", "per_expert_mean", "balanced_oversample")
+_SAMPLE_BALANCING_KEYS = ("mode", "min_expert_samples_per_minibatch", "max_oversample_ratio")
+_DISTILL_OPTIMIZER_MODES = ("shared", "decoupled")
+_DISTILL_LR_SCHEDULES = ("constant", "linear", "cosine")
+_DISTILL_OPTIMIZER_KEYS = (
+    "mode",
+    "learning_rate",
+    "lr_schedule",
+    "min_learning_rate",
+    "weight_decay",
+    "max_grad_norm",
+    "updates_per_iteration",
+)
+MAX_EXPERT_WEIGHT = 1.0e6
+MAX_OVERSAMPLE_RATIO_BOUND = 1.0e6
+MAX_MIN_EXPERT_SAMPLES = 1_000_000
+MAX_DISTILL_LEARNING_RATE = 1.0
+MAX_DISTILL_WEIGHT_DECAY = 1.0
+MAX_DISTILL_GRAD_NORM = 1.0e6
+MAX_DISTILL_UPDATES_PER_ITERATION = 10_000
+
+
+def _balancing_reject(message: str, target: str) -> CapabilityRejection:
+    return CapabilityRejection(
+        code="UNSUPPORTED_BY_ENGINE",
+        message=message,
+        target=f"algorithm.hyperparameters.{target}",
+    )
+
+
+def _balancing_number(
+    value: Any, *, target: str, low: float, high: float, low_open: bool
+) -> CapabilityRejection | float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return _balancing_reject(f"{target} must be a finite number", target)
+    try:
+        numeric = float(value)
+    except OverflowError:
+        return _balancing_reject(f"{target} must be a finite number", target)
+    if not math.isfinite(numeric) or numeric > high or numeric < low or (low_open and numeric <= low):
+        bound = f"> {low}" if low_open else f">= {low}"
+        return _balancing_reject(f"{target} must be a finite number {bound} and <= {high}", target)
+    return numeric
+
+
+def _balancing_int(value: Any, *, target: str, low: int, high: int) -> CapabilityRejection | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < low or value > high:
+        return _balancing_reject(f"{target} must be an integer between {low} and {high}", target)
+    return None
+
+
+def _balancing_enum(value: Any, *, target: str, allowed: tuple[str, ...]) -> CapabilityRejection | None:
+    if not isinstance(value, str) or value not in allowed:
+        return _balancing_reject(f"{target} must be one of {', '.join(allowed)}", target)
+    return None
+
+
+def _balancing_object(value: Any, *, target: str, allowed: tuple[str, ...]) -> CapabilityRejection | None:
+    if not isinstance(value, dict):
+        return _balancing_reject(f"{target} must be an object", target)
+    for key in value:
+        if not isinstance(key, str) or key not in allowed:
+            return _balancing_reject(f"{target} does not support field {key!r}", f"{target}.{key}")
+    return None
+
+
+def check_distillation_balancing(hparams: dict[str, Any]) -> CapabilityRejection | None:
+    """Validate expert_weights, sample_balancing and distill_optimizer shapes and ranges."""
+    if "expert_weights" in hparams:
+        raw = hparams["expert_weights"]
+        if not isinstance(raw, dict):
+            return _balancing_reject("expert_weights must be an object keyed by expert_id", "expert_weights")
+        for expert_id, entry in raw.items():
+            target = f"expert_weights.{expert_id}"
+            if not isinstance(expert_id, str) or not expert_id or expert_id != expert_id.strip():
+                return _balancing_reject(
+                    "expert_weights keys must be non-empty expert_ids without surrounding whitespace",
+                    "expert_weights",
+                )
+            rejection = _balancing_object(entry, target=target, allowed=_EXPERT_WEIGHT_KEYS)
+            if rejection is not None:
+                return rejection
+            for key in _EXPERT_WEIGHT_KEYS:
+                if key not in entry:
+                    continue
+                checked = _balancing_number(
+                    entry[key], target=f"{target}.{key}", low=0.0, high=MAX_EXPERT_WEIGHT, low_open=False
+                )
+                if isinstance(checked, CapabilityRejection):
+                    return checked
+
+    if "sample_balancing" in hparams:
+        raw = hparams["sample_balancing"]
+        rejection = _balancing_object(raw, target="sample_balancing", allowed=_SAMPLE_BALANCING_KEYS)
+        if rejection is not None:
+            return rejection
+        mode = "global_mean"
+        if "mode" in raw:
+            rejection = _balancing_enum(raw["mode"], target="sample_balancing.mode", allowed=_SAMPLE_BALANCING_MODES)
+            if rejection is not None:
+                return rejection
+            mode = raw["mode"]
+        for key in ("min_expert_samples_per_minibatch", "max_oversample_ratio"):
+            if key in raw and mode != "balanced_oversample":
+                return _balancing_reject(
+                    f"sample_balancing.{key} requires sample_balancing.mode 'balanced_oversample'",
+                    f"sample_balancing.{key}",
+                )
+        if "min_expert_samples_per_minibatch" in raw:
+            rejection = _balancing_int(
+                raw["min_expert_samples_per_minibatch"],
+                target="sample_balancing.min_expert_samples_per_minibatch",
+                low=1,
+                high=MAX_MIN_EXPERT_SAMPLES,
+            )
+            if rejection is not None:
+                return rejection
+        if "max_oversample_ratio" in raw:
+            checked = _balancing_number(
+                raw["max_oversample_ratio"],
+                target="sample_balancing.max_oversample_ratio",
+                low=1.0,
+                high=MAX_OVERSAMPLE_RATIO_BOUND,
+                low_open=False,
+            )
+            if isinstance(checked, CapabilityRejection):
+                return checked
+
+    if "distill_optimizer" in hparams:
+        raw = hparams["distill_optimizer"]
+        rejection = _balancing_object(raw, target="distill_optimizer", allowed=_DISTILL_OPTIMIZER_KEYS)
+        if rejection is not None:
+            return rejection
+        mode = "shared"
+        if "mode" in raw:
+            rejection = _balancing_enum(raw["mode"], target="distill_optimizer.mode", allowed=_DISTILL_OPTIMIZER_MODES)
+            if rejection is not None:
+                return rejection
+            mode = raw["mode"]
+        if mode == "shared":
+            for key in _DISTILL_OPTIMIZER_KEYS:
+                if key != "mode" and key in raw:
+                    return _balancing_reject(
+                        f"distill_optimizer.{key} requires distill_optimizer.mode 'decoupled'",
+                        f"distill_optimizer.{key}",
+                    )
+            return None
+        if "learning_rate" not in raw:
+            return _balancing_reject(
+                "distill_optimizer.learning_rate is required when mode is 'decoupled'",
+                "distill_optimizer.learning_rate",
+            )
+        learning_rate = _balancing_number(
+            raw["learning_rate"],
+            target="distill_optimizer.learning_rate",
+            low=0.0,
+            high=MAX_DISTILL_LEARNING_RATE,
+            low_open=True,
+        )
+        if isinstance(learning_rate, CapabilityRejection):
+            return learning_rate
+        schedule = "constant"
+        if "lr_schedule" in raw:
+            rejection = _balancing_enum(
+                raw["lr_schedule"], target="distill_optimizer.lr_schedule", allowed=_DISTILL_LR_SCHEDULES
+            )
+            if rejection is not None:
+                return rejection
+            schedule = raw["lr_schedule"]
+        if "min_learning_rate" in raw:
+            if schedule == "constant":
+                return _balancing_reject(
+                    "distill_optimizer.min_learning_rate requires lr_schedule 'linear' or 'cosine'",
+                    "distill_optimizer.min_learning_rate",
+                )
+            checked = _balancing_number(
+                raw["min_learning_rate"],
+                target="distill_optimizer.min_learning_rate",
+                low=0.0,
+                high=learning_rate,
+                low_open=False,
+            )
+            if isinstance(checked, CapabilityRejection):
+                return checked
+        for key, high in (("weight_decay", MAX_DISTILL_WEIGHT_DECAY), ("max_grad_norm", MAX_DISTILL_GRAD_NORM)):
+            if key not in raw:
+                continue
+            checked = _balancing_number(
+                raw[key],
+                target=f"distill_optimizer.{key}",
+                low=0.0,
+                high=high,
+                low_open=key == "max_grad_norm",
+            )
+            if isinstance(checked, CapabilityRejection):
+                return checked
+        if "updates_per_iteration" in raw:
+            rejection = _balancing_int(
+                raw["updates_per_iteration"],
+                target="distill_optimizer.updates_per_iteration",
+                low=1,
+                high=MAX_DISTILL_UPDATES_PER_ITERATION,
+            )
+            if rejection is not None:
+                return rejection
+    return None
+
+
+def check_distillation_expert_weight_ids(hparams: dict[str, Any], expert_ids: Any) -> CapabilityRejection | None:
+    """Reject expert_weights entries naming an expert that is not a selected teacher."""
+    weights = hparams.get("expert_weights")
+    if not isinstance(weights, dict) or not weights:
+        return None
+    known = {str(item) for item in expert_ids}
+    for expert_id in weights:
+        if expert_id not in known:
+            return _balancing_reject(
+                f"expert_weights references unknown expert_id {expert_id!r}",
+                f"expert_weights.{expert_id}",
+            )
     return None
 
 
