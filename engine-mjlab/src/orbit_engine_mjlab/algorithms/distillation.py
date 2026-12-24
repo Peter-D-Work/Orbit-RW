@@ -66,6 +66,7 @@ class DistillationAdapter:
             task_revision=kwargs.get("task_revision")
             or (spec.task_revision if spec is not None else {}),
             teacher_student_mappings=raw.get("teacher_student_mappings") or [],
+            warm_start_teacher=kwargs.get("warm_start_teacher") or raw.get("warm_start_teacher"),
             observation_mappings=raw.get("observation_mappings")
             or ((spec.task_revision if spec is not None else {}) or {}).get("observation_mappings")
             or [],

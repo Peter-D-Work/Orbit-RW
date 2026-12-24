@@ -133,6 +133,7 @@ def check_distillation_start(
     resume_checkpoint_id: str | None,
     warm_start_checkpoint_id: str | None,
     action_dim: int | None = None,
+    warm_start_teacher_artifact_id: str | None = None,
 ) -> tuple[CapabilityRejection | None, dict[str, Any] | None]:
     """Validate distillation start fields and freeze lineage inputs.
 
@@ -145,6 +146,15 @@ def check_distillation_start(
         expert_rule_config=expert_rule_config,
     )
     if kind != DISTILLATION_ALGORITHM_KIND:
+        if warm_start_teacher_artifact_id:
+            return (
+                _reject(
+                    "UNSUPPORTED_BY_ENGINE",
+                    "frozen teacher warm start is only available for distillation runs",
+                    "warm_start_teacher_artifact_id",
+                ),
+                None,
+            )
         if fields_present:
             return (
                 _reject(
@@ -162,6 +172,16 @@ def check_distillation_start(
                 "INVALID_CHECKPOINT",
                 "distillation runs reject resume; student initialization uses warm start",
                 "resume_checkpoint_id",
+            ),
+            None,
+        )
+
+    if warm_start_teacher_artifact_id and warm_start_checkpoint_id:
+        return (
+            _reject(
+                "INVALID_CHECKPOINT",
+                "warm_start_teacher_artifact_id and warm_start_checkpoint_id cannot both be set",
+                "warm_start_teacher_artifact_id",
             ),
             None,
         )
@@ -423,16 +443,123 @@ def check_distillation_start(
             None,
         )
 
+    # `post_norm` on a teacher that normalizes inside its model is rejected by the engine at
+    # startup (EXPERT_RULE_POST_NORM_INTERNAL_NORMALIZATION). The artifact does not record
+    # whether the checkpoint carries obs_normalizer.* state, and the control plane does not
+    # read checkpoint tensors, so this check is deferred to the engine.
+
     # Student-only warm start (including teacher-artifact rejection) is enforced
     # by the existing checkpoint validator before any process can be launched.
     _ = warm_start_checkpoint_id
 
-    return None, {
+    frozen: dict[str, Any] = {
         "teachers": frozen_teachers,
         "expert_rule_config": dict(expert_rule_config),
         "teacher_student_mappings": mappings_out,
         "observation_mappings": observation_mappings_out,
         "student_observation_contract": policy_input_contract(task, policy_id="student"),
+    }
+    if warm_start_teacher_artifact_id:
+        rejection, warm_teacher = _check_warm_start_teacher(
+            session=session,
+            store=store,
+            spec=spec,
+            artifact_id=warm_start_teacher_artifact_id,
+            student=student,
+            student_action_dim=student_action.dimension,
+            action_dim=action_dim,
+            algo_snap=algo_snap,
+        )
+        if rejection is not None:
+            return rejection, None
+        frozen["warm_start_teacher"] = warm_teacher
+    return None, frozen
+
+
+def _actor_network(hyperparameters: dict[str, Any]) -> tuple[list[int], str]:
+    hidden = hyperparameters.get("actor_hidden_dims") or [64, 64]
+    return [int(item) for item in hidden], str(hyperparameters.get("activation") or "elu")
+
+
+def _check_warm_start_teacher(
+    *,
+    session: Session,
+    store: ArtifactStore,
+    spec: ExperimentSpec,
+    artifact_id: str,
+    student: ObservationContract,
+    student_action_dim: int,
+    action_dim: int | None,
+    algo_snap: dict[str, Any] | None,
+) -> tuple[CapabilityRejection | None, dict[str, Any] | None]:
+    """Gate the explicit frozen-teacher warm start. The teacher file is only read."""
+    target = "warm_start_teacher_artifact_id"
+    artifact = Repository(session, PolicyArtifact).get(artifact_id)
+    if artifact is None or artifact.project_id != spec.project_id:
+        return _reject("TEACHER_NOT_FOUND", f"warm start teacher artifact not found: {artifact_id}", target), None
+    if not artifact.frozen:
+        return _reject("TEACHER_NOT_FROZEN", "warm start teacher must be a frozen policy artifact", target), None
+    if artifact.compatibility_status == "incompatible":
+        return _reject("TEACHER_INCOMPATIBLE", "incompatible teacher cannot warm start a student", target), None
+    if artifact.model_revision_id != spec.model_revision_id:
+        return (
+            _reject(
+                "TEACHER_MODEL_MISMATCH",
+                "warm start teacher model_revision_id must equal the experiment model revision",
+                target,
+            ),
+            None,
+        )
+    teacher_dim = dict(artifact.observation_contract or {}).get("declared_dimension")
+    if teacher_dim is None or student.declared_dimension is None or int(teacher_dim) != int(student.declared_dimension):
+        return (
+            _reject(
+                "WARM_START_TEACHER_INCOMPATIBLE",
+                (
+                    f"teacher observation dimension {teacher_dim} does not match student "
+                    f"observation dimension {student.declared_dimension}"
+                ),
+                target,
+            ),
+            None,
+        )
+    teacher_action_dim = _as_action(dict(artifact.action_contract or {}), policy_id="warm_start_teacher").dimension
+    expected_action_dim = int(action_dim) if action_dim else int(student_action_dim)
+    if int(teacher_action_dim) != expected_action_dim:
+        return (
+            _reject(
+                "WARM_START_TEACHER_INCOMPATIBLE",
+                f"teacher action dimension {teacher_action_dim} does not match student action dimension {expected_action_dim}",
+                target,
+            ),
+            None,
+        )
+    student_hparams = dict((algo_snap or {}).get("hyperparameters") or {})
+    student_net = _actor_network(student_hparams)
+    teacher_net = _actor_network(dict(artifact.network_architecture or {}))
+    if student_net != teacher_net:
+        return (
+            _reject(
+                "WARM_START_TEACHER_INCOMPATIBLE",
+                f"teacher actor network {teacher_net} does not match student actor network {student_net}",
+                target,
+            ),
+            None,
+        )
+    weight_path = store.resolve(artifact.checkpoint_relative_path)
+    if not weight_path.is_file():
+        return _reject("TEACHER_NOT_FOUND", "warm start teacher weight file is missing", target), None
+    if hashlib.sha256(weight_path.read_bytes()).hexdigest() != artifact.file_hash:
+        return (
+            _reject("TEACHER_HASH_MISMATCH", "warm start teacher weight hash does not match the frozen artifact", target),
+            None,
+        )
+    return None, {
+        "policy_artifact_id": artifact.id,
+        "version": artifact.version,
+        "file_hash": artifact.file_hash,
+        "checkpoint_relative_path": artifact.checkpoint_relative_path,
+        "normalization_mode": str(dict(artifact.normalization or {}).get("mode") or "none"),
     }
 
 
@@ -441,10 +568,11 @@ def copy_teacher_weights(
     store: ArtifactStore,
     output_dir: Path,
     teachers: list[dict[str, Any]],
+    subdir: str = "teachers",
 ) -> list[dict[str, Any]]:
     """Copy frozen teacher weights into the run directory and re-check hashes."""
     copied: list[dict[str, Any]] = []
-    teacher_dir = output_dir / "teachers"
+    teacher_dir = output_dir / subdir
     teacher_dir.mkdir(parents=True, exist_ok=True)
     for item in teachers:
         source = store.resolve(str(item["checkpoint_relative_path"]))

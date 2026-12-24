@@ -46,6 +46,7 @@ class RunCreateIn(BaseModel):
     created_by: CreatedBy = "gui"
     resume_checkpoint_id: str | None = None
     warm_start_checkpoint_id: str | None = None
+    warm_start_teacher_artifact_id: str | None = None
     parent_run_id: str | None = None
     approve: bool = False
     teachers: list[DistillationTeacherIn] | None = None
@@ -203,6 +204,7 @@ def create_run(experiment_id: str, body: RunCreateIn, request: Request) -> Exper
             created_by=actor,
             resume_checkpoint_id=body.resume_checkpoint_id,
             warm_start_checkpoint_id=body.warm_start_checkpoint_id,
+            warm_start_teacher_artifact_id=body.warm_start_teacher_artifact_id,
             parent_run_id=body.parent_run_id,
             approve=body.approve,
             teachers=(

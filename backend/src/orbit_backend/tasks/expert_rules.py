@@ -10,13 +10,30 @@ import math
 from typing import Any
 
 from orbit_backend.domain import TaskRevision
-from orbit_backend.tasks.observations import observation_contract_field_index
+from orbit_backend.tasks.observations import observation_contract_field_index, resolve_observation_contracts
 
 THRESHOLD_OPS = frozenset({"gt", "gte", "lt", "lte", "eq"})
 CONDITION_TYPES = frozenset({"threshold", "range", "boolean", "and", "or"})
 NO_MATCH_STRATEGIES = frozenset({"none", "reject", "fallback"})
 FORBIDDEN_INDEX_KEYS = frozenset({"index", "vector_index", "obs_index", "slice"})
 VECTOR_REDUCTIONS = frozenset({"x", "y", "z", "norm", "l2_xy", "mean", "min", "max"})
+TEACHER_INPUT_TRANSFORMS_KEY = "teacher_input_transforms"
+TRANSFORM_OPS = frozenset({"zero", "constant"})
+TRANSFORM_STAGES = frozenset({"pre_norm", "post_norm"})
+_TRANSFORM_KEYS = frozenset({"expert_id", "when", "fields", "op", "value", "stage"})
+PRIORITY_MIN = -(2**63)
+PRIORITY_MAX = 2**63 - 1
+
+
+def _padded_id_item(value: Any, *, target: str) -> Any | None:
+    """Expert ids are compared verbatim at run time, so surrounding whitespace is an error."""
+    if isinstance(value, str) and value != value.strip():
+        return _item(
+            "EXPERT_RULE_INVALID_CONFIG",
+            f"expert id {value!r} must not have leading or trailing whitespace",
+            target,
+        )
+    return None
 
 
 def _item(code: str, message: str, target: str) -> Any:
@@ -56,6 +73,7 @@ def validate_expert_rules(
         return diagnostics
 
     seen_ids: set[str] = set()
+    expert_contracts: dict[str, str] = {}
     for index, expert in enumerate(experts):
         target = f"expert_rules.experts[{index}]"
         if not isinstance(expert, dict):
@@ -63,6 +81,9 @@ def validate_expert_rules(
                 _item("EXPERT_RULE_INVALID_CONFIG", "expert entry must be an object", target)
             )
             continue
+        padded = _padded_id_item(expert.get("expert_id"), target=f"{target}.expert_id")
+        if padded is not None:
+            diagnostics.append(padded)
         expert_id = str(expert.get("expert_id") or "").strip()
         if not expert_id:
             diagnostics.append(
@@ -78,6 +99,7 @@ def validate_expert_rules(
             )
         else:
             seen_ids.add(expert_id)
+            expert_contracts[expert_id] = str(expert.get("observation_contract_id") or "").strip()
 
         priority = expert.get("priority")
         if isinstance(priority, bool) or not isinstance(priority, int):
@@ -85,6 +107,14 @@ def validate_expert_rules(
                 _item(
                     "EXPERT_RULE_INVALID_CONFIG",
                     "priority must be an integer; higher values win",
+                    f"{target}.priority",
+                )
+            )
+        elif not PRIORITY_MIN <= priority <= PRIORITY_MAX:
+            diagnostics.append(
+                _item(
+                    "EXPERT_RULE_INVALID_CONFIG",
+                    "priority must fit in a signed 64-bit integer",
                     f"{target}.priority",
                 )
             )
@@ -134,6 +164,12 @@ def validate_expert_rules(
 
     policy = config.get("no_match_policy")
     if isinstance(policy, dict) and str(policy.get("strategy") or "") == "fallback":
+        padded = _padded_id_item(
+            policy.get("fallback_expert_id"),
+            target="expert_rules.no_match_policy.fallback_expert_id",
+        )
+        if padded is not None:
+            diagnostics.append(padded)
         fallback_id = str(policy.get("fallback_expert_id") or "").strip()
         if fallback_id and fallback_id not in seen_ids:
             diagnostics.append(
@@ -143,7 +179,144 @@ def validate_expert_rules(
                     "expert_rules.no_match_policy.fallback_expert_id",
                 )
             )
+    if TEACHER_INPUT_TRANSFORMS_KEY in config:
+        _validate_teacher_input_transforms(
+            config[TEACHER_INPUT_TRANSFORMS_KEY],
+            expert_contracts=expert_contracts,
+            task=task,
+            field_index=field_index,
+            diagnostics=diagnostics,
+        )
     return diagnostics
+
+
+def _validate_teacher_input_transforms(
+    transforms: Any,
+    *,
+    expert_contracts: dict[str, str],
+    task: TaskRevision,
+    field_index: dict[str, frozenset[str]],
+    diagnostics: list[Any],
+) -> None:
+    """Reject unknown experts/fields, illegal op/stage, and bad ``when`` conditions."""
+    target = f"expert_rules.{TEACHER_INPUT_TRANSFORMS_KEY}"
+    if not isinstance(transforms, list):
+        diagnostics.append(
+            _item("EXPERT_RULE_INVALID_CONFIG", "teacher_input_transforms must be a list", target)
+        )
+        return
+    contracts = resolve_observation_contracts(task)
+    for index, item in enumerate(transforms):
+        item_target = f"{target}[{index}]"
+        if not isinstance(item, dict):
+            diagnostics.append(
+                _item("EXPERT_RULE_INVALID_CONFIG", "transform entry must be an object", item_target)
+            )
+            continue
+        for key in item:
+            if key not in _TRANSFORM_KEYS:
+                diagnostics.append(
+                    _item(
+                        "EXPERT_RULE_INVALID_CONFIG",
+                        f"unknown teacher input transform key {key!r}",
+                        f"{item_target}.{key}",
+                    )
+                )
+        padded = _padded_id_item(item.get("expert_id"), target=f"{item_target}.expert_id")
+        if padded is not None:
+            diagnostics.append(padded)
+        expert_id = str(item.get("expert_id") or "").strip()
+        if expert_id not in expert_contracts:
+            diagnostics.append(
+                _item(
+                    "EXPERT_RULE_INVALID_CONFIG",
+                    f"transform expert_id {expert_id!r} is not declared in experts",
+                    f"{item_target}.expert_id",
+                )
+            )
+            teacher_contract = None
+        else:
+            teacher_contract = next(
+                (
+                    contract
+                    for contract in contracts
+                    if contract.role == "teacher" and contract.policy_id == expert_id
+                ),
+                None,
+            )
+            if teacher_contract is None:
+                diagnostics.append(
+                    _item(
+                        "EXPERT_RULE_MISSING_CONTRACT",
+                        f"task declares no teacher observation contract for expert {expert_id!r}",
+                        f"{item_target}.expert_id",
+                    )
+                )
+        stage = item.get("stage")
+        if not isinstance(stage, str) or stage not in TRANSFORM_STAGES:
+            diagnostics.append(
+                _item(
+                    "EXPERT_RULE_INVALID_CONFIG",
+                    "transform stage must be explicitly pre_norm or post_norm",
+                    f"{item_target}.stage",
+                )
+            )
+        op = item.get("op")
+        if not isinstance(op, str) or op not in TRANSFORM_OPS:
+            diagnostics.append(
+                _item(
+                    "EXPERT_RULE_INVALID_CONFIG",
+                    "transform op must be zero or constant",
+                    f"{item_target}.op",
+                )
+            )
+        elif op == "constant":
+            _require_finite_number(
+                item.get("value"), target=f"{item_target}.value", diagnostics=diagnostics
+            )
+        elif "value" in item:
+            diagnostics.append(
+                _item(
+                    "EXPERT_RULE_INVALID_CONFIG",
+                    "zero transform does not accept value",
+                    f"{item_target}.value",
+                )
+            )
+        fields = item.get("fields")
+        if (
+            not isinstance(fields, list)
+            or not fields
+            or len({str(name) for name in fields}) != len(fields)
+        ):
+            diagnostics.append(
+                _item(
+                    "EXPERT_RULE_INVALID_CONFIG",
+                    "transform fields must be a non-empty list of distinct field names",
+                    f"{item_target}.fields",
+                )
+            )
+        elif teacher_contract is not None:
+            known = {str(field.name) for field in teacher_contract.fields}
+            for position, name in enumerate(fields):
+                if not isinstance(name, str) or name not in known:
+                    diagnostics.append(
+                        _item(
+                            "EXPERT_RULE_UNKNOWN_FIELD",
+                            (
+                                f"observation field {name!r} is not declared on the teacher "
+                                f"contract of {expert_id!r}"
+                            ),
+                            f"{item_target}.fields[{position}]",
+                        )
+                    )
+        if "when" in item and expert_id in expert_contracts:
+            _validate_condition(
+                item["when"],
+                default_contract_id=expert_contracts[expert_id],
+                field_index=field_index,
+                target=f"{item_target}.when",
+                diagnostics=diagnostics,
+            )
 
 
 def _validate_no_match_policy(policy: Any, *, diagnostics: list[Any]) -> None:

@@ -442,7 +442,21 @@ def load_smoke_spec(spec_path: str | Path) -> SmokeSpec:
         raise SpecRejected("INVALID_CHECKPOINT", "load_mode must be train, resume, or warm_start", "load_mode")
     if load_mode == "resume" and resume is None:
         raise SpecRejected("INVALID_CHECKPOINT", "resume load_mode requires resume_checkpoint", "resume_checkpoint")
-    if load_mode == "warm_start" and warm_start is None:
+    warm_teacher = raw.get("warm_start_teacher")
+    if warm_teacher is not None:
+        if not isinstance(warm_teacher, dict) or not warm_teacher.get("checkpoint_path"):
+            raise SpecRejected(
+                "INVALID_CHECKPOINT",
+                "warm_start_teacher must be an object with checkpoint_path",
+                "warm_start_teacher",
+            )
+        if resume is not None or warm_start is not None or load_mode != "warm_start":
+            raise SpecRejected(
+                "INVALID_CHECKPOINT",
+                "warm_start_teacher requires load_mode warm_start and no resume or student warm start checkpoint",
+                "warm_start_teacher",
+            )
+    if load_mode == "warm_start" and warm_start is None and warm_teacher is None:
         raise SpecRejected(
             "INVALID_CHECKPOINT",
             "warm_start load_mode requires warm_start_checkpoint",
@@ -522,6 +536,12 @@ def load_smoke_spec(spec_path: str | Path) -> SmokeSpec:
                 **profile.network,
             },
         }
+    if warm_teacher is not None and algorithm_kind != "distillation":
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            "warm_start_teacher is only supported by distillation runs",
+            "warm_start_teacher",
+        )
     save_interval = validate_save_interval(
         raw.get("save_interval"),
         max_iterations=max_iterations,

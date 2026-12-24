@@ -329,9 +329,12 @@ class ExperimentService:
         argv_override: list[str] | None = None,
         teachers: list[dict[str, Any]] | None = None,
         expert_rule_config: dict[str, Any] | None = None,
+        warm_start_teacher_artifact_id: str | None = None,
     ) -> ExperimentRun:
         if resume_checkpoint_id and warm_start_checkpoint_id:
             raise TrainingConfigError("resume and warm start cannot be requested together")
+        if warm_start_teacher_artifact_id and resume_checkpoint_id:
+            raise TrainingConfigError("resume and frozen teacher warm start cannot be requested together")
         spec = self.get_experiment(experiment_id)
         num_envs = SMOKE_NUM_ENVS if kind == "smoke" else spec.num_envs
         max_iterations = SMOKE_MAX_ITERATIONS if kind == "smoke" else spec.max_iterations
@@ -366,7 +369,9 @@ class ExperimentService:
             "save_interval": spec.save_interval,
             "seed": spec.seed,
             "load_mode": (
-                "warm_start" if warm_start_checkpoint_id else "resume" if resume_checkpoint_id else "train"
+                "warm_start"
+                if warm_start_checkpoint_id or warm_start_teacher_artifact_id
+                else "resume" if resume_checkpoint_id else "train"
             ),
             "warm_start_checkpoint_id": warm_start_checkpoint_id,
             "task_revision": task_snap,
@@ -378,6 +383,8 @@ class ExperimentService:
             snapshot["teachers"] = teachers
         if expert_rule_config is not None:
             snapshot["expert_rule_config"] = expert_rule_config
+        if warm_start_teacher_artifact_id:
+            snapshot["warm_start_teacher_artifact_id"] = warm_start_teacher_artifact_id
 
         rejection = self._validate_run_preflight(
             dimensions=snapshot,
@@ -392,6 +399,7 @@ class ExperimentService:
             expert_rule_config=expert_rule_config,
             resume_checkpoint_id=resume_checkpoint_id,
             warm_start_checkpoint_id=warm_start_checkpoint_id,
+            warm_start_teacher_artifact_id=warm_start_teacher_artifact_id,
         )
         if rejection is not None:
             return self._create_rejected_run(
@@ -605,6 +613,7 @@ class ExperimentService:
             expert_rule_config=snapshot.get("expert_rule_config"),
             resume_checkpoint_id=run.resume_checkpoint_id,
             warm_start_checkpoint_id=snapshot.get("warm_start_checkpoint_id"),
+            warm_start_teacher_artifact_id=snapshot.get("warm_start_teacher_artifact_id"),
         )
         if rejection is not None:
             snapshot["_approval"] = {**approval, "status": "preflight_failed"}
@@ -862,6 +871,7 @@ class ExperimentService:
         expert_rule_config: dict[str, Any] | None = None,
         resume_checkpoint_id: str | None = None,
         warm_start_checkpoint_id: str | None = None,
+        warm_start_teacher_artifact_id: str | None = None,
     ) -> CapabilityRejection | None:
         """Unified Model + Task + Role Binding + Capability + Algorithm + Backend gate."""
         effective_backend = backend_id if backend_id is not None else spec.backend_id
@@ -1053,6 +1063,7 @@ class ExperimentService:
             resume_checkpoint_id=resume_checkpoint_id,
             warm_start_checkpoint_id=warm_start_checkpoint_id,
             action_dim=(dimensions or {}).get("action_dim") if dimensions is not None else None,
+            warm_start_teacher_artifact_id=warm_start_teacher_artifact_id,
         )
         if frozen is not None and dimensions is not None:
             dimensions.update(frozen)
@@ -1106,6 +1117,19 @@ class ExperimentService:
             smoke_spec["observation_mappings"] = snapshot.get("observation_mappings")
             smoke_spec["student_observation_contract"] = snapshot.get("student_observation_contract")
             smoke_spec["distillation_lineage_path"] = str(lineage_path)
+            warm_teacher = snapshot.get("warm_start_teacher")
+            if isinstance(warm_teacher, dict):
+                try:
+                    copied_warm = copy_teacher_weights(
+                        store=self._store,
+                        output_dir=output_dir,
+                        teachers=[warm_teacher],
+                        subdir="warm_start_teacher",
+                    )[0]
+                except (OSError, ValueError) as exc:
+                    raise TrainingConfigError(f"warm start teacher weights changed before launch: {exc}") from exc
+                snapshot["warm_start_teacher"] = copied_warm
+                smoke_spec["warm_start_teacher"] = copied_warm
         return smoke_spec
 
     def _create_rejected_run(
