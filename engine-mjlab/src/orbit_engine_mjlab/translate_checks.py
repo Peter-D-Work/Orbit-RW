@@ -966,6 +966,7 @@ def check_constant_reward_gpu_params(params: dict[str, Any]) -> float:
 
 
 MAX_ACTUATOR_DELAY_STEPS = 16
+MAX_ACTUATOR_BACKLASH_RAD = 0.5
 ACTUATOR_MODEL_KINDS: frozenset[str] = frozenset(
     {"xml", "ideal_pd", "dc_motor", "parametric_servo"}
 )
@@ -994,6 +995,26 @@ _ALLOWED_ACTUATOR_MODEL_KEYS: frozenset[str] = frozenset(
         "calibration",
         "delay_steps",
         "delay_steps_range",
+        "backlash",
+    }
+)
+_ALLOWED_BACKLASH_KEYS: frozenset[str] = frozenset(
+    {
+        "mode",
+        "half_gap_rad",
+        "half_gap_range",
+        "half_gap_by_joint",
+    }
+)
+_ALLOWED_ACTUATOR_DR_KEYS: frozenset[str] = frozenset(
+    {
+        "actuator_model_name",
+        "kp_scale_range",
+        "kd_scale_range",
+        "voltage_range",
+        "friction_scale_range",
+        "delay_steps_range",
+        "half_gap_range",
     }
 )
 _ALLOWED_CALIBRATION_KEYS: frozenset[str] = frozenset(
@@ -1014,6 +1035,16 @@ _ALLOWED_CALIBRATION_KEYS: frozenset[str] = frozenset(
         "torque_speed_curve",
     }
 )
+
+
+@dataclass(frozen=True)
+class ActuatorBacklashSpec:
+    """Validated pure-Python transmission backlash (deadband + hysteresis) config."""
+
+    mode: str = "deadband_hysteresis"
+    half_gap_rad: float = 0.0
+    half_gap_range: tuple[float, float] | None = None
+    half_gap_by_joint: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1043,6 +1074,7 @@ class ActuatorModelSpec:
     torque_speed_curve: tuple[tuple[float, float], ...] | None = None
     delay_steps: int = 0
     delay_steps_range: tuple[int, int] | None = None
+    backlash: ActuatorBacklashSpec | None = None
 
 
 @dataclass(frozen=True)
@@ -1055,6 +1087,7 @@ class ActuatorDynamicsRandomizeSpec:
     voltage_range: tuple[float, float] | None = None
     friction_scale_range: tuple[float, float] | None = None
     delay_steps_range: tuple[int, int] | None = None
+    half_gap_range: tuple[float, float] | None = None
 
 
 def _parse_non_negative_float(value: Any, *, field_name: str) -> float:
@@ -1397,6 +1430,108 @@ def parse_scene_terrain(scene: dict[str, Any]) -> TerrainSpec | None:
     )
 
 
+def _parse_backlash(
+    raw: Any,
+    *,
+    field_name: str,
+    matched_joints: set[str] | frozenset[str] | list[str] | tuple[str, ...],
+) -> ActuatorBacklashSpec | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} must be an object",
+            field_name,
+        )
+    unknown = sorted(set(raw) - _ALLOWED_BACKLASH_KEYS)
+    if unknown:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} contains unsupported fields: {', '.join(unknown)}",
+            f"{field_name}.{unknown[0]}",
+        )
+    mode = raw.get("mode", "deadband_hysteresis")
+    if mode != "deadband_hysteresis":
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name}.mode must be 'deadband_hysteresis' (got {mode!r})",
+            f"{field_name}.mode",
+        )
+    half_gap_rad = _parse_non_negative_float(
+        raw.get("half_gap_rad", 0.0),
+        field_name=f"{field_name}.half_gap_rad",
+    )
+    if half_gap_rad > MAX_ACTUATOR_BACKLASH_RAD:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name}.half_gap_rad must be <= {MAX_ACTUATOR_BACKLASH_RAD} (got {half_gap_rad})",
+            f"{field_name}.half_gap_rad",
+        )
+    half_gap_range: tuple[float, float] | None = None
+    raw_range = raw.get("half_gap_range")
+    if raw_range is not None:
+        half_gap_range = validate_range_pair(
+            raw_range,
+            field_name=f"{field_name}.half_gap_range",
+            non_negative=True,
+        )
+        if half_gap_range[1] > MAX_ACTUATOR_BACKLASH_RAD:
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"{field_name}.half_gap_range must satisfy 0 <= low <= high <= "
+                f"{MAX_ACTUATOR_BACKLASH_RAD} (got [{half_gap_range[0]}, {half_gap_range[1]}])",
+                f"{field_name}.half_gap_range",
+            )
+        if half_gap_rad > 0.0 and not (half_gap_range[0] <= half_gap_rad <= half_gap_range[1]):
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"{field_name}.half_gap_rad ({half_gap_rad}) must be inside "
+                f"half_gap_range {list(half_gap_range)}",
+                f"{field_name}.half_gap_rad",
+            )
+    pairs: list[tuple[str, float]] = []
+    raw_by_joint = raw.get("half_gap_by_joint")
+    if raw_by_joint is not None:
+        if not isinstance(raw_by_joint, dict) or not raw_by_joint:
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"{field_name}.half_gap_by_joint must be a non-empty object",
+                f"{field_name}.half_gap_by_joint",
+            )
+        for joint_name, raw_gap in sorted(raw_by_joint.items()):
+            if not isinstance(joint_name, str) or not joint_name.strip():
+                raise SpecRejected(
+                    "UNSUPPORTED_BY_ENGINE",
+                    f"{field_name}.half_gap_by_joint keys must be non-empty joint names",
+                    f"{field_name}.half_gap_by_joint",
+                )
+            if joint_name not in matched_joints:
+                raise SpecRejected(
+                    "NAME_MISSING",
+                    f"{field_name}.half_gap_by_joint references unknown joint {joint_name!r}",
+                    f"{field_name}.half_gap_by_joint",
+                )
+            gap = _parse_non_negative_float(
+                raw_gap,
+                field_name=f"{field_name}.half_gap_by_joint.{joint_name}",
+            )
+            if gap > MAX_ACTUATOR_BACKLASH_RAD:
+                raise SpecRejected(
+                    "UNSUPPORTED_BY_ENGINE",
+                    f"{field_name}.half_gap_by_joint.{joint_name} must be <= "
+                    f"{MAX_ACTUATOR_BACKLASH_RAD} (got {gap})",
+                    f"{field_name}.half_gap_by_joint",
+                )
+            pairs.append((joint_name, gap))
+    return ActuatorBacklashSpec(
+        mode=mode,
+        half_gap_rad=half_gap_rad,
+        half_gap_range=half_gap_range,
+        half_gap_by_joint=tuple(pairs),
+    )
+
+
 def parse_scene_actuator_models(
     scene: dict[str, Any],
     *,
@@ -1624,6 +1759,12 @@ def parse_scene_actuator_models(
                     f"{prefix}.delay_steps",
                 )
 
+        backlash = _parse_backlash(
+            entry.get("backlash"),
+            field_name=f"{prefix}.backlash",
+            matched_joints=matched_for_model,
+        )
+
         if kind in {"ideal_pd", "dc_motor", "parametric_servo"}:
             if stiffness is None:
                 raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"{prefix}.stiffness is required for kind={kind!r}", f"{prefix}.stiffness")
@@ -1667,6 +1808,7 @@ def parse_scene_actuator_models(
                 torque_speed_curve=curve,
                 delay_steps=delay_steps,
                 delay_steps_range=delay_steps_range,
+                backlash=backlash,
             )
         )
 
@@ -1687,6 +1829,13 @@ def parse_actuator_dynamics_randomize(
     field_name: str,
 ) -> ActuatorDynamicsRandomizeSpec:
     """Validate ``actuator_dynamics_randomize`` params."""
+    unknown_keys = sorted(set(params) - _ALLOWED_ACTUATOR_DR_KEYS)
+    if unknown_keys:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} contains unsupported fields: {', '.join(unknown_keys)}",
+            f"{field_name}.{unknown_keys[0]}",
+        )
     if not model_names:
         raise SpecRejected(
             "UNSUPPORTED_BY_ENGINE",
@@ -1732,7 +1881,26 @@ def parse_actuator_dynamics_randomize(
     if params.get("delay_steps_range") is not None:
         delay_range = _parse_delay_int_pair(params["delay_steps_range"], field_name=f"{field_name}.delay_steps_range")
 
-    if not any(x is not None for x in (kp_range, kd_range, voltage_range, friction_range, delay_range)):
+    half_gap_range = None
+    if params.get("half_gap_range") is not None:
+        half_gap_range = validate_range_pair(
+            params["half_gap_range"],
+            field_name=f"{field_name}.half_gap_range",
+            non_negative=True,
+        )
+        if half_gap_range[1] > MAX_ACTUATOR_BACKLASH_RAD:
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"{field_name}.half_gap_range must satisfy 0 <= low <= high <= "
+                f"{MAX_ACTUATOR_BACKLASH_RAD} "
+                f"(got [{half_gap_range[0]}, {half_gap_range[1]}])",
+                f"{field_name}.half_gap_range",
+            )
+
+    if not any(
+        x is not None
+        for x in (kp_range, kd_range, voltage_range, friction_range, delay_range, half_gap_range)
+    ):
         raise SpecRejected(
             "UNSUPPORTED_BY_ENGINE",
             f"{field_name} requires at least one randomization range",
@@ -1746,4 +1914,5 @@ def parse_actuator_dynamics_randomize(
         voltage_range=voltage_range,
         friction_scale_range=friction_range,
         delay_steps_range=delay_range,
+        half_gap_range=half_gap_range,
     )

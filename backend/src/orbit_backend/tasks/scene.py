@@ -23,6 +23,7 @@ from orbit_backend.domain import DomainModel
 
 MAX_BOX_OBSTACLES = 8
 MAX_ACTUATOR_DELAY_STEPS = 16
+MAX_ACTUATOR_BACKLASH_RAD = 0.5
 ACTUATOR_MODEL_KINDS = ("xml", "ideal_pd", "dc_motor", "parametric_servo")
 ActuatorModelKind = Literal["xml", "ideal_pd", "dc_motor", "parametric_servo"]
 
@@ -266,6 +267,85 @@ def _validate_torque_speed_curve(raw: Any, *, field_name: str = "torque_speed_cu
     return points
 
 
+class SceneActuatorBacklash(DomainModel):
+    """Transmission backlash (deadband + hysteresis) configuration for an actuator model.
+
+    Units:
+    - ``half_gap_rad``: rad (finite, in [0, MAX_ACTUATOR_BACKLASH_RAD])
+    - ``half_gap_range``: optional [low, high] rad sampling range for per-episode DR
+    - ``half_gap_by_joint``: optional per-joint override map (joint name -> half gap rad)
+    - ``mode``: only ``"deadband_hysteresis"`` is supported
+    """
+
+    mode: Literal["deadband_hysteresis"] = "deadband_hysteresis"
+    half_gap_rad: float = 0.0
+    half_gap_range: list[float] | None = None
+    half_gap_by_joint: dict[str, float] | None = None
+
+    @field_validator("half_gap_rad")
+    @classmethod
+    def _valid_half_gap_rad(cls, value: float) -> float:
+        numeric = _validate_finite_float(
+            value, field_name="backlash.half_gap_rad", min_value=0.0
+        )
+        if numeric > MAX_ACTUATOR_BACKLASH_RAD:
+            raise ValueError(
+                f"backlash.half_gap_rad must be in [0, {MAX_ACTUATOR_BACKLASH_RAD}]"
+            )
+        return numeric
+
+    @field_validator("half_gap_range")
+    @classmethod
+    def _valid_half_gap_range(cls, value: list[float] | None) -> list[float] | None:
+        if value is None:
+            return None
+        if not isinstance(value, list) or len(value) != 2:
+            raise ValueError("backlash.half_gap_range must be a [low, high] pair")
+        low = _validate_finite_float(value[0], field_name="backlash.half_gap_range[0]", min_value=0.0)
+        high = _validate_finite_float(value[1], field_name="backlash.half_gap_range[1]", min_value=0.0)
+        if low > high:
+            raise ValueError("backlash.half_gap_range low must be <= high")
+        if high > MAX_ACTUATOR_BACKLASH_RAD:
+            raise ValueError(
+                f"backlash.half_gap_range must satisfy 0 <= low <= high <= {MAX_ACTUATOR_BACKLASH_RAD}"
+            )
+        return [low, high]
+
+    @field_validator("half_gap_by_joint")
+    @classmethod
+    def _valid_half_gap_by_joint(cls, value: dict[str, float] | None) -> dict[str, float] | None:
+        if value is None:
+            return None
+        if not isinstance(value, dict) or not value:
+            raise ValueError("backlash.half_gap_by_joint must be a non-empty object when set")
+        cleaned: dict[str, float] = {}
+        for joint_name, raw_gap in value.items():
+            if not isinstance(joint_name, str) or not joint_name.strip():
+                raise ValueError("backlash.half_gap_by_joint keys must be non-empty joint names")
+            gap = _validate_finite_float(
+                raw_gap,
+                field_name=f"backlash.half_gap_by_joint.{joint_name}",
+                min_value=0.0,
+            )
+            if gap > MAX_ACTUATOR_BACKLASH_RAD:
+                raise ValueError(
+                    f"backlash.half_gap_by_joint.{joint_name} must be in [0, {MAX_ACTUATOR_BACKLASH_RAD}]"
+                )
+            cleaned[joint_name] = gap
+        return cleaned
+
+    @model_validator(mode="after")
+    def _range_contains_initial_gap(self) -> SceneActuatorBacklash:
+        if self.half_gap_range is not None and self.half_gap_rad > 0.0:
+            lo, hi = self.half_gap_range
+            if not (lo <= self.half_gap_rad <= hi):
+                raise ValueError(
+                    f"backlash.half_gap_rad ({self.half_gap_rad}) must fall within "
+                    f"backlash.half_gap_range [{lo}, {hi}]"
+                )
+        return self
+
+
 class SceneActuatorModel(DomainModel):
     """Declarative physical actuator dynamics model for a group of controlled joints.
 
@@ -282,6 +362,7 @@ class SceneActuatorModel(DomainModel):
     - ``voltage_sag_resistance``: Ohm (>= 0)
     - ``torque_constant``: N*m/A (> 0)
     - ``delay_steps``, ``delay_steps_range``: control steps (integer in [0, 16])
+    - ``backlash``: optional deadband+hysteresis transmission gap configuration
     """
 
     name: str = Field(min_length=1, max_length=64)
@@ -307,6 +388,7 @@ class SceneActuatorModel(DomainModel):
     calibration: dict[str, Any] | None = None
     delay_steps: int = 0
     delay_steps_range: list[int] | None = None
+    backlash: SceneActuatorBacklash | None = None
 
     @field_validator("target_names_expr")
     @classmethod
@@ -447,6 +529,15 @@ class SceneActuatorModel(DomainModel):
                     "effort_limit or torque_speed_curve is required for actuator kind 'parametric_servo'"
                 )
         return self
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_backlash(self, handler: SerializerFunctionWrapHandler) -> Any:
+        # Backlash was added after existing actuator model tasks were hashed; omit the
+        # key when unset so legacy payloads and content_sha256 stay byte-identical.
+        data = handler(self)
+        if isinstance(data, dict) and data.get("backlash") is None:
+            data.pop("backlash", None)
+        return data
 
 
 def _finite_number(value: Any, *, field_name: str) -> float:

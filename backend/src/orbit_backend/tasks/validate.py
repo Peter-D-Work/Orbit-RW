@@ -17,7 +17,11 @@ from orbit_backend.domain import TaskComponentRef, TaskRevision
 from orbit_backend.mjcf.structure import Diagnostic
 from orbit_backend.tasks.action_clip import ActionClipError, parse_action_clip, resolve_action_clip
 from orbit_backend.tasks.plugins import PluginLoadError, load_plugin_ref
-from orbit_backend.tasks.scene import MAX_ACTUATOR_DELAY_STEPS
+from orbit_backend.tasks.scene import (
+    MAX_ACTUATOR_BACKLASH_RAD,
+    MAX_ACTUATOR_DELAY_STEPS,
+    SceneActuatorBacklash,
+)
 from orbit_backend.tasks.registry import (
     BuiltinComponent,
     ParamSpec,
@@ -45,6 +49,7 @@ _RANGE_PAIR_PARAMS: dict[tuple[str, str], bool] = {
     ("actuator_dynamics_randomize", "kd_scale_range"): True,
     ("actuator_dynamics_randomize", "voltage_range"): True,
     ("actuator_dynamics_randomize", "friction_scale_range"): True,
+    ("actuator_dynamics_randomize", "half_gap_range"): True,
 }
 _CLIP_COMPONENTS: frozenset[str] = frozenset({"joint_position", "joint_effort"})
 
@@ -747,6 +752,29 @@ def _validate_scene_actuator_models(
             else list(model.target_names_expr)
         )
         target_prefix = f"scene.actuator_models[{idx}]"
+        raw_backlash = (
+            model.get("backlash")
+            if isinstance(model, dict)
+            else getattr(model, "backlash", None)
+        )
+        backlash_overrides: dict[str, Any] = {}
+        if isinstance(raw_backlash, dict):
+            try:
+                parsed_backlash = SceneActuatorBacklash.model_validate(raw_backlash)
+            except Exception as exc:  # pydantic ValidationError
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code="invalid_actuator_backlash",
+                        message=f"invalid backlash configuration: {exc}",
+                        target=f"{target_prefix}.backlash",
+                    )
+                )
+            else:
+                backlash_overrides = dict(parsed_backlash.half_gap_by_joint or {})
+        elif raw_backlash is not None:
+            backlash_overrides = dict(getattr(raw_backlash, "half_gap_by_joint", None) or {})
+        model_matched_joints: set[str] = set()
         model_matched_any = False
         for expr_idx, expr in enumerate(exprs):
             try:
@@ -776,6 +804,7 @@ def _validate_scene_actuator_models(
                 )
                 continue
             model_matched_any = True
+            model_matched_joints.update(matched)
             for joint_name in matched:
                 prev = covered_by.get(joint_name)
                 if prev is not None:
@@ -792,6 +821,20 @@ def _validate_scene_actuator_models(
                     )
                 else:
                     covered_by[joint_name] = model_name
+        if backlash_overrides:
+            unknown_joints = sorted(set(backlash_overrides) - model_matched_joints)
+            if unknown_joints:
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code="actuator_model_unknown_backlash_joint",
+                        message=(
+                            f"backlash.half_gap_by_joint references unknown or unmatched "
+                            f"joint(s) {unknown_joints!r} for actuator model {model_name!r}"
+                        ),
+                        target=f"{target_prefix}.backlash.half_gap_by_joint",
+                    )
+                )
         if not model_matched_any and exprs:
             # Already emitted unmatched error per expr; nothing further needed.
             pass
@@ -855,6 +898,7 @@ def _validate_actuator_dynamics_randomize(
         "voltage_range",
         "friction_scale_range",
         "delay_steps_range",
+        "half_gap_range",
     )
     if not any(params.get(key) is not None for key in dr_keys):
         diagnostics.append(
@@ -864,7 +908,7 @@ def _validate_actuator_dynamics_randomize(
                 message=(
                     "actuator_dynamics_randomize requires at least one of "
                     "kp_scale_range, kd_scale_range, voltage_range, "
-                    "friction_scale_range, or delay_steps_range"
+                    "friction_scale_range, delay_steps_range, or half_gap_range"
                 ),
                 target=f"{target}.params",
             )
@@ -915,6 +959,45 @@ def _validate_actuator_dynamics_randomize(
                             f"{MAX_ACTUATOR_DELAY_STEPS} (got [{lo}, {hi}])"
                         ),
                         target=f"{target}.params.delay_steps_range",
+                    )
+                )
+
+    half_gap_range = params.get("half_gap_range")
+    if half_gap_range is not None:
+        if (
+            not isinstance(half_gap_range, list)
+            or len(half_gap_range) != 2
+            or any(
+                isinstance(v, bool) or not isinstance(v, (int, float))
+                for v in half_gap_range
+            )
+        ):
+            diagnostics.append(
+                ValidationItem(
+                    level="ERROR",
+                    code="invalid_range",
+                    message="half_gap_range must be a [low, high] pair of finite numbers",
+                    target=f"{target}.params.half_gap_range",
+                )
+            )
+        else:
+            low_gap, high_gap = float(half_gap_range[0]), float(half_gap_range[1])
+            if (
+                not (math.isfinite(low_gap) and math.isfinite(high_gap))
+                or low_gap < 0.0
+                or high_gap > MAX_ACTUATOR_BACKLASH_RAD
+                or low_gap > high_gap
+            ):
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code="invalid_range",
+                        message=(
+                            "half_gap_range must satisfy 0 <= low <= high <= "
+                            f"{MAX_ACTUATOR_BACKLASH_RAD} "
+                            f"(got [{low_gap}, {high_gap}])"
+                        ),
+                        target=f"{target}.params.half_gap_range",
                     )
                 )
 

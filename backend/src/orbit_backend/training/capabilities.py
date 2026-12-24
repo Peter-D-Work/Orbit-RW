@@ -18,6 +18,7 @@ from orbit_backend.envdiag.service import resolve_engine_root
 from orbit_backend.tasks.registry import BUILTIN_COMPONENTS, TASK_SECTIONS
 from orbit_backend.tasks.action_clip import ActionClipError, parse_action_clip, resolve_action_clip
 from orbit_backend.tasks.scene import (
+    MAX_ACTUATOR_BACKLASH_RAD,
     MAX_ACTUATOR_DELAY_STEPS,
     SceneActuatorModel,
     SceneTerrain,
@@ -55,6 +56,7 @@ _RANGE_PARAM_RULES: dict[tuple[str, str], bool] = {
     ("actuator_dynamics_randomize", "kd_scale_range"): True,
     ("actuator_dynamics_randomize", "voltage_range"): True,
     ("actuator_dynamics_randomize", "friction_scale_range"): True,
+    ("actuator_dynamics_randomize", "half_gap_range"): True,
 }
 _SCALE_PARAM_COMPONENTS: frozenset[str] = frozenset(
     {
@@ -830,6 +832,21 @@ def check_task_capabilities(
                     message="mjlab engine does not execute scene.actuator_models",
                     target="scene.actuator_models",
                 )
+            raw_models_for_backlash = scene["actuator_models"]
+            if (
+                isinstance(raw_models_for_backlash, list)
+                and any(
+                    isinstance(entry, dict) and entry.get("backlash") is not None
+                    for entry in raw_models_for_backlash
+                )
+                and "scene.actuator_models.backlash" not in caps.scene_supported
+                and "actuator_models.backlash" not in caps.scene_supported
+            ):
+                return CapabilityRejection(
+                    code="UNSUPPORTED_BY_ENGINE",
+                    message="mjlab engine does not execute scene.actuator_models.backlash",
+                    target="scene.actuator_models.backlash",
+                )
             rej = _check_scene_actuator_models(
                 scene["actuator_models"],
                 role_binding=task_snapshot.get("role_binding"),
@@ -1043,6 +1060,20 @@ def _check_scene_actuator_models(
                     ),
                     target="scene.actuator_models",
                 )
+            for idx, model in enumerate(parsed_models):
+                if model.backlash is None or not model.backlash.half_gap_by_joint:
+                    continue
+                model_joints = {j for j, owner in covered_by.items() if owner == model.name}
+                unknown_joints = sorted(set(model.backlash.half_gap_by_joint) - model_joints)
+                if unknown_joints:
+                    return CapabilityRejection(
+                        code="UNSUPPORTED_BY_ENGINE",
+                        message=(
+                            f"scene.actuator_models[{idx}].backlash.half_gap_by_joint references "
+                            f"unknown joint(s): {', '.join(unknown_joints)}"
+                        ),
+                        target=f"scene.actuator_models[{idx}].backlash.half_gap_by_joint",
+                    )
     return None
 
 
@@ -1086,6 +1117,7 @@ def _check_actuator_dynamics_randomize_params(
         "voltage_range",
         "friction_scale_range",
         "delay_steps_range",
+        "half_gap_range",
     )
     if not any(params.get(key) is not None for key in dr_keys):
         return CapabilityRejection(
@@ -1129,6 +1161,26 @@ def _check_actuator_dynamics_randomize_params(
                     f"0 <= min_lag <= max_lag <= {MAX_ACTUATOR_DELAY_STEPS}"
                 ),
                 target="actuator_dynamics_randomize.delay_steps_range",
+            )
+
+    raw_half_gap = params.get("half_gap_range")
+    if raw_half_gap is not None:
+        rej = _check_finite_range_pair(
+            raw_half_gap,
+            target="actuator_dynamics_randomize.half_gap_range",
+            non_negative=True,
+        )
+        if rej is not None:
+            return rej
+        low_gap, high_gap = float(raw_half_gap[0]), float(raw_half_gap[1])
+        if high_gap > MAX_ACTUATOR_BACKLASH_RAD:
+            return CapabilityRejection(
+                code="UNSUPPORTED_BY_ENGINE",
+                message=(
+                    "actuator_dynamics_randomize.half_gap_range must satisfy "
+                    f"0 <= low <= high <= {MAX_ACTUATOR_BACKLASH_RAD}"
+                ),
+                target="actuator_dynamics_randomize.half_gap_range",
             )
     return None
 

@@ -49,6 +49,7 @@
       "scene.randomization.robot_xy_range",
       "scene.randomization.gravity_z_range",
       "scene.actuator_models",
+      "scene.actuator_models.backlash",
       "scene.terrain"
     ],
     "max_box_obstacles": 8,

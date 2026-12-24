@@ -666,6 +666,8 @@ def _robot_entity_cfg(
     decimation: int = 4,
     extra_max_delay_by_model: dict[str, int] | None = None,
     global_extra_max_delay: int = 0,
+    extra_max_half_gap_by_model: dict[str, float] | None = None,
+    global_extra_max_half_gap: float = 0.0,
 ) -> EntityCfg:
     mjcf_path = spec.compiled_mjcf_path
     binding = _binding(spec.task_revision)
@@ -727,6 +729,8 @@ def _robot_entity_cfg(
             decimation=decimation,
             extra_max_delay_by_model=extra_max_delay_by_model,
             global_extra_max_delay=global_extra_max_delay,
+            extra_max_half_gap_by_model=extra_max_half_gap_by_model,
+            global_extra_max_half_gap=global_extra_max_half_gap,
         )
 
     return EntityCfg(
@@ -965,6 +969,8 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
     actuator_model_names = frozenset(m.name for m in actuator_models) if actuator_models else frozenset()
     extra_max_delay_by_model: dict[str, int] = {}
     global_extra_max_delay = 0
+    extra_max_half_gap_by_model: dict[str, float] = {}
+    global_extra_max_half_gap = 0.0
     base_body = str(binding.get("base_body") or "")
     root_body = catalog.root_body
 
@@ -1634,6 +1640,16 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                     )
                 else:
                     global_extra_max_delay = max(global_extra_max_delay, dr_spec.delay_steps_range[1])
+            if dr_spec.half_gap_range is not None:
+                if dr_spec.actuator_model_name is not None:
+                    prev_gap = extra_max_half_gap_by_model.get(dr_spec.actuator_model_name, 0.0)
+                    extra_max_half_gap_by_model[dr_spec.actuator_model_name] = max(
+                        prev_gap, dr_spec.half_gap_range[1]
+                    )
+                else:
+                    global_extra_max_half_gap = max(
+                        global_extra_max_half_gap, dr_spec.half_gap_range[1]
+                    )
             event_key = _unique_key(events, name, prefix="rand")
             events[event_key] = EventTermCfg(
                 func=actuator_dynamics_randomize,
@@ -1645,6 +1661,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                     "voltage_range": dr_spec.voltage_range,
                     "friction_scale_range": dr_spec.friction_scale_range,
                     "delay_steps_range": dr_spec.delay_steps_range,
+                    "half_gap_range": dr_spec.half_gap_range,
                     "entity_name": _ROBOT_ENTITY,
                 },
             )
@@ -1725,6 +1742,8 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
             decimation=decimation,
             extra_max_delay_by_model=extra_max_delay_by_model,
             global_extra_max_delay=global_extra_max_delay,
+            extra_max_half_gap_by_model=extra_max_half_gap_by_model,
+            global_extra_max_half_gap=global_extra_max_half_gap,
         )
     }
     obstacles = scene.get("obstacles") or []

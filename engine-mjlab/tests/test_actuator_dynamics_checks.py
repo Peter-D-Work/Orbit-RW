@@ -6,6 +6,7 @@ import pytest
 
 from orbit_engine_mjlab.smoke_spec import SpecRejected
 from orbit_engine_mjlab.translate_checks import (
+    MAX_ACTUATOR_BACKLASH_RAD,
     MAX_ACTUATOR_DELAY_STEPS,
     parse_actuator_dynamics_randomize,
     parse_scene_actuator_models,
@@ -80,12 +81,61 @@ def test_parse_scene_actuator_models_valid_parametric_and_calibration() -> None:
         _servo_entry(delay_steps=-1),
         _servo_entry(target_names_expr=["missing_joint"]),
         _servo_entry(backlash=0.01),
+        _servo_entry(backlash={"half_gap_rad": -0.01}),
+        _servo_entry(backlash={"half_gap_rad": MAX_ACTUATOR_BACKLASH_RAD + 0.01}),
+        _servo_entry(backlash={"half_gap_rad": float("nan")}),
+        _servo_entry(backlash={"half_gap_rad": float("inf")}),
+        _servo_entry(backlash={"half_gap_rad": True}),
+        _servo_entry(backlash={"mode": "unknown"}),
+        _servo_entry(backlash={"unknown_field": 0.01}),
+        _servo_entry(backlash={"half_gap_range": [0.05, 0.01]}),
+        _servo_entry(backlash={"half_gap_range": [-0.01, 0.05]}),
+        _servo_entry(backlash={"half_gap_range": [0.0, MAX_ACTUATOR_BACKLASH_RAD + 0.01]}),
+        _servo_entry(backlash={"half_gap_range": [0.01]}),
+        _servo_entry(backlash={"half_gap_rad": 0.2, "half_gap_range": [0.0, 0.1]}),
+        _servo_entry(backlash={"half_gap_by_joint": {}}),
+        _servo_entry(backlash={"half_gap_by_joint": {"missing_joint": 0.01}}),
+        _servo_entry(backlash={"half_gap_by_joint": {"hip": -0.01}}),
+        _servo_entry(backlash={"half_gap_by_joint": {"hip": MAX_ACTUATOR_BACKLASH_RAD + 0.01}}),
         _servo_entry(torque_speed_curve=[[2.0, 5.0], [1.0, 2.0]]),
     ],
 )
 def test_parse_scene_actuator_models_rejects_invalid(bad_entry: dict) -> None:
     with pytest.raises(SpecRejected):
         parse_scene_actuator_models({"actuator_models": [bad_entry]}, controlled_joints=["hip", "knee"])
+
+
+def test_parse_scene_actuator_models_accepts_backlash_alone_and_with_delay() -> None:
+    scene = {
+        "actuator_models": [
+            {
+                "name": "hip_xml",
+                "target_names_expr": ["hip"],
+                "kind": "xml",
+                "backlash": {"half_gap_rad": 0.03},
+            },
+            _servo_entry(
+                name="knee_servo",
+                target_names_expr=["knee"],
+                delay_steps=3,
+                backlash={
+                    "mode": "deadband_hysteresis",
+                    "half_gap_rad": 0.02,
+                    "half_gap_range": [0.0, 0.05],
+                    "half_gap_by_joint": {"knee": 0.04},
+                },
+            ),
+        ]
+    }
+    parsed = parse_scene_actuator_models(scene, controlled_joints=["hip", "knee"])
+    assert parsed is not None
+    assert parsed[0].backlash is not None
+    assert parsed[0].backlash.half_gap_rad == 0.03
+    assert parsed[0].backlash.half_gap_range is None
+    assert parsed[1].delay_steps == 3
+    assert parsed[1].backlash is not None
+    assert parsed[1].backlash.half_gap_range == (0.0, 0.05)
+    assert parsed[1].backlash.half_gap_by_joint == (("knee", 0.04),)
 
 
 def test_parse_scene_actuator_models_rejects_overlap_and_uncovered() -> None:
@@ -115,11 +165,13 @@ def test_parse_actuator_dynamics_randomize_valid_and_invalid() -> None:
             "voltage_range": [9.0, 12.6],
             "friction_scale_range": [0.5, 2.0],
             "delay_steps_range": [0, 5],
+            "half_gap_range": [0.0, 0.04],
         },
         model_names=frozenset({"servo_group"}),
         field_name="randomization.dr",
     )
     assert spec.delay_steps_range == (0, 5)
+    assert spec.half_gap_range == (0.0, 0.04)
 
     for bad_params in (
         {},
@@ -128,6 +180,12 @@ def test_parse_actuator_dynamics_randomize_valid_and_invalid() -> None:
         {"voltage_range": [-1.0, 12.0]},
         {"delay_steps_range": [3, 1]},
         {"delay_steps_range": [0, MAX_ACTUATOR_DELAY_STEPS + 1]},
+        {"half_gap_range": [0.05, 0.01]},
+        {"half_gap_range": [-0.01, 0.05]},
+        {"half_gap_range": [0.0, MAX_ACTUATOR_BACKLASH_RAD + 0.01]},
+        {"half_gap_range": [0.0, float("inf")]},
+        {"half_gap_range": [0.01]},
+        {"unknown_range_key": [0.0, 0.1]},
     ):
         with pytest.raises(SpecRejected):
             parse_actuator_dynamics_randomize(

@@ -59,6 +59,7 @@ def test_load_default_capabilities_matches_translator() -> None:
             "scene.randomization.robot_xy_range",
             "scene.randomization.gravity_z_range",
             "scene.actuator_models",
+            "scene.actuator_models.backlash",
             "scene.terrain",
         }
     )
