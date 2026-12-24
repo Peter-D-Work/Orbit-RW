@@ -305,7 +305,6 @@ describe("sceneDraft lossless round-trip and validation", () => {
     const backlash = {
       mode: "deadband_hysteresis",
       half_gap_rad: 0.02,
-      half_gap_range: [0.0, 0.05],
       half_gap_by_joint: { hip: 0.01, knee: 0.03 },
     };
     const actuatorModels = [
