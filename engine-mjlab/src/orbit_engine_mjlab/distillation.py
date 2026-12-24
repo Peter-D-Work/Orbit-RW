@@ -11,6 +11,7 @@ import os
 import statistics
 import time
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -21,11 +22,21 @@ from mjlab.utils.torch import configure_torch_backends
 from tensordict import TensorDict
 
 from orbit_engine_mjlab.distillation_config import (
+    BALANCING_HYPERPARAMETER_KEYS,
+    DEFAULT_MAX_OVERSAMPLE_RATIO,
+    effective_distillation_settings,
+    DEFAULT_MIN_EXPERT_SAMPLES,
+    check_distillation_expert_ids,
     field_layouts_from_terms,
     resolve_teacher_normalization,
     split_vector_fields,
     student_ppo_algorithm,
     validate_distillation_config,
+)
+from orbit_engine_mjlab.distillation_reduction_torch import (
+    DistillOptimizer,
+    reduce_per_expert,
+    sanitize_for_loss,
 )
 from orbit_engine_mjlab.expert_rules import reject_post_norm_for_internal_normalization
 from orbit_engine_mjlab.expert_rules_torch import (
@@ -174,6 +185,99 @@ def _gaussian_kl(student_mean: torch.Tensor, student_std: torch.Tensor, teacher_
     return kl.mean(dim=-1)
 
 
+@dataclass
+class _BalancingRuntime:
+    """Resolved PET-153 settings for one run. ``None`` means the original code path."""
+
+    expert_ids: tuple[str, ...]
+    mode: str
+    min_samples: int
+    max_ratio: float
+    bc_weights: torch.Tensor
+    distill_weights: torch.Tensor
+    explicit_weights: bool
+    distill_opt: DistillOptimizer | None
+    updates_per_iteration: int | None
+
+    @property
+    def legacy_loss(self) -> bool:
+        """global_mean without per-expert weights on the shared optimizer is the original math."""
+        return self.mode == "global_mean" and not self.explicit_weights and self.distill_opt is None
+
+
+def _distill_updates_for_minibatch(index: int, total_updates: int, num_minibatches: int) -> int:
+    """Spread ``total_updates`` distill steps evenly over the mini-batches of one iteration.
+
+    Uses round-half-up cumulative counts, c(i) = floor((2 i u + M) / (2 M)), so the counts
+    telescope to exactly ``total_updates`` and a single update lands mid-iteration instead
+    of on the last mini-batch.
+    """
+    m = num_minibatches
+    u = total_updates
+    return (2 * (index + 1) * u + m) // (2 * m) - (2 * index * u + m) // (2 * m)
+
+
+def _build_balancing_runtime(
+    hyperparameters: dict[str, Any],
+    expert_ids: list[str],
+    *,
+    alg: Any,
+    device: str,
+    max_iterations: int,
+) -> _BalancingRuntime | None:
+    if not any(key in hyperparameters for key in BALANCING_HYPERPARAMETER_KEYS):
+        return None
+    expert_weights = dict(hyperparameters.get("expert_weights") or {})
+    balancing = dict(hyperparameters.get("sample_balancing") or {})
+    optimizer_cfg = dict(hyperparameters.get("distill_optimizer") or {})
+    bc = [float(dict(expert_weights.get(item) or {}).get("bc_weight", 1.0)) for item in expert_ids]
+    distill = [float(dict(expert_weights.get(item) or {}).get("distill_weight", 1.0)) for item in expert_ids]
+    distill_opt = None
+    updates = None
+    if optimizer_cfg.get("mode", "shared") == "decoupled":
+        per_iteration_minibatches = int(alg.num_learning_epochs) * int(alg.num_mini_batches)
+        updates = int(optimizer_cfg.get("updates_per_iteration", per_iteration_minibatches))
+        distill_opt = DistillOptimizer(
+            alg.actor,
+            optimizer_cfg,
+            total_steps=int(max_iterations) * updates,
+            fallback_max_grad_norm=float(alg.max_grad_norm),
+        )
+    return _BalancingRuntime(
+        expert_ids=tuple(expert_ids),
+        mode=str(balancing.get("mode", "global_mean")),
+        min_samples=int(balancing.get("min_expert_samples_per_minibatch", DEFAULT_MIN_EXPERT_SAMPLES)),
+        max_ratio=float(balancing.get("max_oversample_ratio", DEFAULT_MAX_OVERSAMPLE_RATIO)),
+        bc_weights=torch.tensor(bc, dtype=torch.float32, device=device),
+        distill_weights=torch.tensor(distill, dtype=torch.float32, device=device),
+        explicit_weights="expert_weights" in hyperparameters,
+        distill_opt=distill_opt,
+        updates_per_iteration=updates,
+    )
+
+
+def _per_sample_supervised_losses(
+    student_mean: torch.Tensor,
+    student_std: torch.Tensor,
+    teacher_action: torch.Tensor,
+    teacher_mean: torch.Tensor,
+    teacher_std: torch.Tensor,
+    supervised: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-sample BC and distillation losses, finite on every row, no host sync."""
+    s_mean, s_std, t_action, t_mean, t_std = sanitize_for_loss(
+        supervised,
+        student_mean,
+        student_std,
+        teacher_action,
+        teacher_mean,
+        teacher_std,
+        fill=(0.0, 1.0, 0.0, 0.0, 1.0),
+    )
+    bc = (s_mean - t_action).pow(2).mean(dim=-1)
+    return bc, _gaussian_kl(s_mean, s_std, t_mean, t_std)
+
+
 def _combined_update(
     alg: Any,
     distill_coef: float,
@@ -183,7 +287,9 @@ def _combined_update(
     teacher_mean: torch.Tensor,
     teacher_std: torch.Tensor,
     supervise_mask: torch.Tensor,
-) -> dict[str, float]:
+    expert_idx: torch.Tensor | None = None,
+    balancing: _BalancingRuntime | None = None,
+) -> dict[str, Any]:
     storage = alg.storage
     batch_size = storage.num_envs * storage.num_transitions_per_env
     mini_batch_size = batch_size // alg.num_mini_batches
@@ -198,6 +304,22 @@ def _combined_update(
     teacher_mean_flat = teacher_mean.flatten(0, 1)
     teacher_std_flat = teacher_std.flatten(0, 1)
     supervise_flat = supervise_mask.flatten(0, 1)
+    expert_idx_flat = expert_idx.flatten(0, 1) if expert_idx is not None else None
+    num_experts = len(balancing.expert_ids) if balancing is not None else 0
+    if balancing is not None and expert_idx_flat is None:
+        raise ValueError("expert_idx is required when balancing settings are configured")
+    # Device-side accumulators for per-expert diagnostics: no host sync inside the loop.
+    acc_bc_sum = acc_bc_count = acc_distill_sum = acc_distill_count = None
+    if balancing is not None:
+        zeros = torch.zeros(num_experts, dtype=torch.float32, device=alg.device)
+        acc_bc_sum, acc_bc_count = zeros.clone(), zeros.clone()
+        acc_distill_sum, acc_distill_count = zeros.clone(), zeros.clone()
+    distill_lr = None
+    distill_updates = 0
+    acc_loss_bc = acc_loss_distill = None
+    if balancing is not None and not balancing.legacy_loss:
+        acc_loss_bc = torch.zeros((), dtype=torch.float32, device=alg.device)
+        acc_loss_distill = torch.zeros((), dtype=torch.float32, device=alg.device)
 
     mean_value_loss = 0.0
     mean_surrogate_loss = 0.0
@@ -207,6 +329,8 @@ def _combined_update(
     mean_bc = 0.0
     updates = 0
 
+    minibatch_counter = 0
+    total_minibatches = int(alg.num_learning_epochs) * int(alg.num_mini_batches)
     for _epoch in range(alg.num_learning_epochs):
         indices = torch.randperm(alg.num_mini_batches * mini_batch_size, device=alg.device)
         for i in range(alg.num_mini_batches):
@@ -258,43 +382,147 @@ def _combined_update(
             batch_teacher_action = teacher_action_flat[batch_idx]
             batch_teacher_mean = teacher_mean_flat[batch_idx]
             batch_teacher_std = teacher_std_flat[batch_idx]
-            if bool(batch_mask.any()):
-                bc_loss = torch.mean((student_mean[batch_mask] - batch_teacher_action[batch_mask]).pow(2))
-                distill_loss = _gaussian_kl(
-                    student_mean[batch_mask],
-                    student_std[batch_mask],
-                    batch_teacher_mean[batch_mask],
-                    batch_teacher_std[batch_mask],
-                ).mean()
-            else:
-                bc_loss = student_mean.new_zeros(())
-                distill_loss = student_mean.new_zeros(())
+            batch_expert = expert_idx_flat[batch_idx].reshape(-1) if expert_idx_flat is not None else None
 
-            loss = ppo_loss + distill_coef * distill_loss + bc_coef * bc_loss
-            alg.optimizer.zero_grad()
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(alg.actor.parameters(), alg.max_grad_norm)
-            torch.nn.utils.clip_grad_norm_(alg.critic.parameters(), alg.max_grad_norm)
-            alg.optimizer.step()
+            if balancing is None or balancing.legacy_loss:
+                if bool(batch_mask.any()):
+                    bc_loss = torch.mean((student_mean[batch_mask] - batch_teacher_action[batch_mask]).pow(2))
+                    distill_loss = _gaussian_kl(
+                        student_mean[batch_mask],
+                        student_std[batch_mask],
+                        batch_teacher_mean[batch_mask],
+                        batch_teacher_std[batch_mask],
+                    ).mean()
+                else:
+                    bc_loss = student_mean.new_zeros(())
+                    distill_loss = student_mean.new_zeros(())
+
+                loss = ppo_loss + distill_coef * distill_loss + bc_coef * bc_loss
+                alg.optimizer.zero_grad()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(alg.actor.parameters(), alg.max_grad_norm)
+                torch.nn.utils.clip_grad_norm_(alg.critic.parameters(), alg.max_grad_norm)
+                alg.optimizer.step()
+                distill_updates += 1
+                mean_distill += float(distill_loss.item())
+                mean_bc += float(bc_loss.item())
+                if balancing is not None:
+                    # Diagnostics only. The training math above is the unchanged original path.
+                    with torch.no_grad():
+                        bc_ps, kl_ps = _per_sample_supervised_losses(
+                            student_mean.detach(),
+                            student_std.detach(),
+                            batch_teacher_action,
+                            batch_teacher_mean,
+                            batch_teacher_std,
+                            batch_mask,
+                        )
+                        for per_sample, sums_acc, count_acc in (
+                            (bc_ps, acc_bc_sum, acc_bc_count),
+                            (kl_ps, acc_distill_sum, acc_distill_count),
+                        ):
+                            reduction = reduce_per_expert(
+                                per_sample, batch_expert, batch_mask, num_experts=num_experts,
+                                weights=balancing.bc_weights, mode="global_mean",
+                            )
+                            sums_acc += reduction.sums
+                            count_acc += reduction.counts
+            else:
+                assert batch_expert is not None
+
+                def supervised_reductions(mean_t: torch.Tensor, std_t: torch.Tensor):
+                    bc_ps, kl_ps = _per_sample_supervised_losses(
+                        mean_t, std_t, batch_teacher_action, batch_teacher_mean, batch_teacher_std, batch_mask
+                    )
+                    common = dict(
+                        num_experts=num_experts,
+                        mode=balancing.mode,
+                        min_expert_samples=balancing.min_samples,
+                        max_oversample_ratio=balancing.max_ratio,
+                    )
+                    bc_red = reduce_per_expert(
+                        bc_ps, batch_expert, batch_mask, weights=balancing.bc_weights, **common
+                    )
+                    kl_red = reduce_per_expert(
+                        kl_ps, batch_expert, batch_mask, weights=balancing.distill_weights, **common
+                    )
+                    return bc_red, kl_red
+
+                def record(bc_red: Any, kl_red: Any) -> None:
+                    acc_bc_sum.add_(bc_red.sums.detach())
+                    acc_bc_count.add_(bc_red.counts.detach())
+                    acc_distill_sum.add_(kl_red.sums.detach())
+                    acc_distill_count.add_(kl_red.counts.detach())
+                    acc_loss_bc.add_(bc_red.loss.detach())
+                    acc_loss_distill.add_(kl_red.loss.detach())
+
+                if balancing.distill_opt is None:
+                    # Shared optimizer: one combined step, PPO adaptive-KL learning rate applies.
+                    bc_red, kl_red = supervised_reductions(student_mean, student_std)
+                    loss = ppo_loss + distill_coef * kl_red.loss + bc_coef * bc_red.loss
+                    alg.optimizer.zero_grad()
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(alg.actor.parameters(), alg.max_grad_norm)
+                    torch.nn.utils.clip_grad_norm_(alg.critic.parameters(), alg.max_grad_norm)
+                    alg.optimizer.step()
+                    record(bc_red, kl_red)
+                    distill_updates += 1
+                else:
+                    # Decoupled: the PPO step uses only the PPO loss and alg.optimizer, then
+                    # independent BC/distillation steps run on the actor with their own Adam.
+                    alg.optimizer.zero_grad()
+                    ppo_loss.backward()
+                    torch.nn.utils.clip_grad_norm_(alg.actor.parameters(), alg.max_grad_norm)
+                    torch.nn.utils.clip_grad_norm_(alg.critic.parameters(), alg.max_grad_norm)
+                    alg.optimizer.step()
+                    for _ in range(
+                        _distill_updates_for_minibatch(
+                            minibatch_counter, balancing.updates_per_iteration, total_minibatches
+                        )
+                    ):
+                        alg.actor(batch_obs, stochastic_output=True)
+                        params_now = alg.actor.output_distribution_params
+                        bc_red, kl_red = supervised_reductions(params_now[0], params_now[1])
+                        distill_loss_total = distill_coef * kl_red.loss + bc_coef * bc_red.loss
+                        distill_lr = balancing.distill_opt.step(distill_loss_total)
+                        record(bc_red, kl_red)
+                        distill_updates += 1
+            minibatch_counter += 1
 
             mean_value_loss += float(value_loss.item())
             mean_surrogate_loss += float(surrogate_loss.item())
             mean_entropy += float(entropy.mean().item())
             mean_ppo += float(ppo_loss.item())
-            mean_distill += float(distill_loss.item())
-            mean_bc += float(bc_loss.item())
             updates += 1
 
     storage.clear()
     denom = float(updates or 1)
-    return {
+    result: dict[str, Any] = {
         "value": mean_value_loss / denom,
         "surrogate": mean_surrogate_loss / denom,
         "entropy": mean_entropy / denom,
         "ppo_loss": mean_ppo / denom,
-        "distill_loss": mean_distill / denom,
-        "bc_loss": mean_bc / denom,
     }
+    distill_denom = float(distill_updates or 1)
+    if acc_loss_bc is not None:
+        result["distill_loss"] = float(acc_loss_distill.item()) / distill_denom
+        result["bc_loss"] = float(acc_loss_bc.item()) / distill_denom
+    else:
+        result["distill_loss"] = mean_distill / distill_denom
+        result["bc_loss"] = mean_bc / distill_denom
+    if balancing is not None:
+        # One host read per iteration for the diagnostics.
+        bc_per_expert = (acc_bc_sum / acc_bc_count.clamp_min(1.0)).tolist()
+        distill_per_expert = (acc_distill_sum / acc_distill_count.clamp_min(1.0)).tolist()
+        result["per_expert_bc_loss"] = {
+            expert_id: float(bc_per_expert[i]) for i, expert_id in enumerate(balancing.expert_ids)
+        }
+        result["per_expert_distill_loss"] = {
+            expert_id: float(distill_per_expert[i]) for i, expert_id in enumerate(balancing.expert_ids)
+        }
+        result["ppo_lr"] = float(alg.learning_rate)
+        result["distill_lr"] = float(distill_lr) if distill_lr is not None else float(alg.learning_rate)
+    return result
 
 
 def _update_episode_metrics(
@@ -471,6 +699,7 @@ def run_distillation(
         raise SpecRejected("DISTILLATION_TEACHERS_REQUIRED", "distillation requires at least two frozen teachers", "teachers")
     if not isinstance(expert_rule_config, dict):
         raise SpecRejected("EXPERT_RULE_INVALID_CONFIG", "expert_rule_config is required for distillation", "expert_rule_config")
+    check_distillation_expert_ids(resolved, [str(item.get("expert_id") or "") for item in teachers])
 
     configure_torch_backends()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -491,6 +720,9 @@ def run_distillation(
     manifest["algorithm_profile"]["algorithm"] = "distillation"
     manifest["algorithm_profile"]["hyperparameters"]["distill_coef"] = distill_coef
     manifest["algorithm_profile"]["hyperparameters"]["bc_coef"] = bc_coef
+    for key in BALANCING_HYPERPARAMETER_KEYS:
+        if key in resolved["hyperparameters"]:
+            manifest["algorithm_profile"]["hyperparameters"][key] = resolved["hyperparameters"][key]
     _atomic_write_json(run_manifest_path, manifest)
 
     teacher_hashes_before: dict[str, str] = {}
@@ -644,6 +876,26 @@ def run_distillation(
                 "teacher observation dimension does not match the artifact contract",
                 f"teachers.{teacher['expert_id']}.observation_contract.declared_dimension",
             )
+    try:
+        balancing = _build_balancing_runtime(
+            resolved["hyperparameters"],
+            list(vector_rules.expert_ids),
+            alg=runner.alg,
+            device=device,
+            max_iterations=int(max_iterations),
+        )
+    except Exception:
+        env.close()
+        raise
+    effective_settings: dict[str, Any] = {}
+    if balancing is not None:
+        effective_settings = effective_distillation_settings(
+            resolved["hyperparameters"],
+            default_updates_per_iteration=int(runner.alg.num_learning_epochs) * int(runner.alg.num_mini_batches),
+            default_max_grad_norm=float(runner.alg.max_grad_norm),
+        )
+        manifest["distillation_effective_settings"] = effective_settings
+        _atomic_write_json(run_manifest_path, manifest)
     runner.alg.train_mode()
     vector_rules.enable_cuda_graph(obs)
     last_coverage = {str(item["expert_id"]): 0.0 for item in loaded_teachers}
@@ -723,6 +975,8 @@ def run_distillation(
                 teacher_mean=buf_mean,
                 teacher_std=buf_std,
                 supervise_mask=buf_mask,
+                expert_idx=buf_expert_idx,
+                balancing=balancing,
             )
             runner.current_learning_iteration = iteration
             # One host sync per iteration: rule errors and mask coverage. A rule error raised
@@ -748,7 +1002,17 @@ def run_distillation(
                 "bc_loss": loss_dict["bc_loss"],
                 "mask_coverage": last_coverage,
             }
+            if balancing is not None:
+                # Additive PET-153 diagnostics. Only present when a balancing or optimizer field is configured.
+                for key in ("per_expert_bc_loss", "per_expert_distill_loss", "ppo_lr", "distill_lr"):
+                    row[key] = loss_dict[key]
             if not all(math.isfinite(float(row[key])) for key in ("reward", "episode_length", "fps", "ppo_loss", "distill_loss", "bc_loss")):
+                finite = False
+            if balancing is not None and not all(
+                math.isfinite(float(value))
+                for key in ("per_expert_bc_loss", "per_expert_distill_loss")
+                for value in row[key].values()
+            ):
                 finite = False
             _append_metrics(metrics_path, row)
             if save_interval and (iteration + 1) % int(save_interval) == 0:
@@ -811,6 +1075,8 @@ def run_distillation(
             "after": teacher_hashes_after,
         },
     }
+    if effective_settings:
+        lineage["effective_settings"] = effective_settings
     if warm_start_report is not None:
         lineage["warm_start"] = warm_start_report
     _atomic_write_json(output_dir / "distillation_lineage.json", lineage)

@@ -1,0 +1,1814 @@
+[
+  {
+    "id": "none",
+    "hyperparameters": {},
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "weights_both",
+    "hyperparameters": {
+      "expert_weights": {
+        "expert_a": {
+          "bc_weight": 2.0,
+          "distill_weight": 0.5
+        }
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "weights_partial",
+    "hyperparameters": {
+      "expert_weights": {
+        "expert_a": {
+          "bc_weight": 3
+        }
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "weights_empty_entry",
+    "hyperparameters": {
+      "expert_weights": {
+        "expert_a": {}
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "weights_empty_object",
+    "hyperparameters": {
+      "expert_weights": {}
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "weights_zero",
+    "hyperparameters": {
+      "expert_weights": {
+        "expert_a": {
+          "bc_weight": 0,
+          "distill_weight": 0.0
+        }
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "weights_at_max",
+    "hyperparameters": {
+      "expert_weights": {
+        "expert_a": {
+          "bc_weight": 1000000.0
+        }
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "weights_all_experts",
+    "hyperparameters": {
+      "expert_weights": {
+        "expert_a": {
+          "bc_weight": 1
+        },
+        "expert_b": {
+          "bc_weight": 4
+        }
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "balancing_mode_global_mean",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "global_mean"
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "balancing_mode_per_expert_mean",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "per_expert_mean"
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "balancing_mode_balanced_oversample",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "balanced_oversample"
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "balancing_empty",
+    "hyperparameters": {
+      "sample_balancing": {}
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "balancing_oversample_full",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "balanced_oversample",
+        "min_expert_samples_per_minibatch": 8,
+        "max_oversample_ratio": 4.0
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "balancing_oversample_int_ratio",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "balanced_oversample",
+        "max_oversample_ratio": 4
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "balancing_oversample_ratio_one",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "balanced_oversample",
+        "max_oversample_ratio": 1.0
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "balancing_oversample_ratio_max",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "balanced_oversample",
+        "max_oversample_ratio": 1000000.0
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "balancing_oversample_min_max",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "balanced_oversample",
+        "min_expert_samples_per_minibatch": 1000000
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "optimizer_shared",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "shared"
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "optimizer_empty",
+    "hyperparameters": {
+      "distill_optimizer": {}
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "optimizer_decoupled_min",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "optimizer_decoupled_lr_int_one",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 1
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "optimizer_decoupled_full_cosine",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "lr_schedule": "cosine",
+        "min_learning_rate": 1e-05,
+        "weight_decay": 0.01,
+        "max_grad_norm": 0.5,
+        "updates_per_iteration": 4
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "optimizer_decoupled_linear_min_equal",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "lr_schedule": "linear",
+        "min_learning_rate": 0.001
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "optimizer_decoupled_min_zero",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "lr_schedule": "linear",
+        "min_learning_rate": 0
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "optimizer_decoupled_constant",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "lr_schedule": "constant"
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "optimizer_extreme_bounds",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 1.0,
+        "weight_decay": 1.0,
+        "max_grad_norm": 1000000.0,
+        "updates_per_iteration": 10000
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "optimizer_tiny_values",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 1e-300,
+        "max_grad_norm": 1e-300
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "optimizer_weight_decay_zero",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "weight_decay": 0
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "combined_all_three",
+    "hyperparameters": {
+      "expert_weights": {
+        "expert_b": {
+          "bc_weight": 5
+        }
+      },
+      "sample_balancing": {
+        "mode": "balanced_oversample",
+        "max_oversample_ratio": 8
+      },
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.0001,
+        "lr_schedule": "linear"
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": true
+  },
+  {
+    "id": "weights_over_max",
+    "hyperparameters": {
+      "expert_weights": {
+        "expert_a": {
+          "bc_weight": 1000001
+        }
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "weights_negative",
+    "hyperparameters": {
+      "expert_weights": {
+        "expert_a": {
+          "bc_weight": -0.1
+        }
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "weights_distill_negative",
+    "hyperparameters": {
+      "expert_weights": {
+        "expert_a": {
+          "distill_weight": -1
+        }
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "weights_nan",
+    "hyperparameters": {
+      "expert_weights": {
+        "expert_a": {
+          "bc_weight": NaN
+        }
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "weights_inf",
+    "hyperparameters": {
+      "expert_weights": {
+        "expert_a": {
+          "bc_weight": Infinity
+        }
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "weights_neg_inf",
+    "hyperparameters": {
+      "expert_weights": {
+        "expert_a": {
+          "bc_weight": -Infinity
+        }
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "weights_huge_int",
+    "hyperparameters": {
+      "expert_weights": {
+        "expert_a": {
+          "bc_weight": 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+        }
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "weights_bool",
+    "hyperparameters": {
+      "expert_weights": {
+        "expert_a": {
+          "bc_weight": true
+        }
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "weights_numeric_string",
+    "hyperparameters": {
+      "expert_weights": {
+        "expert_a": {
+          "bc_weight": "1.0"
+        }
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "weights_null",
+    "hyperparameters": {
+      "expert_weights": {
+        "expert_a": {
+          "bc_weight": null
+        }
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "weights_unknown_field",
+    "hyperparameters": {
+      "expert_weights": {
+        "expert_a": {
+          "weight": 1.0
+        }
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "weights_entry_number",
+    "hyperparameters": {
+      "expert_weights": {
+        "expert_a": 1.0
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "weights_entry_list",
+    "hyperparameters": {
+      "expert_weights": {
+        "expert_a": []
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "weights_entry_null",
+    "hyperparameters": {
+      "expert_weights": {
+        "expert_a": null
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "weights_not_object",
+    "hyperparameters": {
+      "expert_weights": [
+        {
+          "expert_id": "expert_a"
+        }
+      ]
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "weights_null_object",
+    "hyperparameters": {
+      "expert_weights": null
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "weights_unknown_expert",
+    "hyperparameters": {
+      "expert_weights": {
+        "expert_z": {
+          "bc_weight": 1
+        }
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "weights_padded_key",
+    "hyperparameters": {
+      "expert_weights": {
+        " expert_a": {
+          "bc_weight": 1
+        }
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "weights_trailing_space_key",
+    "hyperparameters": {
+      "expert_weights": {
+        "expert_a ": {
+          "bc_weight": 1
+        }
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "weights_empty_key",
+    "hyperparameters": {
+      "expert_weights": {
+        "": {
+          "bc_weight": 1
+        }
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "weights_case_mismatch",
+    "hyperparameters": {
+      "expert_weights": {
+        "Expert_A": {
+          "bc_weight": 1
+        }
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_mode_invalid",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "oversample"
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_mode_case",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "Global_Mean"
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_mode_list",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": [
+          "global_mean"
+        ]
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_mode_null",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": null
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_unknown_key",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "global_mean",
+        "seed": 1
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_not_object",
+    "hyperparameters": {
+      "sample_balancing": "per_expert_mean"
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_list",
+    "hyperparameters": {
+      "sample_balancing": []
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_null",
+    "hyperparameters": {
+      "sample_balancing": null
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_min_samples_zero",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "balanced_oversample",
+        "min_expert_samples_per_minibatch": 0
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_min_samples_float",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "balanced_oversample",
+        "min_expert_samples_per_minibatch": 1.5
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_min_samples_string",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "balanced_oversample",
+        "min_expert_samples_per_minibatch": "2"
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_min_samples_bool",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "balanced_oversample",
+        "min_expert_samples_per_minibatch": true
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_min_samples_negative",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "balanced_oversample",
+        "min_expert_samples_per_minibatch": -1
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_min_samples_over_max",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "balanced_oversample",
+        "min_expert_samples_per_minibatch": 1000001
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_min_samples_nan",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "balanced_oversample",
+        "min_expert_samples_per_minibatch": NaN
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_min_samples_huge_int",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "balanced_oversample",
+        "min_expert_samples_per_minibatch": 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_min_samples_null",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "balanced_oversample",
+        "min_expert_samples_per_minibatch": null
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_ratio_below_one",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "balanced_oversample",
+        "max_oversample_ratio": 0.5
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_ratio_zero",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "balanced_oversample",
+        "max_oversample_ratio": 0
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_ratio_negative",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "balanced_oversample",
+        "max_oversample_ratio": -2.0
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_ratio_nan",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "balanced_oversample",
+        "max_oversample_ratio": NaN
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_ratio_inf",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "balanced_oversample",
+        "max_oversample_ratio": Infinity
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_ratio_bool",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "balanced_oversample",
+        "max_oversample_ratio": true
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_ratio_string",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "balanced_oversample",
+        "max_oversample_ratio": "4"
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_ratio_over_max",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "balanced_oversample",
+        "max_oversample_ratio": 10000000.0
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_ratio_huge_int",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "balanced_oversample",
+        "max_oversample_ratio": 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_ratio_null",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "balanced_oversample",
+        "max_oversample_ratio": null
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_min_samples_without_oversample",
+    "hyperparameters": {
+      "sample_balancing": {
+        "mode": "per_expert_mean",
+        "min_expert_samples_per_minibatch": 2
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "balancing_ratio_without_oversample",
+    "hyperparameters": {
+      "sample_balancing": {
+        "max_oversample_ratio": 2.0
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_mode_invalid",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "separate"
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_mode_list",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": []
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_unknown_key",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "momentum": 0.9
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_not_object",
+    "hyperparameters": {
+      "distill_optimizer": "decoupled"
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_null",
+    "hyperparameters": {
+      "distill_optimizer": null
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_shared_with_lr",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "shared",
+        "learning_rate": 0.001
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_default_mode_with_lr",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "learning_rate": 0.001
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_decoupled_without_lr",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled"
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_lr_zero",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_lr_negative",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": -0.001
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_lr_nan",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": NaN
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_lr_inf",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": Infinity
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_lr_bool",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": true
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_lr_string",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": "0.001"
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_lr_over_max",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 1.5
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_lr_huge_int",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_lr_null",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": null
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_schedule_invalid",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "lr_schedule": "exponential"
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_schedule_list",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "lr_schedule": []
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_min_lr_above_lr",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "lr_schedule": "cosine",
+        "min_learning_rate": 0.002
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_min_lr_negative",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "lr_schedule": "cosine",
+        "min_learning_rate": -1e-05
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_min_lr_nan",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "lr_schedule": "cosine",
+        "min_learning_rate": NaN
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_min_lr_bool",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "lr_schedule": "cosine",
+        "min_learning_rate": false
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_min_lr_constant_schedule",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "min_learning_rate": 1e-05
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_weight_decay_negative",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "weight_decay": -0.1
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_weight_decay_over_max",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "weight_decay": 1.5
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_weight_decay_nan",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "weight_decay": NaN
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_weight_decay_bool",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "weight_decay": false
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_weight_decay_string",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "weight_decay": "0"
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_weight_decay_null",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "weight_decay": null
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_max_grad_norm_zero",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "max_grad_norm": 0
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_max_grad_norm_negative",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "max_grad_norm": -1.0
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_max_grad_norm_inf",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "max_grad_norm": Infinity
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_max_grad_norm_nan",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "max_grad_norm": NaN
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_max_grad_norm_bool",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "max_grad_norm": true
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_max_grad_norm_over_max",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "max_grad_norm": 10000000.0
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_max_grad_norm_string",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "max_grad_norm": "1"
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_max_grad_norm_null",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "max_grad_norm": null
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_updates_zero",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "updates_per_iteration": 0
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_updates_negative",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "updates_per_iteration": -1
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_updates_float",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "updates_per_iteration": 2.0
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_updates_bool",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "updates_per_iteration": true
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_updates_over_max",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "updates_per_iteration": 10001
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_updates_string",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "updates_per_iteration": "2"
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_updates_huge_int",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "updates_per_iteration": 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "optimizer_updates_null",
+    "hyperparameters": {
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.001,
+        "updates_per_iteration": null
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  },
+  {
+    "id": "combined_one_bad",
+    "hyperparameters": {
+      "expert_weights": {
+        "expert_b": {
+          "bc_weight": 5
+        }
+      },
+      "sample_balancing": {
+        "mode": "bogus"
+      },
+      "distill_optimizer": {
+        "mode": "decoupled",
+        "learning_rate": 0.0001
+      }
+    },
+    "experts": [
+      "expert_a",
+      "expert_b"
+    ],
+    "valid": false
+  }
+]

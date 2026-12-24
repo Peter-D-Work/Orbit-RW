@@ -28,6 +28,43 @@ PPO_NETWORK_KEYS = (
 )
 _ACTIVATIONS = frozenset({"elu", "relu", "tanh", "selu", "sigmoid"})
 
+# PET-153 / ORW-61: optional per-expert balancing and decoupled distillation optimizer.
+# All three keys are optional. When absent nothing is added to resolved payloads.
+BALANCING_HYPERPARAMETER_KEYS = ("expert_weights", "sample_balancing", "distill_optimizer")
+EXPERT_WEIGHT_KEYS = ("bc_weight", "distill_weight")
+SAMPLE_BALANCING_MODES = ("global_mean", "per_expert_mean", "balanced_oversample")
+SAMPLE_BALANCING_KEYS = ("mode", "min_expert_samples_per_minibatch", "max_oversample_ratio")
+DISTILL_OPTIMIZER_MODES = ("shared", "decoupled")
+DISTILL_LR_SCHEDULES = ("constant", "linear", "cosine")
+DISTILL_OPTIMIZER_KEYS = (
+    "mode",
+    "learning_rate",
+    "lr_schedule",
+    "min_learning_rate",
+    "weight_decay",
+    "max_grad_norm",
+    "updates_per_iteration",
+)
+DEFAULT_MIN_EXPERT_SAMPLES = 1
+"""Floor on the virtual per-expert sample count in ``balanced_oversample`` when the config sets none."""
+DEFAULT_MAX_OVERSAMPLE_RATIO = 10.0
+"""Cap on the per-expert amplification in ``balanced_oversample`` when the config sets none.
+
+An expert with n samples next to a largest expert with n_max is amplified by
+min(ratio, n_max / n). The cap keeps a single rare sample from dominating the gradient;
+10 lets a 1% expert reach 10x its natural weight without full 99x balancing.
+"""
+DEFAULT_DISTILL_WEIGHT = 1.0
+"""Per-expert ``bc_weight`` / ``distill_weight`` when an expert or a weight key is not listed."""
+# Finite upper bounds keep accepted configs numerically safe in float32 training.
+MAX_EXPERT_WEIGHT = 1.0e6
+MAX_OVERSAMPLE_RATIO_BOUND = 1.0e6
+MAX_MIN_EXPERT_SAMPLES = 1_000_000
+MAX_DISTILL_LEARNING_RATE = 1.0
+MAX_DISTILL_WEIGHT_DECAY = 1.0
+MAX_DISTILL_GRAD_NORM = 1.0e6
+MAX_DISTILL_UPDATES_PER_ITERATION = 10_000
+
 
 def _finite_positive(value: Any, *, key: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
@@ -61,6 +98,255 @@ def _finite_non_negative(value: Any, *, key: str) -> float:
             f"algorithm.hyperparameters.{key}",
         )
     return numeric
+
+
+def _reject_balancing(message: str, target: str) -> SpecRejected:
+    return SpecRejected("UNSUPPORTED_BY_ENGINE", message, f"algorithm.hyperparameters.{target}")
+
+
+def _bounded_number(value: Any, *, target: str, low: float, high: float, low_open: bool) -> float:
+    """Finite real number (not bool, not string) inside the declared bounds."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise _reject_balancing(f"{target} must be a finite number", target)
+    try:
+        numeric = float(value)
+    except OverflowError as exc:
+        raise _reject_balancing(f"{target} must be a finite number", target) from exc
+    if not math.isfinite(numeric) or numeric > high or numeric < low or (low_open and numeric <= low):
+        bound = f"> {low}" if low_open else f">= {low}"
+        raise _reject_balancing(f"{target} must be a finite number {bound} and <= {high}", target)
+    return numeric
+
+
+def _bounded_int(value: Any, *, target: str, low: int, high: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < low or value > high:
+        raise _reject_balancing(f"{target} must be an integer between {low} and {high}", target)
+    return int(value)
+
+
+def _enum_value(value: Any, *, target: str, allowed: Sequence[str]) -> str:
+    if not isinstance(value, str) or value not in allowed:
+        raise _reject_balancing(f"{target} must be one of {', '.join(allowed)}", target)
+    return value
+
+
+def _object_with_keys(value: Any, *, target: str, allowed: Sequence[str]) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise _reject_balancing(f"{target} must be an object", target)
+    for key in value:
+        if not isinstance(key, str) or key not in allowed:
+            raise _reject_balancing(f"{target} does not support field {key!r}", f"{target}.{key}")
+    return value
+
+
+def validate_balancing_hyperparameters(hparams: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate and normalize expert_weights, sample_balancing and distill_optimizer.
+
+    Returns only the keys that were present. Absent keys are never filled with
+    defaults here, so default runs keep byte-identical resolved payloads.
+    """
+    resolved: dict[str, Any] = {}
+    if "expert_weights" in hparams:
+        raw = hparams["expert_weights"]
+        if not isinstance(raw, dict):
+            raise _reject_balancing("expert_weights must be an object keyed by expert_id", "expert_weights")
+        weights: dict[str, dict[str, float]] = {}
+        for expert_id, entry in raw.items():
+            target = f"expert_weights.{expert_id}"
+            if not isinstance(expert_id, str) or not expert_id or expert_id != expert_id.strip():
+                raise _reject_balancing(
+                    "expert_weights keys must be non-empty expert_ids without surrounding whitespace",
+                    "expert_weights",
+                )
+            _object_with_keys(entry, target=target, allowed=EXPERT_WEIGHT_KEYS)
+            weights[expert_id] = {
+                key: _bounded_number(
+                    entry[key], target=f"{target}.{key}", low=0.0, high=MAX_EXPERT_WEIGHT, low_open=False
+                )
+                for key in EXPERT_WEIGHT_KEYS
+                if key in entry
+            }
+        resolved["expert_weights"] = weights
+
+    balancing_mode = "global_mean"
+    if "sample_balancing" in hparams:
+        raw = _object_with_keys(hparams["sample_balancing"], target="sample_balancing", allowed=SAMPLE_BALANCING_KEYS)
+        balancing: dict[str, Any] = {}
+        if "mode" in raw:
+            balancing_mode = _enum_value(raw["mode"], target="sample_balancing.mode", allowed=SAMPLE_BALANCING_MODES)
+            balancing["mode"] = balancing_mode
+        for key in ("min_expert_samples_per_minibatch", "max_oversample_ratio"):
+            if key in raw and balancing_mode != "balanced_oversample":
+                raise _reject_balancing(
+                    f"sample_balancing.{key} requires sample_balancing.mode 'balanced_oversample'",
+                    f"sample_balancing.{key}",
+                )
+        if "min_expert_samples_per_minibatch" in raw:
+            balancing["min_expert_samples_per_minibatch"] = _bounded_int(
+                raw["min_expert_samples_per_minibatch"],
+                target="sample_balancing.min_expert_samples_per_minibatch",
+                low=1,
+                high=MAX_MIN_EXPERT_SAMPLES,
+            )
+        if "max_oversample_ratio" in raw:
+            balancing["max_oversample_ratio"] = _bounded_number(
+                raw["max_oversample_ratio"],
+                target="sample_balancing.max_oversample_ratio",
+                low=1.0,
+                high=MAX_OVERSAMPLE_RATIO_BOUND,
+                low_open=False,
+            )
+        resolved["sample_balancing"] = balancing
+
+    if "distill_optimizer" in hparams:
+        raw = _object_with_keys(hparams["distill_optimizer"], target="distill_optimizer", allowed=DISTILL_OPTIMIZER_KEYS)
+        optimizer: dict[str, Any] = {}
+        optimizer_mode = "shared"
+        if "mode" in raw:
+            optimizer_mode = _enum_value(raw["mode"], target="distill_optimizer.mode", allowed=DISTILL_OPTIMIZER_MODES)
+            optimizer["mode"] = optimizer_mode
+        if optimizer_mode == "shared":
+            for key in DISTILL_OPTIMIZER_KEYS:
+                if key != "mode" and key in raw:
+                    raise _reject_balancing(
+                        f"distill_optimizer.{key} requires distill_optimizer.mode 'decoupled'",
+                        f"distill_optimizer.{key}",
+                    )
+        else:
+            if "learning_rate" not in raw:
+                raise _reject_balancing(
+                    "distill_optimizer.learning_rate is required when mode is 'decoupled'",
+                    "distill_optimizer.learning_rate",
+                )
+            learning_rate = _bounded_number(
+                raw["learning_rate"],
+                target="distill_optimizer.learning_rate",
+                low=0.0,
+                high=MAX_DISTILL_LEARNING_RATE,
+                low_open=True,
+            )
+            optimizer["learning_rate"] = learning_rate
+            schedule = "constant"
+            if "lr_schedule" in raw:
+                schedule = _enum_value(
+                    raw["lr_schedule"], target="distill_optimizer.lr_schedule", allowed=DISTILL_LR_SCHEDULES
+                )
+                optimizer["lr_schedule"] = schedule
+            if "min_learning_rate" in raw:
+                if schedule == "constant":
+                    raise _reject_balancing(
+                        "distill_optimizer.min_learning_rate requires lr_schedule 'linear' or 'cosine'",
+                        "distill_optimizer.min_learning_rate",
+                    )
+                optimizer["min_learning_rate"] = _bounded_number(
+                    raw["min_learning_rate"],
+                    target="distill_optimizer.min_learning_rate",
+                    low=0.0,
+                    high=learning_rate,
+                    low_open=False,
+                )
+            if "weight_decay" in raw:
+                optimizer["weight_decay"] = _bounded_number(
+                    raw["weight_decay"],
+                    target="distill_optimizer.weight_decay",
+                    low=0.0,
+                    high=MAX_DISTILL_WEIGHT_DECAY,
+                    low_open=False,
+                )
+            if "max_grad_norm" in raw:
+                optimizer["max_grad_norm"] = _bounded_number(
+                    raw["max_grad_norm"],
+                    target="distill_optimizer.max_grad_norm",
+                    low=0.0,
+                    high=MAX_DISTILL_GRAD_NORM,
+                    low_open=True,
+                )
+            if "updates_per_iteration" in raw:
+                optimizer["updates_per_iteration"] = _bounded_int(
+                    raw["updates_per_iteration"],
+                    target="distill_optimizer.updates_per_iteration",
+                    low=1,
+                    high=MAX_DISTILL_UPDATES_PER_ITERATION,
+                )
+        resolved["distill_optimizer"] = optimizer
+    return resolved
+
+
+def check_distillation_expert_ids(resolved: Mapping[str, Any], expert_ids: Sequence[str]) -> None:
+    """Reject expert_weights entries that name an expert outside the selected teachers."""
+    weights = (resolved.get("hyperparameters") or {}).get("expert_weights")
+    if not weights:
+        return
+    known = {str(item) for item in expert_ids}
+    for expert_id in weights:
+        if expert_id not in known:
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"expert_weights references unknown expert_id {expert_id!r}",
+                f"algorithm.hyperparameters.expert_weights.{expert_id}",
+            )
+
+
+def effective_distillation_settings(
+    hparams: Mapping[str, Any],
+    *,
+    default_updates_per_iteration: int,
+    default_max_grad_norm: float,
+) -> dict[str, Any]:
+    """Fully resolved values of the PET-153 keys the config sets, defaults filled in.
+
+    Contains a section only when the corresponding key is present in ``hparams``, so a run
+    without new keys has no record at all and stays byte-identical. The user-supplied
+    config is never modified; this is a separate, derived record.
+    """
+    effective: dict[str, Any] = {}
+    if "expert_weights" in hparams:
+        effective["expert_weights"] = {
+            expert_id: {
+                key: float(dict(entry).get(key, DEFAULT_DISTILL_WEIGHT)) for key in EXPERT_WEIGHT_KEYS
+            }
+            for expert_id, entry in dict(hparams["expert_weights"]).items()
+        }
+    if "sample_balancing" in hparams:
+        raw = dict(hparams["sample_balancing"])
+        mode = str(raw.get("mode", "global_mean"))
+        section: dict[str, Any] = {"mode": mode}
+        if mode == "balanced_oversample":
+            section["min_expert_samples_per_minibatch"] = int(
+                raw.get("min_expert_samples_per_minibatch", DEFAULT_MIN_EXPERT_SAMPLES)
+            )
+            section["max_oversample_ratio"] = float(raw.get("max_oversample_ratio", DEFAULT_MAX_OVERSAMPLE_RATIO))
+        effective["sample_balancing"] = section
+    if "distill_optimizer" in hparams:
+        raw = dict(hparams["distill_optimizer"])
+        mode = str(raw.get("mode", "shared"))
+        section = {"mode": mode}
+        if mode == "decoupled":
+            schedule = str(raw.get("lr_schedule", "constant"))
+            section.update(
+                learning_rate=float(raw["learning_rate"]),
+                lr_schedule=schedule,
+                weight_decay=float(raw.get("weight_decay", 0.0)),
+                max_grad_norm=float(raw.get("max_grad_norm", default_max_grad_norm)),
+                updates_per_iteration=int(raw.get("updates_per_iteration", default_updates_per_iteration)),
+            )
+            if schedule != "constant":
+                section["min_learning_rate"] = float(raw.get("min_learning_rate", 0.0))
+        effective["distill_optimizer"] = section
+    return effective
+
+
+def distill_learning_rate(optimizer: Mapping[str, Any], step: int, total_steps: int) -> float:
+    """Decoupled distillation learning rate at update ``step`` (0-based) of ``total_steps``."""
+    base = float(optimizer["learning_rate"])
+    schedule = str(optimizer.get("lr_schedule") or "constant")
+    if schedule == "constant":
+        return base
+    floor = float(optimizer.get("min_learning_rate", 0.0))
+    progress = min(max(float(step) / float(max(int(total_steps), 1)), 0.0), 1.0)
+    if schedule == "linear":
+        return base + (floor - base) * progress
+    return floor + (base - floor) * 0.5 * (1.0 + math.cos(math.pi * progress))
 
 
 def validate_distillation_config(algorithm_payload: dict[str, Any] | None) -> dict[str, Any]:
@@ -133,6 +419,7 @@ def validate_distillation_config(algorithm_payload: dict[str, Any] | None) -> di
             "distill_coef and bc_coef must include at least one value greater than 0",
             "algorithm.hyperparameters.distill_coef",
         )
+    balancing = validate_balancing_hyperparameters(hparams)
     resolved = {
         "id": algorithm_payload.get("id") or "distillation_default",
         "algorithm": DISTILLATION_ALGORITHM_KIND,
@@ -140,6 +427,7 @@ def validate_distillation_config(algorithm_payload: dict[str, Any] | None) -> di
             **{key: hparams[key] for key in PPO_NETWORK_KEYS if key in hparams},
             "distill_coef": distill_coef,
             "bc_coef": bc_coef,
+            **balancing,
         },
     }
     return resolved
@@ -306,6 +594,8 @@ def student_ppo_algorithm(algorithm_payload: dict[str, Any] | None) -> dict[str,
     hparams = dict(resolved["hyperparameters"])
     hparams.pop("distill_coef", None)
     hparams.pop("bc_coef", None)
+    for key in BALANCING_HYPERPARAMETER_KEYS:
+        hparams.pop(key, None)
     return {
         "id": resolved["id"],
         "algorithm": "rsl_rl_ppo",

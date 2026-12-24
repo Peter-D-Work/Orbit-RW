@@ -33,7 +33,10 @@ from orbit_backend.tasks.observations import (
 )
 from orbit_backend.tasks.validate import ValidationItem, validate_expert_rule_config
 from orbit_backend.training.algorithms import DISTILLATION_ALGORITHM_KIND, PPO_ALGORITHM_KIND
-from orbit_backend.training.capabilities import CapabilityRejection
+from orbit_backend.training.capabilities import (
+    CapabilityRejection,
+    check_distillation_expert_weight_ids,
+)
 
 DISTILLATION_START_KEYS = ("teachers", "expert_rule_config")
 
@@ -218,6 +221,13 @@ def check_distillation_start(
 
     experts = expert_rule_config.get("experts") or []
     rule_ids = {str(item.get("expert_id") or "") for item in experts if isinstance(item, dict)}
+    # Same ids and rejection as the engine: expert_weights may only name selected teachers.
+    unknown_weight = check_distillation_expert_weight_ids(
+        dict((algo_snap or {}).get("hyperparameters") or {}),
+        [str(item.get("expert_id") or "") for item in teachers if isinstance(item, dict)],
+    )
+    if unknown_weight is not None:
+        return unknown_weight, None
     student = _student_contract(task)
     if student is None:
         return _reject("OBS_CONTRACT_MISSING_STUDENT", "student observation contract is required", "observation_contracts"), None

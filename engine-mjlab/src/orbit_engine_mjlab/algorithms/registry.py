@@ -35,6 +35,9 @@ DISTILLATION_HYPERPARAMETER_KEYS: frozenset[str] = frozenset(
         "obs_normalization",
         "distill_coef",
         "bc_coef",
+        "expert_weights",
+        "sample_balancing",
+        "distill_optimizer",
     }
 )
 

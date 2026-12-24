@@ -122,3 +122,93 @@ def supervised_batch_losses(
         "distill_loss": distill_total / denom,
         "teachers": per_teacher,
     }
+
+
+# -- PET-153 / ORW-61: per-expert reductions --------------------------------------
+#
+# CPU-safe reference for the torch implementation in distillation_reduction_torch.py.
+# ``per_sample`` holds one loss value per sample. Samples enter only when they are
+# supervised and carry an expert index in ``range(num_experts)``. Every reduction
+# is a masked sum divided by a clamped count, so an expert without samples gives
+# exactly 0 and never a 0/0.
+
+REDUCTION_MODES = ("global_mean", "per_expert_mean", "balanced_oversample")
+
+
+def expert_sums_and_counts(
+    per_sample: Sequence[float],
+    expert_idx: Sequence[int],
+    supervised: Sequence[bool],
+    *,
+    num_experts: int,
+) -> tuple[list[float], list[int]]:
+    sums = [0.0] * num_experts
+    counts = [0] * num_experts
+    for value, index, flag in zip(per_sample, expert_idx, supervised, strict=True):
+        if not flag or index < 0 or index >= num_experts:
+            continue
+        sums[index] += float(value)
+        counts[index] += 1
+    return sums, counts
+
+
+def oversample_factors(
+    counts: Sequence[int],
+    *,
+    min_expert_samples: int = 1,
+    max_oversample_ratio: float = 1.0,
+) -> list[float]:
+    """Per-expert sample amplification for ``balanced_oversample``.
+
+    Every expert that has samples is virtually resampled up to the larger of the
+    biggest expert's count and ``min_expert_samples``, but never by more than
+    ``max_oversample_ratio``. Experts without samples keep factor 1 and add nothing.
+    """
+    target = max(max(counts, default=0), int(min_expert_samples))
+    factors: list[float] = []
+    for count in counts:
+        if count <= 0:
+            factors.append(1.0)
+            continue
+        factors.append(min(float(max_oversample_ratio), float(target) / float(count)))
+    return factors
+
+
+def reduce_per_expert(
+    per_sample: Sequence[float],
+    expert_idx: Sequence[int],
+    supervised: Sequence[bool],
+    *,
+    num_experts: int,
+    weights: Sequence[float] | None = None,
+    mode: str = "global_mean",
+    min_expert_samples: int = 1,
+    max_oversample_ratio: float = 1.0,
+) -> dict[str, Any]:
+    """Reduce per-sample losses to one scalar plus per-expert diagnostics.
+
+    ``global_mean``: sum_i w_{e(i)} l_i / n, one mean over all supervised samples.
+    ``per_expert_mean``: sum_e w_e * mean_{i in e} l_i. Each expert is averaged
+        first, so a rare expert is not diluted by a large one.
+    ``balanced_oversample``: weighted global mean where expert e's samples are
+        counted ``r_e`` times, r_e from ``oversample_factors``.
+    ``expert_mean`` is the unweighted per-expert mean (0 when the expert has no samples).
+    """
+    if mode not in REDUCTION_MODES:
+        raise ValueError(f"unknown reduction mode {mode!r}")
+    weight_list = [1.0] * num_experts if weights is None else [float(item) for item in weights]
+    if len(weight_list) != num_experts:
+        raise ValueError("weights must have one entry per expert")
+    sums, counts = expert_sums_and_counts(per_sample, expert_idx, supervised, num_experts=num_experts)
+    expert_mean = [sums[e] / max(counts[e], 1) for e in range(num_experts)]
+    if mode == "global_mean":
+        total = sum(weight_list[e] * sums[e] for e in range(num_experts)) / max(sum(counts), 1)
+    elif mode == "per_expert_mean":
+        total = sum(weight_list[e] * expert_mean[e] for e in range(num_experts))
+    else:
+        factors = oversample_factors(
+            counts, min_expert_samples=min_expert_samples, max_oversample_ratio=max_oversample_ratio
+        )
+        effective = sum(factors[e] * counts[e] for e in range(num_experts))
+        total = sum(weight_list[e] * factors[e] * sums[e] for e in range(num_experts)) / max(effective, 1.0)
+    return {"loss": total, "expert_mean": expert_mean, "counts": counts, "sums": sums}
