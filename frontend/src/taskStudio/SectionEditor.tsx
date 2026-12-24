@@ -1,5 +1,6 @@
 import { useT } from "../i18n";
 import { Button, NumericInput } from "../design";
+import { formatParamValue, parseJsonParam } from "./paramFormat";
 import type { BuiltinComponent, ModelCatalog, TaskComponent, TaskSection } from "./types";
 
 type Props = {
@@ -161,12 +162,7 @@ export function SectionEditor({ section, items, catalog, modelCatalog, onChange 
                     const listId = `${section}-${index}-${key}-suggest`;
                     const value = item.params[key];
                     const isList = spec.type === "string_list" || spec.type === "float_list";
-                    const display =
-                      value === undefined || value === null
-                        ? ""
-                        : Array.isArray(value)
-                          ? value.join(", ")
-                          : String(value);
+                    const display = formatParamValue(value, spec.type);
                     return (
                       <label key={key} className="task-field">
                         <span>
@@ -185,6 +181,7 @@ export function SectionEditor({ section, items, catalog, modelCatalog, onChange 
                             if (spec.type === "float") next = raw === "" ? "" : Number(raw);
                             if (spec.type === "int") next = raw === "" ? "" : Number.parseInt(raw, 10);
                             if (spec.type === "bool") next = raw === "true";
+                            if (spec.type === "json") next = parseJsonParam(raw);
                             if (isList) {
                               next = raw
                                 .split(",")
