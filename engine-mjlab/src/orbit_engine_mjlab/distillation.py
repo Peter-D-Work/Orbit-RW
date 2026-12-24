@@ -27,8 +27,11 @@ from orbit_engine_mjlab.distillation_config import (
     student_ppo_algorithm,
     validate_distillation_config,
 )
-from orbit_engine_mjlab.distillation_loss import teacher_supervision_mask
-from orbit_engine_mjlab.expert_rules import execute_expert_rules
+from orbit_engine_mjlab.expert_rules_torch import (
+    VectorizedExpertRules,
+    raise_for_error_flags,
+    route_teacher_outputs,
+)
 from orbit_engine_mjlab.observation_contracts import (
     observation_group_name,
     resolve_observation_contracts,
@@ -47,7 +50,7 @@ from orbit_engine_mjlab.ppo import (
     build_ppo_runner_cfg,
 )
 from orbit_engine_mjlab.ppo_config import STUDENT_ROLE, write_run_manifest, resolve_ppo_runner_params
-from orbit_engine_mjlab.smoke_spec import SpecRejected
+from orbit_engine_mjlab.smoke_spec import SpecRejected, ensure_within_root
 
 
 def _split_fields(
@@ -329,6 +332,10 @@ def _samples_for_rules(
     contracts: list[dict[str, Any]],
     layouts: dict[str, list[tuple[str, int]]],
 ) -> list[dict[str, Any]]:
+    """Scalar reference path (host copy per env). Not used by the training loop.
+
+    Kept as the oracle that equivalence tests feed to ``execute_expert_rules``.
+    """
     contract_ids = {
         observation_group_name(contract): str(contract.get("contract_id") or "")
         for contract in contracts
@@ -342,6 +349,81 @@ def _samples_for_rules(
             sample[contract_ids[group_name]] = _split_fields(tensor, layout)
         samples.append(sample)
     return samples
+
+
+def _state_mismatch(source: dict[str, Any], target: dict[str, Any]) -> str | None:
+    missing = sorted(set(target) - set(source))
+    unexpected = sorted(set(source) - set(target))
+    if missing or unexpected:
+        return f"missing keys {missing}, unexpected keys {unexpected}"
+    for key, tensor in target.items():
+        if tuple(source[key].shape) != tuple(tensor.shape):
+            return f"shape mismatch at {key}: teacher {tuple(source[key].shape)} vs student {tuple(tensor.shape)}"
+    return None
+
+
+def _warm_start_from_frozen_teacher(
+    runner: Any,
+    env: Any,
+    spec: dict[str, Any],
+    *,
+    output_dir: Path,
+) -> dict[str, Any]:
+    """Copy a frozen teacher's actor (and critic when it fits) into the fresh student.
+
+    The teacher file is only read. The optimizer is not loaded, and iteration and
+    environment step counters are reset. The student keeps STUDENT_ROLE because
+    the teacher payload itself is never re-saved.
+    """
+    path = ensure_within_root(
+        Path(str(spec.get("checkpoint_path") or "")), output_dir, field_name="warm_start_teacher.checkpoint_path"
+    )
+    hash_before = _sha256_file(path)
+    declared = spec.get("file_hash")
+    if declared and str(declared) != hash_before:
+        raise SpecRejected(
+            "INVALID_CHECKPOINT",
+            "warm start teacher file hash does not match the frozen artifact",
+            "warm_start_teacher.file_hash",
+        )
+    payload = _load_checkpoint_payload(path)
+    raw_actor = payload.get("actor_state_dict")
+    if not isinstance(raw_actor, dict) or not raw_actor:
+        raise SpecRejected(
+            "WARM_START_TEACHER_INCOMPATIBLE",
+            "warm start teacher checkpoint has no actor_state_dict",
+            "warm_start_teacher.checkpoint_path",
+        )
+    actor_state = dict(raw_actor)
+    if "std" in actor_state and "distribution.std_param" not in actor_state:
+        actor_state["distribution.std_param"] = actor_state.pop("std")
+    if "log_std" in actor_state and "distribution.log_std_param" not in actor_state:
+        actor_state["distribution.log_std_param"] = actor_state.pop("log_std")
+    problem = _state_mismatch(actor_state, runner.alg.actor.state_dict())
+    if problem is not None:
+        raise SpecRejected(
+            "WARM_START_TEACHER_INCOMPATIBLE",
+            f"teacher actor is not structurally compatible with the student actor: {problem}",
+            "warm_start_teacher",
+        )
+    runner.alg.actor.load_state_dict(actor_state, strict=True)
+    critic_loaded = False
+    critic_state = payload.get("critic_state_dict")
+    if isinstance(critic_state, dict) and critic_state:
+        if _state_mismatch(critic_state, runner.alg.critic.state_dict()) is None:
+            runner.alg.critic.load_state_dict(critic_state, strict=True)
+            critic_loaded = True
+    _reset_warm_start_progress(runner, env)
+    return {
+        "mode": "frozen_teacher",
+        "policy_artifact_id": spec.get("policy_artifact_id"),
+        "version": spec.get("version"),
+        "file_hash": declared,
+        "checkpoint_path": str(path),
+        "file_hash_before": hash_before,
+        "actor_loaded": True,
+        "critic_loaded": critic_loaded,
+    }
 
 
 def run_distillation(
@@ -361,7 +443,14 @@ def run_distillation(
     task_revision: dict[str, Any],
     teacher_student_mappings: list[dict[str, Any]] | None = None,
     observation_mappings: list[dict[str, Any]] | None = None,
+    warm_start_teacher: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if warm_start_teacher is not None and warm_start_checkpoint is not None:
+        raise SpecRejected(
+            "INVALID_CHECKPOINT",
+            "warm_start_teacher and warm_start_checkpoint cannot both be set",
+            "warm_start_teacher",
+        )
     if resume_checkpoint is not None or load_mode == "resume":
         raise SpecRejected(
             "INVALID_CHECKPOINT",
@@ -438,7 +527,18 @@ def run_distillation(
         env.close()
         raise
 
-    resolved_mode = load_mode or ("warm_start" if warm_start_checkpoint is not None else "train")
+    resolved_mode = load_mode or (
+        "warm_start" if warm_start_checkpoint is not None or warm_start_teacher is not None else "train"
+    )
+    warm_start_report: dict[str, Any] | None = None
+    if warm_start_teacher is not None:
+        try:
+            warm_start_report = _warm_start_from_frozen_teacher(
+                runner, env, warm_start_teacher, output_dir=output_dir
+            )
+        except Exception:
+            env.close()
+            raise
     if warm_start_checkpoint is not None:
         payload = _load_checkpoint_payload(warm_start_checkpoint)
         _reject_teacher_artifact(warm_start_checkpoint, payload)
@@ -484,6 +584,13 @@ def run_distillation(
             "obs_dim": obs_dim,
             "normalization_stats": manual_stats,
         })
+    vector_rules = VectorizedExpertRules(
+        expert_rule_config,
+        task_revision,
+        contracts=contracts,
+        layouts=field_layouts,
+        device=device,
+    )
     rule_experts = {
         str(rule.get("expert_id") or "")
         for rule in (expert_rule_config.get("experts") or [])
@@ -522,6 +629,7 @@ def run_distillation(
                 f"teachers.{teacher['expert_id']}.observation_contract.declared_dimension",
             )
     runner.alg.train_mode()
+    vector_rules.enable_cuda_graph(obs)
     last_coverage = {str(item["expert_id"]): 0.0 for item in loaded_teachers}
     last_log_at = time.monotonic()
     finite = True
@@ -537,56 +645,42 @@ def run_distillation(
         )
     try:
         for iteration in range(int(max_iterations)):
-            coverage_acc = {str(item["expert_id"]): 0.0 for item in loaded_teachers}
             steps = int(agent_cfg.num_steps_per_env)
             buf_action = torch.zeros(steps, num_envs, action_dim, device=device)
             buf_mean = torch.zeros_like(buf_action)
             buf_std = torch.ones_like(buf_action)
             buf_mask = torch.zeros(steps, num_envs, device=device)
+            buf_expert_idx = torch.full((steps, num_envs), -1, dtype=torch.long, device=device)
+            coverage_dev = torch.zeros(len(vector_rules.expert_ids), dtype=torch.float64, device=device)
+            error_flags = torch.zeros(3, dtype=torch.bool, device=device)
             with torch.inference_mode():
                 for step in range(steps):
-                    samples = _samples_for_rules(obs, contracts=contracts, layouts=field_layouts)
-                    executed = execute_expert_rules(expert_rule_config, samples, task_revision)
-                    for expert_id, value in executed["coverage"].items():
-                        coverage_acc[expert_id] = coverage_acc.get(expert_id, 0.0) + float(value)
+                    routed, when_masks = vector_rules.evaluate_step(obs)
+                    coverage_dev += routed.coverage
+                    error_flags |= routed.errors
 
-                    teacher_actions: dict[str, torch.Tensor] = {}
                     teacher_means: dict[str, torch.Tensor] = {}
                     teacher_stds: dict[str, torch.Tensor] = {}
                     for teacher in loaded_teachers:
-                        raw_teacher_obs = _obs_group(obs, teacher["group"])
-                        normed = _apply_teacher_normalization(raw_teacher_obs, teacher.get("normalization_stats"))
-                        mean, std = _teacher_forward(teacher["model"], normed, teacher["group"])
-                        teacher_means[teacher["expert_id"]] = mean
-                        teacher_stds[teacher["expert_id"]] = std
-                        teacher_actions[teacher["expert_id"]] = mean
+                        expert_id = str(teacher["expert_id"])
+                        x = _obs_group(obs, teacher["group"])
+                        x = vector_rules.apply_transforms(expert_id, "pre_norm", x, when_masks)
+                        x = _apply_teacher_normalization(x, teacher.get("normalization_stats"))
+                        x = vector_rules.apply_transforms(expert_id, "post_norm", x, when_masks)
+                        mean, std = _teacher_forward(teacher["model"], x, teacher["group"])
+                        teacher_means[expert_id] = mean
+                        teacher_stds[expert_id] = std
 
-                    selected_action = torch.zeros(obs["actor"].shape[0], action_dim, device=device)
-                    selected_mean = torch.zeros_like(selected_action)
-                    selected_std = torch.ones_like(selected_action)
-                    supervise = torch.zeros(obs["actor"].shape[0], device=device)
-                    gated = {
-                        expert_id: teacher_supervision_mask(
-                            expert_id=expert_id,
-                            selections=executed["selections"],
-                            masks=executed["masks"],
-                        )
-                        for expert_id in loaded_experts
-                    }
-                    for env_index, expert_id in enumerate(executed["selections"]):
-                        if expert_id is None or expert_id not in gated:
-                            continue
-                        if not gated[expert_id][env_index]:
-                            continue
-                        selected_action[env_index] = teacher_actions[expert_id][env_index]
-                        selected_mean[env_index] = teacher_means[expert_id][env_index]
-                        selected_std[env_index] = teacher_stds[expert_id][env_index]
-                        supervise[env_index] = 1.0
-
-                    buf_action[step] = selected_action
+                    selected_mean, selected_std, supervise = route_teacher_outputs(
+                        routed,
+                        torch.stack([teacher_means[i] for i in vector_rules.expert_ids]),
+                        torch.stack([teacher_stds[i] for i in vector_rules.expert_ids]),
+                    )
+                    buf_action[step] = selected_mean
                     buf_mean[step] = selected_mean
                     buf_std[step] = selected_std
                     buf_mask[step] = supervise
+                    buf_expert_idx[step] = routed.selected
 
                     actions = runner.alg.act(obs)
                     next_obs, rewards, dones, extras = env.step(actions.to(env.device))
@@ -615,9 +709,11 @@ def run_distillation(
                 supervise_mask=buf_mask,
             )
             runner.current_learning_iteration = iteration
+            # One host sync per iteration: rule errors and mask coverage.
+            raise_for_error_flags(error_flags)
+            mean_coverage = (coverage_dev / max(steps, 1)).tolist()
             last_coverage = {
-                expert_id: (coverage_acc.get(expert_id, 0.0) / max(steps, 1))
-                for expert_id in coverage_acc
+                expert_id: float(mean_coverage[i]) for i, expert_id in enumerate(vector_rules.expert_ids)
             }
             reward = float(statistics.mean(reward_buffer)) if reward_buffer else 0.0
             episode_length = float(statistics.mean(length_buffer)) if length_buffer else 0.0
@@ -667,6 +763,11 @@ def run_distillation(
     if teacher_hashes_after != teacher_hashes_before:
         raise RuntimeError("teacher weights changed during distillation")
 
+    if warm_start_report is not None:
+        warm_start_report["file_hash_after"] = _sha256_file(Path(warm_start_report["checkpoint_path"]))
+        if warm_start_report["file_hash_after"] != warm_start_report["file_hash_before"]:
+            raise RuntimeError("warm start teacher weights changed during distillation")
+
     lineage = {
         "student_checkpoint_id": None,
         "student_checkpoint_path": str(checkpoint_path.resolve()),
@@ -692,6 +793,8 @@ def run_distillation(
             "after": teacher_hashes_after,
         },
     }
+    if warm_start_report is not None:
+        lineage["warm_start"] = warm_start_report
     _atomic_write_json(output_dir / "distillation_lineage.json", lineage)
 
     result = {
@@ -705,6 +808,8 @@ def run_distillation(
         "run_manifest_path": str(run_manifest_path.resolve()),
         "engine_defaults": manifest["engine_defaults"],
     }
+    if warm_start_report is not None:
+        result["warm_start"] = warm_start_report
     if not finite:
         raise NonFiniteError("non-finite metrics or checkpoint tensors")
     return result

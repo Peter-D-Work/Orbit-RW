@@ -263,13 +263,13 @@ def _import_teacher(client, ids: dict[str, str], *, checkpoint_id: str, policy_i
     return teacher
 
 
-def _seed_distillation(client, *, mappings: bool = True, timestep: str = "control_step", teacher_action: dict[str, Any] | None = None) -> dict[str, Any]:
+def _seed_distillation(client, *, mappings: bool = True, timestep: str = "control_step", teacher_action: dict[str, Any] | None = None, hyperparameters: dict[str, Any] | None = None) -> dict[str, Any]:
     ids = _seed_experiment(
         client,
         algorithm_profile=AlgorithmProfile(
             id=f"distill_{hashlib.sha256(os.urandom(8)).hexdigest()[:8]}",
             algorithm="distillation",
-            hyperparameters={"distill_coef": 1.0, "bc_coef": 1.0, "learning_rate": 3e-4},
+            hyperparameters={"distill_coef": 1.0, "bc_coef": 1.0, "learning_rate": 3e-4, **(hyperparameters or {})},
         ),
     )
     _attach_hetero_task(client, ids["task_revision_id"], mappings=mappings, timestep=timestep)
