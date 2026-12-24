@@ -45,6 +45,14 @@ BUILTIN_COMPONENT_TYPES: frozenset[str] = frozenset(
         "actuator_dynamics_randomize",
         "action_scale_randomize",
         "reward_weight_curriculum",
+        "reset_pose_mixture",
+        "push_root_velocity",
+        "event_param_curriculum",
+        "orientation_progress",
+        "height_progress",
+        "upward_velocity",
+        "state_condition_penalty",
+        "recovery_success_bonus",
     }
 )
 
@@ -168,6 +176,9 @@ class MjcfNameCatalog:
     sites: set[str]
     actuator_targets: dict[str, str]
     root_body: str | None = None
+    non_scalar_joints: frozenset[str] = frozenset()
+    free_joint_count: int = 0
+    free_joint_bodies: tuple[str | None, ...] = ()
 
 
 def extract_mjcf_names(compiled_mjcf_path: Path) -> MjcfNameCatalog:
@@ -195,14 +206,23 @@ def extract_mjcf_names(compiled_mjcf_path: Path) -> MjcfNameCatalog:
         name = body.get("name")
         if name:
             bodies.add(name)
+    non_scalar_joints: set[str] = set()
+    free_joint_bodies: list[str | None] = []
+    for body in root.iter("body"):
+        for child in body:
+            if child.tag == "freejoint" or (child.tag == "joint" and child.get("type") == "free"):
+                free_joint_bodies.append(body.get("name"))
     for joint in root.iter("joint"):
         name = joint.get("name")
         if name:
             joints.add(name)
+            if joint.get("type", "hinge") not in ("hinge", "slide"):
+                non_scalar_joints.add(name)
     for freejoint in root.iter("freejoint"):
         name = freejoint.get("name")
         if name:
             joints.add(name)
+            non_scalar_joints.add(name)
     for site in root.iter("site"):
         name = site.get("name")
         if name:
@@ -233,6 +253,9 @@ def extract_mjcf_names(compiled_mjcf_path: Path) -> MjcfNameCatalog:
         sensors=sensors,
         sites=sites,
         actuator_targets=actuator_targets,
+        non_scalar_joints=frozenset(non_scalar_joints),
+        free_joint_count=len(free_joint_bodies),
+        free_joint_bodies=tuple(free_joint_bodies),
         root_body=root_body,
     )
 

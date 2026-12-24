@@ -61,7 +61,10 @@ def _is_non_empty_range(value: Any) -> bool:
 def _finite_float(value: Any, *, field_name: str, target: str, code: str = "UNSUPPORTED_BY_ENGINE") -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise SpecRejected(code, f"{field_name} must be a finite number (got {value!r})", target)
-    numeric = float(value)
+    try:
+        numeric = float(value)
+    except OverflowError:
+        numeric = math.inf
     if not math.isfinite(numeric):
         raise SpecRejected(code, f"{field_name} must be a finite number (got {value!r})", target)
     return numeric
@@ -739,22 +742,24 @@ def resolve_reset_root_body(
     base_body: str | None,
     root_body: str | None,
     bodies: set[str] | frozenset[str],
+    component_type: str = "reset_root_state",
 ) -> str:
-    """Validate ``reset_root_state`` body_name; reject non-root bodies explicitly."""
+    """Validate a root-only ``body_name`` (``reset_root_state`` by default); reject non-root bodies."""
     target_body = resolve_target_body(
         params,
         base_body=base_body,
         bodies=bodies,
-        component_type="reset_root_state",
+        component_type=component_type,
     )
     if root_body is None or target_body != root_body:
+        verb = "reset" if component_type != "push_root_velocity" else "push"
         raise SpecRejected(
             "UNSUPPORTED_BY_ENGINE",
             (
-                f"reset_root_state can only reset kinematic root body {root_body!r} "
+                f"{component_type} can only {verb} kinematic root body {root_body!r} "
                 f"(got {target_body!r})"
             ),
-            "reset_root_state.body_name",
+            f"{component_type}.body_name",
         )
     return target_body
 

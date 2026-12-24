@@ -27,7 +27,12 @@ class ActionClipError(ValueError):
 
 
 def _finite(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:  # int too large for a float
+        return False
 
 
 def _parse_pair(value: Any, *, where: str) -> list[float]:

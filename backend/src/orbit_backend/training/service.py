@@ -84,6 +84,17 @@ AGENT_ITER_THRESHOLD = 20
 DEFAULT_ALGORITHM_ID = "ppo_default"
 
 
+def _component_snapshot(item: Any) -> dict[str, Any]:
+    """Dump a component keeping NaN/inf (``mode="json"`` would silently turn them into ``null``)."""
+    return item.model_dump(mode="python")
+
+
+def _contract_snapshot(item: Any) -> dict[str, Any]:
+    payload = item.model_dump(mode="json")
+    payload["fields"] = [_component_snapshot(field) for field in item.fields]
+    return payload
+
+
 def task_revision_snapshot(revision: TaskRevision) -> dict[str, Any]:
     """Freeze task revision including scene (no separate env config)."""
     scene = revision.scene
@@ -98,21 +109,19 @@ def task_revision_snapshot(revision: TaskRevision) -> dict[str, Any]:
         "revision_number": revision.revision_number,
         "control_dt": revision.control_dt,
         "decimation": revision.decimation,
-        "commands": [item.model_dump(mode="json") for item in revision.commands],
-        "observations": [item.model_dump(mode="json") for item in revision.observations],
-        "observation_contracts": [
-            item.model_dump(mode="json") for item in revision.observation_contracts
-        ],
+        "commands": [_component_snapshot(item) for item in revision.commands],
+        "observations": [_component_snapshot(item) for item in revision.observations],
+        "observation_contracts": [_contract_snapshot(item) for item in revision.observation_contracts],
         "observation_mappings": [
             item.model_dump(mode="json") for item in revision.observation_mappings
         ],
         "action_contracts": [item.model_dump(mode="json") for item in revision.action_contracts],
-        "actions": [item.model_dump(mode="json") for item in revision.actions],
-        "rewards": [item.model_dump(mode="json") for item in revision.rewards],
-        "terminations": [item.model_dump(mode="json") for item in revision.terminations],
-        "events": [item.model_dump(mode="json") for item in revision.events],
-        "randomization": [item.model_dump(mode="json") for item in revision.randomization],
-        "curriculum": [item.model_dump(mode="json") for item in revision.curriculum],
+        "actions": [_component_snapshot(item) for item in revision.actions],
+        "rewards": [_component_snapshot(item) for item in revision.rewards],
+        "terminations": [_component_snapshot(item) for item in revision.terminations],
+        "events": [_component_snapshot(item) for item in revision.events],
+        "randomization": [_component_snapshot(item) for item in revision.randomization],
+        "curriculum": [_component_snapshot(item) for item in revision.curriculum],
         "scene": scene_to_hash_dict(scene),
         "role_binding": binding_to_hash_dict(binding),
         "content_sha256": revision.content_sha256,

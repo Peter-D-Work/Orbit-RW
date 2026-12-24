@@ -372,6 +372,91 @@ def _build_registry() -> dict[str, BuiltinComponent]:
             },
         ),
         BuiltinComponent(
+            component_type="orientation_progress",
+            section="rewards",
+            description=(
+                "Potential-difference uprightness progress: cos(theta) of the target body now minus previous "
+                "step, optionally gated and clipped. Zero on the first step after any reset."
+            ),
+            params_schema={
+                "body_name": _p("string", description="Target body (defaults to role_binding.base_body)"),
+                "active_below_upright": _p(
+                    "float",
+                    description="Reward only while the previous cos(theta) is below this value, in [-1, 1]",
+                ),
+                "max_delta": _p("float", description="Positive per-step clip on |progress|"),
+            },
+            ref_params={"body_name": "body"},
+        ),
+        BuiltinComponent(
+            component_type="height_progress",
+            section="rewards",
+            description=(
+                "Potential-difference height progress of the target body above the env origin, capped at "
+                "target_height. Zero on the first step after any reset."
+            ),
+            params_schema={
+                "body_name": _p("string", description="Target body (defaults to role_binding.base_body)"),
+                "target_height": _p("float", required=True, unit="m", description="Upper cap of the height potential"),
+                "min_height": _p("float", unit="m", description="Optional lower clamp (< target_height)"),
+                "max_delta": _p("float", unit="m", description="Positive per-step clip on |progress|"),
+            },
+            ref_params={"body_name": "body"},
+        ),
+        BuiltinComponent(
+            component_type="upward_velocity",
+            section="rewards",
+            description=(
+                "Gated upward world-z velocity of the target body (positive part only): active when the height is "
+                "below max_height or the tilt exceeds min_tilt_rad."
+            ),
+            params_schema={
+                "body_name": _p("string", description="Target body (defaults to role_binding.base_body)"),
+                "max_height": _p("float", unit="m", description="Gate: height above the env origin below this value"),
+                "min_tilt_rad": _p("float", unit="rad", description="Gate: tilt angle above this value, in [0, pi]"),
+                "max_velocity": _p("float", unit="m/s", description="Positive upper clip on the rewarded velocity"),
+            },
+            ref_params={"body_name": "body"},
+        ),
+        BuiltinComponent(
+            component_type="state_condition_penalty",
+            section="rewards",
+            description=(
+                "Indicator (1.0) while all configured state conditions have held for hold_steps consecutive "
+                "steps; use a negative weight for a persistent fallen-state penalty. The first evaluation "
+                "after a reset returns 0 and counting starts at the next one."
+            ),
+            params_schema={
+                "body_name": _p("string", description="Target body (defaults to role_binding.base_body)"),
+                "upright_below": _p("float", description="Condition: gravity alignment cos(theta) below this value, in [-1, 1]"),
+                "upright_above": _p("float", description="Condition: gravity alignment cos(theta) above this value, in [-1, 1]"),
+                "height_below": _p("float", unit="m", description="Condition: body height above the env origin below this value"),
+                "height_above": _p("float", unit="m", description="Condition: body height above the env origin above this value"),
+                "hold_steps": _p("int", default=1, description="Consecutive control steps the condition must hold (1..100000)"),
+            },
+            ref_params={"body_name": "body"},
+        ),
+        BuiltinComponent(
+            component_type="recovery_success_bonus",
+            section="rewards",
+            description=(
+                "Indicator (1.0) for a recovery: once (default) or every step (continuous) after all "
+                "configured state conditions have held for hold_steps consecutive steps. The first "
+                "evaluation after a reset returns 0, and mode=once only pays after the condition was "
+                "observed false since the reset (a spawn that already satisfies it earns nothing)."
+            ),
+            params_schema={
+                "body_name": _p("string", description="Target body (defaults to role_binding.base_body)"),
+                "upright_below": _p("float", description="Condition: gravity alignment cos(theta) below this value, in [-1, 1]"),
+                "upright_above": _p("float", description="Condition: gravity alignment cos(theta) above this value, in [-1, 1]"),
+                "height_below": _p("float", unit="m", description="Condition: body height above the env origin below this value"),
+                "height_above": _p("float", unit="m", description="Condition: body height above the env origin above this value"),
+                "hold_steps": _p("int", default=1, description="Consecutive control steps the condition must hold (1..100000)"),
+                "mode": _p("string", default="once", description="'once' per episode or 'continuous'"),
+            },
+            ref_params={"body_name": "body"},
+        ),
+        BuiltinComponent(
             component_type="bad_orientation",
             section="terminations",
             description="Terminate when base tilt exceeds a limit.",
@@ -414,6 +499,50 @@ def _build_registry() -> dict[str, BuiltinComponent]:
             description="Reset root body pose/velocity (coarse; detailed scene pose lives on TaskRevision.scene).",
             params_schema={
                 "body_name": _p("string", required=True),
+            },
+            ref_params={"body_name": "body"},
+        ),
+        BuiltinComponent(
+            component_type="reset_pose_mixture",
+            section="events",
+            description=(
+                "Reset the root pose, root velocity (|v| <= 10 per axis) and joint positions from a probabilistic mixture of "
+                "declared pose modes, sampled independently per environment. Replaces reset_root_state / "
+                "reset_joints (combining them is rejected)."
+            ),
+            params_schema={
+                "body_name": _p("string", description="Root body (defaults to role_binding.base_body)"),
+                "modes": _p(
+                    "json",
+                    required=True,
+                    description=(
+                        "List of 1..16 modes {name, weight, root_position{x,y,z}, root_orientation_rpy"
+                        "{roll,pitch,yaw} | root_orientation_quat{w,x,y,z}, root_position_noise, "
+                        "root_orientation_noise, root_lin_vel_range, root_ang_vel_range, "
+                        "joint_position_offset{joint: rad}, joint_position_noise}"
+                    ),
+                ),
+            },
+            ref_params={"body_name": "body"},
+        ),
+        BuiltinComponent(
+            component_type="push_root_velocity",
+            section="events",
+            description=(
+                "Periodically add a random velocity pulse to the root body (interval event). Per-axis "
+                "|velocity| <= 3, and max |velocity| / min interval <= 20 per second (larger or faster "
+                "pulses make the simulation diverge)."
+            ),
+            params_schema={
+                "body_name": _p("string", description="Root body (defaults to role_binding.base_body)"),
+                "interval_range_s": _p(
+                    "float_list", required=True, unit="s", description="[min_s, max_s] with 0 < min_s <= max_s"
+                ),
+                "velocity_range": _p(
+                    "json",
+                    required=True,
+                    description="{x,y,z,roll,pitch,yaw: [low, high]} velocity added in the world frame",
+                ),
             },
             ref_params={"body_name": "body"},
         ),
@@ -506,6 +635,27 @@ def _build_registry() -> dict[str, BuiltinComponent]:
                 "end_weight": _p("float", required=True),
                 "start_iteration": _p("int", default=0),
                 "end_iteration": _p("int", required=True),
+            },
+        ),
+        BuiltinComponent(
+            component_type="event_param_curriculum",
+            section="curriculum",
+            description=(
+                "Schedule a numeric parameter of an event over training iterations: mode_weights of a "
+                "reset_pose_mixture or velocity_scale of a push_root_velocity."
+            ),
+            params_schema={
+                "target_event": _p("string", required=True, description="Name of the target task event"),
+                "parameter": _p("string", required=True, description="'mode_weights' or 'velocity_scale'"),
+                "stages": _p(
+                    "json",
+                    required=True,
+                    description=(
+                        "Increasing list of {iteration (0..1e9), value}; value is {mode: weight} or a "
+                        "velocity scale in [0, 1] (the declared push range is the 1x maximum)"
+                    ),
+                ),
+                "interpolation": _p("string", default="linear", description="'linear' or 'step'"),
             },
         ),
     ]

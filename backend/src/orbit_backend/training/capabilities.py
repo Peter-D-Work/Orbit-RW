@@ -15,6 +15,13 @@ from typing import Any
 from pydantic import ValidationError
 
 from orbit_backend.envdiag.service import resolve_engine_root
+from orbit_backend.tasks.finite import describe_problem, first_non_finite, safe_float
+from orbit_backend.tasks.recovery_params import (
+    RECOVERY_COMPONENT_TYPES,
+    check_free_joint_count,
+    check_recovery_component,
+    check_recovery_event_graph,
+)
 from orbit_backend.tasks.registry import BUILTIN_COMPONENTS, TASK_SECTIONS
 from orbit_backend.tasks.action_clip import ActionClipError, parse_action_clip, resolve_action_clip
 from orbit_backend.tasks.scene import (
@@ -185,7 +192,7 @@ def _is_non_empty_range(value: Any) -> bool:
 
 def _float_differs(value: Any, default: float) -> bool:
     try:
-        numeric = float(value)
+        numeric = safe_float(value)
     except (TypeError, ValueError):
         return True
     if not math.isfinite(numeric):
@@ -207,7 +214,10 @@ def check_backend_id(backend_id: Any) -> CapabilityRejection | None:
 def _is_finite_number(value: Any) -> bool:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
-    return math.isfinite(float(value))
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
 def _check_finite_range_pair(
@@ -486,6 +496,12 @@ def check_task_capabilities(
                     target=f"{ctype}.weight",
                 )
             params = item.get("params")
+            if ctype in RECOVERY_COMPONENT_TYPES:
+                rej = _check_recovery_item(
+                    ctype, params, task_snapshot=task_snapshot, model_structure=model_structure
+                )
+                if rej is not None:
+                    return rej
             if section == "commands":
                 cmd_name = str(item.get("name") or ctype)
                 if cmd_name in declared_commands:
@@ -691,6 +707,25 @@ def check_task_capabilities(
                             )
                         timeout_steps = raw_steps
 
+    # Backstop for every component: a NaN/inf anywhere in params must never be executed (the
+    # JSON snapshot path would otherwise have turned it into ``null``).
+    for section in TASK_SECTIONS:
+        for item in task_snapshot.get(section) or []:
+            if not isinstance(item, dict):
+                continue
+            non_finite = first_non_finite(item.get("params"), "params")
+            if non_finite is not None:
+                ctype = str(item.get("component_type") or section)
+                return CapabilityRejection(
+                    code="UNSUPPORTED_BY_ENGINE",
+                    message=f"{ctype}: " + describe_problem(non_finite[0], non_finite[1]),
+                    target=f"{ctype}.{non_finite[0]}",
+                )
+
+    rej = _check_recovery_event_graph(task_snapshot)
+    if rej is not None:
+        return rej
+
     defaults = default_task_scene()
     timestep: float = float(defaults.physics.timestep)
     scene = task_snapshot.get("scene")
@@ -806,7 +841,7 @@ def check_task_capabilities(
                             message=f"scene.randomization.{key} bounds must be finite numbers",
                             target=f"scene.randomization.{key}",
                         )
-                    low, high = float(raw_low), float(raw_high)
+                    low, high = safe_float(raw_low), safe_float(raw_high)
                     if not (math.isfinite(low) and math.isfinite(high)) or low > high:
                         return CapabilityRejection(
                             code="UNSUPPORTED_BY_ENGINE",
@@ -979,6 +1014,71 @@ def check_task_capabilities(
                 target="control_dt",
             )
 
+    return None
+
+
+def _snapshot_events(task_snapshot: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = task_snapshot.get("events") or []
+    return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+
+
+def _check_recovery_item(
+    ctype: str,
+    params: Any,
+    *,
+    task_snapshot: dict[str, Any],
+    model_structure: dict[str, Any] | None = None,
+) -> CapabilityRejection | None:
+    """Recovery / disturbance components (ORW-59): shared rules from ``tasks.recovery_params``.
+
+    ``model_structure`` (when available) enables the fixed-base check for the root-only events;
+    a non-root ``body_name`` is rejected by the engine translator (the structure has no parentage).
+    """
+    params_obj = {} if params is None else params
+    issues = check_recovery_component(ctype, params_obj, events=_snapshot_events(task_snapshot))
+    if issues:
+        issue = issues[0]
+        target = f"{ctype}.{issue.path}" if issue.path else ctype
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message=f"{ctype}: {issue.message}",
+            target=target,
+        )
+    joints = model_structure.get("joints") if isinstance(model_structure, dict) else None
+    if isinstance(joints, list):
+        free_count = sum(1 for j in joints if isinstance(j, dict) and j.get("type") == "free")
+        free_issue = check_free_joint_count(ctype, free_count)
+        if free_issue is not None:
+            return CapabilityRejection(
+                code="UNSUPPORTED_BY_ENGINE",
+                message=free_issue.message,
+                target=f"{ctype}.{free_issue.path}",
+            )
+    if ctype != "event_param_curriculum" and params_obj.get("body_name") is None:
+        binding = task_snapshot.get("role_binding")
+        base_body = binding.get("base_body") if isinstance(binding, dict) else None
+        if not isinstance(base_body, str) or not base_body.strip():
+            return CapabilityRejection(
+                code="UNSUPPORTED_BY_ENGINE",
+                message=f"{ctype} requires body_name or role_binding.base_body",
+                target=f"{ctype}.body_name",
+            )
+    return None
+
+
+def _check_recovery_event_graph(task_snapshot: dict[str, Any]) -> CapabilityRejection | None:
+    scene = task_snapshot.get("scene")
+    randomization = scene.get("randomization") if isinstance(scene, dict) else None
+    xy_set = isinstance(randomization, dict) and randomization.get("robot_xy_range") is not None
+    problems = check_recovery_event_graph(_snapshot_events(task_snapshot), robot_xy_range_set=xy_set)
+    if problems:
+        index, issue = problems[0]
+        name = _snapshot_events(task_snapshot)[index].get("name")
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message=issue.message,
+            target=f"events.{name}",
+        )
     return None
 
 
@@ -1317,7 +1417,7 @@ def _check_actuator_dynamics_randomize_params(
 def _is_positive_finite_number(value: Any) -> bool:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
-    numeric = float(value)
+    numeric = safe_float(value)
     return math.isfinite(numeric) and numeric > 0.0
 
 
@@ -1683,13 +1783,13 @@ def _check_distillation_coefficients(hparams: dict[str, Any]) -> CapabilityRejec
     values: dict[str, float] = {}
     for key in ("distill_coef", "bc_coef"):
         raw = hparams.get(key, 0.0)
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(safe_float(raw)):
             return CapabilityRejection(
                 code="UNSUPPORTED_BY_ENGINE",
                 message=f"algorithm hyperparameter '{key}' must be a finite non-negative number",
                 target=f"algorithm.hyperparameters.{key}",
             )
-        numeric = float(raw)
+        numeric = safe_float(raw)
         if numeric < 0.0:
             return CapabilityRejection(
                 code="UNSUPPORTED_BY_ENGINE",

@@ -36,6 +36,7 @@ from orbit_backend.tasks.debug import (
     TaskDebugSession,
     TaskDebugStore,
 )
+from orbit_backend.tasks.finite import reject_non_finite_components
 from orbit_backend.tasks.hashing import task_content_sha256
 from orbit_backend.tasks.scene import TaskScene, default_task_scene
 from orbit_backend.tasks.smoke import run_cpu_smoke
@@ -121,6 +122,22 @@ class TaskService:
         curriculum = curriculum or []
         scene = scene if scene is not None else default_task_scene()
         role_binding = role_binding if role_binding is not None else default_task_role_binding()
+        reject_non_finite_components(
+            {
+                "commands": commands,
+                "observations": observations,
+                "actions": actions,
+                "rewards": rewards,
+                "terminations": terminations,
+                "events": events,
+                "randomization": randomization,
+                "curriculum": curriculum,
+                **{
+                    f"observation_contracts[{i}].fields": list(contract.fields)
+                    for i, contract in enumerate(observation_contracts)
+                },
+            }
+        )
         digest = task_content_sha256(
             control_dt=control_dt,
             decimation=decimation,
@@ -282,6 +299,22 @@ class TaskService:
         next_curriculum = curriculum if curriculum is not None else list(parent.curriculum)
         next_binding = (
             role_binding if role_binding is not None else _as_binding(parent.role_binding)
+        )
+        reject_non_finite_components(
+            {
+                "commands": next_commands,
+                "observations": next_observations,
+                "actions": next_actions,
+                "rewards": next_rewards,
+                "terminations": next_terminations,
+                "events": next_events,
+                "randomization": next_randomization,
+                "curriculum": next_curriculum,
+                **{
+                    f"observation_contracts[{i}].fields": list(contract.fields)
+                    for i, contract in enumerate(next_observation_contracts)
+                },
+            }
         )
 
         if role_binding is not None and not is_binding_empty(role_binding):

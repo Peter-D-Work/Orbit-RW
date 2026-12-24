@@ -393,6 +393,7 @@ export const zh = {
   "Contract": "接口约定",
   "Valid": "通过",
   "Invalid": "未通过",
+  "Invalid JSON: not saved": "JSON 无效，未保存",
   "Observation dim": "观测维度",
   "Action dim": "动作维度",
   "CPU smoke": "CPU 冒烟测试",
