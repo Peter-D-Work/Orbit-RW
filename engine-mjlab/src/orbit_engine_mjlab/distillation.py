@@ -27,9 +27,10 @@ from orbit_engine_mjlab.distillation_config import (
     student_ppo_algorithm,
     validate_distillation_config,
 )
+from orbit_engine_mjlab.expert_rules import reject_post_norm_for_internal_normalization
 from orbit_engine_mjlab.expert_rules_torch import (
     VectorizedExpertRules,
-    raise_for_error_flags,
+    ErrorTracker,
     route_teacher_outputs,
 )
 from orbit_engine_mjlab.observation_contracts import (
@@ -380,7 +381,13 @@ def _warm_start_from_frozen_teacher(
     )
     hash_before = _sha256_file(path)
     declared = spec.get("file_hash")
-    if declared and str(declared) != hash_before:
+    if not declared:
+        raise SpecRejected(
+            "INVALID_CHECKPOINT",
+            "warm_start_teacher requires the frozen artifact file_hash",
+            "warm_start_teacher.file_hash",
+        )
+    if str(declared) != hash_before:
         raise SpecRejected(
             "INVALID_CHECKPOINT",
             "warm start teacher file hash does not match the frozen artifact",
@@ -584,6 +591,15 @@ def run_distillation(
             "obs_dim": obs_dim,
             "normalization_stats": manual_stats,
         })
+    reject_post_norm_for_internal_normalization(
+        expert_rule_config,
+        {
+            str(item["expert_id"]): any(
+                str(key).startswith("obs_normalizer.") for key in item["model"].state_dict()
+            )
+            for item in loaded_teachers
+        },
+    )
     vector_rules = VectorizedExpertRules(
         expert_rule_config,
         task_revision,
@@ -652,12 +668,12 @@ def run_distillation(
             buf_mask = torch.zeros(steps, num_envs, device=device)
             buf_expert_idx = torch.full((steps, num_envs), -1, dtype=torch.long, device=device)
             coverage_dev = torch.zeros(len(vector_rules.expert_ids), dtype=torch.float64, device=device)
-            error_flags = torch.zeros(3, dtype=torch.bool, device=device)
+            error_tracker = ErrorTracker(num_envs, device)
             with torch.inference_mode():
                 for step in range(steps):
                     routed, when_masks = vector_rules.evaluate_step(obs)
                     coverage_dev += routed.coverage
-                    error_flags |= routed.errors
+                    error_tracker.update(routed.error_code)
 
                     teacher_means: dict[str, torch.Tensor] = {}
                     teacher_stds: dict[str, torch.Tensor] = {}
@@ -709,8 +725,10 @@ def run_distillation(
                 supervise_mask=buf_mask,
             )
             runner.current_learning_iteration = iteration
-            # One host sync per iteration: rule errors and mask coverage.
-            raise_for_error_flags(error_flags)
+            # One host sync per iteration: rule errors and mask coverage. A rule error raised
+            # here happens after this iteration's optimizer step but before its metrics,
+            # checkpoint, and lineage are written, so nothing from the invalid iteration is persisted.
+            error_tracker.raise_if_any()
             mean_coverage = (coverage_dev / max(steps, 1)).tolist()
             last_coverage = {
                 expert_id: float(mean_coverage[i]) for i, expert_id in enumerate(vector_rules.expert_ids)

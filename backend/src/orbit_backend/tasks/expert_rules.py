@@ -21,6 +21,19 @@ TEACHER_INPUT_TRANSFORMS_KEY = "teacher_input_transforms"
 TRANSFORM_OPS = frozenset({"zero", "constant"})
 TRANSFORM_STAGES = frozenset({"pre_norm", "post_norm"})
 _TRANSFORM_KEYS = frozenset({"expert_id", "when", "fields", "op", "value", "stage"})
+PRIORITY_MIN = -(2**63)
+PRIORITY_MAX = 2**63 - 1
+
+
+def _padded_id_item(value: Any, *, target: str) -> Any | None:
+    """Expert ids are compared verbatim at run time, so surrounding whitespace is an error."""
+    if isinstance(value, str) and value != value.strip():
+        return _item(
+            "EXPERT_RULE_INVALID_CONFIG",
+            f"expert id {value!r} must not have leading or trailing whitespace",
+            target,
+        )
+    return None
 
 
 def _item(code: str, message: str, target: str) -> Any:
@@ -68,6 +81,9 @@ def validate_expert_rules(
                 _item("EXPERT_RULE_INVALID_CONFIG", "expert entry must be an object", target)
             )
             continue
+        padded = _padded_id_item(expert.get("expert_id"), target=f"{target}.expert_id")
+        if padded is not None:
+            diagnostics.append(padded)
         expert_id = str(expert.get("expert_id") or "").strip()
         if not expert_id:
             diagnostics.append(
@@ -91,6 +107,14 @@ def validate_expert_rules(
                 _item(
                     "EXPERT_RULE_INVALID_CONFIG",
                     "priority must be an integer; higher values win",
+                    f"{target}.priority",
+                )
+            )
+        elif not PRIORITY_MIN <= priority <= PRIORITY_MAX:
+            diagnostics.append(
+                _item(
+                    "EXPERT_RULE_INVALID_CONFIG",
+                    "priority must fit in a signed 64-bit integer",
                     f"{target}.priority",
                 )
             )
@@ -140,6 +164,12 @@ def validate_expert_rules(
 
     policy = config.get("no_match_policy")
     if isinstance(policy, dict) and str(policy.get("strategy") or "") == "fallback":
+        padded = _padded_id_item(
+            policy.get("fallback_expert_id"),
+            target="expert_rules.no_match_policy.fallback_expert_id",
+        )
+        if padded is not None:
+            diagnostics.append(padded)
         fallback_id = str(policy.get("fallback_expert_id") or "").strip()
         if fallback_id and fallback_id not in seen_ids:
             diagnostics.append(
@@ -192,6 +222,9 @@ def _validate_teacher_input_transforms(
                         f"{item_target}.{key}",
                     )
                 )
+        padded = _padded_id_item(item.get("expert_id"), target=f"{item_target}.expert_id")
+        if padded is not None:
+            diagnostics.append(padded)
         expert_id = str(item.get("expert_id") or "").strip()
         if expert_id not in expert_contracts:
             diagnostics.append(

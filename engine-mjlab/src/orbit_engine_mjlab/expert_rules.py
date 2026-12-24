@@ -26,6 +26,18 @@ TEACHER_INPUT_TRANSFORMS_KEY = "teacher_input_transforms"
 TRANSFORM_OPS = frozenset({"zero", "constant"})
 TRANSFORM_STAGES = frozenset({"pre_norm", "post_norm"})
 _TRANSFORM_KEYS = frozenset({"expert_id", "when", "fields", "op", "value", "stage"})
+PRIORITY_MIN = -(2**63)
+PRIORITY_MAX = 2**63 - 1
+
+
+def _reject_padded_id(value: Any, *, target: str) -> None:
+    """Expert ids are compared verbatim at run time, so surrounding whitespace is an error."""
+    if isinstance(value, str) and value != value.strip():
+        raise SpecRejected(
+            "EXPERT_RULE_INVALID_CONFIG",
+            f"expert id {value!r} must not have leading or trailing whitespace",
+            target,
+        )
 _REDUCTION_MIN_LENGTH: dict[str, int] = {
     "x": 1,
     "y": 2,
@@ -64,6 +76,7 @@ def validate_expert_rule_config(
         target = f"expert_rules.experts[{index}]"
         if not isinstance(expert, dict):
             raise SpecRejected("EXPERT_RULE_INVALID_CONFIG", "expert entry must be an object", target)
+        _reject_padded_id(expert.get("expert_id"), target=f"{target}.expert_id")
         expert_id = str(expert.get("expert_id") or "").strip()
         if not expert_id:
             raise SpecRejected("EXPERT_RULE_INVALID_CONFIG", "expert_id is required", f"{target}.expert_id")
@@ -80,6 +93,12 @@ def validate_expert_rule_config(
             raise SpecRejected(
                 "EXPERT_RULE_INVALID_CONFIG",
                 "priority must be an integer; higher values win",
+                f"{target}.priority",
+            )
+        if not PRIORITY_MIN <= priority <= PRIORITY_MAX:
+            raise SpecRejected(
+                "EXPERT_RULE_INVALID_CONFIG",
+                "priority must fit in a signed 64-bit integer",
                 f"{target}.priority",
             )
         contract_id = str(expert.get("observation_contract_id") or "").strip()
@@ -133,6 +152,32 @@ def validate_expert_rule_config(
     return dict(config)
 
 
+def reject_post_norm_for_internal_normalization(
+    config: dict[str, Any],
+    internal_normalization: dict[str, bool],
+) -> None:
+    """Refuse ``post_norm`` transforms for teachers that normalize inside their model.
+
+    A teacher whose artifact normalization is ``none`` but whose checkpoint carries
+    ``obs_normalizer.*`` state normalizes in ``forward``, after both transform
+    stages. ``post_norm`` would then act on physical values, exactly like
+    ``pre_norm``, which contradicts its meaning. ``pre_norm`` stays allowed.
+    """
+    for index, item in enumerate(config.get(TEACHER_INPUT_TRANSFORMS_KEY) or []):
+        if not isinstance(item, dict) or item.get("stage") != "post_norm":
+            continue
+        expert_id = str(item.get("expert_id") or "")
+        if internal_normalization.get(expert_id):
+            raise SpecRejected(
+                "EXPERT_RULE_POST_NORM_INTERNAL_NORMALIZATION",
+                (
+                    f"teacher {expert_id!r} normalizes observations inside the model, "
+                    "so stage post_norm cannot be honored; use pre_norm"
+                ),
+                f"expert_rules.{TEACHER_INPUT_TRANSFORMS_KEY}[{index}].stage",
+            )
+
+
 def find_teacher_contract(contracts: list[dict[str, Any]], expert_id: str) -> dict[str, Any] | None:
     """Return the teacher observation contract whose policy_id is ``expert_id``."""
     for contract in contracts:
@@ -164,6 +209,7 @@ def _validate_teacher_input_transforms(
                     f"unknown teacher input transform key {key!r}",
                     f"{item_target}.{key}",
                 )
+        _reject_padded_id(item.get("expert_id"), target=f"{item_target}.expert_id")
         expert_id = str(item.get("expert_id") or "").strip()
         if expert_id not in expert_contracts:
             raise SpecRejected(
@@ -335,6 +381,8 @@ def _validate_no_match_policy(policy: Any) -> None:
             "no_match_policy.strategy must be none, reject, or fallback",
             f"{target}.strategy",
         )
+    if strategy == "fallback":
+        _reject_padded_id(policy.get("fallback_expert_id"), target=f"{target}.fallback_expert_id")
     if strategy == "fallback" and not str(policy.get("fallback_expert_id") or "").strip():
         raise SpecRejected(
             "EXPERT_RULE_INVALID_CONFIG",

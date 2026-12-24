@@ -536,6 +536,12 @@ def load_smoke_spec(spec_path: str | Path) -> SmokeSpec:
                 **profile.network,
             },
         }
+    if warm_teacher is not None and algorithm_kind != "distillation":
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            "warm_start_teacher is only supported by distillation runs",
+            "warm_start_teacher",
+        )
     save_interval = validate_save_interval(
         raw.get("save_interval"),
         max_iterations=max_iterations,

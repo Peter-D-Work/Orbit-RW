@@ -244,3 +244,50 @@ def test_warm_start_teacher_is_distillation_only(client, monkeypatch) -> None:  
     assert run["status"] == "failed"
     assert run["spec_snapshot"]["error"]["code"] == "UNSUPPORTED_BY_ENGINE"
     assert started == []
+
+
+def test_padded_ids_and_out_of_range_priority_rejected_in_preflight(client, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    ids = _seed_distillation(client)
+    variants = []
+    padded = _rules()
+    padded["experts"][0]["expert_id"] = " walk_teacher "
+    variants.append(padded)
+    fallback = _rules()
+    fallback["no_match_policy"] = {"strategy": "fallback", "fallback_expert_id": " walk_teacher "}
+    variants.append(fallback)
+    variants.append(_rules_with(_transform(expert_id=" recovery_teacher ")))
+    huge = _rules()
+    huge["experts"][0]["priority"] = 2**63
+    variants.append(huge)
+    for rules in variants:
+        run, started = _start(client, ids, monkeypatch, _body(ids, rules))
+        assert run["status"] == "failed", rules
+        assert run["spec_snapshot"]["error"]["code"] == "EXPERT_RULE_INVALID_CONFIG"
+        assert started == []
+
+
+def test_post_norm_rejected_for_teacher_without_artifact_normalization(client, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    ids = _seed_distillation(client)
+    with session_scope(client.app.state.session_factory) as session:
+        Repository(session, PolicyArtifact).update(
+            ids["recovery_teacher_id"], normalization={"mode": "none", "mean": [], "std": [], "count": 0}
+        )
+    post = _rules_with(_transform(stage="post_norm"))
+    run, started = _start(client, ids, monkeypatch, _body(ids, post))
+    assert run["status"] == "failed"
+    assert run["spec_snapshot"]["error"]["code"] == "EXPERT_RULE_POST_NORM_INTERNAL_NORMALIZATION"
+    assert started == []
+    run, started = _start(client, ids, monkeypatch, _body(ids, _rules_with(_transform(stage="pre_norm"))))
+    assert run["status"] != "failed", run["spec_snapshot"]
+    assert started
+
+
+def test_warm_start_rejects_student_obs_normalization_with_external_teacher_normalization(client, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    ids = _seed_distillation(
+        client, hyperparameters={"actor_hidden_dims": [32, 32], "critic_hidden_dims": [32, 32], "obs_normalization": True}
+    )
+    run, started = _start(client, ids, monkeypatch, _body(ids, _rules(), warm_start_teacher_artifact_id=ids["walk_teacher_id"]))
+    assert run["status"] == "failed"
+    assert run["spec_snapshot"]["error"]["code"] == "WARM_START_TEACHER_INCOMPATIBLE"
+    assert "obs_normalization" in run["spec_snapshot"]["error"]["message"]
+    assert started == []

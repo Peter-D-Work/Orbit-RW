@@ -199,6 +199,10 @@ def test_warm_start_rejects_hash_mismatch_and_paths_outside_output_dir(tmp_path:
     with pytest.raises(SpecRejected) as info:
         _warm_start_from_frozen_teacher(runner, env, {**_spec(path), "file_hash": "0" * 64}, output_dir=tmp_path)
     assert info.value.code == "INVALID_CHECKPOINT"
+    no_hash = {k: v for k, v in _spec(path).items() if k != "file_hash"}
+    with pytest.raises(SpecRejected) as info:
+        _warm_start_from_frozen_teacher(runner, env, no_hash, output_dir=tmp_path)
+    assert info.value.code == "INVALID_CHECKPOINT" and "file_hash" in info.value.target
     elsewhere = tmp_path / "out"
     elsewhere.mkdir()
     with pytest.raises(SpecRejected) as info:
@@ -351,5 +355,55 @@ def test_cuda_graph_step_matches_eager_across_changing_observations() -> None:
             assert torch.equal(got.selected, want.selected)
             assert torch.equal(got.masks, want.masks)
             assert torch.equal(got.coverage, want.coverage)
-            assert torch.equal(got.errors, want.errors)
+            assert torch.equal(got.error_code, want.error_code)
             assert all(torch.equal(a, b) for a, b in zip(got_when, want_when, strict=True))
+
+
+def _write_internal_norm_teacher(path: Path, *, obs_dim: int, action_dim: int, group: str) -> str:
+    from rsl_rl.models import MLPModel
+    from tensordict import TensorDict
+
+    dummy = TensorDict({group: torch.zeros(1, obs_dim)}, batch_size=[1])
+    model = MLPModel(
+        dummy, {"actor": [group]}, "actor", action_dim, hidden_dims=(32, 32), activation="elu",
+        obs_normalization=True,
+        distribution_cfg={"class_name": "GaussianDistribution", "init_std": 1.0, "std_type": "scalar"},
+    )
+    torch.save({"actor_state_dict": model.state_dict()}, path)
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_post_norm_rejected_for_internally_normalized_teacher_pre_norm_runs(tmp_path: Path) -> None:
+    pytest.importorskip("mjlab")
+    smoke, task, teachers, rules, out, _, _, (walk_path, _) = _setup_run(tmp_path, with_transforms=False, warm=False)
+    new_hash = _write_internal_norm_teacher(walk_path, obs_dim=1, action_dim=2, group="teacher_walk_teacher")
+    teachers[0]["file_hash"] = new_hash
+    teachers[0]["normalization"] = {"mode": "none", "mean": [], "std": [], "count": 0}
+    base = {"expert_id": "walk_teacher", "fields": ["joint_pos"], "op": "zero"}
+    bad = deepcopy(rules)
+    bad["teacher_input_transforms"] = [{**base, "stage": "post_norm"}]
+    with pytest.raises(SpecRejected) as info:
+        _train(smoke, task, teachers, bad, out, None)
+    assert info.value.code == "EXPERT_RULE_POST_NORM_INTERNAL_NORMALIZATION"
+    assert not (out / "distillation_lineage.json").exists()
+    good = deepcopy(rules)
+    good["teacher_input_transforms"] = [{**base, "stage": "pre_norm"}]
+    assert _train(smoke, task, teachers, good, out, None)["finite"] is True
+
+
+def test_invalid_rule_value_persists_nothing_from_the_invalid_iteration(tmp_path: Path) -> None:
+    pytest.importorskip("mjlab")
+    smoke, task, teachers, rules, out, _, _, _ = _setup_run(tmp_path, with_transforms=False, warm=False)
+    # `reject` + a selection that never matches makes the very first environment fail at iteration 0.
+    rules = deepcopy(rules)
+    for expert in rules["experts"]:
+        expert["selection"] = {"type": "threshold", "field": expert["selection"]["field"], "op": "gt", "value": 1e9}
+    rules["no_match_policy"] = {"strategy": "reject"}
+    with pytest.raises(SpecRejected) as info:
+        _train(smoke, task, teachers, rules, out, None)
+    assert info.value.code == "EXPERT_RULE_NO_MATCH_REJECTED"
+    assert "steps[" in info.value.target and "samples[" in info.value.target
+    assert not (out / "metrics.jsonl").exists() or (out / "metrics.jsonl").read_text(encoding="utf-8") == ""
+    assert not (out / "distillation_lineage.json").exists()
+    assert not (out / "checkpoint.pt").exists()
+    assert not list((out / "rsl_rl").glob("model_*.pt"))

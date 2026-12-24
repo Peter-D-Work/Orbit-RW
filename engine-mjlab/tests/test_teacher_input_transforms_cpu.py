@@ -124,3 +124,32 @@ def test_missing_teacher_contract_rejected() -> None:
     with pytest.raises(SpecRejected) as info:
         validate_expert_rule_config(config, t)
     assert info.value.code == "EXPERT_RULE_MISSING_CONTRACT"
+
+
+def test_padded_ids_and_priority_range_rejected_without_torch() -> None:
+    from orbit_engine_mjlab.expert_rules import reject_post_norm_for_internal_normalization
+
+    padded = rules([{**good(), "expert_id": " expert_a "}])
+    with pytest.raises(SpecRejected) as info:
+        validate_expert_rule_config(padded, task())
+    assert info.value.code == "EXPERT_RULE_INVALID_CONFIG"
+    for mutate in (
+        lambda c: c["experts"][0].update(expert_id=" expert_a "),
+        lambda c: c.update(no_match_policy={"strategy": "fallback", "fallback_expert_id": " expert_b "}),
+        lambda c: c["experts"][0].update(priority=2**63),
+        lambda c: c["experts"][0].update(priority=-(2**63) - 1),
+    ):
+        config = rules()
+        mutate(config)
+        with pytest.raises(SpecRejected):
+            validate_expert_rule_config(config, task())
+    ok = rules()
+    ok["experts"][0]["priority"] = 2**63 - 1
+    validate_expert_rule_config(ok, task())
+
+    config = rules([{**good(), "stage": "post_norm"}])
+    reject_post_norm_for_internal_normalization(config, {"expert_a": False})
+    with pytest.raises(SpecRejected) as post:
+        reject_post_norm_for_internal_normalization(config, {"expert_a": True})
+    assert post.value.code == "EXPERT_RULE_POST_NORM_INTERNAL_NORMALIZATION"
+    reject_post_norm_for_internal_normalization(rules([good()]), {"expert_a": True})

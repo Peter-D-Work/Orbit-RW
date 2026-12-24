@@ -15,7 +15,7 @@ from orbit_engine_mjlab.distillation_config import split_vector_fields  # noqa: 
 from orbit_engine_mjlab.expert_rules import execute_expert_rules  # noqa: E402
 from orbit_engine_mjlab.expert_rules_torch import (  # noqa: E402
     VectorizedExpertRules,
-    raise_for_error_flags,
+    ErrorTracker,
     route_teacher_outputs,
 )
 from orbit_engine_mjlab.observation_contracts import observation_group_name  # noqa: E402
@@ -231,8 +231,11 @@ def test_priority_tie_is_an_error_like_scalar(device: str) -> None:
     with pytest.raises(SpecRejected) as vector:
         result.raise_if_errors()
     assert vector.value.code == scalar.value.code == "EXPERT_RULE_PRIORITY_TIE"
-    with pytest.raises(SpecRejected):
-        raise_for_error_flags(result.errors)
+    tracker = ErrorTracker(4, device)
+    tracker.update(result.error_code)
+    with pytest.raises(SpecRejected) as tracked:
+        tracker.raise_if_any()
+    assert tracked.value.code == "EXPERT_RULE_PRIORITY_TIE"
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -289,17 +292,21 @@ def test_non_finite_observation_flagged_like_scalar(device: str) -> None:
 
 
 @pytest.mark.parametrize("device", DEVICES)
-def test_structural_errors_rejected_at_compile_time(device: str) -> None:
+def test_structural_errors_match_scalar_when_reached(device: str) -> None:
+    obs = _obs(8, device, 1)
     for condition in (_th("vec3", "gt", 0.0), _th("alpha", "gt", 0.0, reduce="norm"), _th("alpha", "gt", 0.0, reduce="x")):
         config = _config()
         config["experts"][0]["selection"] = condition
-        with pytest.raises(SpecRejected) as info:
-            _vec("alpha_obs", device, config)
-        assert info.value.code == "EXPERT_RULE_NON_SCALAR"
+        with pytest.raises(SpecRejected) as scalar:
+            execute_expert_rules(config, _samples(obs), TASK)
+        result = _vec("alpha_obs", device, config).evaluate(obs)
+        with pytest.raises(SpecRejected) as vector:
+            result.raise_if_errors()
+        assert vector.value.code == scalar.value.code == "EXPERT_RULE_NON_SCALAR"
+    # unreached structural error (first operand false everywhere): no error, like the scalar engine
     config = _config()
-    config["experts"][2]["selection"] = _th("cmd", "gt", 0.0, reduce="z")
-    with pytest.raises(SpecRejected):
-        _vec("alpha_obs", device, config)
+    config["experts"][0]["selection"] = {"type": "and", "conditions": [_th("alpha", "gt", 99.0), _th("vec3", "gt", 0.0)]}
+    _assert_equivalent(config, obs, device)
 
 
 @pytest.mark.parametrize("device", DEVICES)
