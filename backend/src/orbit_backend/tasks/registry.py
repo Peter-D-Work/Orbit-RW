@@ -423,7 +423,8 @@ def _build_registry() -> dict[str, BuiltinComponent]:
             section="rewards",
             description=(
                 "Indicator (1.0) while all configured state conditions have held for hold_steps consecutive "
-                "steps; use a negative weight for a persistent fallen-state penalty."
+                "steps; use a negative weight for a persistent fallen-state penalty. The first evaluation "
+                "after a reset returns 0 and counting starts at the next one."
             ),
             params_schema={
                 "body_name": _p("string", description="Target body (defaults to role_binding.base_body)"),
@@ -439,8 +440,10 @@ def _build_registry() -> dict[str, BuiltinComponent]:
             component_type="recovery_success_bonus",
             section="rewards",
             description=(
-                "Indicator (1.0) once (default) or every step (continuous) after all configured state conditions "
-                "have held for hold_steps consecutive steps."
+                "Indicator (1.0) for a recovery: once (default) or every step (continuous) after all "
+                "configured state conditions have held for hold_steps consecutive steps. The first "
+                "evaluation after a reset returns 0, and mode=once only pays after the condition was "
+                "observed false since the reset (a spawn that already satisfies it earns nothing)."
             ),
             params_schema={
                 "body_name": _p("string", description="Target body (defaults to role_binding.base_body)"),
@@ -503,7 +506,7 @@ def _build_registry() -> dict[str, BuiltinComponent]:
             component_type="reset_pose_mixture",
             section="events",
             description=(
-                "Reset the root pose, root velocity and joint positions from a probabilistic mixture of "
+                "Reset the root pose, root velocity (|v| <= 10 per axis) and joint positions from a probabilistic mixture of "
                 "declared pose modes, sampled independently per environment. Replaces reset_root_state / "
                 "reset_joints (combining them is rejected)."
             ),
@@ -525,7 +528,11 @@ def _build_registry() -> dict[str, BuiltinComponent]:
         BuiltinComponent(
             component_type="push_root_velocity",
             section="events",
-            description="Periodically add a random velocity pulse to the root body (interval event).",
+            description=(
+                "Periodically add a random velocity pulse to the root body (interval event). Per-axis "
+                "|velocity| <= 3, and max |velocity| / min interval <= 20 per second (larger or faster "
+                "pulses make the simulation diverge)."
+            ),
             params_schema={
                 "body_name": _p("string", description="Root body (defaults to role_binding.base_body)"),
                 "interval_range_s": _p(
@@ -643,7 +650,10 @@ def _build_registry() -> dict[str, BuiltinComponent]:
                 "stages": _p(
                     "json",
                     required=True,
-                    description="Increasing list of {iteration, value}; value is {mode: weight} or a scale",
+                    description=(
+                        "Increasing list of {iteration (0..1e9), value}; value is {mode: weight} or a "
+                        "velocity scale in [0, 1] (the declared push range is the 1x maximum)"
+                    ),
                 ),
                 "interpolation": _p("string", default="linear", description="'linear' or 'step'"),
             },

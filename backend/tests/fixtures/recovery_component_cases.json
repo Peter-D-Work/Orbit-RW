@@ -773,7 +773,7 @@
           "root_lin_vel_range": {
             "x": [
               0,
-              101
+              11
             ]
           }
         }
@@ -1258,8 +1258,8 @@
       ],
       "velocity_range": {
         "x": [
-          -100,
-          100
+          -3,
+          3
         ]
       }
     },
@@ -1275,8 +1275,8 @@
       ],
       "velocity_range": {
         "x": [
-          -101,
-          100
+          -3.5,
+          3
         ]
       }
     },
@@ -2155,7 +2155,7 @@
       "stages": [
         {
           "iteration": 0,
-          "value": 2.0
+          "value": 1.0
         }
       ]
     },
@@ -3085,7 +3085,7 @@
       "stages": [
         {
           "iteration": 0,
-          "value": 10.5
+          "value": 1.5
         }
       ]
     },
@@ -3872,6 +3872,331 @@
     },
     "valid": false,
     "events": [
+      {
+        "name": "shove",
+        "component_type": "push_root_velocity",
+        "params": {
+          "interval_range_s": [
+            1,
+            2
+          ],
+          "velocity_range": {
+            "x": [
+              -1,
+              1
+            ]
+          }
+        }
+      }
+    ]
+  },
+  {
+    "id": "mix_lin_vel_at_max",
+    "component_type": "reset_pose_mixture",
+    "params": {
+      "modes": [
+        {
+          "name": "m",
+          "weight": 1.0,
+          "root_lin_vel_range": {
+            "x": [
+              -10,
+              10
+            ],
+            "y": [
+              -10,
+              10
+            ],
+            "z": [
+              -10,
+              10
+            ]
+          }
+        }
+      ]
+    },
+    "valid": true
+  },
+  {
+    "id": "mix_ang_vel_at_max",
+    "component_type": "reset_pose_mixture",
+    "params": {
+      "modes": [
+        {
+          "name": "m",
+          "weight": 1.0,
+          "root_ang_vel_range": {
+            "roll": [
+              -10,
+              10
+            ],
+            "pitch": [
+              -10,
+              10
+            ],
+            "yaw": [
+              -10,
+              10
+            ]
+          }
+        }
+      ]
+    },
+    "valid": true
+  },
+  {
+    "id": "mix_ang_vel_over_max",
+    "component_type": "reset_pose_mixture",
+    "params": {
+      "modes": [
+        {
+          "name": "m",
+          "weight": 1.0,
+          "root_ang_vel_range": {
+            "yaw": [
+              -10.5,
+              10
+            ]
+          }
+        }
+      ]
+    },
+    "valid": false
+  },
+  {
+    "id": "mix_lin_vel_just_over_max",
+    "component_type": "reset_pose_mixture",
+    "params": {
+      "modes": [
+        {
+          "name": "m",
+          "weight": 1.0,
+          "root_lin_vel_range": {
+            "z": [
+              -10.0001,
+              10
+            ]
+          }
+        }
+      ]
+    },
+    "valid": false
+  },
+  {
+    "id": "mix_extreme_position_ok_with_velocity_cap",
+    "component_type": "reset_pose_mixture",
+    "params": {
+      "modes": [
+        {
+          "name": "m",
+          "weight": 1.0,
+          "root_position": {
+            "x": 100,
+            "y": -100,
+            "z": 100
+          },
+          "root_position_noise": {
+            "x": 100,
+            "y": 100,
+            "z": 100
+          },
+          "root_lin_vel_range": {
+            "x": [
+              -10,
+              10
+            ]
+          }
+        }
+      ]
+    },
+    "valid": true
+  },
+  {
+    "id": "push_rate_at_limit",
+    "component_type": "push_root_velocity",
+    "params": {
+      "interval_range_s": [
+        0.15,
+        1
+      ],
+      "velocity_range": {
+        "x": [
+          -3,
+          3
+        ]
+      }
+    },
+    "valid": true
+  },
+  {
+    "id": "push_rate_over_limit",
+    "component_type": "push_root_velocity",
+    "params": {
+      "interval_range_s": [
+        0.1,
+        1
+      ],
+      "velocity_range": {
+        "x": [
+          -3,
+          3
+        ]
+      }
+    },
+    "valid": false
+  },
+  {
+    "id": "push_rate_small_pulse_fast",
+    "component_type": "push_root_velocity",
+    "params": {
+      "interval_range_s": [
+        0.05,
+        0.05
+      ],
+      "velocity_range": {
+        "x": [
+          -1,
+          1
+        ],
+        "yaw": [
+          -1,
+          1
+        ]
+      }
+    },
+    "valid": true
+  },
+  {
+    "id": "push_rate_small_pulse_too_fast",
+    "component_type": "push_root_velocity",
+    "params": {
+      "interval_range_s": [
+        0.04,
+        0.05
+      ],
+      "velocity_range": {
+        "x": [
+          -1,
+          1
+        ]
+      }
+    },
+    "valid": false
+  },
+  {
+    "id": "push_rate_tiny_interval",
+    "component_type": "push_root_velocity",
+    "params": {
+      "interval_range_s": [
+        0.001,
+        0.002
+      ],
+      "velocity_range": {
+        "x": [
+          -0.01,
+          0.01
+        ]
+      }
+    },
+    "valid": true
+  },
+  {
+    "id": "push_rate_tiny_interval_over",
+    "component_type": "push_root_velocity",
+    "params": {
+      "interval_range_s": [
+        0.001,
+        0.002
+      ],
+      "velocity_range": {
+        "x": [
+          -0.03,
+          0.01
+        ]
+      }
+    },
+    "valid": false
+  },
+  {
+    "id": "cur_scale_at_max",
+    "component_type": "event_param_curriculum",
+    "params": {
+      "target_event": "shove",
+      "parameter": "velocity_scale",
+      "stages": [
+        {
+          "iteration": 0,
+          "value": 1.0
+        }
+      ]
+    },
+    "valid": true,
+    "events": [
+      {
+        "name": "poses",
+        "component_type": "reset_pose_mixture",
+        "params": {
+          "modes": [
+            {
+              "name": "upright",
+              "weight": 1.0
+            },
+            {
+              "name": "prone",
+              "weight": 0.0
+            }
+          ]
+        }
+      },
+      {
+        "name": "shove",
+        "component_type": "push_root_velocity",
+        "params": {
+          "interval_range_s": [
+            1,
+            2
+          ],
+          "velocity_range": {
+            "x": [
+              -1,
+              1
+            ]
+          }
+        }
+      }
+    ]
+  },
+  {
+    "id": "cur_scale_just_over_max",
+    "component_type": "event_param_curriculum",
+    "params": {
+      "target_event": "shove",
+      "parameter": "velocity_scale",
+      "stages": [
+        {
+          "iteration": 0,
+          "value": 1.0001
+        }
+      ]
+    },
+    "valid": false,
+    "events": [
+      {
+        "name": "poses",
+        "component_type": "reset_pose_mixture",
+        "params": {
+          "modes": [
+            {
+              "name": "upright",
+              "weight": 1.0
+            },
+            {
+              "name": "prone",
+              "weight": 0.0
+            }
+          ]
+        }
+      },
       {
         "name": "shove",
         "component_type": "push_root_velocity",

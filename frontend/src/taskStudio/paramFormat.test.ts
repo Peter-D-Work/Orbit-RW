@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { formatParamValue, parseJsonParam } from "./paramFormat";
+import { editJsonDraft, initialJsonDraft } from "./jsonDraft";
+import { formatParamValue } from "./paramFormat";
 
 function roundTrip(value: unknown): unknown {
-  return parseJsonParam(formatParamValue(value, "json"));
+  const edit = editJsonDraft(initialJsonDraft(null), formatParamValue(value, "json"));
+  expect(edit.commit).not.toBeNull();
+  return edit.commit!.value;
 }
 
 describe("json component parameters", () => {
@@ -33,9 +36,9 @@ describe("json component parameters", () => {
   });
 
   it("round trips primitive json params: action clip pairs, delay ranges and scalars", () => {
-    expect(roundTrip([-0.3, 0.5])).toEqual([-0.3, 0.5]); // joint_position.clip [low, high]
-    expect(roundTrip(0.25)).toBe(0.25); // clip scalar symmetric limit
-    expect(roundTrip([0, 4])).toEqual([0, 4]); // actuator_dynamics_randomize.delay_steps_range
+    expect(roundTrip([-0.3, 0.5])).toEqual([-0.3, 0.5]);
+    expect(roundTrip(0.25)).toBe(0.25);
+    expect(roundTrip([0, 4])).toEqual([0, 4]);
     const perJoint = { "hip.*": [-0.5, 0.5], knee: [-1, 0] };
     expect(roundTrip(perJoint)).toEqual(perJoint);
   });
@@ -43,13 +46,5 @@ describe("json component parameters", () => {
   it("does not turn numeric strings into numbers", () => {
     expect(roundTrip("0.3")).toBe("0.3");
     expect(roundTrip(["1", "2"])).toEqual(["1", "2"]);
-    expect(parseJsonParam('"0.3"')).toBe("0.3");
-  });
-
-  it("parses a hand typed comma pair only when it is valid JSON, otherwise keeps the text", () => {
-    expect(parseJsonParam("[0.3, 0.5]")).toEqual([0.3, 0.5]);
-    expect(parseJsonParam("0.3, 0.5")).toBe("0.3, 0.5"); // not JSON: kept verbatim so validation rejects it
-    expect(parseJsonParam("{oops")).toBe("{oops");
-    expect(parseJsonParam("  ")).toBeNull();
   });
 });

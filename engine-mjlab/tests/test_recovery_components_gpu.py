@@ -299,7 +299,7 @@ def test_ac3_event_param_curriculum_updates_push_scale_and_mode_weights(tmp_path
             "params": {
                 "target_event": "shove",
                 "parameter": "velocity_scale",
-                "stages": [{"iteration": 0, "value": 0.0}, {"iteration": 10, "value": 2.0}],
+                "stages": [{"iteration": 0, "value": 0.0}, {"iteration": 10, "value": 1.0}],
             },
         },
         {
@@ -329,18 +329,18 @@ def test_ac3_event_param_curriculum_updates_push_scale_and_mode_weights(tmp_path
 
         env.common_step_counter = 5 * steps_per_iteration
         env.reset()
-        assert push_term.velocity_scale == pytest.approx(1.0)
+        assert push_term.velocity_scale == pytest.approx(0.5)
         assert poses.mode_weights.tolist() == [1.0, 0.0, 0.0]  # step interpolation: still stage 0
 
         env.common_step_counter = 10 * steps_per_iteration
         env.reset()
-        assert push_term.velocity_scale == pytest.approx(2.0)
+        assert push_term.velocity_scale == pytest.approx(1.0)
         assert poses.mode_weights.tolist() == [0.0, 0.5, 0.5]
         assert not bool((poses.last_mode_ids == 0).any())
 
         env.common_step_counter = 10_000
         env.reset()
-        assert push_term.velocity_scale == pytest.approx(2.0)
+        assert push_term.velocity_scale == pytest.approx(1.0)
     finally:
         env.close()
 
@@ -361,7 +361,7 @@ def test_ac3_push_velocity_scale_scales_the_pulse(tmp_path: Path, monkeypatch) -
     try:
         env.reset()
         term = env.event_manager.get_term_cfg("shove").func
-        for scale in (0.5, 3.0):
+        for scale in (0.5, 1.0):
             term.velocity_scale = scale
             seen.clear()
             for _ in range(6):
@@ -976,6 +976,7 @@ def test_translator_rejects_fixed_base_robot(tmp_path: Path) -> None:
 
 @needs_cuda
 def test_extreme_accepted_configurations_build_reset_and_step_finite(tmp_path: Path) -> None:
+    """Every accepted extreme at once; 200 steps with finite state, observations and rewards."""
     modes = [
         _mode(
             f"m{i}",
@@ -984,14 +985,15 @@ def test_extreme_accepted_configurations_build_reset_and_step_finite(tmp_path: P
             root_orientation_rpy={"roll": 2 * math.pi, "pitch": -2 * math.pi, "yaw": 2 * math.pi},
             root_position_noise={"x": 100.0, "y": 100.0, "z": 100.0},
             root_orientation_noise={"roll": math.pi, "pitch": math.pi, "yaw": math.pi},
-            root_lin_vel_range={"x": [-100.0, 100.0], "y": [-100.0, 100.0], "z": [-100.0, 100.0]},
-            root_ang_vel_range={"roll": [-100.0, 100.0], "pitch": [-100.0, 100.0], "yaw": [-100.0, 100.0]},
+            root_lin_vel_range={"x": [-10.0, 10.0], "y": [-10.0, 10.0], "z": [-10.0, 10.0]},
+            root_ang_vel_range={"roll": [-10.0, 10.0], "pitch": [-10.0, 10.0], "yaw": [-10.0, 10.0]},
             joint_position_offset={"hip": 10.0, "knee": -10.0},
             joint_position_noise=10.0,
         )
         for i in range(16)
     ]
-    push = _push_event({k: [-100.0, 100.0] for k in ("x", "y", "z", "roll", "pitch", "yaw")}, [3600.0, 3600.0])
+    # largest accepted push: 3 m/s (rad/s) per axis, shortest interval allowed by the 20/s rate cap
+    push = _push_event({k: [-3.0, 3.0] for k in ("x", "y", "z", "roll", "pitch", "yaw")}, [0.15, 0.15])
     rewards = [
         {"name": "o", "component_type": "orientation_progress", "params": {"max_delta": 1e-9}, "weight": 1.0},
         {"name": "h", "component_type": "height_progress", "params": {"target_height": 1e6, "min_height": -1e6, "max_delta": 1e6}, "weight": 1.0},
@@ -1006,19 +1008,32 @@ def test_extreme_accepted_configurations_build_reset_and_step_finite(tmp_path: P
             "params": {
                 "target_event": "shove",
                 "parameter": "velocity_scale",
-                "stages": [{"iteration": 0, "value": 10.0}, {"iteration": 10**9, "value": 0.0}],
+                "stages": [{"iteration": 0, "value": 1.0}, {"iteration": 10**9, "value": 0.0}],
             },
         }
     ]
-    env = _build_env(tmp_path, _task(events=[_mixture_event(modes), push], rewards=rewards, curriculum=curriculum), num_envs=8)
+    env = _build_env(
+        tmp_path,
+        _task(events=[_mixture_event(modes), push], rewards=rewards, curriculum=curriculum, max_episode_steps=1000),
+        num_envs=16,
+    )
     try:
         obs, _ = env.reset()
-        assert _finite(_robot(env).data.joint_pos)
-        env.sim.forward()
-        assert _finite(_robot(env).data.root_link_pose_w)
-        for _ in range(3):
-            obs, reward, *_ = env.step(torch.zeros((8, 2), device=DEVICE))
+        assert _finite(obs)
+        for step in range(200):
+            obs, reward, *_ = env.step(torch.randn((16, 2), device=DEVICE) * 0.5)
+            data = _robot(env).data
+            state = torch.cat(
+                [data.root_link_pose_w.flatten(), data.root_link_vel_w.flatten(), data.joint_pos.flatten(), data.joint_vel.flatten()]
+            )
+            assert bool(torch.isfinite(state).all()), f"non-finite state at step {step}"
+            assert _finite(obs), f"non-finite observation at step {step}"
             assert bool(torch.isfinite(reward).all())
+            assert bool(torch.isfinite(env.reward_manager._step_reward).all())
+            # raw term values (the reward manager would hide NaN with nan_to_num)
+            for name in env.reward_manager.active_terms:
+                term_cfg = env.reward_manager.get_term_cfg(name)
+                assert bool(torch.isfinite(term_cfg.func(env, **term_cfg.params)).all()), (name, step)
     finally:
         env.close()
 
@@ -1187,3 +1202,109 @@ def test_ac5_mixture_push_curriculum_ppo_smoke_and_onnx_export(tmp_path: Path) -
     manifest = json.loads((export_out / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["consistency"]["passed"] is True
     assert manifest["observation_dim"] == int(session.get_inputs()[0].shape[-1])
+
+
+# --------------------------------------------------------------- sync-free hooks, duplicate ids
+
+
+@needs_cuda
+def test_mixture_curriculum_and_reward_hooks_do_not_sync_the_host(tmp_path: Path) -> None:
+    """The per-reset / per-step hooks must not trip ``torch.cuda.set_sync_debug_mode("error")``."""
+    task = _reward_task()
+    task["curriculum"] = [
+        {
+            "name": "pose_shift",
+            "component_type": "event_param_curriculum",
+            "params": {
+                "target_event": "poses",
+                "parameter": "mode_weights",
+                "stages": [
+                    {"iteration": 0, "value": {"stand": 1.0, "side": 0.0, "flipped": 0.0}},
+                    {"iteration": 10, "value": {"stand": 0.2, "side": 0.4, "flipped": 0.4}},
+                ],
+            },
+        }
+    ]
+    env = _build_env(tmp_path, task, num_envs=16, seed=4)
+    try:
+        env.reset()  # builds the per-mode tables (one-time host copies)
+        for name in ("orient", "height", "upward", "fallen", "recovered"):
+            _call(env, name)
+        term = _mode_term(env)
+        cfg = env.event_manager.get_term_cfg("poses")
+        cur = env.curriculum_manager.get_term_cfg("pose_shift")
+        ids = torch.tensor([1, 5, 9], device=DEVICE)
+        mask = torch.zeros(16, dtype=torch.bool, device=DEVICE)
+        mask[[0, 2]] = True
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            cur.func(env, None, **cur.params)  # curriculum update -> set_mode_weights
+            term.set_mode_weights([0.5, 0.25, 0.25])
+            cfg.func(env, ids, **cfg.params)  # mixture reset of a subset
+            for name in ("orient", "height", "fallen", "recovered"):
+                env.reward_manager.get_term_cfg(name).func.reset(env_ids=ids)
+                env.reward_manager.get_term_cfg(name).func.reset(env_ids=mask)
+            for name in ("orient", "height", "upward", "fallen", "recovered"):
+                _call(env, name)
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+        torch.cuda.synchronize()
+        assert term.mode_weights.tolist() == [0.5, 0.25, 0.25]
+    finally:
+        env.close()
+
+
+@needs_cuda
+def test_mixture_with_duplicate_env_ids_is_deterministic_and_coherent(tmp_path: Path) -> None:
+    modes = [
+        _mode("a", 1.0, root_position={"z": 0.3}),
+        _mode("b", 1.0, root_position={"z": 0.6}, root_orientation_rpy={"pitch": math.pi / 2}),
+    ]
+    env = _build_env(tmp_path, _task(events=[_mixture_event(modes)]), num_envs=8, seed=3)
+    try:
+        env.reset()
+        term = _mode_term(env)
+        cfg = env.event_manager.get_term_cfg("poses")
+        zs = {"a": 0.3, "b": 0.6}
+        for _ in range(8):
+            ids = torch.tensor([2, 2, 5, 2, 5], device=DEVICE)
+            cfg.func(env, ids, **cfg.params)
+            env.sim.forward()
+            mode = int(term.last_mode_ids[2])
+            z = float(_robot(env).data.root_link_pos_w[2, 2] - env.scene.env_origins[2, 2])
+            assert z == pytest.approx(zs["ab"[mode]], abs=1e-4), (mode, z)
+            assert int(term.last_mode_ids[5]) in (0, 1)
+        # same seed -> same draws, including for duplicated ids
+        results = []
+        for run in range(2):
+            torch.manual_seed(123)
+            term.last_mode_ids[:] = -1
+            cfg.func(env, torch.tensor([4, 4, 4, 1], device=DEVICE), **cfg.params)
+            results.append(term.last_mode_ids.clone())
+        assert torch.equal(results[0], results[1])
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("variant", ["prop_on_fixed_base_robot", "two_free_joints"])
+def test_translator_rejects_models_without_exactly_one_root_free_joint(tmp_path: Path, variant: str) -> None:
+    sensors = '<sensor><jointpos name="hip_pos_sensor" joint="hip"/><gyro name="imu_gyro" site="imu"/></sensor>'
+    robot_body = (
+        '<body name="base" pos="0 0 0.5">{free}<geom type="box" size=".1 .1 .05"/><site name="imu" size=".01"/>'
+        '<body name="thigh"><joint name="hip" type="hinge" axis="0 1 0"/>'
+        '<geom type="capsule" fromto="0 0 0 0 0 -.1" size=".02"/>'
+        '<body name="foot"><joint name="knee" type="hinge" axis="0 1 0"/><geom type="sphere" size=".02"/></body></body></body>'
+    )
+    prop = '<body name="prop" pos="1 0 0.3"><freejoint name="prop_free"/><geom type="box" size=".05 .05 .05"/></body>'
+    actuators = (
+        '<actuator><position name="hip_motor" joint="hip" kp="10"/>'
+        '<position name="knee_motor" joint="knee" kp="10"/></actuator>'
+    )
+    free = '<freejoint name="root"/>' if variant == "two_free_joints" else ""
+    xml = f"<mujoco><worldbody>{robot_body.format(free=free)}{prop}</worldbody>{actuators}{sensors}</mujoco>"
+    for event, match in (
+        (_mixture_event(), "exactly one free joint|root body"),
+        (_push_event({"x": [0, 1]}, [1, 2]), "exactly one free joint|root body"),
+    ):
+        _expect_rejected(tmp_path / event["name"], _task(events=[event]), match, mjcf=xml)

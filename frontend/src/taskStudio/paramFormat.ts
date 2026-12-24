@@ -14,14 +14,3 @@ export function formatParamValue(value: unknown, specType: string): string {
   if (typeof value === "object") return JSON.stringify(value);
   return String(value);
 }
-
-/** Value stored for a json parameter after an edit: parsed JSON when valid, otherwise the raw text. */
-export function parseJsonParam(raw: string): unknown {
-  const text = raw.trim();
-  if (text === "") return null;
-  try {
-    return JSON.parse(text);
-  } catch {
-    return raw;
-  }
-}

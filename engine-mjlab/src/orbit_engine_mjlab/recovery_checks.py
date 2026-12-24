@@ -37,10 +37,17 @@ MAX_MODE_WEIGHT = 1.0e6
 MAX_ABS_POSITION_M = 100.0
 MAX_ABS_RPY_RAD = 2.0 * math.pi
 MAX_ORIENTATION_NOISE_RAD = math.pi
-MAX_ABS_VELOCITY = 100.0
+# Velocity caps come from simulation probes on a generic light multibody MJCF (0.005 s timestep,
+# decimation 4, 400 control steps, 64 envs): reset velocities of +-20 m/s and +-20 rad/s stayed
+# finite, +-30 blew up; additive push velocities blow up when pulses are large or frequent
+# (+-5 every 0.2 s and +-3 every 0.05 s diverge, +-3 every 0.15 s and +-1 every 0.05 s stay finite).
+# The caps below keep a safety margin; heavier robots are more stable than the probe model.
+MAX_RESET_VELOCITY = 10.0  # m/s and rad/s, per axis, root_lin_vel_range / root_ang_vel_range
+MAX_PUSH_VELOCITY = 3.0  # m/s and rad/s, per axis and pulse
+MAX_PUSH_RATE = 20.0  # (largest per-axis |velocity|) / (shortest interval): added velocity per second
 MAX_ABS_JOINT_OFFSET = 10.0
 MAX_PUSH_INTERVAL_S = 3600.0
-MAX_VELOCITY_SCALE = 10.0
+MAX_VELOCITY_SCALE = 1.0  # the curriculum ramps the declared (capped) push range between 0 and 1x
 MAX_CURRICULUM_STAGES = 64
 MAX_HOLD_STEPS = 100_000
 # Every free numeric threshold is capped so that no float32 computation (clamps, differences,
@@ -321,7 +328,7 @@ def _check_mode(mode: Any, index: int) -> list[ParamIssue]:
             mode["root_lin_vel_range"],
             axes=POSITION_AXES,
             path=f"{base}.root_lin_vel_range",
-            bound=MAX_ABS_VELOCITY,
+            bound=MAX_RESET_VELOCITY,
             label="root_lin_vel_range",
         )
     if mode.get("root_ang_vel_range") is not None:
@@ -329,7 +336,7 @@ def _check_mode(mode: Any, index: int) -> list[ParamIssue]:
             mode["root_ang_vel_range"],
             axes=RPY_AXES,
             path=f"{base}.root_ang_vel_range",
-            bound=MAX_ABS_VELOCITY,
+            bound=MAX_RESET_VELOCITY,
             label="root_ang_vel_range",
         )
     offsets = mode.get("joint_position_offset")
@@ -471,11 +478,39 @@ def check_push_root_velocity(params: dict[str, Any]) -> list[ParamIssue]:
             velocity,
             axes=PUSH_VELOCITY_AXES,
             path="velocity_range",
-            bound=MAX_ABS_VELOCITY,
+            bound=MAX_PUSH_VELOCITY,
             label="velocity_range",
             require_non_empty=True,
         )
+        out += _check_push_rate(params)
     return out
+
+
+def _check_push_rate(params: dict[str, Any]) -> list[ParamIssue]:
+    """Rapid large pulses accumulate into an unstable velocity random walk (see MAX_PUSH_RATE)."""
+    interval, velocity = params.get("interval_range_s"), params.get("velocity_range")
+    if not (
+        isinstance(interval, (list, tuple))
+        and len(interval) == 2
+        and _finite(interval[0])
+        and float(interval[0]) > 0.0
+        and isinstance(velocity, dict)
+    ):
+        return []
+    largest = 0.0
+    for pair in velocity.values():
+        if isinstance(pair, (list, tuple)) and len(pair) == 2 and _finite(pair[0]) and _finite(pair[1]):
+            largest = max(largest, abs(float(pair[0])), abs(float(pair[1])))
+    if largest / float(interval[0]) > MAX_PUSH_RATE:
+        return [
+            _issue(
+                "param_out_of_range",
+                f"velocity_range magnitude {largest:g} per {float(interval[0]):g} s exceeds the "
+                f"maximum push rate {MAX_PUSH_RATE:g} (velocity / min interval)",
+                "velocity_range",
+            )
+        ]
+    return []
 
 
 # ------------------------------------------------------------------------ event_param_curriculum
@@ -805,6 +840,34 @@ def check_recovery_component(
 
 
 # --------------------------------------------------------------------------- task-level rules
+
+
+ROOT_ONLY_EVENT_TYPES: frozenset[str] = frozenset({"reset_pose_mixture", "push_root_velocity"})
+
+
+def check_free_joint_count(component_type: str, free_joint_count: int) -> ParamIssue | None:
+    """Root-only events need a model with EXACTLY ONE free joint (a floating-base robot).
+
+    Zero free joints is a fixed-base robot. Several free joints (a robot plus free props, or a
+    multi-root model) are not supported either: the root pose writers address a single free joint
+    and fail with a shape mismatch at the first reset. ``free_joint_count`` counts every free joint
+    in the model, so a free prop next to a fixed-base robot is not mistaken for the robot root.
+    """
+    if component_type not in ROOT_ONLY_EVENT_TYPES:
+        return None
+    if free_joint_count == 0:
+        return _issue(
+            "fixed_base_unsupported",
+            f"{component_type} requires a floating-base robot (the model declares no free joint)",
+            "body_name",
+        )
+    if free_joint_count > 1:
+        return _issue(
+            "multi_free_joint_unsupported",
+            f"{component_type} requires exactly one free joint (the model declares {free_joint_count})",
+            "body_name",
+        )
+    return None
 
 
 def check_recovery_event_graph(

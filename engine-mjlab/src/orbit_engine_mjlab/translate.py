@@ -71,6 +71,7 @@ from orbit_engine_mjlab.mdp_terms import (
     upward_velocity,
 )
 from orbit_engine_mjlab.recovery_checks import (
+    check_free_joint_count,
     check_recovery_task_graph,
     parse_event_param_curriculum,
     parse_height_progress,
@@ -673,11 +674,16 @@ def _robot_asset_cfg(
     return SceneEntityCfg(_ROBOT_ENTITY)
 
 
-def _require_free_joint_root(catalog: Any, component_type: str) -> None:
-    if not catalog.has_free_joint:
+def _require_free_joint_root(catalog: Any, component_type: str, root_body: str | None) -> None:
+    """Root-only events need exactly one free joint, and it must sit on the robot root body."""
+    issue = check_free_joint_count(component_type, int(catalog.free_joint_count))
+    if issue is not None:
+        raise SpecRejected("UNSUPPORTED_BY_ENGINE", issue.message, f"{component_type}.{issue.path}")
+    if root_body is not None and tuple(catalog.free_joint_bodies) != (root_body,):
         raise SpecRejected(
             "UNSUPPORTED_BY_ENGINE",
-            f"{component_type} requires a floating-base robot (the MJCF declares no free joint)",
+            f"{component_type} requires the free joint on the robot root body {root_body!r} "
+            f"(it is on {catalog.free_joint_bodies[0]!r})",
             f"{component_type}.body_name",
         )
 
@@ -1764,7 +1770,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                 bodies=catalog.bodies,
                 component_type="reset_pose_mixture",
             )
-            _require_free_joint_root(catalog, ctype)
+            _require_free_joint_root(catalog, ctype, root_body)
             for mode in mixture.modes:
                 for joint_name, _ in mode.joint_offsets:
                     if joint_name not in catalog.joints or joint_name in catalog.non_scalar_joints:
@@ -1789,7 +1795,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                 bodies=catalog.bodies,
                 component_type="push_root_velocity",
             )
-            _require_free_joint_root(catalog, ctype)
+            _require_free_joint_root(catalog, ctype, root_body)
             events[name] = EventTermCfg(
                 func=push_root_velocity,
                 mode="interval",

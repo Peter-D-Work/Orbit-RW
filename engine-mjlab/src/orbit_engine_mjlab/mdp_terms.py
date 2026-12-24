@@ -55,7 +55,17 @@ def env_id_mask(num_envs: int, env_ids: Any, device: str | torch.device) -> torc
     else:
         if isinstance(env_ids, torch.Tensor) and env_ids.device != mask.device:
             env_ids = env_ids.to(mask.device)
-        mask[env_ids] = True
+        if isinstance(env_ids, torch.Tensor) and env_ids.dtype == torch.bool and env_ids.shape == mask.shape:
+            mask |= env_ids  # bool mask: no boolean-mask indexing (it needs a host sync)
+        elif (
+            isinstance(env_ids, torch.Tensor)
+            and env_ids.dtype in (torch.int32, torch.int64)
+            and env_ids.ndim == 1
+        ):
+            ids = env_ids.to(torch.int64)
+            mask.scatter_(0, torch.where(ids < 0, ids + num_envs, ids), True)  # no host sync
+        else:
+            mask[env_ids] = True  # ints / lists / slices: PyTorch indexing semantics
     return mask
 
 
@@ -63,7 +73,9 @@ def resolve_env_ids(env: Any, env_ids: Any) -> torch.Tensor:
     """Env indices (int64) selected by ``env_ids`` without a host sync for the common cases.
 
     mjlab passes int index tensors (``None`` / slices on full resets), which are used directly
-    (negative ids wrapped). Lists, ints and bool masks go through ``env_id_mask`` (sorted, unique).
+    (negative ids wrapped) and may contain duplicates when a caller passes them: consumers must be
+    duplicate-safe (``reset_pose_mixture`` draws per env then gathers). Lists, ints and bool masks
+    go through ``env_id_mask`` (sorted, unique).
     """
     if env_ids is None:
         return torch.arange(env.num_envs, device=env.device)
@@ -84,7 +96,17 @@ _F32_MAX = 3.0e38
 
 
 def _body_slice(tensor: torch.Tensor, asset_cfg: SceneEntityCfg) -> torch.Tensor:
-    selected = tensor[:, asset_cfg.body_ids]
+    """The single target body slice ``[num_envs, ...]`` of a ``[num_envs, num_bodies, ...]`` tensor.
+
+    A resolved ``body_ids`` list is indexed with a Python int (a list index would build a device
+    tensor from host data on every call, a host sync).
+    """
+    ids = asset_cfg.body_ids
+    if isinstance(ids, list):
+        if len(ids) != 1:
+            raise ValueError(f"Expected exactly 1 body for {asset_cfg.body_names!r}, got {len(ids)}")
+        return tensor[:, ids[0]]
+    selected = tensor[:, ids]
     if selected.ndim == tensor.ndim:
         if selected.shape[1] != 1:
             raise ValueError(f"Expected exactly 1 body for {asset_cfg.body_names!r}, got {selected.shape[1]}")
@@ -118,6 +140,11 @@ class reset_pose_mixture:
     Joint positions are ``default + offset + U(-noise, noise)`` clamped to the soft limits and
     all joint velocities are zero. Orientation noise is a world-frame rotation applied on top
     of the mode orientation.
+
+    Random numbers are drawn per *env* (``[num_envs, ...]``) and then gathered by ``env_ids``, so
+    an env id that appears twice in ``env_ids`` gets identical values for both writes and the
+    result is deterministic. Everything runs without a host sync after the first call (which
+    builds the per-mode tables).
     """
 
     def __init__(self, cfg: EventTermCfg, env: Any) -> None:
@@ -125,6 +152,7 @@ class reset_pose_mixture:
         self._device = env.device
         self._specs = tuple(cfg.params["modes"])
         self.mode_names: tuple[str, ...] = tuple(spec.name for spec in self._specs)
+        # Preallocated device buffer: curriculum updates ``copy_`` into it (see set_mode_weights).
         self._weights = torch.tensor(
             [spec.weight for spec in self._specs], dtype=torch.float64, device=self._device
         )
@@ -140,7 +168,13 @@ class reset_pose_mixture:
         values = [float(w) for w in weights]  # host values: validated without any device sync
         if not all(math.isfinite(w) and w >= 0.0 for w in values) or not sum(values) > 0.0:
             raise ValueError(f"invalid mode weights: {list(weights)}")
-        self._weights = torch.tensor(values, dtype=torch.float64, device=self._device)
+        host = torch.tensor(values, dtype=torch.float64)
+        if self._weights.is_cuda:
+            # pinned source + non_blocking copy into the preallocated buffer: no host sync. The caching
+            # host allocator keeps the pinned block alive until the copy has completed.
+            self._weights.copy_(host.pin_memory(), non_blocking=True)
+        else:
+            self._weights.copy_(host)
         self._last_positive = max(i for i, w in enumerate(values) if w > 0.0)
 
     @property
@@ -190,6 +224,7 @@ class reset_pose_mixture:
         self._built = True
 
     def _sample_modes(self, n: int) -> torch.Tensor:
+        """Mode index for each of ``n`` envs (inverse CDF; zero-weight modes are never drawn)."""
         weights = self._weights
         cdf = torch.cumsum(weights / weights.sum(), dim=0)
         cdf[self._last_positive :] = 1.0
@@ -212,22 +247,27 @@ class reset_pose_mixture:
         if not self._built:
             self._build(asset)
         dev = self._device
-        idx = self._sample_modes(n)
+        total = self._num_envs
+        idx = self._sample_modes(total)[ids]
 
-        def sym(shape: tuple[int, ...]) -> torch.Tensor:
-            return torch.rand(shape, device=dev, dtype=torch.float32) * 2.0 - 1.0
+        def uni(width: int) -> torch.Tensor:
+            """``[n, width]`` U(0, 1) drawn per env and gathered by ``ids`` (duplicate-safe)."""
+            return torch.rand((total, width), device=dev, dtype=torch.float32)[ids]
+
+        def sym(width: int) -> torch.Tensor:
+            return uni(width) * 2.0 - 1.0
 
         default_root = asset.data.default_root_state
         assert default_root is not None
         default_root = default_root[ids]
         mode_pos = self._pos[idx]
         pos = torch.where(torch.isnan(mode_pos), default_root[:, 0:3], mode_pos)
-        pos = pos + sym((n, 3)) * self._pos_noise[idx] + env.scene.env_origins[ids]
+        pos = pos + sym(3) * self._pos_noise[idx] + env.scene.env_origins[ids]
         mode_quat = torch.where(self._has_quat[idx].unsqueeze(1), self._quat[idx], default_root[:, 3:7])
-        rpy = sym((n, 3)) * self._ori_noise[idx]
+        rpy = sym(3) * self._ori_noise[idx]
         quat = quat_mul(quat_from_euler_xyz(rpy[:, 0], rpy[:, 1], rpy[:, 2]), mode_quat)
-        lin = self._lin_lo[idx] + torch.rand((n, 3), device=dev) * (self._lin_hi[idx] - self._lin_lo[idx])
-        ang = self._ang_lo[idx] + torch.rand((n, 3), device=dev) * (self._ang_hi[idx] - self._ang_lo[idx])
+        lin = self._lin_lo[idx] + uni(3) * (self._lin_hi[idx] - self._lin_lo[idx])
+        ang = self._ang_lo[idx] + uni(3) * (self._ang_hi[idx] - self._ang_lo[idx])
         asset.write_root_link_pose_to_sim(torch.cat([pos, quat], dim=-1), env_ids=ids)
         asset.write_root_link_velocity_to_sim(torch.cat([lin, ang], dim=-1), env_ids=ids)
 
@@ -237,7 +277,7 @@ class reset_pose_mixture:
             limits = asset.data.soft_joint_pos_limits
             assert default_pos is not None and default_vel is not None and limits is not None
             joint_pos = default_pos[ids] + self._offsets[idx]
-            joint_pos = joint_pos + sym(tuple(joint_pos.shape)) * self._joint_noise[idx].unsqueeze(1)
+            joint_pos = joint_pos + sym(joint_pos.shape[1]) * self._joint_noise[idx].unsqueeze(1)
             lim = limits[ids]
             joint_pos = torch.maximum(torch.minimum(joint_pos, lim[..., 1]), lim[..., 0])
             asset.write_joint_state_to_sim(joint_pos, default_vel[ids].clone(), env_ids=ids)
@@ -344,8 +384,9 @@ class _StatefulReward:
         self._last_step: int | None = None
 
     def reset(self, env_ids: Any = None) -> None:
-        self._pending |= env_id_mask(self._num_envs, env_ids, self._device)
-        self._on_reset(env_id_mask(self._num_envs, env_ids, self._device))
+        mask = env_id_mask(self._num_envs, env_ids, self._device)
+        self._pending |= mask
+        self._on_reset(mask)
 
     def _on_reset(self, mask: torch.Tensor) -> None:
         del mask
@@ -469,9 +510,10 @@ class state_condition(_StatefulReward):
         self._armed = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
 
     def _on_reset(self, mask: torch.Tensor) -> None:
-        self._count[mask] = 0
-        self._awarded[mask] = False
-        self._armed[mask] = False
+        # masked_fill_ (not boolean-mask indexing, which needs a host sync for the nonzero count)
+        self._count.masked_fill_(mask, 0)
+        self._awarded.masked_fill_(mask, False)
+        self._armed.masked_fill_(mask, False)
 
     def __call__(
         self,

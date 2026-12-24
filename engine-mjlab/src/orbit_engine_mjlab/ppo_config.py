@@ -125,7 +125,10 @@ def _require_positive_finite_float(value: Any, *, field_name: str, target: str) 
             f"algorithm hyperparameter '{field_name}' must be a positive finite number",
             target,
         )
-    numeric = float(value)
+    try:
+        numeric = float(value)
+    except OverflowError:  # int too large for a float
+        numeric = math.inf
     if not math.isfinite(numeric) or numeric <= 0.0:
         raise SpecRejected(
             "UNSUPPORTED_BY_ENGINE",

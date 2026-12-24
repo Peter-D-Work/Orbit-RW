@@ -16,6 +16,7 @@ from typing import Any, Literal
 from orbit_backend.domain import TaskComponentRef, TaskRevision
 from orbit_backend.mjcf.structure import Diagnostic
 from orbit_backend.tasks.action_clip import ActionClipError, parse_action_clip, resolve_action_clip
+from orbit_backend.tasks.finite import safe_float
 from orbit_backend.tasks.plugins import PluginLoadError, load_plugin_ref
 from orbit_backend.tasks.scene import (
     MAX_ACTUATOR_BACKLASH_RAD,
@@ -25,6 +26,7 @@ from orbit_backend.tasks.scene import (
 from orbit_backend.tasks.recovery_params import (
     RECOVERY_COMPONENT_TYPES,
     check_recovery_component,
+    check_free_joint_count,
     check_recovery_event_graph,
     mixture_joint_offset_names,
 )
@@ -459,7 +461,7 @@ class _ModelCatalog:
             item for item in structure.get("joints") or [] if isinstance(item, dict)
         ]
         self.joints_known = isinstance(structure.get("joints"), list)
-        self.has_free_joint = any(item.get("type") == "free" for item in self.joint_items)
+        self.free_joint_count = sum(1 for item in self.joint_items if item.get("type") == "free")
         self.hinge_joints = {
             str(item.get("name") or "")
             for item in structure.get("joints") or []
@@ -761,9 +763,6 @@ def _validate_recovery_event_graph(
         )
 
 
-_ROOT_ONLY_EVENTS = frozenset({"reset_pose_mixture", "push_root_velocity"})
-
-
 def _validate_recovery_component(
     task: TaskRevision,
     component_type: str,
@@ -779,8 +778,10 @@ def _validate_recovery_component(
     Known gap: ``reset_pose_mixture`` / ``push_root_velocity`` only act on the kinematic root
     body. The extracted model structure carries no body/joint parentage, so a non-root
     ``body_name`` cannot be rejected here; the engine translator rejects it before environment
-    construction (``resolve_reset_root_body``). A model without any free joint (fixed base) is
-    rejected here because the structure does expose joint types.
+    construction (``resolve_reset_root_body``). The structure records joint types only (no parent
+    body), so the root-only events require exactly one free joint in the whole model: zero (fixed
+    base) and several (robot plus free props) are rejected here. That the single free joint belongs
+    to the task's root body is checked by the engine, which reads the MJCF.
     """
     for issue in check_recovery_component(component_type, params, events=_event_items(task)):
         diagnostics.append(
@@ -793,15 +794,15 @@ def _validate_recovery_component(
         )
     if component_type == "event_param_curriculum":
         return
-    if component_type in _ROOT_ONLY_EVENTS and catalog.joints_known and not catalog.has_free_joint:
+    free_joint_issue = (
+        check_free_joint_count(component_type, catalog.free_joint_count) if catalog.joints_known else None
+    )
+    if free_joint_issue is not None:
         diagnostics.append(
             ValidationItem(
                 level="ERROR",
-                code="fixed_base_unsupported",
-                message=(
-                    f"{component_type} requires a floating-base robot "
-                    "(the bound ModelRevision declares no free joint)"
-                ),
+                code=free_joint_issue.code,
+                message=free_joint_issue.message,
                 target=f"{target}.params.body_name",
             )
         )
@@ -1167,7 +1168,7 @@ def _validate_actuator_dynamics_randomize(
             isinstance(raw, list)
             and len(raw) == 2
             and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in raw)
-            and all(math.isfinite(float(v)) for v in raw)
+            and all(_float_is_finite(v) for v in raw)
             and float(raw[0]) <= 0.0
         ):
             diagnostics.append(
@@ -1228,7 +1229,7 @@ def _validate_actuator_dynamics_randomize(
                 )
             )
         else:
-            low_gap, high_gap = float(half_gap_range[0]), float(half_gap_range[1])
+            low_gap, high_gap = safe_float(half_gap_range[0]), safe_float(half_gap_range[1])
             if (
                 not (math.isfinite(low_gap) and math.isfinite(high_gap))
                 or low_gap < 0.0
@@ -1309,7 +1310,7 @@ def _validate_action_scale_randomize(
         isinstance(scale_range, list)
         and len(scale_range) == 2
         and all(isinstance(item, (int, float)) and not isinstance(item, bool) for item in scale_range)
-        and all(math.isfinite(float(item)) for item in scale_range)
+        and all(_float_is_finite(item) for item in scale_range)
         and float(scale_range[0]) <= 0.0
     ):
         diagnostics.append(

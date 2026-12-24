@@ -434,3 +434,162 @@ def test_snapshot_of_legacy_task_is_identical_to_json_dump() -> None:
     for section in ("rewards", "events", "commands", "observations", "actions", "curriculum"):
         assert snapshot[section] == [item.model_dump(mode="json") for item in getattr(task, section)]
     assert json.loads(json.dumps(snapshot)) == snapshot
+
+
+# ----------------------------------------- exactly one free joint (item 2, backend side)
+
+
+def _structure_with_free(count: int, *, prop: bool = False) -> dict[str, Any]:
+    joints = [{"name": "hip", "type": "hinge"}, {"name": "knee", "type": "hinge"}]
+    joints += [{"name": f"free{i}", "type": "free"} for i in range(count)]
+    return {**MODEL_STRUCTURE, "joints": joints}
+
+
+@pytest.mark.parametrize("ctype", ["reset_pose_mixture", "push_root_velocity"])
+def test_root_events_require_exactly_one_free_joint(ctype: str) -> None:
+    params = (
+        {"modes": [{"name": "up", "weight": 1.0}]}
+        if ctype == "reset_pose_mixture"
+        else {"interval_range_s": [1, 2], "velocity_range": {"x": [0, 1]}}
+    )
+    task = _task(events=[_component("e", ctype, params)])
+    snapshot = task_revision_snapshot(task)
+    expectations = {
+        0: ("fixed_base_unsupported", "floating-base"),
+        1: (None, None),
+        2: ("multi_free_joint_unsupported", "exactly one free joint"),
+        3: ("multi_free_joint_unsupported", "exactly one free joint"),
+    }
+    for count, (code, fragment) in expectations.items():
+        structure = _structure_with_free(count)
+        codes = [d.code for d in validate_task_against_model(task, structure).diagnostics if d.level == "ERROR"]
+        rejection = check_task_capabilities(snapshot, model_structure=structure)
+        if code is None:
+            assert codes == [] and rejection is None, (count, codes, rejection)
+        else:
+            assert codes == [code], (count, codes)
+            assert rejection is not None and fragment in rejection.message, (count, rejection)
+
+
+def test_free_prop_next_to_fixed_base_robot_counts_as_a_second_free_joint() -> None:
+    """A fixed-base robot plus a free prop body has one free joint, which is NOT the robot root.
+
+    The backend structure has no joint parentage, so that case is only detected by the engine; a robot
+    with its own free joint plus a free prop (two free joints) is rejected here.
+    """
+    task = _task(events=[_mixture()])
+    assert [
+        d.code for d in validate_task_against_model(task, _structure_with_free(2)).diagnostics if d.level == "ERROR"
+    ] == ["multi_free_joint_unsupported"]
+
+
+def test_free_joint_rule_does_not_apply_to_other_components() -> None:
+    task = _task(rewards=[_component("up", "orientation_progress", {})])
+    assert _errors(task) == []
+    codes = [d.code for d in validate_task_against_model(task, _fixed_structure()).diagnostics if d.level == "ERROR"]
+    assert codes == []
+    assert check_task_capabilities(task_revision_snapshot(task), model_structure=_fixed_structure()) is None
+
+
+# ------------------------------------- huge ints never crash the control plane (item 3, 7)
+
+_HUGE = 10**400
+
+
+def test_every_component_param_and_algorithm_hyperparameter_survives_huge_ints() -> None:
+    from orbit_backend.training.capabilities import check_algorithm_profile
+
+    for ctype, component in BUILTIN_COMPONENTS.items():
+        for key in component.params_schema:
+            for value in (_HUGE, [_HUGE, _HUGE], {"x": [_HUGE, _HUGE], "hip": _HUGE}):
+                section = component.section
+                try:
+                    task = TaskRevision(
+                        task_id="tsk_" + "0" * 26,
+                        revision_number=1,
+                        control_dt=0.02,
+                        decimation=4,
+                        content_sha256=SHA,
+                        **{
+                            section: [
+                                TaskComponentRef(
+                                    name="c",
+                                    component_type=ctype,
+                                    params={key: value},
+                                    weight=1.0 if section == "rewards" else None,
+                                )
+                            ]
+                        },
+                    )
+                except ValueError:
+                    continue
+                validate_task_against_model(task, MODEL_STRUCTURE)
+                rejection = check_task_capabilities(task_revision_snapshot(task), model_structure=MODEL_STRUCTURE)
+                assert rejection is not None, (ctype, key)
+    for algorithm in ("rsl_rl_ppo", "distillation"):
+        for key in ("clip_param", "learning_rate", "gamma", "entropy_coef", "distill_coef", "bc_coef"):
+            check_algorithm_profile({"id": "x", "algorithm": algorithm, "hyperparameters": {key: _HUGE}})
+
+
+def test_huge_int_clip_is_rejected_at_ingestion_and_in_validation(client: Any) -> None:
+    project_id = _project_id(client)
+    body = {
+        "name": "huge-clip",
+        "control_dt": 0.02,
+        "decimation": 4,
+        "actions": [
+            {
+                "name": "a",
+                "component_type": "joint_position",
+                "params": {"actuator_names": ["a_hip"], "clip": _HUGE},
+            }
+        ],
+    }
+    response = client.post(f"/api/v1/projects/{project_id}/tasks", content=json.dumps(body), headers={"content-type": "application/json"})
+    assert response.status_code == 422, response.text
+    assert "bits" in response.text or "finite" in response.text
+    # the validator itself is also crash-free for stored legacy data
+    task = _task()
+    task = task.model_copy(
+        update={"actions": [_plain("a", "joint_position", {"actuator_names": ["a_hip"], "clip": _HUGE})]}
+    )
+    assert any(d.level == "ERROR" for d in validate_task_against_model(task, MODEL_STRUCTURE).diagnostics)
+    from orbit_backend.tasks.action_clip import ActionClipError, parse_action_clip
+
+    for bad in (_HUGE, [-_HUGE, _HUGE], {"hip": [0, _HUGE]}):
+        with pytest.raises(ActionClipError):
+            parse_action_clip(bad)
+
+
+def test_first_non_finite_reports_huge_ints_and_over_deep_nesting() -> None:
+    from orbit_backend.tasks.finite import NonFiniteParamError, first_non_finite, reject_non_finite_components
+
+    assert first_non_finite({"a": [1, 2.5, {"b": 10**300}]}) is None
+    found = first_non_finite({"a": [{"b": _HUGE}]})
+    assert found is not None and found[0] == "a[0].b"
+    deep: Any = 1.0
+    for _ in range(40):
+        deep = {"k": deep}
+    found = first_non_finite(deep)
+    assert found is not None and "deep" in found[1]
+    shallow: Any = 1.0
+    for _ in range(10):
+        shallow = [shallow]
+    assert first_non_finite(shallow) is None
+    with pytest.raises(NonFiniteParamError, match="nesting too deep"):
+        reject_non_finite_components({"rewards": [_plain("c", "constant_reward", {"value": deep})]})
+    snapshot = task_revision_snapshot(_task(rewards=[_plain("c", "action_rate_l2", {})]))
+    snapshot["rewards"][0]["params"] = {"unchecked_option": deep}
+    rejection = check_task_capabilities(snapshot, model_structure=MODEL_STRUCTURE)
+    assert rejection is not None and "nesting too deep" in rejection.message
+
+
+def test_velocity_caps_and_rate_rule_are_in_the_shared_rules() -> None:
+    from orbit_backend.tasks import recovery_params as rp
+
+    assert (rp.MAX_RESET_VELOCITY, rp.MAX_PUSH_VELOCITY, rp.MAX_PUSH_RATE, rp.MAX_VELOCITY_SCALE) == (
+        10.0,
+        3.0,
+        20.0,
+        1.0,
+    )

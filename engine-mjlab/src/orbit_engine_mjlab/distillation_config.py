@@ -66,8 +66,16 @@ MAX_DISTILL_GRAD_NORM = 1.0e6
 MAX_DISTILL_UPDATES_PER_ITERATION = 10_000
 
 
+def _is_finite_real(value: Any) -> bool:
+    """``isfinite`` that treats ints too large for a float as non-finite instead of raising."""
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
 def _finite_positive(value: Any, *, key: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not _is_finite_real(value):
         raise SpecRejected(
             "UNSUPPORTED_BY_ENGINE",
             f"algorithm hyperparameter '{key}' must be a positive finite number",
@@ -84,7 +92,7 @@ def _finite_positive(value: Any, *, key: str) -> float:
 
 
 def _finite_non_negative(value: Any, *, key: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not _is_finite_real(value):
         raise SpecRejected(
             "UNSUPPORTED_BY_ENGINE",
             f"algorithm hyperparameter '{key}' must be a finite non-negative number",
@@ -462,7 +470,7 @@ def resolve_teacher_normalization(
         )
     for label, values in (("mean", mean), ("std", std)):
         for index, value in enumerate(values):
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not _is_finite_real(value):
                 raise SpecRejected(
                     "OBS_MAPPING_INCOMPATIBLE",
                     f"teacher normalization {label} contains an invalid value",

@@ -1,6 +1,7 @@
 import { useT } from "../i18n";
 import { Button, NumericInput } from "../design";
-import { formatParamValue, parseJsonParam } from "./paramFormat";
+import { JsonParamInput } from "./JsonParamInput";
+import { formatParamValue } from "./paramFormat";
 import type { BuiltinComponent, ModelCatalog, TaskComponent, TaskSection } from "./types";
 
 type Props = {
@@ -169,32 +170,43 @@ export function SectionEditor({ section, items, catalog, modelCatalog, onChange 
                           {key}
                           {spec.unit ? ` (${spec.unit})` : ""}
                         </span>
-                        <input
-                          className="orbit-number"
-                          name={`params.${key}`}
-                          list={refKind ? listId : undefined}
-                          aria-label={`${item.name} ${key}`}
-                          value={display}
-                          onChange={(event) => {
-                            const raw = event.target.value;
-                            let next: unknown = raw;
-                            if (spec.type === "float") next = raw === "" ? "" : Number(raw);
-                            if (spec.type === "int") next = raw === "" ? "" : Number.parseInt(raw, 10);
-                            if (spec.type === "bool") next = raw === "true";
-                            if (spec.type === "json") next = parseJsonParam(raw);
-                            if (isList) {
-                              next = raw
-                                .split(",")
-                                .map((part) => part.trim())
-                                .filter(Boolean)
-                                .map((part) => (spec.type === "float_list" ? Number(part) : part));
+                        {spec.type === "json" ? (
+                          <JsonParamInput
+                            name={`params.${key}`}
+                            ariaLabel={`${item.name} ${key}`}
+                            value={value}
+                            list={refKind ? listId : undefined}
+                            onCommit={(next) =>
+                              updateAt(index, { ...item, params: { ...item.params, [key]: next } })
                             }
-                            updateAt(index, {
-                              ...item,
-                              params: { ...item.params, [key]: next },
-                            });
-                          }}
-                        />
+                          />
+                        ) : (
+                          <input
+                            className="orbit-number"
+                            name={`params.${key}`}
+                            list={refKind ? listId : undefined}
+                            aria-label={`${item.name} ${key}`}
+                            value={display}
+                            onChange={(event) => {
+                              const raw = event.target.value;
+                              let next: unknown = raw;
+                              if (spec.type === "float") next = raw === "" ? "" : Number(raw);
+                              if (spec.type === "int") next = raw === "" ? "" : Number.parseInt(raw, 10);
+                              if (spec.type === "bool") next = raw === "true";
+                              if (isList) {
+                                next = raw
+                                  .split(",")
+                                  .map((part) => part.trim())
+                                  .filter(Boolean)
+                                  .map((part) => (spec.type === "float_list" ? Number(part) : part));
+                              }
+                              updateAt(index, {
+                                ...item,
+                                params: { ...item.params, [key]: next },
+                              });
+                            }}
+                          />
+                        )}
                         {refKind ? (
                           <datalist id={listId}>
                             {suggestionsFor(refKind, modelCatalog, spec.allow_star).map((name) => (

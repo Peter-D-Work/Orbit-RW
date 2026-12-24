@@ -184,11 +184,11 @@ def test_catalog_reports_free_joint_and_non_scalar_joints(tmp_path: Path) -> Non
         encoding="utf-8",
     )
     catalog = extract_mjcf_names(xml)
-    assert catalog.has_free_joint
+    assert catalog.free_joint_count == 1 and catalog.free_joint_bodies == ("base",)
     assert catalog.non_scalar_joints == {"root", "ball"}
     fixed = tmp_path / "f.xml"
     fixed.write_text('<mujoco><worldbody><body name="base"><joint name="hip"/></body></worldbody></mujoco>')
-    assert not extract_mjcf_names(fixed).has_free_joint
+    assert extract_mjcf_names(fixed).free_joint_count == 0
 
 
 @pytest.mark.parametrize(
@@ -250,3 +250,66 @@ def test_evaluate_curriculum_with_huge_step_deltas_does_not_overflow() -> None:
         CurriculumStage(iteration=10**9, step=10**9 * 10**10, value=1.0),
     )
     assert evaluate_event_curriculum(stages, "linear", 10**9 * 5 * 10**9) == pytest.approx(0.5)
+
+
+# ---------------------------------------------- free joint rule and huge ints (engine parity)
+
+
+def test_free_joint_rule_matches_the_backend_codes() -> None:
+    from orbit_engine_mjlab.recovery_checks import check_free_joint_count
+
+    assert check_free_joint_count("reset_pose_mixture", 1) is None
+    assert check_free_joint_count("push_root_velocity", 0).code == "fixed_base_unsupported"  # type: ignore[union-attr]
+    assert check_free_joint_count("push_root_velocity", 2).code == "multi_free_joint_unsupported"  # type: ignore[union-attr]
+    assert check_free_joint_count("orientation_progress", 0) is None
+
+
+def test_catalog_free_joint_bodies_for_prop_and_multi_free_models(tmp_path: Path) -> None:
+    prop = tmp_path / "prop.xml"
+    prop.write_text(
+        '<mujoco><worldbody><body name="robot"><geom size=".1"/><body name="leg"><joint name="hip"/>'
+        '<geom size=".1"/></body></body><body name="prop"><freejoint name="pj"/><geom size=".1"/></body>'
+        "</worldbody></mujoco>",
+        encoding="utf-8",
+    )
+    catalog = extract_mjcf_names(prop)
+    assert catalog.root_body == "robot"
+    assert catalog.free_joint_count == 1 and catalog.free_joint_bodies == ("prop",)
+    two = tmp_path / "two.xml"
+    two.write_text(
+        '<mujoco><worldbody><body name="a"><freejoint/><geom size=".1"/></body>'
+        '<body name="b"><joint type="free"/><geom size=".1"/></body></worldbody></mujoco>',
+        encoding="utf-8",
+    )
+    catalog = extract_mjcf_names(two)
+    assert catalog.free_joint_count == 2 and catalog.free_joint_bodies == ("a", "b")
+
+
+_HUGE = 10**400
+
+
+def test_huge_ints_are_rejected_cleanly_everywhere_the_engine_parses_numbers() -> None:
+    from orbit_engine_mjlab.ppo_config import validate_algorithm_profile
+    from orbit_engine_mjlab.translate_checks import parse_finite_float, resolve_action_clip
+
+    for bad in (_HUGE, [_HUGE, _HUGE], {"hip": [0, _HUGE]}):
+        with pytest.raises(SpecRejected):
+            resolve_action_clip(bad, joint_names=["hip"], field_name="c")
+    with pytest.raises(SpecRejected):
+        parse_finite_float(_HUGE, default=0.0, field_name="x")
+    for algorithm in ("rsl_rl_ppo", "distillation"):
+        for key in ("clip_param", "learning_rate", "gamma", "entropy_coef", "distill_coef", "bc_coef"):
+            if key in ("distill_coef", "bc_coef") and algorithm == "rsl_rl_ppo":
+                continue
+            with pytest.raises(SpecRejected):
+                validate_algorithm_profile({"id": "x", "algorithm": algorithm, "hyperparameters": {key: _HUGE}})
+    huge_cases = [
+        ("height_progress", {"target_height": _HUGE}),
+        ("orientation_progress", {"max_delta": _HUGE}),
+        ("upward_velocity", {"max_velocity": _HUGE}),
+        ("push_root_velocity", {"interval_range_s": [1, 2], "velocity_range": {"x": [0, _HUGE]}}),
+    ]
+    from orbit_engine_mjlab.recovery_checks import check_recovery_component
+
+    for ctype, params in huge_cases:
+        assert check_recovery_component(ctype, params), ctype

@@ -15,9 +15,10 @@ from typing import Any
 from pydantic import ValidationError
 
 from orbit_backend.envdiag.service import resolve_engine_root
-from orbit_backend.tasks.finite import first_non_finite
+from orbit_backend.tasks.finite import describe_problem, first_non_finite, safe_float
 from orbit_backend.tasks.recovery_params import (
     RECOVERY_COMPONENT_TYPES,
+    check_free_joint_count,
     check_recovery_component,
     check_recovery_event_graph,
 )
@@ -191,7 +192,7 @@ def _is_non_empty_range(value: Any) -> bool:
 
 def _float_differs(value: Any, default: float) -> bool:
     try:
-        numeric = float(value)
+        numeric = safe_float(value)
     except (TypeError, ValueError):
         return True
     if not math.isfinite(numeric):
@@ -717,7 +718,7 @@ def check_task_capabilities(
                 ctype = str(item.get("component_type") or section)
                 return CapabilityRejection(
                     code="UNSUPPORTED_BY_ENGINE",
-                    message=f"{ctype}.{non_finite[0]} must be a finite number (got {non_finite[1]!r})",
+                    message=f"{ctype}: " + describe_problem(non_finite[0], non_finite[1]),
                     target=f"{ctype}.{non_finite[0]}",
                 )
 
@@ -840,7 +841,7 @@ def check_task_capabilities(
                             message=f"scene.randomization.{key} bounds must be finite numbers",
                             target=f"scene.randomization.{key}",
                         )
-                    low, high = float(raw_low), float(raw_high)
+                    low, high = safe_float(raw_low), safe_float(raw_high)
                     if not (math.isfinite(low) and math.isfinite(high)) or low > high:
                         return CapabilityRejection(
                             code="UNSUPPORTED_BY_ENGINE",
@@ -1044,16 +1045,15 @@ def _check_recovery_item(
             target=target,
         )
     joints = model_structure.get("joints") if isinstance(model_structure, dict) else None
-    if (
-        ctype in {"reset_pose_mixture", "push_root_velocity"}
-        and isinstance(joints, list)
-        and not any(isinstance(j, dict) and j.get("type") == "free" for j in joints)
-    ):
-        return CapabilityRejection(
-            code="UNSUPPORTED_BY_ENGINE",
-            message=f"{ctype} requires a floating-base robot (the model declares no free joint)",
-            target=f"{ctype}.body_name",
-        )
+    if isinstance(joints, list):
+        free_count = sum(1 for j in joints if isinstance(j, dict) and j.get("type") == "free")
+        free_issue = check_free_joint_count(ctype, free_count)
+        if free_issue is not None:
+            return CapabilityRejection(
+                code="UNSUPPORTED_BY_ENGINE",
+                message=free_issue.message,
+                target=f"{ctype}.{free_issue.path}",
+            )
     if ctype != "event_param_curriculum" and params_obj.get("body_name") is None:
         binding = task_snapshot.get("role_binding")
         base_body = binding.get("base_body") if isinstance(binding, dict) else None
@@ -1417,7 +1417,7 @@ def _check_actuator_dynamics_randomize_params(
 def _is_positive_finite_number(value: Any) -> bool:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
-    numeric = float(value)
+    numeric = safe_float(value)
     return math.isfinite(numeric) and numeric > 0.0
 
 
@@ -1783,13 +1783,13 @@ def _check_distillation_coefficients(hparams: dict[str, Any]) -> CapabilityRejec
     values: dict[str, float] = {}
     for key in ("distill_coef", "bc_coef"):
         raw = hparams.get(key, 0.0)
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(safe_float(raw)):
             return CapabilityRejection(
                 code="UNSUPPORTED_BY_ENGINE",
                 message=f"algorithm hyperparameter '{key}' must be a finite non-negative number",
                 target=f"algorithm.hyperparameters.{key}",
             )
-        numeric = float(raw)
+        numeric = safe_float(raw)
         if numeric < 0.0:
             return CapabilityRejection(
                 code="UNSUPPORTED_BY_ENGINE",

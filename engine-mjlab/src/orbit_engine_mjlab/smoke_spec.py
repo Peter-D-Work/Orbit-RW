@@ -177,7 +177,8 @@ class MjcfNameCatalog:
     actuator_targets: dict[str, str]
     root_body: str | None = None
     non_scalar_joints: frozenset[str] = frozenset()
-    has_free_joint: bool = False
+    free_joint_count: int = 0
+    free_joint_bodies: tuple[str | None, ...] = ()
 
 
 def extract_mjcf_names(compiled_mjcf_path: Path) -> MjcfNameCatalog:
@@ -206,9 +207,11 @@ def extract_mjcf_names(compiled_mjcf_path: Path) -> MjcfNameCatalog:
         if name:
             bodies.add(name)
     non_scalar_joints: set[str] = set()
-    has_free_joint = any(True for _ in root.iter("freejoint")) or any(
-        joint.get("type") == "free" for joint in root.iter("joint")
-    )
+    free_joint_bodies: list[str | None] = []
+    for body in root.iter("body"):
+        for child in body:
+            if child.tag == "freejoint" or (child.tag == "joint" and child.get("type") == "free"):
+                free_joint_bodies.append(body.get("name"))
     for joint in root.iter("joint"):
         name = joint.get("name")
         if name:
@@ -251,7 +254,8 @@ def extract_mjcf_names(compiled_mjcf_path: Path) -> MjcfNameCatalog:
         sites=sites,
         actuator_targets=actuator_targets,
         non_scalar_joints=frozenset(non_scalar_joints),
-        has_free_joint=has_free_joint,
+        free_joint_count=len(free_joint_bodies),
+        free_joint_bodies=tuple(free_joint_bodies),
         root_body=root_body,
     )
 
