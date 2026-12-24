@@ -78,12 +78,15 @@ def _build_floating_env(
     randomization: list[dict[str, Any]] | None = None,
     num_envs: int = 4,
     joint_positions: dict[str, float] | None = None,
+    action_names: list[str] | None = None,
 ):
     pytest.importorskip("mjlab")
     from mjlab.envs import ManagerBasedRlEnv
     from orbit_engine_mjlab.translate import build_env_cfg
 
     task = _full_floating_task_revision(action_type="joint_position")
+    if action_names is not None:
+        task["actions"][0]["params"]["actuator_names"] = list(action_names)
     task["scene"]["actuator_models"] = actuator_models
     if joint_positions is not None:
         task["scene"]["robot_init"]["joint_positions"] = dict(joint_positions)
@@ -1461,3 +1464,121 @@ def test_build_rejects_dr_half_gap_range_on_non_position_xml(tmp_path: Path) -> 
     spec = _smoke_spec(ok_dir, task, mjcf_xml=_floating_robot_mjcf(actuator_kind="position"), num_envs=2)
     cfg = build_env_cfg(spec)
     assert cfg is not None
+
+
+def test_partial_joint_action_preserves_reset_pending_per_target(tmp_path: Path) -> None:
+    """A hip-only action must not release the knee target's reset pass-through, for a single
+    model covering hip+knee and for two separate models."""
+    from orbit_engine_mjlab.actuators import BacklashStage, DelayedActuatorWrapper
+
+    offsets = {"hip": 0.5, "knee": -0.3}
+    zero_action = torch.zeros((4, 1), device=DEVICE)
+
+    def _build(sub: str, models: list[dict[str, Any]]):
+        run_dir = tmp_path / sub
+        run_dir.mkdir(parents=True, exist_ok=True)
+        return _build_floating_env(
+            run_dir,
+            actuator_models=models,
+            num_envs=4,
+            joint_positions=offsets,
+            action_names=["hip_motor"],
+        )
+
+    base = {"name": "leg_xml", "target_names_expr": ["hip", "knee"], "kind": "xml"}
+    m_hip = {"name": "hip_xml", "target_names_expr": ["hip"], "kind": "xml"}
+    m_knee = {"name": "knee_xml", "target_names_expr": ["knee"], "kind": "xml"}
+
+    cases = [
+        ("single", [base], [{**base, "backlash": {"half_gap_rad": 0.05}}]),
+        (
+            "two_models",
+            [m_hip, m_knee],
+            [
+                {**m_hip, "backlash": {"half_gap_rad": 0.05}},
+                {**m_knee, "backlash": {"half_gap_rad": 0.05}},
+            ],
+        ),
+    ]
+    for label, ref_models, bl_models in cases:
+        ref_env = _build(f"{label}_ref", ref_models)
+        bl_env = _build(f"{label}_bl", bl_models)
+        try:
+            ref_env.reset()
+            bl_env.reset()
+            ref_env.step(zero_action)
+            bl_env.step(zero_action)
+            ref_ctrl = ref_env.sim.data.ctrl[:, :2]
+            bl_ctrl = bl_env.sim.data.ctrl[:, :2]
+            assert torch.allclose(bl_ctrl, ref_ctrl, atol=1e-5), (label, bl_ctrl, ref_ctrl)
+            assert torch.allclose(
+                bl_ctrl[:, 0], torch.full((4,), 0.5, device=DEVICE), atol=1e-5
+            ), label
+            assert torch.allclose(
+                bl_ctrl[:, 1], torch.zeros((4,), device=DEVICE), atol=1e-5
+            ), label
+
+            wrappers = [
+                a for a in bl_env.scene["robot"].actuators if isinstance(a, DelayedActuatorWrapper)
+            ]
+            for wrapper in wrappers:
+                stage = wrapper.backlash_stage
+                assert isinstance(stage, BacklashStage)
+                names = list(wrapper.target_names)
+                if "hip" in names:
+                    assert not stage.pending_action[:, names.index("hip")].any()
+                if "knee" in names:
+                    kidx = names.index("knee")
+                    assert stage.pending_action[:, kidx].all()
+                    assert torch.allclose(stage.offset[:, kidx], torch.zeros((4,), device=DEVICE), atol=1e-7)
+                    assert torch.allclose(
+                        stage.last_input[:, kidx], torch.full((4,), -0.3, device=DEVICE), atol=1e-6
+                    )
+
+            # After the knee target is finally written, the knee stage starts tracking.
+            entity = bl_env.scene["robot"]
+            knee_ids, _ = entity.find_joints("knee")
+            knee_target = torch.full((4, len(knee_ids)), -0.1, device=DEVICE)  # default -0.3 + 0.2
+            entity.set_joint_position_target(
+                knee_target, joint_ids=torch.tensor(knee_ids, device=DEVICE, dtype=torch.long)
+            )
+            bl_env.step(zero_action)
+            knee_ctrl = bl_env.sim.data.ctrl[:, 1]
+            assert torch.allclose(
+                knee_ctrl, torch.full((4,), -0.15, device=DEVICE), atol=1e-5
+            ), (label, knee_ctrl)
+        finally:
+            ref_env.close()
+            bl_env.close()
+
+
+def test_joint_ids_none_write_clears_all_pending_targets(tmp_path: Path) -> None:
+    from orbit_engine_mjlab.actuators import BacklashStage, DelayedActuatorWrapper
+
+    run_dir = tmp_path / "all_joints_write"
+    run_dir.mkdir()
+    env = _build_floating_env(
+        run_dir,
+        actuator_models=[
+            {
+                "name": "leg_xml",
+                "target_names_expr": ["hip", "knee"],
+                "kind": "xml",
+                "backlash": {"half_gap_rad": 0.05},
+            }
+        ],
+        num_envs=4,
+        joint_positions={"hip": 0.5, "knee": -0.3},
+    )
+    try:
+        env.reset()
+        wrapper = env.scene["robot"].actuators[0]
+        assert isinstance(wrapper, DelayedActuatorWrapper)
+        stage = wrapper.backlash_stage
+        assert isinstance(stage, BacklashStage)
+        assert stage.pending_action.all()
+        entity = env.scene["robot"]
+        entity.set_joint_position_target(torch.zeros_like(entity._data.joint_pos_target))
+        assert not stage.pending_action.any()
+    finally:
+        env.close()

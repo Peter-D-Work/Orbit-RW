@@ -699,3 +699,117 @@ def test_capabilities_wildcard_backlash_joint_without_controlled_joints(
     snapshot["role_binding"]["controlled_joints"] = []
     rej = check_task_capabilities(snapshot)
     assert (rej is not None) is expect_reject
+
+
+def _xml_protocol_payload(task: TaskRevision, scenes: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "name": "xml-backlash-protocol",
+        "model_revision_id": "mrev_" + "0" * 26,
+        "task_revision_id": task.id,
+        "seeds": [0],
+        "scenes": scenes,
+        "num_episodes": 1,
+        "max_steps": 16,
+        "metrics": [
+            {"metric_id": "m_loco", "group": "locomotion", "kind": "mean_reward"},
+            {"metric_id": "m_rec", "group": "recovery", "kind": "survival_rate"},
+        ],
+        "regression_thresholds": {"m_loco": 0.2, "m_rec": 0.1},
+    }
+
+
+def test_protocol_accepts_position_xml_backlash_dr_with_model_structure() -> None:
+    position_structure = {
+        **MODEL_STRUCTURE,
+        "actuators": [
+            {"name": "a_hip", "target": "hip", "command_field": "position"},
+            {"name": "a_knee", "target": "knee", "command_field": "position"},
+        ],
+    }
+    xml_model = _xml_model(name="leg_xml", target_names_expr=["hip", "knee"])
+    task = _make_task(
+        scene=TaskScene(actuator_models=[SceneActuatorModel.model_validate(xml_model)]),
+        randomization=[
+            TaskComponentRef(
+                name="bl_dr",
+                component_type="actuator_dynamics_randomize",
+                params={"actuator_model_name": "leg_xml", "half_gap_range": [0.0, 0.05]},
+            )
+        ],
+    )
+    payload = _xml_protocol_payload(
+        task, [{"scene_id": "s0", "scene": {"actuator_models": [xml_model]}}]
+    )
+    normalized = validate_protocol_payload(payload, task=task, model_structure=position_structure)
+    assert len(normalized["scenes"]) == 1
+    # Without model structure the protocol path defers command-field checks to the engine.
+    assert len(validate_protocol_payload(payload, task=task)["scenes"]) == 1
+
+
+@pytest.mark.parametrize("bad_field", ["velocity", "effort"])
+def test_protocol_rejects_non_position_xml_backlash_static_and_dr(bad_field: str) -> None:
+    bad_structure = {
+        **MODEL_STRUCTURE,
+        "actuators": [
+            {"name": "a_hip", "target": "hip", "command_field": bad_field},
+            {"name": "a_knee", "target": "knee", "command_field": "position"},
+        ],
+    }
+    position_structure = {
+        **MODEL_STRUCTURE,
+        "actuators": [
+            {"name": "a_hip", "target": "hip", "command_field": "position"},
+            {"name": "a_knee", "target": "knee", "command_field": "position"},
+        ],
+    }
+    xml_model = _xml_model(name="leg_xml", target_names_expr=["hip", "knee"])
+
+    # Static backlash in scene override.
+    task_static = _make_task(
+        scene=TaskScene(actuator_models=[SceneActuatorModel.model_validate(xml_model)])
+    )
+    static_payload = _xml_protocol_payload(
+        task_static,
+        [
+            {
+                "scene_id": "static_bl",
+                "scene": {
+                    "actuator_models": [
+                        _xml_model(
+                            name="leg_xml",
+                            target_names_expr=["hip", "knee"],
+                            backlash={"half_gap_rad": 0.02},
+                        )
+                    ]
+                },
+            }
+        ],
+    )
+    with pytest.raises(EvaluationConfigError, match="requires a position command"):
+        validate_protocol_payload(static_payload, task=task_static, model_structure=bad_structure)
+    assert validate_protocol_payload(
+        static_payload, task=task_static, model_structure=position_structure
+    )["scenes"]
+    # Deferred when structure cannot be loaded (same for static and DR).
+    assert validate_protocol_payload(static_payload, task=task_static)["scenes"]
+
+    # DR half_gap_range on the task.
+    task_dr = _make_task(
+        scene=TaskScene(actuator_models=[SceneActuatorModel.model_validate(xml_model)]),
+        randomization=[
+            TaskComponentRef(
+                name="bl_dr",
+                component_type="actuator_dynamics_randomize",
+                params={"actuator_model_name": "leg_xml", "half_gap_range": [0.0, 0.05]},
+            )
+        ],
+    )
+    dr_payload = _xml_protocol_payload(
+        task_dr, [{"scene_id": "dr", "scene": {"actuator_models": [xml_model]}}]
+    )
+    with pytest.raises(EvaluationConfigError, match="requires a position command"):
+        validate_protocol_payload(dr_payload, task=task_dr, model_structure=bad_structure)
+    assert validate_protocol_payload(
+        dr_payload, task=task_dr, model_structure=position_structure
+    )["scenes"]
+    assert validate_protocol_payload(dr_payload, task=task_dr)["scenes"]

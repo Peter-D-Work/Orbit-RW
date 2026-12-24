@@ -83,7 +83,7 @@ def _install_action_target_hook(entity: Any, callback: Any) -> None:
         def _wrapped(position: Any, joint_ids: Any = None, env_ids: Any = None) -> None:
             original(position, joint_ids=joint_ids, env_ids=env_ids)
             for hook in list(hooks):
-                hook(env_ids)
+                hook(joint_ids, env_ids)
 
         setattr(entity, "set_joint_position_target", _wrapped)
     hooks.append(callback)
@@ -411,6 +411,11 @@ class BacklashStage(ActuatorPipelineStage):
         assert self._half_gap is not None
         return self._half_gap
 
+    @property
+    def pending_action(self) -> torch.Tensor:
+        assert self._pending_action is not None
+        return self._pending_action
+
     def initialize(
         self,
         num_envs: int,
@@ -424,7 +429,9 @@ class BacklashStage(ActuatorPipelineStage):
         self._default_target = default_target.to(device=device, dtype=torch.float32).clone()
         self._last_input = self._default_target.clone()
         self._offset = torch.zeros_like(self._default_target)
-        self._pending_action = torch.zeros(num_envs, dtype=torch.bool, device=device)
+        self._pending_action = torch.zeros(
+            (num_envs, num_targets), dtype=torch.bool, device=device
+        )
         if self._per_target_gap is not None and len(self._per_target_gap) == num_targets:
             base = torch.tensor(self._per_target_gap, device=device, dtype=torch.float32)
         else:
@@ -449,17 +456,34 @@ class BacklashStage(ActuatorPipelineStage):
         else:
             self._half_gap[env_ids] = values
 
-    def clear_action_pending(self, env_ids: torch.Tensor | slice | None = None) -> None:
-        """Mark a real action command as available for ``env_ids`` (all when None)."""
+    def clear_action_pending(
+        self,
+        env_ids: torch.Tensor | slice | None = None,
+        *,
+        target_mask: torch.Tensor | None = None,
+    ) -> None:
+        """Mark real action targets as available.
+
+        Clears only the selected targets (all targets when ``target_mask`` is None) for
+        the selected envs (all envs when ``env_ids`` is None).
+        """
         if self._pending_action is None:
             return
-        if env_ids is None:
-            self._pending_action.zero_()
-        elif isinstance(env_ids, slice):
-            self._pending_action[env_ids] = False
+        if target_mask is None:
+            target_sel = torch.ones(
+                self._num_targets, dtype=torch.bool, device=self._device
+            )
         else:
-            resolved = env_ids.to(device=self._device, dtype=torch.long)
-            self._pending_action[resolved] = False
+            target_sel = target_mask.to(device=self._device, dtype=torch.bool)
+        if env_ids is None:
+            self._pending_action[:, target_sel] = False
+            return
+        resolved = _resolve_env_ids_tensor(self._num_envs, self._device, env_ids)
+        if len(resolved) == 0:
+            return
+        rows = self._pending_action[resolved]
+        rows[:, target_sel] = False
+        self._pending_action[resolved] = rows
 
     def _extract_target(self, cmd: ActuatorCmd) -> torch.Tensor:
         return cmd.position_target
@@ -476,7 +500,7 @@ class BacklashStage(ActuatorPipelineStage):
         ):
             return cmd
         target = self._extract_target(cmd)
-        skip = self._pending_action.unsqueeze(-1)
+        skip = self._pending_action
         prev_output = self._last_input + self._offset
         delta = prev_output - target
         new_offset = torch.minimum(torch.maximum(delta, -self._half_gap), self._half_gap)
@@ -940,12 +964,28 @@ class DelayedActuatorWrapper(Actuator[DelayedActuatorWrapperCfg]):
             # user-attached orthogonal pre-dynamics stages.
             self._pre_dynamics_stages.insert(0, self._backlash_stage)
         if self._backlash_stage is not None and not self._action_hook_installed:
-            _install_action_target_hook(
-                self.entity,
-                lambda env_ids: self._backlash_stage.clear_action_pending(env_ids)
-                if self._backlash_stage is not None
-                else None,
-            )
+            def _on_action_targets_written(joint_ids: Any, env_ids: Any) -> None:
+                stage = self._backlash_stage
+                if stage is None:
+                    return
+                target_mask: torch.Tensor | None = None
+                if joint_ids is not None and self._target_ids is not None:
+                    if isinstance(joint_ids, slice):
+                        num_joints = len(getattr(self.entity, "joint_names", []))
+                        written = torch.arange(
+                            num_joints, device=self._device, dtype=torch.long
+                        )[joint_ids]
+                    elif isinstance(joint_ids, torch.Tensor):
+                        written = joint_ids.to(device=self._device, dtype=torch.long)
+                    else:
+                        written = torch.tensor(
+                            list(joint_ids), device=self._device, dtype=torch.long
+                        )
+                    own_ids = self._target_ids.to(device=self._device, dtype=torch.long)
+                    target_mask = torch.isin(own_ids, written)
+                stage.clear_action_pending(env_ids, target_mask=target_mask)
+
+            _install_action_target_hook(self.entity, _on_action_targets_written)
             self._action_hook_installed = True
         for stage in self._pre_dynamics_stages:
             stage.initialize(data.nworld, len(self._target_names), device, default_target)

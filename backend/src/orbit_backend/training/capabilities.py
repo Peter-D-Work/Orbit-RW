@@ -389,12 +389,15 @@ def check_task_capabilities(
     engine_root: Path | None = None,
     capabilities_path: Path | None = None,
     model_structure: dict[str, Any] | None = None,
+    defer_unresolved_backlash: bool = False,
 ) -> CapabilityRejection | None:
     """Validate that a task snapshot only uses components and scene fields executed by mjlab.
 
     ``model_structure`` is optional; when supplied it is used for checks that need the
     model (e.g. XML actuator command field). Without it, unresolved backlash cases are
-    rejected conservatively.
+    rejected conservatively, unless ``defer_unresolved_backlash`` is set (protocol path
+    when the model structure cannot be loaded), in which case they are deferred to the
+    engine translator.
     """
     try:
         caps = load_engine_capabilities(
@@ -858,6 +861,7 @@ def check_task_capabilities(
                 role_binding=task_snapshot.get("role_binding"),
                 task_snapshot=task_snapshot,
                 model_structure=model_structure,
+                defer_unresolved_backlash=defer_unresolved_backlash,
             )
             if rej is not None:
                 return rej
@@ -1004,6 +1008,7 @@ def _check_scene_actuator_models(
     role_binding: Any = None,
     task_snapshot: dict[str, Any] | None = None,
     model_structure: dict[str, Any] | None = None,
+    defer_unresolved_backlash: bool = False,
 ) -> CapabilityRejection | None:
     if not isinstance(raw_models, list) or not raw_models:
         return CapabilityRejection(
@@ -1097,6 +1102,8 @@ def _check_scene_actuator_models(
         if model.name not in backlash_names or model.kind != "xml":
             continue
         if not command_fields:
+            if defer_unresolved_backlash:
+                continue
             if model.name in dr_names:
                 return CapabilityRejection(
                     code="UNSUPPORTED_BY_ENGINE",

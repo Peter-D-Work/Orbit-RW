@@ -96,10 +96,22 @@ def _validate_scene(scene_id: str, raw_scene: Any) -> dict[str, Any]:
     return scene_to_hash_dict(parsed)
 
 
-def _reject_unexecutable_scene(task: TaskRevision, scene_id: str, scene: dict[str, Any]) -> None:
+def _reject_unexecutable_scene(
+    task: TaskRevision,
+    scene_id: str,
+    scene: dict[str, Any],
+    *,
+    model_structure: dict[str, Any] | None = None,
+) -> None:
     snapshot = task_revision_snapshot(task)
     snapshot["scene"] = scene
-    rejection = check_task_capabilities(snapshot)
+    rejection = check_task_capabilities(
+        snapshot,
+        model_structure=model_structure,
+        # If the model structure cannot be loaded, defer XML backlash command-field
+        # checks to the engine (same treatment for static and DR backlash).
+        defer_unresolved_backlash=model_structure is None,
+    )
     if rejection is not None:
         raise EvaluationConfigError(
             f"scene {scene_id!r} is not executable by the current engine: {rejection.message}"
@@ -110,8 +122,14 @@ def validate_protocol_payload(
     payload: dict[str, Any],
     *,
     task: TaskRevision,
+    model_structure: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Validate create payload and return a normalized protocol body."""
+    """Validate create payload and return a normalized protocol body.
+
+    ``model_structure`` should be supplied by callers that can load the model revision
+    (EvaluationService); when omitted, XML backlash command-field checks that need the
+    model are deferred to the engine translator.
+    """
     name = str(payload.get("name") or "").strip()
     if not name:
         raise EvaluationConfigError("name is required")
@@ -140,7 +158,9 @@ def validate_protocol_payload(
             raise EvaluationConfigError(f"duplicate scene_id: {scene_id}")
         seen_scene_ids.add(scene_id)
         parsed_scene = _validate_scene(scene_id, item.get("scene"))
-        _reject_unexecutable_scene(task, scene_id, parsed_scene)
+        _reject_unexecutable_scene(
+            task, scene_id, parsed_scene, model_structure=model_structure
+        )
         scenes.append({"scene_id": scene_id, "scene": parsed_scene})
 
     num_episodes = _as_int(payload.get("num_episodes"), field="num_episodes")
