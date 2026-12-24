@@ -20,6 +20,7 @@ from orbit_backend.tasks.action_clip import ActionClipError, parse_action_clip, 
 from orbit_backend.tasks.scene import (
     MAX_ACTUATOR_DELAY_STEPS,
     SceneActuatorModel,
+    SceneTerrain,
     default_task_scene,
 )
 from orbit_backend.training.algorithms import (
@@ -836,6 +837,20 @@ def check_task_capabilities(
             if rej is not None:
                 return rej
 
+        if scene.get("terrain") is not None:
+            if (
+                "terrain" not in caps.scene_supported
+                and "scene.terrain" not in caps.scene_supported
+            ):
+                return CapabilityRejection(
+                    code="UNSUPPORTED_BY_ENGINE",
+                    message="mjlab engine does not execute scene.terrain",
+                    target="scene.terrain",
+                )
+            rej = _check_scene_terrain(scene["terrain"])
+            if rej is not None:
+                return rej
+
         reset = scene.get("reset")
         if isinstance(reset, dict) and reset.get("fall_height") is not None:
             if not _is_finite_number(reset["fall_height"]):
@@ -935,6 +950,26 @@ def check_task_capabilities(
                 target="control_dt",
             )
 
+    return None
+
+
+def _check_scene_terrain(raw_terrain: Any) -> CapabilityRejection | None:
+    if not isinstance(raw_terrain, dict):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message="scene.terrain must be an object or null",
+            target="scene.terrain",
+        )
+    try:
+        SceneTerrain.model_validate(raw_terrain)
+    except ValidationError as exc:
+        first = exc.errors()[0] if exc.errors() else {}
+        loc = ".".join(str(part) for part in first.get("loc", ()))
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message=f"scene.terrain is invalid: {first.get('msg', exc)}",
+            target=f"scene.terrain.{loc}" if loc else "scene.terrain",
+        )
     return None
 
 

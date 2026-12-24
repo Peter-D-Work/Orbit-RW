@@ -315,6 +315,12 @@ function cloneActuatorModels(
   return JSON.parse(JSON.stringify(models)) as Array<Record<string, unknown>>;
 }
 
+function cloneTerrain(terrain: TaskScene["terrain"]): TaskScene["terrain"] {
+  if (terrain === undefined) return undefined;
+  if (terrain === null) return null;
+  return JSON.parse(JSON.stringify(terrain)) as Record<string, unknown>;
+}
+
 function parseVec3(draft: Vec3Draft): SceneVec3 {
   return {
     x: parseFiniteNumber(draft.x)!,
@@ -404,6 +410,7 @@ export function sceneFromDraft(base: TaskScene, draft: SceneDraft): TaskScene {
     ...(base.actuator_models !== undefined
       ? { actuator_models: cloneActuatorModels(base.actuator_models) }
       : {}),
+    ...(base.terrain !== undefined ? { terrain: cloneTerrain(base.terrain) } : {}),
   };
 }
 
@@ -467,5 +474,6 @@ export function previewSceneFromDraft(base: TaskScene, draft: SceneDraft): TaskS
     ...(base.actuator_models !== undefined
       ? { actuator_models: cloneActuatorModels(base.actuator_models) }
       : {}),
+    ...(base.terrain !== undefined ? { terrain: cloneTerrain(base.terrain) } : {}),
   };
 }

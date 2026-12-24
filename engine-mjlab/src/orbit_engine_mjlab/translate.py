@@ -48,10 +48,19 @@ from mjlab.tasks.velocity.mdp import (
     track_angular_velocity,
     track_linear_velocity,
 )
-from mjlab.terrains import TerrainEntityCfg
+from mjlab.terrains import (
+    BoxRandomGridTerrainCfg,
+    HfPerlinNoiseTerrainCfg,
+    HfPyramidSlopedTerrainCfg,
+    HfRandomUniformTerrainCfg,
+    HfWaveTerrainCfg,
+    TerrainEntityCfg,
+    TerrainGeneratorCfg,
+)
 from mjlab.utils.lab_api.math import quat_apply_inverse
 from mjlab.viewer import ViewerConfig
 
+from orbit_engine_mjlab.terrain_height import terrain_relative_height_below_minimum
 from orbit_engine_mjlab.actuators import (
     actuator_dynamics_randomize,
     build_actuator_cfgs,
@@ -85,7 +94,10 @@ from orbit_engine_mjlab.translate_checks import (
     parse_quat,
     parse_reward_weight_curriculum,
     parse_scale_range,
+    TerrainSpec,
     parse_scene_actuator_models,
+    parse_scene_terrain,
+    terrain_random_uniform_coarse_scale,
     parse_scene_randomization,
     parse_uniform_vector_params,
     parse_vec3,
@@ -807,6 +819,121 @@ class _WarpMujocoCfg(MujocoCfg):
                     return
 
 
+_SURFACE_SAFE_SUB_TERRAINS: dict[type, type] = {}
+
+
+def _surface_safe(base: type) -> type:
+    """Subclass an mjlab heightfield sub-terrain so its spawn origin sits on the surface top.
+
+    mjlab 1.3.0 places some heightfield origins below the local surface (``hf_random_uniform``
+    uses ``mean(noise_range)`` although the field is shifted so its minimum is z=0;
+    ``hf_wave`` uses z=0 although the field spans ``[-h/2, +h/2]``). The wrapper raises the
+    origin z to the top of the generated heightfield's bounding box (geom z + hfield max
+    height), which is at or above every surface point of the patch, including spline overshoot.
+    """
+    cached = _SURFACE_SAFE_SUB_TERRAINS.get(base)
+    if cached is not None:
+        return cached
+
+    @dataclass(kw_only=True)
+    class _SurfaceSafe(base):  # type: ignore[misc, valid-type]
+        def function(self, difficulty, spec, rng):  # type: ignore[no-untyped-def]
+            output = super().function(difficulty, spec, rng)
+            tops = [
+                float(geom.geom.pos[2]) + float(geom.hfield.size[2])
+                for geom in output.geometries
+                if geom.geom is not None and geom.hfield is not None
+            ]
+            if tops and float(output.origin[2]) < max(tops):
+                origin = output.origin.copy()
+                origin[2] = max(tops)
+                output.origin = origin
+            return output
+
+    _SurfaceSafe.__name__ = _SurfaceSafe.__qualname__ = f"SurfaceSafe{base.__name__}"
+    _SURFACE_SAFE_SUB_TERRAINS[base] = _SurfaceSafe
+    return _SurfaceSafe
+
+
+def _build_terrain_entity_cfg(terrain: TerrainSpec | None, *, env_spacing: float) -> TerrainEntityCfg:
+    """Translate ``scene.terrain`` into a TerrainEntityCfg (flat plane when unset/"plane").
+
+    The generator centers the patch grid on the world origin and returns one spawn origin per
+    patch at the patch center. Heightfield origins are raised to the top of the patch's
+    heightfield (see ``_surface_safe``); ``box_random_grid`` origins are on the center platform.
+    Robots are only placed on these origins by a root reset event, which ``build_env_cfg``
+    always adds for non-plane terrain, and ``scene.robot_init.position`` is applied relative to
+    the origin.
+    """
+    if terrain is None:
+        return TerrainEntityCfg(terrain_type="plane", env_spacing=env_spacing)
+
+    sub: Any
+    if terrain.kind == "hf_random_uniform":
+        assert terrain.amplitude_range is not None
+        sub = _surface_safe(HfRandomUniformTerrainCfg)(
+            noise_range=terrain.amplitude_range,
+            noise_step=max(0.005, terrain.vertical_scale),
+            downsampled_scale=terrain_random_uniform_coarse_scale(
+                terrain.size_x, terrain.size_y, terrain.border_width, terrain.horizontal_scale
+            ),
+            horizontal_scale=terrain.horizontal_scale,
+            vertical_scale=terrain.vertical_scale,
+            border_width=terrain.border_width,
+        )
+    elif terrain.kind == "hf_pyramid_sloped":
+        assert terrain.slope_range is not None
+        sub = _surface_safe(HfPyramidSlopedTerrainCfg)(
+            slope_range=terrain.slope_range,
+            platform_width=terrain.platform_width,
+            border_width=terrain.border_width,
+            horizontal_scale=terrain.horizontal_scale,
+            vertical_scale=terrain.vertical_scale,
+        )
+    elif terrain.kind == "hf_perlin_noise":
+        assert terrain.amplitude_range is not None
+        sub = _surface_safe(HfPerlinNoiseTerrainCfg)(
+            height_range=terrain.amplitude_range,
+            horizontal_scale=terrain.horizontal_scale,
+            resolution=terrain.horizontal_scale,
+            border_width=terrain.border_width,
+        )
+    elif terrain.kind == "hf_wave":
+        assert terrain.amplitude_range is not None
+        sub = _surface_safe(HfWaveTerrainCfg)(
+            amplitude_range=terrain.amplitude_range,
+            num_waves=terrain.num_waves,
+            horizontal_scale=terrain.horizontal_scale,
+            vertical_scale=terrain.vertical_scale,
+            border_width=terrain.border_width,
+        )
+    elif terrain.kind == "box_random_grid":
+        assert terrain.amplitude_range is not None
+        sub = BoxRandomGridTerrainCfg(
+            grid_width=terrain.grid_width,
+            grid_height_range=terrain.amplitude_range,
+            platform_width=terrain.platform_width,
+            border_width=terrain.border_width if terrain.border_width > 0 else 0.25,
+        )
+    else:  # pragma: no cover - parse_scene_terrain rejects unknown kinds
+        raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported terrain kind {terrain.kind!r}", "scene.terrain.kind")
+
+    generator = TerrainGeneratorCfg(
+        seed=terrain.seed,
+        size=(terrain.size_x, terrain.size_y),
+        num_rows=terrain.num_rows,
+        num_cols=terrain.num_cols,
+        difficulty_range=terrain.difficulty_range,
+        curriculum=False,
+        sub_terrains={terrain.kind: sub},
+    )
+    return TerrainEntityCfg(
+        terrain_type="generator",
+        terrain_generator=generator,
+        env_spacing=env_spacing,
+    )
+
+
 def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
     """Build a ManagerBasedRlEnvCfg for the smoke / train entrypoint."""
     task = spec.task_revision
@@ -833,6 +960,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
     controlled_joints = list(binding.get("controlled_joints") or [])
     if not controlled_joints:
         controlled_joints = [act_map[a] for a in binding.get("actuators") or [] if a in act_map]
+    terrain_spec = parse_scene_terrain(scene)
     actuator_models = parse_scene_actuator_models(scene, controlled_joints=controlled_joints)
     actuator_model_names = frozenset(m.name for m in actuator_models) if actuator_models else frozenset()
     extra_max_delay_by_model: dict[str, int] = {}
@@ -1337,16 +1465,25 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
             field_name="scene.reset.fall_height",
         )
         is_root, fall_asset_cfg = _resolve_body_binding({}, component_type="fall_height")
-        terminations.setdefault(
-            "fall_height",
-            TerminationTermCfg(
+        if terrain_spec is not None:
+            # Procedural terrain: height above the local ground, not absolute world Z.
+            fall_term = TerminationTermCfg(
+                func=terrain_relative_height_below_minimum,
+                params={
+                    "minimum_height": fall_height,
+                    "asset_cfg": fall_asset_cfg,
+                    "use_root": is_root,
+                },
+            )
+        else:
+            fall_term = TerminationTermCfg(
                 func=root_height_below_minimum if is_root else body_height_below_minimum,
                 params={
                     "minimum_height": fall_height,
                     "asset_cfg": fall_asset_cfg,
                 },
-            ),
-        )
+            )
+        terminations.setdefault("fall_height", fall_term)
 
     has_time_out = any(term.time_out for term in terminations.values())
     if isinstance(reset, dict) and reset.get("max_episode_steps") is not None and not has_time_out:
@@ -1516,11 +1653,25 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
 
     # Scene-level randomization (only active when corresponding range is non-null)
     if scene_rand.robot_xy_range is not None and not has_reset_root_state:
+        has_reset_root_state = True
         events[_unique_key(events, "scene_robot_xy_randomize")] = EventTermCfg(
             func=reset_root_state_uniform,
             mode="reset",
             params={
                 "pose_range": dict(root_xy_pose_range),
+                "velocity_range": {},
+                "asset_cfg": SceneEntityCfg(_ROBOT_ENTITY),
+            },
+        )
+    # Procedural terrain: robots must be placed on their per-patch env_origins (which carry the
+    # terrain surface height). Only reset_root_state_uniform applies env_origins, so add a
+    # zero-range one when the task declared none. Plane/unset terrain keeps legacy behavior.
+    if terrain_spec is not None and not has_reset_root_state:
+        events[_unique_key(events, "terrain_root_origin_reset")] = EventTermCfg(
+            func=reset_root_state_uniform,
+            mode="reset",
+            params={
+                "pose_range": {},
                 "velocity_range": {},
                 "asset_cfg": SceneEntityCfg(_ROBOT_ENTITY),
             },
@@ -1603,7 +1754,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
     return ManagerBasedRlEnvCfg(
         decimation=decimation,
         scene=SceneCfg(
-            terrain=TerrainEntityCfg(terrain_type="plane", env_spacing=env_spacing),
+            terrain=_build_terrain_entity_cfg(terrain_spec, env_spacing=env_spacing),
             entities=entities,
             sensors=tuple(sensors),
             num_envs=int(spec.num_envs),
