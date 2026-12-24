@@ -24,6 +24,26 @@ ORBIT (`Orbit-RW`) uses a PR-gated `main` after ORW-15 (PET-47).
 - Feature PRs that fit existing jobs add their tests in the same PR.
 - New workflow dependencies or jobs get a dedicated CI sub-issue (for example ORW-05a / ORW-06a / ORW-12a).
 
+## Local preflight
+
+`scripts/preflight.sh` runs the same commands as the five required CI jobs, plus the line-ending check, on your machine before you open a PR.
+
+```bash
+scripts/preflight.sh                       # all stages
+scripts/preflight.sh --only backend,frontend
+scripts/preflight.sh --skip onnx-cpu       # skip the torch CPU download
+scripts/preflight.sh --fast                # skip npm ci if node_modules exists
+scripts/preflight.sh --gpu                 # also run GPU tests locally
+scripts/preflight.sh --fail-fast           # stop at the first failing stage
+scripts/preflight.sh --base origin/main    # base ref for the line-ending check
+```
+
+- Stages: `backend`, `engine-mjlab`, `frontend`, `playwright`, `onnx-cpu`, `line-endings`.
+- `engine-mjlab` runs in a fresh CPU-only venv (`uv sync --only-group ci`), so a top-level `import torch` fails here as it does in CI.
+- `line-endings` runs `scripts/check_line_endings.py` against the base ref. It fails when a changed file switches between CRLF and LF or becomes mixed. It does not modify files.
+- Stages keep running after a failure. The script prints a summary table and exits non-zero if any stage failed.
+- `--gpu` adds a full-environment engine-mjlab run with `pytest -rs`. It fails if any test whose name contains `gpu` was skipped. GPU tests run only locally, on the RTX 4060. CI has no GPU runner, so `--gpu` is the only check for them.
+
 ## Branch protection (required on `main`)
 
 Enable after the CI workflow exists on `main`:
