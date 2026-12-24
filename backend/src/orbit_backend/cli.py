@@ -18,6 +18,19 @@ def _load_json_arg(raw: str) -> Any:
     return json.loads(raw)
 
 
+def _load_deployment_adapter_arg(raw: str) -> Any:
+    """Parse --deployment-adapter: JSON object (or @file), else treat as a name."""
+    if raw.startswith("@"):
+        return _load_json_arg(raw)
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return raw
+    if isinstance(parsed, (dict, str)):
+        return parsed
+    return raw
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="orw",
@@ -312,7 +325,7 @@ def dispatch(args: argparse.Namespace, client: OrbitApiClient) -> Any:
         )
     if cmd == "export-policy":
         deployment_adapter = (
-            _load_json_arg(args.deployment_adapter)
+            _load_deployment_adapter_arg(args.deployment_adapter)
             if args.deployment_adapter is not None
             else None
         )

@@ -203,6 +203,13 @@ def _base_manifest(task_revision: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _nested_config(depth: int) -> dict[str, Any]:
+    cfg: Any = "leaf"
+    for _ in range(depth):
+        cfg = {"n": cfg}
+    return cfg
+
+
 REQUEST_SIDE_COMMAND_PAYLOADS: list[Any] = [
     {"kind": "subprocess", "command": ["/bin/sh", "-c", "id"]},
     {"command": ["/usr/bin/python3", "-c", "print(1)"]},
@@ -227,6 +234,14 @@ def test_validate_deployment_adapter_config_normalizes_and_rejects(tmp_path: Pat
     assert validate_deployment_adapter_config(
         {"name": "mock.v1"}, workspace_root=workspace
     ) == {"name": "mock.v1"}
+    deep_allowed = validate_deployment_adapter_config(
+        {"name": "mock.v1", "config": _nested_config(16)}, workspace_root=workspace
+    )
+    assert deep_allowed is not None and deep_allowed["name"] == "mock.v1"
+
+    assert validate_deployment_adapter_config("a" * 64, workspace_root=workspace) == {
+        "name": "a" * 64
+    }
 
     invalid_payloads: list[Any] = [
         "../escape",
@@ -235,6 +250,13 @@ def test_validate_deployment_adapter_config_normalizes_and_rejects(tmp_path: Pat
         "x..y",
         "-bad",
         "bad name",
+        "foo\n",
+        "foo\r\n",
+        "foo\nbar",
+        "a\n",
+        "a" * 65,
+        {"name": "mock", "config": _nested_config(17)},
+        {"name": "mock", "config": {"blob": "x" * (64 * 1024)}},
         {"name": "../evil"},
         {"name": "ok", "unknown": True},
         {"name": "ok", "config": ["bad"]},
@@ -295,6 +317,7 @@ def test_validate_deployment_adapter_config_checks_allowlist_file(tmp_path: Path
         {"x": {"command": [sys.executable], "env_allow": "PATH"}},
         {"x": {"command": [sys.executable], "env_allow": ["PATH", "PATH"]}},
         '{"x": {"command": ["/bin/sh"]}, "x": {"command": ["/bin/sh"]}}',
+        "[" * 100000 + "]" * 100000,
     ]
     for content in invalid_allowlists:
         if isinstance(content, str):
@@ -419,6 +442,7 @@ def _write_fake_export_worker(
     task_revision: dict[str, Any],
     *,
     corrupt_hash: str | None = None,
+    reservation_symlink: tuple[str, Path] | None = None,
 ) -> Path:
     script = workspace / "adapters" / "fake_export.py"
     script.parent.mkdir(parents=True, exist_ok=True)
@@ -465,7 +489,12 @@ manifest["files"] = {{
 CORRUPT = {corrupt_hash!r}
 if CORRUPT:
     manifest["files"][CORRUPT]["sha256"] = "0" * 64
+RESERVED = {reservation_symlink[0] if reservation_symlink else None!r}
+VICTIM = {str(reservation_symlink[1]) if reservation_symlink else None!r}
 (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\\n", encoding="utf-8")
+if RESERVED and VICTIM:
+    (out / RESERVED).unlink(missing_ok=True)
+    (out / RESERVED).symlink_to(VICTIM)
 (out / "result.json").write_text(json.dumps({{"ok": True, "max_abs_error": 1e-6}}), encoding="utf-8")
 print(json.dumps({{"ok": True}}))
 """,
@@ -585,6 +614,23 @@ def test_export_api_rejects_request_supplied_command(client, payload: Any) -> No
         assert "allowlist" in body["error"]["message"]
 
 
+def test_export_api_rejects_deep_or_huge_adapter_config(client) -> None:  # type: ignore[no-untyped-def]
+    workspace = client.app.state.settings.workspace
+    workspace.mkdir(parents=True, exist_ok=True)
+    ids = _seed_checkpoint(client)
+    for config in (_nested_config(20), {"blob": "x" * (64 * 1024)}):
+        response = client.post(
+            f"/api/v1/checkpoints/{ids['checkpoint_id']}/exports",
+            json={
+                "prefer_gpu": False,
+                "deployment_adapter": {"name": "mock-adapter", "config": config},
+            },
+        )
+        assert response.status_code == 400, response.text
+        body = response.json()
+        assert body["error"]["code"] == "EXPORT_ADAPTER_INVALID_CONFIG"
+
+
 def test_export_api_maps_adapter_preflight_failure_to_structured_error(client) -> None:  # type: ignore[no-untyped-def]
     from orbit_backend.evaluation import service as service_mod
 
@@ -646,6 +692,58 @@ sys.exit(6)
         service_mod.EvaluationService._build_engine_argv = original  # type: ignore[method-assign]
 
 
+@pytest.mark.parametrize("reserved", ["bundle.zip", "manifest.json"])
+def test_finalize_does_not_follow_worker_planted_symlink(client, reserved: str) -> None:  # type: ignore[no-untyped-def]
+    from orbit_backend.evaluation import service as service_mod
+
+    workspace = client.app.state.settings.workspace
+    workspace.mkdir(parents=True, exist_ok=True)
+    ids = _seed_checkpoint(client)
+    victim = workspace / "victim.bin"
+    victim.write_bytes(b"VICTIM ORIGINAL BYTES")
+    script = _write_fake_export_worker(
+        workspace,
+        _task_revision(ids["task_revision_id"]),
+        reservation_symlink=(reserved, victim),
+    )
+    captured_out: list[Path] = []
+
+    def _argv(self, *, module: str, spec_path: Path, output_dir: Path) -> list[str]:  # noqa: ANN001
+        captured_out.append(output_dir)
+        return [sys.executable, str(script), "--spec", str(spec_path), "--output-dir", str(output_dir)]
+
+    original = service_mod.EvaluationService._build_engine_argv
+    service_mod.EvaluationService._build_engine_argv = _argv  # type: ignore[method-assign]
+    try:
+        response = client.post(
+            f"/api/v1/checkpoints/{ids['checkpoint_id']}/exports",
+            json={"prefer_gpu": False},
+        )
+        assert response.status_code == 201, response.text
+        export_id = response.json()["id"]
+        if reserved == "manifest.json":
+            result = _wait_status(
+                lambda: client.get(f"/api/v1/exports/{export_id}").json(),
+                want="failed",
+            )
+            assert "not a regular file" in result["error"]
+            assert victim.read_bytes() == b"VICTIM ORIGINAL BYTES"
+        else:
+            result = _wait_status(
+                lambda: client.get(f"/api/v1/exports/{export_id}").json(),
+                want="completed",
+            )
+            assert victim.read_bytes() == b"VICTIM ORIGINAL BYTES"
+            bundle_path = captured_out[0] / "bundle.zip"
+            assert bundle_path.is_file() and not bundle_path.is_symlink()
+            import zipfile
+
+            with zipfile.ZipFile(bundle_path) as archive:
+                assert {"policy.onnx", "policy.pt", "manifest.json"} <= set(archive.namelist())
+    finally:
+        service_mod.EvaluationService._build_engine_argv = original  # type: ignore[method-assign]
+
+
 @pytest.mark.parametrize("corrupt", ["policy.onnx", "policy.pt"])
 def test_finalize_rejects_core_artifact_hash_mismatch(client, corrupt: str) -> None:  # type: ignore[no-untyped-def]
     from orbit_backend.evaluation import service as service_mod
@@ -678,7 +776,7 @@ def test_finalize_rejects_core_artifact_hash_mismatch(client, corrupt: str) -> N
         service_mod.EvaluationService._build_engine_argv = original  # type: ignore[method-assign]
 
 
-def test_cli_export_policy_forwards_deployment_adapter() -> None:
+def test_cli_export_policy_forwards_deployment_adapter(tmp_path: Path) -> None:
     captured: dict[str, Any] = {}
 
     class _RecorderClient:
@@ -715,6 +813,48 @@ def test_cli_export_policy_forwards_deployment_adapter() -> None:
     }
     assert run_cli(["get-export", "--export-id", "xprt_cli"], client=client, stdout=out, stderr=io.StringIO()) == 0  # type: ignore[arg-type]
     assert captured["get"] == {"export_id": "xprt_cli"}
+
+    for raw, expected in (
+        ("my-adapter", "my-adapter"),
+        ("123", "123"),
+        (json.dumps({"name": "obj-adapter", "config": {"k": 2}}), {"name": "obj-adapter", "config": {"k": 2}}),
+    ):
+        out = io.StringIO()
+        assert (
+            run_cli(
+                [
+                    "export-policy",
+                    "--checkpoint-id",
+                    "ckpt_1",
+                    "--deployment-adapter",
+                    raw,
+                ],
+                client=client,  # type: ignore[arg-type]
+                stdout=out,
+                stderr=io.StringIO(),
+            )
+            == 0
+        )
+        assert captured["export"]["deployment_adapter"] == expected
+
+    adapter_file = tmp_path / "adapter.json"
+    adapter_file.write_text(json.dumps({"name": "file-adapter"}), encoding="utf-8")
+    assert (
+        run_cli(
+            [
+                "export-policy",
+                "--checkpoint-id",
+                "ckpt_1",
+                "--deployment-adapter",
+                f"@{adapter_file}",
+            ],
+            client=client,  # type: ignore[arg-type]
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        == 0
+    )
+    assert captured["export"]["deployment_adapter"] == {"name": "file-adapter"}
 
 
 def test_backend_adapter_modules_do_not_import_gpu_libraries() -> None:

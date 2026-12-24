@@ -37,10 +37,19 @@ capped at 1 MiB each. Non-zero exit codes map to
 
 Security boundary: every generated file must be a clean relative path inside
 ``output_dir`` (``ensure_within_root``) and must never target the core export
-artifacts. Core artifacts (``policy.onnx`` / ``policy.pt`` / ``manifest.json``)
-are hashed before the adapter runs and re-verified afterwards. If
-``preflight.passed`` is false, core artifacts changed, or a subprocess exits
-non-zero, the boundary raises :class:`DeploymentAdapterError` and blocks export.
+artifacts or reserved harness paths. Core artifacts (``policy.onnx`` /
+``policy.pt`` / ``manifest.json``) are hashed before the adapter runs and
+re-verified afterwards; symlinks escaping ``output_dir`` are rejected on the
+success path. If ``preflight.passed`` is false, core artifacts changed, or a
+subprocess exits non-zero, the boundary raises :class:`DeploymentAdapterError`
+and blocks export.
+
+Accepted residual risk: a server-allowlisted adapter is trusted code running
+as the server user. A detached grandchild process (e.g. ``os.setsid``) spawned
+by an allowlisted adapter can survive the best-effort process-group kill and
+rewrite ``policy.onnx`` / ``manifest.json`` after post-adapter re-verification.
+Adapters must not spawn detached background processes, and the allowlist must
+only list trusted adapters; the allowlist file is the trust boundary.
 """
 
 from __future__ import annotations
@@ -52,11 +61,12 @@ import json
 import math
 import os
 import re
+import selectors
 import shutil
 import signal
 import stat
 import subprocess
-import threading
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -75,15 +85,30 @@ MAX_COMMAND_ARG_LENGTH = 1024
 MAX_OUTPUT_BYTES = 1024 * 1024
 MAX_PATH_LENGTH = 512
 MAX_SEGMENT_BYTES = 255
+MAX_ADAPTER_NAME_LENGTH = 64
+MAX_CONFIG_DEPTH = 16
+MAX_CONFIG_SERIALIZED_BYTES = 64 * 1024
 MAX_ALLOWLIST_ENTRIES = 256
 MAX_ENV_ALLOW_ENTRIES = 64
+_PIPE_GRACE_SECONDS = 2.0
+_POLL_INTERVAL_SECONDS = 0.05
 CORE_EXPORT_FILES: tuple[str, ...] = ("policy.onnx", "policy.pt", "manifest.json")
+HARNESS_OUTPUT_PATHS: tuple[str, ...] = (
+    "manifest.json",
+    "manifest.json.tmp",
+    "result.json",
+    "result.json.tmp",
+    "bundle.zip",
+    "export_spec.json",
+)
 PROTECTED_EXPORT_FILES: frozenset[str] = frozenset(
     {
         "policy.onnx",
         "policy.pt",
         "manifest.json",
+        "manifest.json.tmp",
         "result.json",
+        "result.json.tmp",
         "bundle.zip",
         "export_spec.json",
     }
@@ -218,12 +243,18 @@ def _validate_adapter_name(value: Any, *, field_name: str) -> str:
             f"deployment_adapter.{field_name} must be a non-empty string",
             details={"field": field_name},
         )
+    if len(value) > MAX_ADAPTER_NAME_LENGTH:
+        raise DeploymentAdapterError(
+            EXPORT_ADAPTER_INVALID_CONFIG,
+            f"deployment_adapter.{field_name} must be at most {MAX_ADAPTER_NAME_LENGTH} characters",
+            details={"field": field_name},
+        )
     if (
         "/" in value
         or "\\" in value
         or ".." in value
         or "\x00" in value
-        or not _NAME_RE.match(value)
+        or not _NAME_RE.fullmatch(value)
     ):
         raise DeploymentAdapterError(
             EXPORT_ADAPTER_INVALID_CONFIG,
@@ -255,6 +286,68 @@ def _validate_timeout(raw: Any) -> float:
     return timeout
 
 
+def _validate_config_shape_and_size(raw: Mapping[str, Any]) -> None:
+    """Iteratively validate depth/types before any recursive copy/dump."""
+    stack: list[tuple[Any, int]] = [(raw, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, Mapping):
+            if depth > MAX_CONFIG_DEPTH:
+                raise DeploymentAdapterError(
+                    EXPORT_ADAPTER_INVALID_CONFIG,
+                    f"deployment_adapter.config nesting depth exceeds {MAX_CONFIG_DEPTH}",
+                    details={"field": "config", "max_depth": MAX_CONFIG_DEPTH},
+                )
+            for key, value in node.items():
+                if not isinstance(key, str):
+                    raise DeploymentAdapterError(
+                        EXPORT_ADAPTER_INVALID_CONFIG,
+                        "deployment_adapter.config keys must be strings",
+                        details={"field": "config"},
+                    )
+                stack.append((value, depth + 1))
+        elif isinstance(node, (list, tuple)):
+            if depth > MAX_CONFIG_DEPTH:
+                raise DeploymentAdapterError(
+                    EXPORT_ADAPTER_INVALID_CONFIG,
+                    f"deployment_adapter.config nesting depth exceeds {MAX_CONFIG_DEPTH}",
+                    details={"field": "config", "max_depth": MAX_CONFIG_DEPTH},
+                )
+            for item in node:
+                stack.append((item, depth + 1))
+        elif node is None or isinstance(node, (bool, str, int)):
+            continue
+        elif isinstance(node, float):
+            if not math.isfinite(node):
+                raise DeploymentAdapterError(
+                    EXPORT_ADAPTER_INVALID_CONFIG,
+                    "deployment_adapter.config must be JSON serializable",
+                    details={"field": "config"},
+                )
+        else:
+            raise DeploymentAdapterError(
+                EXPORT_ADAPTER_INVALID_CONFIG,
+                "deployment_adapter.config must be JSON serializable",
+                details={"field": "config"},
+            )
+    try:
+        serialized = json.dumps(
+            raw, ensure_ascii=True, allow_nan=False, separators=(",", ":")
+        )
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise DeploymentAdapterError(
+            EXPORT_ADAPTER_INVALID_CONFIG,
+            "deployment_adapter.config must be JSON serializable",
+            details={"field": "config"},
+        ) from exc
+    if len(serialized.encode("utf-8")) > MAX_CONFIG_SERIALIZED_BYTES:
+        raise DeploymentAdapterError(
+            EXPORT_ADAPTER_INVALID_CONFIG,
+            f"deployment_adapter.config exceeds {MAX_CONFIG_SERIALIZED_BYTES} bytes serialized",
+            details={"field": "config", "max_bytes": MAX_CONFIG_SERIALIZED_BYTES},
+        )
+
+
 def _validate_adapter_config_value(raw: Any) -> dict[str, Any]:
     if raw is None:
         return {}
@@ -264,16 +357,8 @@ def _validate_adapter_config_value(raw: Any) -> dict[str, Any]:
             "deployment_adapter.config must be a JSON object",
             details={"field": "config"},
         )
-    config = copy.deepcopy(dict(raw))
-    try:
-        json.dumps(config, ensure_ascii=True, allow_nan=False)
-    except (TypeError, ValueError) as exc:
-        raise DeploymentAdapterError(
-            EXPORT_ADAPTER_INVALID_CONFIG,
-            "deployment_adapter.config must be JSON serializable",
-            details={"field": "config"},
-        ) from exc
-    return config
+    _validate_config_shape_and_size(raw)
+    return copy.deepcopy(dict(raw))
 
 
 def _validate_env_allow(raw: Any, *, adapter_name: str) -> tuple[str, ...]:
@@ -297,7 +382,7 @@ def _validate_env_allow(raw: Any, *, adapter_name: str) -> tuple[str, ...]:
         if (
             not isinstance(item, str)
             or len(item) > 128
-            or not _ENV_NAME_RE.match(item)
+            or not _ENV_NAME_RE.fullmatch(item)
         ):
             raise DeploymentAdapterError(
                 EXPORT_ADAPTER_INVALID_CONFIG,
@@ -551,6 +636,12 @@ def load_subprocess_allowlist(workspace_root: Path) -> dict[str, SubprocessAdapt
         raw = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
     except DeploymentAdapterError:
         raise
+    except RecursionError as exc:
+        raise DeploymentAdapterError(
+            EXPORT_ADAPTER_INVALID_CONFIG,
+            f"deployment adapter allowlist JSON is too deeply nested: {path}",
+            details={"path": str(path)},
+        ) from exc
     except json.JSONDecodeError as exc:
         raise DeploymentAdapterError(
             EXPORT_ADAPTER_INVALID_CONFIG,
@@ -772,6 +863,16 @@ def _normalize_preflight(raw: Any, *, field_name: str) -> dict[str, Any]:
 
 
 def _normalize_adapter_result(raw: Any) -> dict[str, Any]:
+    try:
+        return _normalize_adapter_result_inner(raw)
+    except RecursionError as exc:
+        raise DeploymentAdapterError(
+            EXPORT_ADAPTER_INVALID_RESULT,
+            "adapter result is too deeply nested",
+        ) from exc
+
+
+def _normalize_adapter_result_inner(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         raise DeploymentAdapterError(
             EXPORT_ADAPTER_INVALID_RESULT,
@@ -826,7 +927,7 @@ def _normalize_adapter_result(raw: Any) -> dict[str, Any]:
     }
     try:
         json.dumps(result, ensure_ascii=True, allow_nan=False)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         raise DeploymentAdapterError(
             EXPORT_ADAPTER_INVALID_RESULT,
             "adapter result must be JSON serializable",
@@ -869,11 +970,28 @@ def _resolve_generated_file(output_dir: Path, rel: str) -> dict[str, Any]:
             details={"file": rel},
         )
     try:
-        fd = os.open(resolved, os.O_RDONLY)
+        pre_stat = os.lstat(candidate)
     except OSError as exc:
         raise DeploymentAdapterError(
             EXPORT_ADAPTER_FAILED,
             f"adapter generated file is missing: {rel}",
+            details={"file": rel},
+        ) from exc
+    if stat.S_ISLNK(pre_stat.st_mode) or not stat.S_ISREG(pre_stat.st_mode):
+        raise DeploymentAdapterError(
+            EXPORT_ADAPTER_FAILED,
+            f"adapter generated path is not a regular file: {rel}",
+            details={"file": rel},
+        )
+    try:
+        fd = os.open(
+            candidate,
+            os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW,
+        )
+    except OSError as exc:
+        raise DeploymentAdapterError(
+            EXPORT_ADAPTER_FAILED,
+            f"unable to open adapter generated file safely: {rel}",
             details={"file": rel},
         ) from exc
     try:
@@ -882,6 +1000,12 @@ def _resolve_generated_file(output_dir: Path, rel: str) -> dict[str, Any]:
             raise DeploymentAdapterError(
                 EXPORT_ADAPTER_FAILED,
                 f"adapter generated path is not a regular file: {rel}",
+                details={"file": rel},
+            )
+        if (info.st_dev, info.st_ino) != (pre_stat.st_dev, pre_stat.st_ino):
+            raise DeploymentAdapterError(
+                EXPORT_ADAPTER_FAILED,
+                f"adapter generated file changed during validation: {rel}",
                 details={"file": rel},
             )
         digest = hashlib.sha256()
@@ -899,6 +1023,50 @@ def _resolve_generated_file(output_dir: Path, rel: str) -> dict[str, Any]:
         "sha256": digest.hexdigest(),
         "size_bytes": size_bytes,
     }
+
+
+def validate_harness_output_paths(output_dir: Path) -> None:
+    """Reject symlinks / non-regular files at paths the harness itself writes."""
+    root = output_dir.expanduser().resolve()
+    for name in HARNESS_OUTPUT_PATHS:
+        candidate = root / name
+        if not os.path.lexists(candidate):
+            continue
+        try:
+            info = os.lstat(candidate)
+        except OSError as exc:
+            raise DeploymentAdapterError(
+                EXPORT_ADAPTER_FAILED,
+                f"unable to inspect reserved export path: {name}",
+                details={"path": name},
+            ) from exc
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise DeploymentAdapterError(
+                EXPORT_ADAPTER_FAILED,
+                f"reserved export path is not a regular file: {name}",
+                details={"path": name},
+            )
+
+
+def validate_output_tree_symlinks(output_dir: Path) -> None:
+    """Reject any symlink under ``output_dir`` that points outside it."""
+    root = output_dir.expanduser().resolve()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        base = Path(dirpath)
+        for name in [*dirnames, *filenames]:
+            candidate = base / name
+            if not candidate.is_symlink():
+                continue
+            target = candidate.resolve(strict=False)
+            try:
+                target.relative_to(root)
+            except ValueError as exc:
+                rel = candidate.relative_to(root).as_posix()
+                raise DeploymentAdapterError(
+                    EXPORT_ADAPTER_FAILED,
+                    f"symlink escapes output_dir: {rel}",
+                    details={"path": rel, "target": str(target)},
+                ) from exc
 
 
 def _snapshot_core_files(output_dir: Path) -> dict[str, str | None]:
@@ -926,53 +1094,13 @@ def _core_file_changes(
     }
 
 
-class _CappedReader(threading.Thread):
-    """Drain a pipe while retaining at most ``limit`` bytes."""
-
-    def __init__(self, stream: Any, *, limit: int = MAX_OUTPUT_BYTES) -> None:
-        super().__init__(daemon=True)
-        self._stream = stream
-        self._limit = limit
-        self._data = bytearray()
-        self.truncated = False
-
-    def run(self) -> None:
-        try:
-            while True:
-                chunk = self._stream.read(65536)
-                if not chunk:
-                    break
-                remaining = self._limit - len(self._data)
-                if remaining > 0:
-                    self._data.extend(chunk[:remaining])
-                if len(chunk) > remaining:
-                    self.truncated = True
-        except (OSError, ValueError):
-            pass
-        finally:
-            try:
-                self._stream.close()
-            except OSError:
-                pass
-
-    def data(self) -> bytes:
-        return bytes(self._data)
-
-    def text(self) -> str:
-        return bytes(self._data).decode("utf-8", errors="replace")
-
-
-def _write_stdin(stream: Any, payload: bytes) -> None:
+def _close_quietly(stream: Any) -> None:
+    if stream is None:
+        return
     try:
-        stream.write(payload)
-        stream.flush()
-    except (BrokenPipeError, OSError, ValueError):
+        stream.close()
+    except (OSError, ValueError):
         pass
-    finally:
-        try:
-            stream.close()
-        except OSError:
-            pass
 
 
 def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
@@ -1021,6 +1149,7 @@ def _run_subprocess(
             env=_minimal_env(entry),
             shell=False,
             start_new_session=True,
+            bufsize=0,
         )
     except OSError as exc:
         raise DeploymentAdapterError(
@@ -1028,49 +1157,162 @@ def _run_subprocess(
             f"failed to start deployment adapter: {exc}",
         ) from exc
     assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-    out_reader = _CappedReader(proc.stdout)
-    err_reader = _CappedReader(proc.stderr)
-    writer = threading.Thread(
-        target=_write_stdin, args=(proc.stdin, payload), daemon=True
-    )
-    out_reader.start()
-    err_reader.start()
-    writer.start()
+    stdin_fd = proc.stdin.fileno()
+    out_fd = proc.stdout.fileno()
+    err_fd = proc.stderr.fileno()
+    try:
+        for fd in (stdin_fd, out_fd, err_fd):
+            os.set_blocking(fd, False)
+    except OSError as exc:
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            _close_quietly(stream)
+        _kill_process_group(proc)
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:  # noqa: BLE001
+            pass
+        raise DeploymentAdapterError(
+            EXPORT_ADAPTER_FAILED,
+            f"failed to configure deployment adapter pipes: {exc}",
+        ) from exc
+
+    selector = selectors.DefaultSelector()
+    selector.register(out_fd, selectors.EVENT_READ, "stdout")
+    selector.register(err_fd, selectors.EVENT_READ, "stderr")
+    stdin_open = True
+    stdin_offset = 0
+
+    def _close_stdin() -> None:
+        nonlocal stdin_open
+        if not stdin_open:
+            return
+        stdin_open = False
+        try:
+            selector.unregister(stdin_fd)
+        except (KeyError, ValueError, OSError):
+            pass
+        _close_quietly(proc.stdin)
+
+    if payload:
+        selector.register(stdin_fd, selectors.EVENT_WRITE, "stdin")
+    else:
+        _close_stdin()
+
+    buffers: dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
+    truncated: dict[str, bool] = {"stdout": False, "stderr": False}
+    open_read: set[str] = {"stdout", "stderr"}
+    fds_by_name = {"stdout": out_fd, "stderr": err_fd}
+    streams_by_name = {"stdout": proc.stdout, "stderr": proc.stderr}
+
+    def _consume(kind: str) -> None:
+        fd = fds_by_name[kind]
+        for _ in range(64):
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                return
+            except (OSError, ValueError):
+                chunk = b""
+            if not chunk:
+                open_read.discard(kind)
+                try:
+                    selector.unregister(fd)
+                except (KeyError, ValueError, OSError):
+                    pass
+                _close_quietly(streams_by_name[kind])
+                return
+            remaining = MAX_OUTPUT_BYTES - len(buffers[kind])
+            if remaining > 0:
+                buffers[kind].extend(chunk[:remaining])
+            if len(chunk) > remaining:
+                truncated[kind] = True
+
+    started = time.monotonic()
+    deadline = started + entry.timeout_seconds
+    child_exited = False
+    returncode: int | None = None
+    exit_deadline: float | None = None
     timed_out = False
     try:
-        try:
-            returncode = proc.wait(timeout=entry.timeout_seconds)
-        except subprocess.TimeoutExpired:
-            timed_out = True
+        while True:
+            now = time.monotonic()
+            if not child_exited:
+                rc = proc.poll()
+                if rc is not None:
+                    child_exited = True
+                    returncode = rc
+                    exit_deadline = now + _PIPE_GRACE_SECONDS
+                    _close_stdin()
+                    _kill_process_group(proc)
+            if child_exited and not open_read:
+                break
+            if not child_exited and now >= deadline:
+                timed_out = True
+                _kill_process_group(proc)
+                try:
+                    returncode = proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                    returncode = proc.returncode
+                child_exited = True
+                exit_deadline = time.monotonic() + _PIPE_GRACE_SECONDS
+                _close_stdin()
+            if child_exited and exit_deadline is not None and now >= exit_deadline:
+                break
+            effective_deadline = (
+                exit_deadline
+                if child_exited and exit_deadline is not None
+                else deadline
+            )
+            remaining = max(0.0, effective_deadline - now)
+            wait_timeout = min(remaining, _POLL_INTERVAL_SECONDS)
+            events = selector.select(timeout=wait_timeout)
+            for key, _mask in events:
+                kind = key.data
+                if kind == "stdin":
+                    try:
+                        written = os.write(
+                            stdin_fd,
+                            payload[stdin_offset : stdin_offset + 65536],
+                        )
+                    except BlockingIOError:
+                        continue
+                    except (BrokenPipeError, OSError, ValueError):
+                        _close_stdin()
+                        continue
+                    stdin_offset += written
+                    if stdin_offset >= len(payload):
+                        _close_stdin()
+                elif kind in open_read:
+                    _consume(kind)
+        if not child_exited:
             _kill_process_group(proc)
             try:
-                proc.wait(timeout=2.0)
+                returncode = proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 proc.kill()
-                proc.wait()
-            returncode = proc.returncode if proc.returncode is not None else -1
-        else:
-            # Reap any lingering children in the adapter's process group.
-            _kill_process_group(proc)
+                returncode = proc.wait()
+            child_exited = True
     finally:
-        out_reader.join(timeout=2.0)
-        err_reader.join(timeout=2.0)
-        writer.join(timeout=1.0)
-        if out_reader.is_alive() or err_reader.is_alive():
-            _kill_process_group(proc)
-            out_reader.join(timeout=1.0)
-            err_reader.join(timeout=1.0)
-        for stream in (proc.stdout, proc.stderr, proc.stdin):
+        try:
+            selector.close()
+        except Exception:  # noqa: BLE001
+            pass
+        _close_stdin()
+        _close_quietly(proc.stdout)
+        _close_quietly(proc.stderr)
+        if proc.returncode is None:
             try:
-                stream.close()
-            except Exception:  # noqa: BLE001 - best effort cleanup
+                proc.wait(timeout=2.0)
+            except Exception:  # noqa: BLE001
                 pass
     return _SubprocessOutcome(
-        returncode=returncode,
-        stdout=out_reader.text(),
-        stderr=err_reader.text(),
-        stdout_truncated=out_reader.truncated,
-        stderr_truncated=err_reader.truncated,
+        returncode=returncode if returncode is not None else -1,
+        stdout=bytes(buffers["stdout"]).decode("utf-8", errors="replace"),
+        stderr=bytes(buffers["stderr"]).decode("utf-8", errors="replace"),
+        stdout_truncated=truncated["stdout"],
+        stderr_truncated=truncated["stderr"],
         timed_out=timed_out,
     )
 
@@ -1088,24 +1330,37 @@ def _parse_subprocess_output(outcome: _SubprocessOutcome) -> Any:
                 "stderr_truncated": outcome.stderr_truncated,
             },
         )
+    details = {
+        "stdout": outcome.stdout,
+        "stderr": outcome.stderr,
+        "stdout_truncated": outcome.stdout_truncated,
+        "stderr_truncated": outcome.stderr_truncated,
+    }
     try:
         return json.loads(stripped)
+    except RecursionError as exc:
+        raise DeploymentAdapterError(
+            EXPORT_ADAPTER_FAILED,
+            "deployment adapter stdout JSON is too deeply nested",
+            details=details,
+        ) from exc
     except json.JSONDecodeError:
         lines = [line for line in stripped.splitlines() if line.strip()]
         if len(lines) > 1:
             try:
                 return json.loads(lines[-1])
+            except RecursionError as exc:
+                raise DeploymentAdapterError(
+                    EXPORT_ADAPTER_FAILED,
+                    "deployment adapter stdout JSON is too deeply nested",
+                    details=details,
+                ) from exc
             except json.JSONDecodeError:
                 pass
         raise DeploymentAdapterError(
             EXPORT_ADAPTER_FAILED,
             "deployment adapter stdout is not valid JSON",
-            details={
-                "stdout": outcome.stdout,
-                "stderr": outcome.stderr,
-                "stdout_truncated": outcome.stdout_truncated,
-                "stderr_truncated": outcome.stderr_truncated,
-            },
+            details=details,
         ) from None
 
 
@@ -1345,12 +1600,18 @@ def run_configured_deployment_adapter(
             + ", ".join(sorted(changed)),
             details={"modified_files": changed},
         )
+    validate_harness_output_paths(resolved_output)
+    validate_output_tree_symlinks(resolved_output)
     return build_deployment_extension(outcome)
 
 
 __all__ = [
     "CORE_EXPORT_FILES",
     "DEFAULT_SUBPROCESS_TIMEOUT_S",
+    "HARNESS_OUTPUT_PATHS",
+    "MAX_ADAPTER_NAME_LENGTH",
+    "MAX_CONFIG_DEPTH",
+    "MAX_CONFIG_SERIALIZED_BYTES",
     "DEPLOYMENT_ADAPTER_ALLOWLIST_ENV",
     "DEPLOYMENT_ADAPTER_ALLOWLIST_FILENAME",
     "DEPLOYMENT_ADAPTER_ENTRY_POINT_GROUP",
@@ -1382,4 +1643,6 @@ __all__ = [
     "run_configured_deployment_adapter",
     "run_deployment_adapter",
     "unregister_deployment_adapter",
+    "validate_harness_output_paths",
+    "validate_output_tree_symlinks",
 ]

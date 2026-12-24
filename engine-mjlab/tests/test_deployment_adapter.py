@@ -958,6 +958,309 @@ def test_apply_deployment_adapter_failure_cleans_generated_files_and_manifest(
     assert (out / "policy.pt").read_bytes() == pt_before
 
 
+@pytest.mark.parametrize("name", ["foo\n", "foo\r\n", "foo\nbar", "a\n", "a" * 65])
+def test_parse_request_rejects_newline_and_overlong_names(name: str) -> None:
+    with pytest.raises(DeploymentAdapterError) as excinfo:
+        parse_deployment_adapter_spec({"name": name})
+    assert excinfo.value.code == EXPORT_ADAPTER_INVALID_CONFIG
+
+
+def test_parse_request_accepts_max_length_name() -> None:
+    spec = parse_deployment_adapter_spec("a" * 64)
+    assert spec is not None and spec.name == "a" * 64
+
+
+def _nested_config(depth: int) -> dict[str, Any]:
+    cfg: Any = "leaf"
+    for _ in range(depth):
+        cfg = {"n": cfg}
+    return cfg
+
+
+def test_config_depth_and_size_guards() -> None:
+    allowed = parse_deployment_adapter_spec({"name": "mock", "config": _nested_config(16)})
+    assert allowed is not None
+
+    with pytest.raises(DeploymentAdapterError) as excinfo:
+        parse_deployment_adapter_spec({"name": "mock", "config": _nested_config(17)})
+    assert excinfo.value.code == EXPORT_ADAPTER_INVALID_CONFIG
+
+    deep_list: Any = []
+    cursor = deep_list
+    for _ in range(20):
+        nxt: list[Any] = []
+        cursor.append(nxt)
+        cursor = nxt
+    with pytest.raises(DeploymentAdapterError) as excinfo:
+        parse_deployment_adapter_spec({"name": "mock", "config": {"deep": deep_list}})
+    assert excinfo.value.code == EXPORT_ADAPTER_INVALID_CONFIG
+
+    with pytest.raises(DeploymentAdapterError) as excinfo:
+        parse_deployment_adapter_spec(
+            {"name": "mock", "config": {"blob": "x" * (64 * 1024)}}
+        )
+    assert excinfo.value.code == EXPORT_ADAPTER_INVALID_CONFIG
+
+
+def test_subprocess_detached_grandchild_holding_pipes_does_not_deadlock(
+    tmp_path: Path,
+) -> None:
+    workspace, out, manifest = _make_export_dir(tmp_path)
+    ready_file = workspace / "grandchild.ready"
+    _write_script(
+        workspace,
+        f"""
+import json, subprocess, sys, time
+from pathlib import Path
+ready = Path({str(ready_file)!r})
+code = "import os,sys,time; os.setsid(); open(sys.argv[1],'w').write(str(os.getpid())); time.sleep(15)"
+subprocess.Popen([sys.executable, "-c", code, str(ready)])
+for _ in range(200):
+    if ready.exists() and ready.read_text():
+        break
+    time.sleep(0.01)
+print(json.dumps({{
+    "adapter_id": "grandchild-mock",
+    "adapter_version": "1",
+    "generated_files": [],
+    "preflight": {{"passed": True, "checks": [], "errors": []}},
+    "metadata": {{}},
+}}))
+""",
+    )
+    _write_allowlist(
+        workspace,
+        {"grandchild-adapter": {"command": [sys.executable, "adapters/mock_adapter.py"], "timeout_seconds": 6}},
+    )
+    started = time.monotonic()
+    try:
+        extension = _run_configured(
+            "grandchild-adapter", workspace=workspace, out=out, manifest=manifest
+        )
+        assert extension is not None
+        assert extension["adapter_id"] == "grandchild-mock"
+        assert time.monotonic() - started < 5.0
+    finally:
+        if ready_file.is_file() and ready_file.read_text().strip():
+            try:
+                os.kill(int(ready_file.read_text().strip()), 9)
+            except OSError:
+                pass
+
+
+def test_subprocess_detached_grandchild_without_output_fails_structured(
+    tmp_path: Path,
+) -> None:
+    workspace, out, manifest = _make_export_dir(tmp_path)
+    ready_file = workspace / "grandchild2.ready"
+    _write_script(
+        workspace,
+        f"""
+import subprocess, sys, time
+from pathlib import Path
+ready = Path({str(ready_file)!r})
+code = "import os,sys,time; os.setsid(); open(sys.argv[1],'w').write(str(os.getpid())); time.sleep(15)"
+subprocess.Popen([sys.executable, "-c", code, str(ready)])
+for _ in range(200):
+    if ready.exists() and ready.read_text():
+        break
+    time.sleep(0.01)
+""",
+    )
+    _write_allowlist(
+        workspace,
+        {"grandchild-silent": {"command": [sys.executable, "adapters/mock_adapter.py"], "timeout_seconds": 6}},
+    )
+    started = time.monotonic()
+    try:
+        with pytest.raises(DeploymentAdapterError) as excinfo:
+            _run_configured(
+                "grandchild-silent", workspace=workspace, out=out, manifest=manifest
+            )
+        assert excinfo.value.code == EXPORT_ADAPTER_FAILED
+        assert time.monotonic() - started < 5.0
+    finally:
+        if ready_file.is_file() and ready_file.read_text().strip():
+            try:
+                os.kill(int(ready_file.read_text().strip()), 9)
+            except OSError:
+                pass
+
+
+def test_generated_fifo_rejected_without_blocking(tmp_path: Path) -> None:
+    workspace, out, manifest = _make_export_dir(tmp_path)
+    _write_script(
+        workspace,
+        """
+import json, os
+os.mkfifo("pipe")
+print(json.dumps({
+    "adapter_id": "fifo-mock",
+    "adapter_version": "1",
+    "generated_files": ["pipe"],
+    "preflight": {"passed": True, "checks": [], "errors": []},
+    "metadata": {},
+}))
+""",
+    )
+    _write_allowlist(
+        workspace,
+        {"fifo-adapter": {"command": [sys.executable, "adapters/mock_adapter.py"], "timeout_seconds": 5}},
+    )
+    started = time.monotonic()
+    with pytest.raises(DeploymentAdapterError) as excinfo:
+        _run_configured("fifo-adapter", workspace=workspace, out=out, manifest=manifest)
+    assert excinfo.value.code == EXPORT_ADAPTER_FAILED
+    assert "not a regular file" in excinfo.value.message
+    assert time.monotonic() - started < 3.0
+
+
+@pytest.mark.parametrize(
+    "reserved",
+    ["manifest.json.tmp", "result.json.tmp", "bundle.zip", "export_spec.json", "result.json"],
+)
+def test_planted_reserved_symlink_rejected_without_touching_victim(
+    tmp_path: Path, reserved: str
+) -> None:
+    from orbit_engine_mjlab.export_policy import _apply_deployment_adapter
+
+    workspace, out, manifest = _make_export_dir(tmp_path)
+    manifest_path = out / "manifest.json"
+    victim = tmp_path / "victim.txt"
+    victim.write_text("VICTIM ORIGINAL", encoding="utf-8")
+
+    def _plant(context: DeploymentExportContext) -> None:
+        target = context.output_dir / reserved
+        if target.exists() or target.is_symlink():
+            target.unlink()
+        os.symlink(victim, target)
+
+    adapter = _MockAdapter(files={}, generated=[], on_export=_plant)
+    register_deployment_adapter("symlink-planter", lambda: adapter)
+    with pytest.raises(DeploymentAdapterError) as excinfo:
+        _apply_deployment_adapter(
+            raw={"deployment_adapter": "symlink-planter"},
+            output_dir=out,
+            manifest=manifest,
+            manifest_path=manifest_path,
+            onnx_path=out / "policy.onnx",
+            task_revision=manifest["task_revision"],
+            workspace_root=workspace,
+        )
+    assert excinfo.value.code == EXPORT_ADAPTER_FAILED
+    assert victim.read_text(encoding="utf-8") == "VICTIM ORIGINAL"
+    assert not manifest_path.exists()
+    assert not (out / reserved).exists() and not (out / reserved).is_symlink()
+    assert (out / "policy.onnx").is_file() and (out / "policy.pt").is_file()
+
+
+def test_planted_symlink_escaping_output_dir_rejected_on_success_path(
+    tmp_path: Path,
+) -> None:
+    from orbit_engine_mjlab.export_policy import _apply_deployment_adapter
+
+    workspace, out, manifest = _make_export_dir(tmp_path)
+    manifest_path = out / "manifest.json"
+    victim = tmp_path / "outside_victim.txt"
+    victim.write_text("OUTSIDE", encoding="utf-8")
+
+    def _plant(context: DeploymentExportContext) -> None:
+        (context.output_dir / "deployment").mkdir(parents=True, exist_ok=True)
+        os.symlink(victim, context.output_dir / "deployment" / "escape")
+
+    adapter = _MockAdapter(files={}, generated=[], on_export=_plant)
+    register_deployment_adapter("escape-planter", lambda: adapter)
+    with pytest.raises(DeploymentAdapterError) as excinfo:
+        _apply_deployment_adapter(
+            raw={"deployment_adapter": "escape-planter"},
+            output_dir=out,
+            manifest=manifest,
+            manifest_path=manifest_path,
+            onnx_path=out / "policy.onnx",
+            task_revision=manifest["task_revision"],
+            workspace_root=workspace,
+        )
+    assert excinfo.value.code == EXPORT_ADAPTER_FAILED
+    assert victim.read_text(encoding="utf-8") == "OUTSIDE"
+    assert not manifest_path.exists()
+    assert not (out / "deployment").exists()
+
+
+def test_adapter_cannot_replace_core_with_symlink(tmp_path: Path) -> None:
+    from orbit_engine_mjlab.export_policy import _apply_deployment_adapter
+
+    workspace, out, manifest = _make_export_dir(tmp_path)
+    manifest_path = out / "manifest.json"
+    victim = tmp_path / "victim.txt"
+    victim.write_text("VICTIM", encoding="utf-8")
+
+    def _replace(context: DeploymentExportContext) -> None:
+        (context.output_dir / "policy.onnx").unlink()
+        os.symlink(victim, context.output_dir / "policy.onnx")
+
+    adapter = _MockAdapter(files={}, generated=[], on_export=_replace)
+    register_deployment_adapter("core-symlink", lambda: adapter)
+    with pytest.raises(DeploymentAdapterError) as excinfo:
+        _apply_deployment_adapter(
+            raw={"deployment_adapter": "core-symlink"},
+            output_dir=out,
+            manifest=manifest,
+            manifest_path=manifest_path,
+            onnx_path=out / "policy.onnx",
+            task_revision=manifest["task_revision"],
+            workspace_root=workspace,
+        )
+    assert excinfo.value.code == EXPORT_ADAPTER_FAILED
+    assert victim.read_text(encoding="utf-8") == "VICTIM"
+    assert not manifest_path.exists()
+    assert not (out / "policy.onnx").is_symlink()
+    assert (out / "policy.pt").is_file()
+
+
+def test_atomic_write_json_does_not_follow_planted_tmp_symlink(tmp_path: Path) -> None:
+    from orbit_engine_mjlab.export_policy import _atomic_write_json
+
+    victim = tmp_path / "victim.txt"
+    victim.write_text("ORIGINAL", encoding="utf-8")
+    target = tmp_path / "manifest.json"
+    os.symlink(victim, tmp_path / "manifest.json.tmp")
+    _atomic_write_json(target, {"ok": True})
+    assert victim.read_text(encoding="utf-8") == "ORIGINAL"
+    assert target.is_file() and not target.is_symlink()
+    assert json.loads(target.read_text(encoding="utf-8")) == {"ok": True}
+
+
+def test_subprocess_deeply_nested_json_fails_with_cleanup(tmp_path: Path) -> None:
+    from orbit_engine_mjlab.export_policy import _apply_deployment_adapter
+
+    workspace, out, manifest = _make_export_dir(tmp_path)
+    manifest_path = out / "manifest.json"
+    _write_script(
+        workspace,
+        """
+import sys
+sys.stdout.write("[" * 100000 + "]" * 100000)
+""",
+    )
+    _write_allowlist(
+        workspace,
+        {"deep-json": {"command": [sys.executable, "adapters/mock_adapter.py"], "timeout_seconds": 5}},
+    )
+    with pytest.raises(DeploymentAdapterError) as excinfo:
+        _apply_deployment_adapter(
+            raw={"deployment_adapter": "deep-json"},
+            output_dir=out,
+            manifest=manifest,
+            manifest_path=manifest_path,
+            onnx_path=out / "policy.onnx",
+            task_revision=manifest["task_revision"],
+            workspace_root=workspace,
+        )
+    assert excinfo.value.code == EXPORT_ADAPTER_FAILED
+    assert not manifest_path.exists()
+    assert (out / "policy.onnx").is_file()
+
+
 def _arm_task_revision() -> dict[str, Any]:
     return {
         "id": "trev_test",

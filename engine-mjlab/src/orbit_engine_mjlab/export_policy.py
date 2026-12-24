@@ -13,6 +13,7 @@ import hashlib
 import json
 import math
 import os
+import secrets
 import shutil
 import sys
 import traceback
@@ -45,9 +46,30 @@ MANIFEST_SCHEMA_VERSION = 1
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    data = (json.dumps(payload, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    fd = os.open(
+        tmp,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o644,
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    try:
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _sha256_file(path: Path) -> str:
@@ -291,7 +313,9 @@ def _cleanup_failed_deployment(
             rel = path.relative_to(root).as_posix()
         except ValueError:
             continue
-        if rel in before_files or rel in PROTECTED_EXPORT_FILES:
+        if rel in before_files and not (
+            path.is_symlink() and rel in PROTECTED_EXPORT_FILES
+        ):
             continue
         try:
             path.unlink()

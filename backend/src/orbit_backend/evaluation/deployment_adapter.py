@@ -29,6 +29,9 @@ DEFAULT_SUBPROCESS_TIMEOUT_S = 60.0
 MAX_SUBPROCESS_TIMEOUT_S = 600.0
 MAX_COMMAND_ARGS = 64
 MAX_COMMAND_ARG_LENGTH = 1024
+MAX_ADAPTER_NAME_LENGTH = 64
+MAX_CONFIG_DEPTH = 16
+MAX_CONFIG_SERIALIZED_BYTES = 64 * 1024
 MAX_ALLOWLIST_ENTRIES = 256
 MAX_ENV_ALLOW_ENTRIES = 64
 DEPLOYMENT_ADAPTER_ALLOWLIST_ENV = "ORBIT_DEPLOYMENT_ADAPTER_ALLOWLIST"
@@ -57,12 +60,16 @@ def _validate_name(value: Any) -> str:
         raise DeploymentAdapterConfigError(
             "deployment_adapter.name must be a non-empty string"
         )
+    if len(value) > MAX_ADAPTER_NAME_LENGTH:
+        raise DeploymentAdapterConfigError(
+            f"deployment_adapter.name must be at most {MAX_ADAPTER_NAME_LENGTH} characters"
+        )
     if (
         "/" in value
         or "\\" in value
         or ".." in value
         or "\x00" in value
-        or not _NAME_RE.match(value)
+        or not _NAME_RE.fullmatch(value)
     ):
         raise DeploymentAdapterConfigError(
             "deployment_adapter.name must be a safe adapter name "
@@ -88,19 +95,61 @@ def _validate_timeout(raw: Any) -> float:
     return timeout
 
 
+def _validate_config_shape_and_size(raw: Mapping[str, Any]) -> None:
+    """Iteratively validate depth/types before any recursive copy/dump."""
+    stack: list[tuple[Any, int]] = [(raw, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, Mapping):
+            if depth > MAX_CONFIG_DEPTH:
+                raise DeploymentAdapterConfigError(
+                    f"deployment_adapter.config nesting depth exceeds {MAX_CONFIG_DEPTH}"
+                )
+            for key, value in node.items():
+                if not isinstance(key, str):
+                    raise DeploymentAdapterConfigError(
+                        "deployment_adapter.config keys must be strings"
+                    )
+                stack.append((value, depth + 1))
+        elif isinstance(node, (list, tuple)):
+            if depth > MAX_CONFIG_DEPTH:
+                raise DeploymentAdapterConfigError(
+                    f"deployment_adapter.config nesting depth exceeds {MAX_CONFIG_DEPTH}"
+                )
+            for item in node:
+                stack.append((item, depth + 1))
+        elif node is None or isinstance(node, (bool, str, int)):
+            continue
+        elif isinstance(node, float):
+            if not math.isfinite(node):
+                raise DeploymentAdapterConfigError(
+                    "deployment_adapter.config must be JSON serializable"
+                )
+        else:
+            raise DeploymentAdapterConfigError(
+                "deployment_adapter.config must be JSON serializable"
+            )
+    try:
+        serialized = json.dumps(
+            raw, ensure_ascii=True, allow_nan=False, separators=(",", ":")
+        )
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise DeploymentAdapterConfigError(
+            "deployment_adapter.config must be JSON serializable"
+        ) from exc
+    if len(serialized.encode("utf-8")) > MAX_CONFIG_SERIALIZED_BYTES:
+        raise DeploymentAdapterConfigError(
+            f"deployment_adapter.config exceeds {MAX_CONFIG_SERIALIZED_BYTES} bytes serialized"
+        )
+
+
 def _validate_config_value(raw: Any) -> dict[str, Any]:
     if raw is None:
         return {}
     if not isinstance(raw, Mapping):
         raise DeploymentAdapterConfigError("deployment_adapter.config must be a JSON object")
-    config = copy.deepcopy(dict(raw))
-    try:
-        json.dumps(config, ensure_ascii=True, allow_nan=False)
-    except (TypeError, ValueError) as exc:
-        raise DeploymentAdapterConfigError(
-            "deployment_adapter.config must be JSON serializable"
-        ) from exc
-    return config
+    _validate_config_shape_and_size(raw)
+    return copy.deepcopy(dict(raw))
 
 
 def _validate_env_allow(raw: Any, *, adapter_name: str) -> list[str]:
@@ -117,7 +166,7 @@ def _validate_env_allow(raw: Any, *, adapter_name: str) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
     for item in raw:
-        if not isinstance(item, str) or len(item) > 128 or not _ENV_NAME_RE.match(item):
+        if not isinstance(item, str) or len(item) > 128 or not _ENV_NAME_RE.fullmatch(item):
             raise DeploymentAdapterConfigError(
                 f"allowlist entry '{adapter_name}'.env_allow contains an invalid env var name"
             )
@@ -246,6 +295,10 @@ def load_subprocess_allowlist(workspace_root: Path) -> dict[str, dict[str, Any]]
         raw = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
     except DeploymentAdapterConfigError:
         raise
+    except RecursionError as exc:
+        raise DeploymentAdapterConfigError(
+            f"deployment adapter allowlist JSON is too deeply nested: {path}"
+        ) from exc
     except json.JSONDecodeError as exc:
         raise DeploymentAdapterConfigError(
             f"deployment adapter allowlist is not valid JSON: {path}: {exc}"
@@ -335,6 +388,9 @@ __all__ = [
     "DEFAULT_SUBPROCESS_TIMEOUT_S",
     "DEPLOYMENT_ADAPTER_ALLOWLIST_ENV",
     "DEPLOYMENT_ADAPTER_ALLOWLIST_FILENAME",
+    "MAX_ADAPTER_NAME_LENGTH",
+    "MAX_CONFIG_DEPTH",
+    "MAX_CONFIG_SERIALIZED_BYTES",
     "MAX_SUBPROCESS_TIMEOUT_S",
     "load_subprocess_allowlist",
     "resolve_allowlist_path",

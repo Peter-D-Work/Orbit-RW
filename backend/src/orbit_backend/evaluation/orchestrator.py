@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import secrets
 import threading
 import time
 import zipfile
@@ -373,8 +375,10 @@ class EvaluationOrchestrator:
         pt_src = output_dir / "policy.pt"
         manifest_src = output_dir / "manifest.json"
         for path in (onnx_src, pt_src, manifest_src):
-            if not path.is_file():
+            if not os.path.lexists(path):
                 raise RuntimeError(f"export missing {path.name}")
+            if path.is_symlink() or not path.is_file():
+                raise RuntimeError(f"export file is not a regular file: {path.name}")
 
         manifest_bytes = manifest_src.read_bytes()
         manifest = json.loads(manifest_bytes.decode("utf-8"))
@@ -434,14 +438,38 @@ class EvaluationOrchestrator:
                 stored = self._artifact_store.write_bytes_atomic(prefix + rel, data)
                 deployment_stored.append((rel, stored, data))
 
-        bundle_tmp = output_dir / "bundle.zip"
-        with zipfile.ZipFile(bundle_tmp, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr("policy.onnx", onnx_bytes)
-            archive.writestr("policy.pt", pt_bytes)
-            archive.writestr("manifest.json", manifest_bytes)
-            for rel, _stored, data in deployment_stored:
-                archive.writestr(rel, data)
-        bundle_stored = self._artifact_store.write_bytes_atomic(bundle_rel, bundle_tmp.read_bytes())
+        bundle_tmp = output_dir / f".bundle.zip.{secrets.token_hex(8)}.tmp"
+        fd = os.open(
+            bundle_tmp,
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o644,
+        )
+        try:
+            with os.fdopen(fd, "w+b") as handle:
+                fd = -1
+                with zipfile.ZipFile(
+                    handle, "w", compression=zipfile.ZIP_DEFLATED
+                ) as archive:
+                    archive.writestr("policy.onnx", onnx_bytes)
+                    archive.writestr("policy.pt", pt_bytes)
+                    archive.writestr("manifest.json", manifest_bytes)
+                    for rel, _stored, data in deployment_stored:
+                        archive.writestr(rel, data)
+                handle.flush()
+                os.fsync(handle.fileno())
+                handle.seek(0)
+                bundle_bytes = handle.read()
+            os.replace(bundle_tmp, output_dir / "bundle.zip")
+        except BaseException:
+            try:
+                bundle_tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        bundle_stored = self._artifact_store.write_bytes_atomic(bundle_rel, bundle_bytes)
 
         with session_scope(self._session_factory) as session:
             onnx_art = Artifact(
