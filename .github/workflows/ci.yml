@@ -24,7 +24,11 @@ jobs:
       run:
         working-directory: backend
     steps:
+      # Full history so the merge-base with the PR base branch exists for the
+      # line-ending check below.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: astral-sh/setup-uv@v6
 
@@ -35,6 +39,11 @@ jobs:
 
       - name: Run backend tests
         run: uv run --frozen pytest
+
+      - name: Check line endings against PR base
+        if: github.event_name == 'pull_request'
+        working-directory: .
+        run: python3 scripts/check_line_endings.py --base "origin/${{ github.base_ref }}"
 
   engine-mjlab:
     name: engine-mjlab
