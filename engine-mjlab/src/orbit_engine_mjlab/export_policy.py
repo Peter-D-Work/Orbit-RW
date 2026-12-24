@@ -15,6 +15,7 @@ import math
 import os
 import secrets
 import shutil
+import stat
 import sys
 import traceback
 from collections.abc import Mapping, Sequence
@@ -28,8 +29,10 @@ from orbit_engine_mjlab.deployment_adapter import (
     DEPLOYMENT_EXTENSIONS_KEY,
     PROTECTED_EXPORT_FILES,
     DeploymentAdapterError,
+    open_output_dir_guard,
     parse_deployment_adapter_spec,
     run_configured_deployment_adapter,
+    verify_output_dir_guard,
 )
 from orbit_engine_mjlab.observation_contracts import student_input_contract
 from orbit_engine_mjlab.smoke_spec import SmokeSpec, SpecRejected, ensure_within_root, load_smoke_spec
@@ -44,32 +47,59 @@ ONNX_MAX_ABS_ERROR_THRESHOLD = 1e-5
 MANIFEST_SCHEMA_VERSION = 1
 
 
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _atomic_write_json(
+    path: Path,
+    payload: dict[str, Any],
+    *,
+    dir_fd: int | None = None,
+) -> None:
     data = (json.dumps(payload, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
-    tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
-    fd = os.open(
-        tmp,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-        0o644,
-    )
+    tmp_name = f".{path.name}.{secrets.token_hex(8)}.tmp"
+    own_dir_fd = False
+    if dir_fd is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        dir_fd = os.open(
+            path.parent,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+        )
+        own_dir_fd = True
     try:
-        with os.fdopen(fd, "wb") as handle:
-            fd = -1
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    try:
-        os.replace(tmp, path)
-    except BaseException:
+        fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o666,
+            dir_fd=dir_fd,
+        )
         try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+            with os.fdopen(fd, "wb") as handle:
+                fd = -1
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except BaseException:
+            if fd >= 0:
+                os.close(fd)
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+        try:
+            os.replace(
+                tmp_name,
+                path.name,
+                src_dir_fd=dir_fd,
+                dst_dir_fd=dir_fd,
+            )
+        except BaseException:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        if own_dir_fd:
+            os.close(dir_fd)
 
 
 def _sha256_file(path: Path) -> str:
@@ -270,24 +300,67 @@ def _compare_pt_onnx(
     )
 
 
-def _snapshot_output_tree(output_dir: Path) -> tuple[set[str], set[str]]:
-    root = output_dir.resolve()
+def _list_tree_fd(
+    root_fd: int,
+) -> tuple[set[str], set[str], set[str]]:
+    """Walk a directory fd without following symlinks; return files/dirs/symlinks."""
     files: set[str] = set()
     dirs: set[str] = set()
-    try:
-        entries = list(root.rglob("*"))
-    except OSError:
-        return files, dirs
-    for path in entries:
+    symlinks: set[str] = set()
+
+    def _walk(fd: int, prefix: str) -> None:
         try:
-            rel = path.relative_to(root).as_posix()
-        except ValueError:
-            continue
-        if path.is_dir() and not path.is_symlink():
-            dirs.add(rel)
-        else:
-            files.add(rel)
-    return files, dirs
+            names = os.listdir(fd)
+        except OSError:
+            return
+        for name in names:
+            try:
+                info = os.lstat(name, dir_fd=fd)
+            except OSError:
+                continue
+            rel = f"{prefix}/{name}" if prefix else name
+            if stat.S_ISDIR(info.st_mode):
+                dirs.add(rel)
+                try:
+                    sub_fd = os.open(
+                        name,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                        dir_fd=fd,
+                    )
+                except OSError:
+                    continue
+                try:
+                    _walk(sub_fd, rel)
+                finally:
+                    os.close(sub_fd)
+            else:
+                files.add(rel)
+                if stat.S_ISLNK(info.st_mode):
+                    symlinks.add(rel)
+
+    _walk(root_fd, "")
+    return files, dirs, symlinks
+
+
+def _snapshot_output_tree(
+    output_dir: Path, *, dir_fd: int | None = None
+) -> tuple[set[str], set[str]]:
+    own_fd = False
+    if dir_fd is None:
+        try:
+            dir_fd = os.open(
+                output_dir,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            )
+            own_fd = True
+        except OSError:
+            return set(), set()
+    try:
+        files, dirs, _symlinks = _list_tree_fd(dir_fd)
+        return files, dirs
+    finally:
+        if own_fd:
+            os.close(dir_fd)
 
 
 def _cleanup_failed_deployment(
@@ -295,52 +368,58 @@ def _cleanup_failed_deployment(
     manifest_path: Path,
     before_files: set[str],
     before_dirs: set[str],
+    *,
+    dir_fd: int | None = None,
 ) -> None:
     """Remove adapter-created files/dirs and invalidate the base manifest.
 
-    Never removes pre-existing core artifacts (policy.onnx / policy.pt) or any
-    file that existed before the adapter ran.
+    Never follows a swapped ``output_dir`` symlink; works relative to a
+    verified directory fd. Never removes pre-existing core artifacts
+    (policy.onnx / policy.pt) or any file that existed before the adapter ran.
     """
-    root = output_dir.resolve()
-    try:
-        entries = list(root.rglob("*"))
-    except OSError:
-        entries = []
-    for path in entries:
-        if path.is_dir() and not path.is_symlink():
-            continue
+    own_fd = False
+    if dir_fd is None:
         try:
-            rel = path.relative_to(root).as_posix()
-        except ValueError:
-            continue
-        if rel in before_files and not (
-            path.is_symlink() and rel in PROTECTED_EXPORT_FILES
+            dir_fd = os.open(
+                output_dir,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            )
+            own_fd = True
+        except OSError:
+            return
+    try:
+        current_files, current_dirs, symlinks = _list_tree_fd(dir_fd)
+        for rel in sorted(current_files):
+            if rel in before_files and not (
+                rel in symlinks and rel in PROTECTED_EXPORT_FILES
+            ):
+                continue
+            try:
+                os.unlink(rel, dir_fd=dir_fd)
+            except OSError:
+                pass
+        for rel in sorted(
+            current_dirs, key=lambda item: len(item.split("/")), reverse=True
         ):
-            continue
+            if rel in before_dirs:
+                continue
+            try:
+                os.rmdir(rel, dir_fd=dir_fd)
+            except OSError:
+                pass
         try:
-            path.unlink()
+            manifest_abs = Path(os.path.abspath(manifest_path))
+            output_abs = Path(os.path.abspath(output_dir))
+            if manifest_abs.parent == output_abs:
+                try:
+                    os.unlink(manifest_abs.name, dir_fd=dir_fd)
+                except OSError:
+                    pass
         except OSError:
             pass
-    for path in sorted(
-        (p for p in entries if p.is_dir() and not p.is_symlink()),
-        key=lambda item: len(item.parts),
-        reverse=True,
-    ):
-        try:
-            rel = path.relative_to(root).as_posix()
-        except ValueError:
-            continue
-        if rel in before_dirs:
-            continue
-        try:
-            path.rmdir()
-        except OSError:
-            pass
-    try:
-        if manifest_path.is_file() or manifest_path.is_symlink():
-            manifest_path.unlink()
-    except OSError:
-        pass
+    finally:
+        if own_fd:
+            os.close(dir_fd)
 
 
 def _apply_deployment_adapter(
@@ -361,25 +440,38 @@ def _apply_deployment_adapter(
     be mistaken for a successful one (pre-existing policy.onnx / policy.pt are
     never touched).
     """
-    before_files, before_dirs = _snapshot_output_tree(output_dir)
+    verified_output, dir_fd, _identity = open_output_dir_guard(output_dir)
     try:
-        extension = run_configured_deployment_adapter(
-            spec_raw=raw.get("deployment_adapter"),
-            workspace_root=workspace_root,
-            output_dir=output_dir,
-            manifest=manifest,
-            onnx_path=onnx_path,
-            task_revision=task_revision,
+        before_files, before_dirs = _snapshot_output_tree(
+            verified_output, dir_fd=dir_fd
         )
-    except DeploymentAdapterError:
-        _cleanup_failed_deployment(output_dir, manifest_path, before_files, before_dirs)
-        raise
-    if extension is None:
-        return None
-    extended = dict(manifest)
-    extended[DEPLOYMENT_EXTENSIONS_KEY] = extension
-    _atomic_write_json(manifest_path, extended)
-    return extension
+        try:
+            extension = run_configured_deployment_adapter(
+                spec_raw=raw.get("deployment_adapter"),
+                workspace_root=workspace_root,
+                output_dir=verified_output,
+                manifest=manifest,
+                onnx_path=onnx_path,
+                task_revision=task_revision,
+            )
+        except DeploymentAdapterError:
+            _cleanup_failed_deployment(
+                verified_output,
+                manifest_path,
+                before_files,
+                before_dirs,
+                dir_fd=dir_fd,
+            )
+            raise
+        if extension is None:
+            return None
+        verify_output_dir_guard(verified_output, dir_fd)
+        extended = dict(manifest)
+        extended[DEPLOYMENT_EXTENSIONS_KEY] = extension
+        _atomic_write_json(manifest_path, extended, dir_fd=dir_fd)
+        return extension
+    finally:
+        os.close(dir_fd)
 
 
 def run_export(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -> dict[str, Any]:

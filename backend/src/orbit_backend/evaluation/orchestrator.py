@@ -413,7 +413,7 @@ class EvaluationOrchestrator:
         )
 
         deployment_extensions = manifest.get("deployment_extensions")
-        deployment_stored: list[tuple[str, Any, bytes]] = []
+        deployment_stored: list[tuple[str, Any, bytes, Path]] = []
         if deployment_extensions is not None:
             if not isinstance(deployment_extensions, dict):
                 raise RuntimeError("deployment_extensions must be an object")
@@ -436,13 +436,13 @@ class EvaluationOrchestrator:
                 ):
                     raise RuntimeError(f"deployment file hash mismatch: {rel}")
                 stored = self._artifact_store.write_bytes_atomic(prefix + rel, data)
-                deployment_stored.append((rel, stored, data))
+                deployment_stored.append((rel, stored, data, resolved))
 
         bundle_tmp = output_dir / f".bundle.zip.{secrets.token_hex(8)}.tmp"
         fd = os.open(
             bundle_tmp,
             os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-            0o644,
+            0o666,
         )
         try:
             with os.fdopen(fd, "w+b") as handle:
@@ -450,11 +450,19 @@ class EvaluationOrchestrator:
                 with zipfile.ZipFile(
                     handle, "w", compression=zipfile.ZIP_DEFLATED
                 ) as archive:
-                    archive.writestr("policy.onnx", onnx_bytes)
-                    archive.writestr("policy.pt", pt_bytes)
-                    archive.writestr("manifest.json", manifest_bytes)
-                    for rel, _stored, data in deployment_stored:
-                        archive.writestr(rel, data)
+                    _write_verified_zip_member(
+                        archive, "policy.onnx", onnx_src, onnx_bytes
+                    )
+                    _write_verified_zip_member(
+                        archive, "policy.pt", pt_src, pt_bytes
+                    )
+                    _write_verified_zip_member(
+                        archive, "manifest.json", manifest_src, manifest_bytes
+                    )
+                    for rel, _stored, data, resolved in deployment_stored:
+                        _write_verified_zip_member(
+                            archive, rel, resolved, data
+                        )
                 handle.flush()
                 os.fsync(handle.fileno())
                 handle.seek(0)
@@ -502,7 +510,7 @@ class EvaluationOrchestrator:
             Repository(session, Artifact).add(bundle_art)
             Repository(session, Artifact).add(pt_art)
             deployment_artifacts: dict[str, dict[str, Any]] = {}
-            for rel, stored, _data in deployment_stored:
+            for rel, stored, _data, _resolved in deployment_stored:
                 dep_art = Artifact(
                     kind="deployment_file",
                     relative_path=stored.relative_path,
@@ -547,6 +555,18 @@ class EvaluationOrchestrator:
             job = self._jobs.get(export_id)
             if job is not None:
                 job.result = result
+
+
+def _write_verified_zip_member(
+    archive: zipfile.ZipFile,
+    arcname: str,
+    source_path: Path,
+    data: bytes,
+) -> None:
+    """Write verified bytes with the metadata ``ZipFile.write`` would produce."""
+    info = zipfile.ZipInfo.from_file(source_path, arcname=arcname)
+    info.compress_type = zipfile.ZIP_DEFLATED
+    archive.writestr(info, data)
 
 
 def _read_export_error_detail(output_dir: Path, exit_code: int) -> dict[str, Any] | None:

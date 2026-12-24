@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -1259,6 +1261,152 @@ sys.stdout.write("[" * 100000 + "]" * 100000)
     assert excinfo.value.code == EXPORT_ADAPTER_FAILED
     assert not manifest_path.exists()
     assert (out / "policy.onnx").is_file()
+
+
+@pytest.mark.parametrize("swap_kind", ["symlink", "directory"])
+def test_output_dir_root_swap_rejected_without_touching_target(
+    tmp_path: Path, swap_kind: str
+) -> None:
+    from orbit_engine_mjlab.export_policy import _apply_deployment_adapter
+
+    workspace, out, manifest = _make_export_dir(tmp_path)
+    manifest_path = out / "manifest.json"
+    manifest_bytes = manifest_path.read_bytes()
+    target = tmp_path / f"swap_target_{swap_kind}"
+    target.mkdir()
+    shutil.copy2(out / "policy.onnx", target / "policy.onnx")
+    shutil.copy2(out / "policy.pt", target / "policy.pt")
+    shutil.copy2(out / "manifest.json", target / "manifest.json")
+    held = workspace / "out.held"
+
+    def _swap(context: DeploymentExportContext) -> None:
+        os.rename(out, held)
+        if swap_kind == "symlink":
+            os.symlink(target, out)
+        else:
+            os.rename(target, out)
+
+    adapter = _MockAdapter(files={}, generated=[], on_export=_swap)
+    register_deployment_adapter("root-swap", lambda: adapter)
+    try:
+        with pytest.raises(DeploymentAdapterError) as excinfo:
+            _apply_deployment_adapter(
+                raw={"deployment_adapter": "root-swap"},
+                output_dir=out,
+                manifest=manifest,
+                manifest_path=manifest_path,
+                onnx_path=out / "policy.onnx",
+                task_revision=manifest["task_revision"],
+                workspace_root=workspace,
+            )
+        assert excinfo.value.code == EXPORT_ADAPTER_FAILED
+        assert "output_dir" in excinfo.value.message
+        untouched = target if swap_kind == "symlink" else out
+        assert (untouched / "manifest.json").read_bytes() == manifest_bytes
+        # The swapped target must not receive manifest.json/result.json writes.
+        assert list(untouched.glob(".*.tmp")) == []
+        assert not (untouched / "result.json").exists()
+    finally:
+        if out.is_symlink():
+            out.unlink()
+        elif out.is_dir():
+            shutil.rmtree(out)
+        if held.exists():
+            held.rename(out)
+
+
+def test_leftover_symlink_loop_rejected_with_cleanup(tmp_path: Path) -> None:
+    from orbit_engine_mjlab.export_policy import _apply_deployment_adapter
+
+    workspace, out, manifest = _make_export_dir(tmp_path)
+    manifest_path = out / "manifest.json"
+
+    def _plant_loop(context: DeploymentExportContext) -> None:
+        os.symlink("loop", context.output_dir / "loop")
+        (context.output_dir / "created.txt").write_text("junk", encoding="utf-8")
+
+    adapter = _MockAdapter(files={}, generated=[], on_export=_plant_loop)
+    register_deployment_adapter("loop-planter", lambda: adapter)
+    with pytest.raises(DeploymentAdapterError) as excinfo:
+        _apply_deployment_adapter(
+            raw={"deployment_adapter": "loop-planter"},
+            output_dir=out,
+            manifest=manifest,
+            manifest_path=manifest_path,
+            onnx_path=out / "policy.onnx",
+            task_revision=manifest["task_revision"],
+            workspace_root=workspace,
+        )
+    assert excinfo.value.code == EXPORT_ADAPTER_FAILED
+    assert sorted(p.name for p in out.iterdir()) == ["policy.onnx", "policy.pt"]
+
+
+def test_generated_symlink_loop_entry_rejected(tmp_path: Path) -> None:
+    workspace, out, manifest = _make_export_dir(tmp_path)
+
+    def _plant_loop(context: DeploymentExportContext) -> None:
+        os.symlink("self", context.output_dir / "self")
+
+    adapter = _MockAdapter(files={}, generated=["self"], on_export=_plant_loop)
+    with pytest.raises(DeploymentAdapterError) as excinfo:
+        _run_with_adapter(_context(out, manifest), lambda: adapter, "self-loop")
+    assert excinfo.value.code == EXPORT_ADAPTER_FAILED
+    assert "cannot be resolved safely" in excinfo.value.message
+
+
+def test_internal_symlink_generated_file_rejected(tmp_path: Path) -> None:
+    workspace, out, manifest = _make_export_dir(tmp_path)
+    (out / "real.json").write_text("{}", encoding="utf-8")
+
+    def _link(context: DeploymentExportContext) -> None:
+        os.symlink(context.output_dir / "real.json", context.output_dir / "link.json")
+
+    adapter = _MockAdapter(files={}, generated=["link.json"], on_export=_link)
+    with pytest.raises(DeploymentAdapterError) as excinfo:
+        _run_with_adapter(_context(out, manifest), lambda: adapter, "internal-link")
+    assert excinfo.value.code == EXPORT_ADAPTER_FAILED
+    assert "not a regular file" in excinfo.value.message
+
+
+def test_atomic_write_json_cleans_temp_on_fsync_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from orbit_engine_mjlab import export_policy
+
+    def _boom(fd: int) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(export_policy.os, "fsync", _boom)
+    target = tmp_path / "boom.json"
+    with pytest.raises(OSError):
+        export_policy._atomic_write_json(target, {"a": 1})
+    assert not target.exists()
+    assert not list(tmp_path.glob(".boom.json.*"))
+
+
+def test_atomic_write_json_respects_umask(tmp_path: Path) -> None:
+    from orbit_engine_mjlab.export_policy import _atomic_write_json
+
+    for umask, expected in ((0o002, 0o664), (0o022, 0o644)):
+        previous = os.umask(umask)
+        try:
+            target = tmp_path / f"mode_{umask:o}.json"
+            _atomic_write_json(target, {"a": 1})
+        finally:
+            os.umask(previous)
+        assert stat.S_IMODE(target.stat().st_mode) == expected
+
+
+def test_atomic_write_json_refuses_symlinked_parent_dir(tmp_path: Path) -> None:
+    from orbit_engine_mjlab.export_policy import _atomic_write_json
+
+    victim_dir = tmp_path / "victim_dir"
+    victim_dir.mkdir()
+    link = tmp_path / "out"
+    os.symlink(victim_dir, link)
+    with pytest.raises(OSError):
+        _atomic_write_json(link / "result.json", {"ok": False})
+    assert list(victim_dir.iterdir()) == []
 
 
 def _arm_task_revision() -> dict[str, Any]:

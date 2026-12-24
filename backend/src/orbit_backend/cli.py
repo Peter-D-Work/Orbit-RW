@@ -21,10 +21,13 @@ def _load_json_arg(raw: str) -> Any:
 def _load_deployment_adapter_arg(raw: str) -> Any:
     """Parse --deployment-adapter: JSON object (or @file), else treat as a name."""
     if raw.startswith("@"):
-        return _load_json_arg(raw)
+        try:
+            return _load_json_arg(raw)
+        except (OSError, ValueError, RecursionError):
+            return raw
     try:
         parsed = json.loads(raw)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return raw
     if isinstance(parsed, (dict, str)):
         return parsed

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -443,10 +444,35 @@ def _write_fake_export_worker(
     *,
     corrupt_hash: str | None = None,
     reservation_symlink: tuple[str, Path] | None = None,
+    include_deployment: bool = True,
 ) -> Path:
     script = workspace / "adapters" / "fake_export.py"
     script.parent.mkdir(parents=True, exist_ok=True)
     base_manifest = json.dumps(_base_manifest(_task_revision("trev_placeholder")))
+    deployment_block = (
+        """
+content = json.dumps({
+    "task_id": spec["task_revision"]["task_id"],
+    "adapter_config": (spec.get("deployment_adapter") or {}).get("config"),
+}).encode("utf-8")
+target = out / "deployment" / "contract.json"
+target.parent.mkdir(parents=True, exist_ok=True)
+target.write_bytes(content)
+manifest["deployment_extensions"] = {
+    "adapter_id": "subprocess-mock",
+    "adapter_version": "0.1.0",
+    "generated_files": [{
+        "name": "deployment/contract.json",
+        "sha256": hashlib.sha256(content).hexdigest(),
+        "size_bytes": len(content),
+    }],
+    "preflight": {"passed": True, "checks": [{"name": "contract", "ok": True}], "errors": []},
+    "metadata": {"runtime": "mock"},
+}
+"""
+        if include_deployment
+        else ""
+    )
     script.write_text(
         f"""
 import hashlib, json, sys
@@ -460,24 +486,7 @@ manifest["checkpoint_id"] = spec["checkpoint_id"]
 manifest["model_revision_id"] = spec["model_revision_id"]
 manifest["task_revision_id"] = spec["task_revision"]["id"]
 manifest["task_revision"] = spec["task_revision"]
-content = json.dumps({{
-    "task_id": spec["task_revision"]["task_id"],
-    "adapter_config": (spec.get("deployment_adapter") or {{}}).get("config"),
-}}).encode("utf-8")
-target = out / "deployment" / "contract.json"
-target.parent.mkdir(parents=True, exist_ok=True)
-target.write_bytes(content)
-manifest["deployment_extensions"] = {{
-    "adapter_id": "subprocess-mock",
-    "adapter_version": "0.1.0",
-    "generated_files": [{{
-        "name": "deployment/contract.json",
-        "sha256": hashlib.sha256(content).hexdigest(),
-        "size_bytes": len(content),
-    }}],
-    "preflight": {{"passed": True, "checks": [{{"name": "contract", "ok": True}}], "errors": []}},
-    "metadata": {{"runtime": "mock"}},
-}}
+{deployment_block}
 onnx_bytes = b"onnx"
 pt_bytes = Path(spec["checkpoint_path"]).read_bytes()
 (out / "policy.onnx").write_bytes(onnx_bytes)
@@ -489,9 +498,9 @@ manifest["files"] = {{
 CORRUPT = {corrupt_hash!r}
 if CORRUPT:
     manifest["files"][CORRUPT]["sha256"] = "0" * 64
+(out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\\n", encoding="utf-8")
 RESERVED = {reservation_symlink[0] if reservation_symlink else None!r}
 VICTIM = {str(reservation_symlink[1]) if reservation_symlink else None!r}
-(out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\\n", encoding="utf-8")
 if RESERVED and VICTIM:
     (out / RESERVED).unlink(missing_ok=True)
     (out / RESERVED).symlink_to(VICTIM)
@@ -774,6 +783,119 @@ def test_finalize_rejects_core_artifact_hash_mismatch(client, corrupt: str) -> N
         assert f"export file hash mismatch: {corrupt}" in result["error"]
     finally:
         service_mod.EvaluationService._build_engine_argv = original  # type: ignore[method-assign]
+
+
+def _run_simple_export(client, *, umask: int | None = None) -> tuple[dict[str, Any], Path]:
+    from orbit_backend.evaluation import service as service_mod
+
+    workspace = client.app.state.settings.workspace
+    workspace.mkdir(parents=True, exist_ok=True)
+    ids = _seed_checkpoint(client)
+    script = _write_fake_export_worker(
+        workspace, _task_revision(ids["task_revision_id"]), include_deployment=False
+    )
+    captured_out: list[Path] = []
+
+    def _argv(self, *, module: str, spec_path: Path, output_dir: Path) -> list[str]:  # noqa: ANN001
+        captured_out.append(output_dir)
+        return [sys.executable, str(script), "--spec", str(spec_path), "--output-dir", str(output_dir)]
+
+    original = service_mod.EvaluationService._build_engine_argv
+    service_mod.EvaluationService._build_engine_argv = _argv  # type: ignore[method-assign]
+    previous_umask = os.umask(umask) if umask is not None else None
+    try:
+        response = client.post(
+            f"/api/v1/checkpoints/{ids['checkpoint_id']}/exports",
+            json={"prefer_gpu": False},
+        )
+        assert response.status_code == 201, response.text
+        export_id = response.json()["id"]
+        result = _wait_status(
+            lambda: client.get(f"/api/v1/exports/{export_id}").json(),
+            want="completed",
+        )
+    finally:
+        if previous_umask is not None:
+            os.umask(previous_umask)
+        service_mod.EvaluationService._build_engine_argv = original  # type: ignore[method-assign]
+    return result, captured_out[0]
+
+
+def test_legacy_bundle_zip_metadata_matches_archive_write(client) -> None:  # type: ignore[no-untyped-def]
+    import zipfile
+
+    result, output_dir = _run_simple_export(client)
+    assert "deployment_extensions" not in result
+    bundle = client.get(f"/api/v1/artifacts/{result['bundle_artifact_id']}/content")
+    assert bundle.status_code == 200
+    reference = io.BytesIO()
+    with zipfile.ZipFile(reference, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.write(output_dir / "policy.onnx", "policy.onnx")
+        archive.write(output_dir / "policy.pt", "policy.pt")
+        archive.write(output_dir / "manifest.json", "manifest.json")
+    actual_zip = zipfile.ZipFile(io.BytesIO(bundle.content))
+    reference_zip = zipfile.ZipFile(io.BytesIO(reference.getvalue()))
+    assert actual_zip.namelist() == reference_zip.namelist() == [
+        "policy.onnx",
+        "policy.pt",
+        "manifest.json",
+    ]
+    for name in reference_zip.namelist():
+        actual_info = actual_zip.getinfo(name)
+        ref_info = reference_zip.getinfo(name)
+        assert actual_zip.read(name) == reference_zip.read(name)
+        assert actual_info.date_time == ref_info.date_time
+        assert actual_info.external_attr == ref_info.external_attr
+        assert actual_info.compress_type == ref_info.compress_type
+    assert bundle.content == reference.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("umask", "expected"),
+    [(0o002, 0o664), (0o022, 0o644)],
+)
+def test_export_bundle_mode_respects_umask(
+    client, umask: int, expected: int
+) -> None:  # type: ignore[no-untyped-def]
+    import stat
+
+    _result, output_dir = _run_simple_export(client, umask=umask)
+    mode = stat.S_IMODE((output_dir / "bundle.zip").stat().st_mode)
+    assert mode == expected
+
+
+def test_cli_deployment_adapter_arg_handles_huge_number_and_deep_json() -> None:
+    from orbit_backend.cli import _load_deployment_adapter_arg
+
+    huge = "9" * 10000
+    assert _load_deployment_adapter_arg(huge) == huge
+    deep = "[" * 100000 + "]" * 100000
+    assert _load_deployment_adapter_arg(deep) == deep
+
+    captured: dict[str, Any] = {}
+
+    class _RecorderClient:
+        def export_policy(self, **kwargs: Any) -> dict[str, Any]:
+            captured["export"] = kwargs
+            return {"id": "xprt_cli", "status": "running"}
+
+    out = io.StringIO()
+    assert (
+        run_cli(
+            [
+                "export-policy",
+                "--checkpoint-id",
+                "ckpt_1",
+                "--deployment-adapter",
+                huge,
+            ],
+            client=_RecorderClient(),  # type: ignore[arg-type]
+            stdout=out,
+            stderr=io.StringIO(),
+        )
+        == 0
+    )
+    assert captured["export"]["deployment_adapter"] == huge
 
 
 def test_cli_export_policy_forwards_deployment_adapter(tmp_path: Path) -> None:

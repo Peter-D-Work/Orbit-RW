@@ -40,9 +40,10 @@ Security boundary: every generated file must be a clean relative path inside
 artifacts or reserved harness paths. Core artifacts (``policy.onnx`` /
 ``policy.pt`` / ``manifest.json``) are hashed before the adapter runs and
 re-verified afterwards; symlinks escaping ``output_dir`` are rejected on the
-success path. If ``preflight.passed`` is false, core artifacts changed, or a
-subprocess exits non-zero, the boundary raises :class:`DeploymentAdapterError`
-and blocks export.
+success path. Generated files listed in ``generated_files`` must be regular
+files; symlinks (even those pointing inside ``output_dir``) are rejected. If
+``preflight.passed`` is false, core artifacts changed, or a subprocess exits
+non-zero, the boundary raises :class:`DeploymentAdapterError` and blocks export.
 
 Accepted residual risk: a server-allowlisted adapter is trusted code running
 as the server user. A detached grandchild process (e.g. ``os.setsid``) spawned
@@ -403,12 +404,18 @@ def _validate_env_allow(raw: Any, *, adapter_name: str) -> tuple[str, ...]:
 def resolve_allowlist_path(workspace_root: Path) -> Path:
     """Return the server-side allowlist path (env override or workspace default)."""
     raw = os.environ.get(DEPLOYMENT_ADAPTER_ALLOWLIST_ENV)
-    if raw is not None and raw.strip():
-        candidate = Path(raw.strip()).expanduser()
-        if not candidate.is_absolute():
-            candidate = workspace_root / candidate
-        return candidate.resolve()
-    return (workspace_root / DEPLOYMENT_ADAPTER_ALLOWLIST_FILENAME).resolve()
+    try:
+        if raw is not None and raw.strip():
+            candidate = Path(raw.strip()).expanduser()
+            if not candidate.is_absolute():
+                candidate = workspace_root / candidate
+            return candidate.resolve()
+        return (workspace_root / DEPLOYMENT_ADAPTER_ALLOWLIST_FILENAME).resolve()
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise DeploymentAdapterError(
+            EXPORT_ADAPTER_INVALID_CONFIG,
+            f"unable to resolve deployment adapter allowlist path: {exc}",
+        ) from exc
 
 
 def _validate_command_element(idx: int, item: Any, *, adapter_name: str) -> str:
@@ -505,6 +512,12 @@ def _validate_subprocess_command(
                 raise DeploymentAdapterError(
                     EXPORT_ADAPTER_PATH_ESCAPE,
                     f"allowlist entry '{adapter_name}' script escapes workspace root: {value}",
+                    details={"adapter": adapter_name, "field": f"command[{idx}]"},
+                ) from exc
+            except (ValueError, RuntimeError, OSError) as exc:
+                raise DeploymentAdapterError(
+                    EXPORT_ADAPTER_FAILED,
+                    f"unable to resolve allowlist entry '{adapter_name}' script safely: {value}",
                     details={"adapter": adapter_name, "field": f"command[{idx}]"},
                 ) from exc
             if not resolved.is_file():
@@ -943,6 +956,84 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _safe_resolve(path: Path, *, field_name: str, details: Mapping[str, Any] | None = None) -> Path:
+    try:
+        return path.resolve()
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise DeploymentAdapterError(
+            EXPORT_ADAPTER_FAILED,
+            f"unable to resolve {field_name} safely: {path}",
+            details={**(dict(details) if details else {}), "path": str(path)},
+        ) from exc
+
+
+def open_output_dir_guard(output_dir: Path) -> tuple[Path, int, tuple[int, int]]:
+    """Open ``output_dir`` with O_DIRECTORY|O_NOFOLLOW and record its identity."""
+    abs_path = Path(os.path.abspath(os.fspath(output_dir.expanduser())))
+    try:
+        dir_fd = os.open(abs_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise DeploymentAdapterError(
+            EXPORT_ADAPTER_FAILED,
+            f"export output_dir must be a real directory: {output_dir}",
+            details={"path": str(abs_path)},
+        ) from exc
+    info: os.stat_result
+    try:
+        info = os.fstat(dir_fd)
+        if not stat.S_ISDIR(info.st_mode):
+            raise DeploymentAdapterError(
+                EXPORT_ADAPTER_FAILED,
+                f"export output_dir must be a real directory: {output_dir}",
+                details={"path": str(abs_path)},
+            )
+        path_info = os.lstat(abs_path)
+        if (
+            stat.S_ISLNK(path_info.st_mode)
+            or not stat.S_ISDIR(path_info.st_mode)
+            or (path_info.st_dev, path_info.st_ino) != (info.st_dev, info.st_ino)
+        ):
+            raise DeploymentAdapterError(
+                EXPORT_ADAPTER_FAILED,
+                f"export output_dir must be a real directory: {output_dir}",
+                details={"path": str(abs_path)},
+            )
+    except DeploymentAdapterError:
+        os.close(dir_fd)
+        raise
+    except OSError as exc:
+        os.close(dir_fd)
+        raise DeploymentAdapterError(
+            EXPORT_ADAPTER_FAILED,
+            f"unable to inspect export output_dir: {output_dir}",
+            details={"path": str(abs_path)},
+        ) from exc
+    return abs_path, dir_fd, (info.st_dev, info.st_ino)
+
+
+def verify_output_dir_guard(path: Path, dir_fd: int) -> None:
+    """Re-verify that ``path`` is still the same real directory as ``dir_fd``."""
+    try:
+        info = os.fstat(dir_fd)
+        path_info = os.lstat(path)
+    except OSError as exc:
+        raise DeploymentAdapterError(
+            EXPORT_ADAPTER_FAILED,
+            f"unable to verify export output_dir: {path}",
+            details={"path": str(path)},
+        ) from exc
+    if (
+        stat.S_ISLNK(path_info.st_mode)
+        or not stat.S_ISDIR(path_info.st_mode)
+        or (path_info.st_dev, path_info.st_ino) != (info.st_dev, info.st_ino)
+    ):
+        raise DeploymentAdapterError(
+            EXPORT_ADAPTER_FAILED,
+            "export output_dir was replaced during adapter execution",
+            details={"path": str(path)},
+        )
+
+
 def _resolve_generated_file(output_dir: Path, rel: str) -> dict[str, Any]:
     candidate = output_dir / rel
     try:
@@ -955,8 +1046,17 @@ def _resolve_generated_file(output_dir: Path, rel: str) -> dict[str, Any]:
             f"adapter generated file escapes output_dir: {rel}",
             details={"file": rel},
         ) from exc
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise DeploymentAdapterError(
+            EXPORT_ADAPTER_FAILED,
+            f"adapter generated file cannot be resolved safely: {rel}",
+            details={"file": rel},
+        ) from exc
+    root_resolved = _safe_resolve(
+        output_dir, field_name="output_dir", details={"file": rel}
+    )
     try:
-        resolved_rel = resolved.relative_to(output_dir.resolve()).as_posix()
+        resolved_rel = resolved.relative_to(root_resolved).as_posix()
     except ValueError as exc:  # pragma: no cover - ensure_within_root already guards
         raise DeploymentAdapterError(
             EXPORT_ADAPTER_PATH_ESCAPE,
@@ -1025,15 +1125,28 @@ def _resolve_generated_file(output_dir: Path, rel: str) -> dict[str, Any]:
     }
 
 
-def validate_harness_output_paths(output_dir: Path) -> None:
+def validate_harness_output_paths(
+    output_dir: Path, *, dir_fd: int | None = None
+) -> None:
     """Reject symlinks / non-regular files at paths the harness itself writes."""
-    root = output_dir.expanduser().resolve()
+    root = (
+        None
+        if dir_fd is not None
+        else _safe_resolve(output_dir.expanduser(), field_name="output_dir")
+    )
     for name in HARNESS_OUTPUT_PATHS:
-        candidate = root / name
-        if not os.path.lexists(candidate):
-            continue
         try:
-            info = os.lstat(candidate)
+            if dir_fd is not None:
+                try:
+                    info = os.lstat(name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    continue
+            else:
+                assert root is not None
+                candidate = root / name
+                if not os.path.lexists(candidate):
+                    continue
+                info = os.lstat(candidate)
         except OSError as exc:
             raise DeploymentAdapterError(
                 EXPORT_ADAPTER_FAILED,
@@ -1049,19 +1162,26 @@ def validate_harness_output_paths(output_dir: Path) -> None:
 
 
 def validate_output_tree_symlinks(output_dir: Path) -> None:
-    """Reject any symlink under ``output_dir`` that points outside it."""
-    root = output_dir.expanduser().resolve()
+    """Reject any symlink under ``output_dir`` that escapes or loops."""
+    root = _safe_resolve(output_dir.expanduser(), field_name="output_dir")
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         base = Path(dirpath)
         for name in [*dirnames, *filenames]:
             candidate = base / name
             if not candidate.is_symlink():
                 continue
-            target = candidate.resolve(strict=False)
+            rel = candidate.relative_to(root).as_posix()
+            try:
+                target = candidate.resolve(strict=False)
+            except (ValueError, RuntimeError, OSError) as exc:
+                raise DeploymentAdapterError(
+                    EXPORT_ADAPTER_FAILED,
+                    f"unresolvable symlink under output_dir: {rel}",
+                    details={"path": rel},
+                ) from exc
             try:
                 target.relative_to(root)
             except ValueError as exc:
-                rel = candidate.relative_to(root).as_posix()
                 raise DeploymentAdapterError(
                     EXPORT_ADAPTER_FAILED,
                     f"symlink escapes output_dir: {rel}",
@@ -1069,9 +1189,43 @@ def validate_output_tree_symlinks(output_dir: Path) -> None:
                 ) from exc
 
 
-def _snapshot_core_files(output_dir: Path) -> dict[str, str | None]:
+def _snapshot_core_files(
+    output_dir: Path, *, dir_fd: int | None = None
+) -> dict[str, str | None]:
     snapshot: dict[str, str | None] = {}
     for name in CORE_EXPORT_FILES:
+        if dir_fd is not None:
+            try:
+                pre_stat = os.lstat(name, dir_fd=dir_fd)
+            except OSError:
+                snapshot[name] = None
+                continue
+            if stat.S_ISLNK(pre_stat.st_mode) or not stat.S_ISREG(pre_stat.st_mode):
+                snapshot[name] = None
+                continue
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            except OSError:
+                snapshot[name] = None
+                continue
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or (
+                    info.st_dev,
+                    info.st_ino,
+                ) != (pre_stat.st_dev, pre_stat.st_ino):
+                    snapshot[name] = None
+                    continue
+                digest = hashlib.sha256()
+                with os.fdopen(fd, "rb") as handle:
+                    fd = -1
+                    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                snapshot[name] = digest.hexdigest()
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            continue
         target = output_dir / name
         try:
             if target.is_symlink() or not target.is_file():
@@ -1084,9 +1238,12 @@ def _snapshot_core_files(output_dir: Path) -> dict[str, str | None]:
 
 
 def _core_file_changes(
-    output_dir: Path, before: Mapping[str, str | None]
+    output_dir: Path,
+    before: Mapping[str, str | None],
+    *,
+    dir_fd: int | None = None,
 ) -> dict[str, dict[str, str | None]]:
-    after = _snapshot_core_files(output_dir)
+    after = _snapshot_core_files(output_dir, dir_fd=dir_fd)
     return {
         name: {"before_sha256": before.get(name), "after_sha256": after.get(name)}
         for name in CORE_EXPORT_FILES
@@ -1493,43 +1650,44 @@ def run_deployment_adapter(
     ``output_dir``, targets a protected core file, modifies a core export
     artifact, or reports a failed preflight.
     """
-    output_dir = context.output_dir.expanduser().resolve()
-    safe_context = DeploymentExportContext(
-        output_dir=output_dir,
-        manifest=copy.deepcopy(context.manifest),
-        onnx_path=context.onnx_path,
-        task_revision=copy.deepcopy(context.task_revision),
-        adapter_config=copy.deepcopy(context.adapter_config),
-    )
-    kind, target = _resolve_adapter_target(spec, workspace_root=workspace_root)
-    if kind == "subprocess":
-        if not output_dir.is_dir():
-            raise DeploymentAdapterError(
-                EXPORT_ADAPTER_FAILED,
-                f"export output_dir does not exist: {output_dir}",
-            )
-        result = _SubprocessAdapter(target).invoke(safe_context)
-    else:
-        result = _invoke_python_adapter(target, safe_context)
-
-    for rel in result["generated_files"]:
-        _validate_generated_rel(rel)
-    if not result["preflight"]["passed"]:
-        raise DeploymentAdapterError(
-            EXPORT_ADAPTER_PREFLIGHT_FAILED,
-            _preflight_error_message(result),
-            details={
-                "adapter_id": result["adapter_id"],
-                "adapter_version": result["adapter_version"],
-                "preflight": result["preflight"],
-                "generated_files": list(result["generated_files"]),
-            },
+    verified_output, dir_fd, _identity = open_output_dir_guard(context.output_dir)
+    try:
+        safe_context = DeploymentExportContext(
+            output_dir=verified_output,
+            manifest=copy.deepcopy(context.manifest),
+            onnx_path=context.onnx_path,
+            task_revision=copy.deepcopy(context.task_revision),
+            adapter_config=copy.deepcopy(context.adapter_config),
         )
-    file_entries = [
-        _resolve_generated_file(output_dir, rel)
-        for rel in result["generated_files"]
-    ]
-    return {"result": result, "files": file_entries}
+        kind, target = _resolve_adapter_target(spec, workspace_root=workspace_root)
+        if kind == "subprocess":
+            result = _SubprocessAdapter(target).invoke(safe_context)
+        else:
+            result = _invoke_python_adapter(target, safe_context)
+        verify_output_dir_guard(verified_output, dir_fd)
+
+        for rel in result["generated_files"]:
+            _validate_generated_rel(rel)
+        if not result["preflight"]["passed"]:
+            raise DeploymentAdapterError(
+                EXPORT_ADAPTER_PREFLIGHT_FAILED,
+                _preflight_error_message(result),
+                details={
+                    "adapter_id": result["adapter_id"],
+                    "adapter_version": result["adapter_version"],
+                    "preflight": result["preflight"],
+                    "generated_files": list(result["generated_files"]),
+                },
+            )
+        file_entries = [
+            _resolve_generated_file(verified_output, rel)
+            for rel in result["generated_files"]
+        ]
+        validate_harness_output_paths(verified_output, dir_fd=dir_fd)
+        validate_output_tree_symlinks(verified_output)
+        return {"result": result, "files": file_entries}
+    finally:
+        os.close(dir_fd)
 
 
 def build_deployment_extension(outcome: Mapping[str, Any]) -> dict[str, Any]:
@@ -1560,49 +1718,62 @@ def run_configured_deployment_adapter(
     """Parse ``spec_raw``, run the adapter, and return ``deployment_extensions``.
 
     Returns ``None`` when ``spec_raw`` is ``None`` (no adapter configured).
-    Core export artifacts are hashed before the adapter runs and verified
-    against the same baseline afterwards; any modification fails the export.
+    The ``output_dir`` identity (real directory, not a symlink, same
+    ``(st_dev, st_ino)``) and core export artifacts are captured before the
+    adapter runs and re-verified afterwards; any change fails the export.
     """
     spec = parse_deployment_adapter_spec(spec_raw, workspace_root=workspace_root)
     if spec is None:
         return None
-    resolved_output = output_dir.expanduser().resolve()
-    before = _snapshot_core_files(resolved_output)
-    context = DeploymentExportContext(
-        output_dir=resolved_output,
-        manifest=copy.deepcopy(dict(manifest)),
-        onnx_path=onnx_path,
-        task_revision=copy.deepcopy(dict(task_revision)),
-        adapter_config=spec.config,
-    )
+    verified_output, dir_fd, _identity = open_output_dir_guard(output_dir)
     try:
-        outcome = run_deployment_adapter(
-            spec, context, workspace_root=workspace_root
+        before = _snapshot_core_files(verified_output, dir_fd=dir_fd)
+        context = DeploymentExportContext(
+            output_dir=verified_output,
+            manifest=copy.deepcopy(dict(manifest)),
+            onnx_path=onnx_path,
+            task_revision=copy.deepcopy(dict(task_revision)),
+            adapter_config=spec.config,
         )
-    except DeploymentAdapterError as exc:
-        changed = _core_file_changes(resolved_output, before)
+        try:
+            outcome = run_deployment_adapter(
+                spec, context, workspace_root=workspace_root
+            )
+        except DeploymentAdapterError as exc:
+            try:
+                verify_output_dir_guard(verified_output, dir_fd)
+            except DeploymentAdapterError as root_exc:
+                raise DeploymentAdapterError(
+                    root_exc.code,
+                    root_exc.message,
+                    details={**root_exc.details, "adapter_error": exc.as_error()},
+                ) from exc
+            changed = _core_file_changes(
+                verified_output, before, dir_fd=dir_fd
+            )
+            if changed:
+                raise DeploymentAdapterError(
+                    EXPORT_ADAPTER_FAILED,
+                    "deployment adapter modified core export artifact(s): "
+                    + ", ".join(sorted(changed)),
+                    details={
+                        "modified_files": changed,
+                        "adapter_error": exc.as_error(),
+                    },
+                ) from exc
+            raise
+        verify_output_dir_guard(verified_output, dir_fd)
+        changed = _core_file_changes(verified_output, before, dir_fd=dir_fd)
         if changed:
             raise DeploymentAdapterError(
                 EXPORT_ADAPTER_FAILED,
                 "deployment adapter modified core export artifact(s): "
                 + ", ".join(sorted(changed)),
-                details={
-                    "modified_files": changed,
-                    "adapter_error": exc.as_error(),
-                },
-            ) from exc
-        raise
-    changed = _core_file_changes(resolved_output, before)
-    if changed:
-        raise DeploymentAdapterError(
-            EXPORT_ADAPTER_FAILED,
-            "deployment adapter modified core export artifact(s): "
-            + ", ".join(sorted(changed)),
-            details={"modified_files": changed},
-        )
-    validate_harness_output_paths(resolved_output)
-    validate_output_tree_symlinks(resolved_output)
-    return build_deployment_extension(outcome)
+                details={"modified_files": changed},
+            )
+        return build_deployment_extension(outcome)
+    finally:
+        os.close(dir_fd)
 
 
 __all__ = [
@@ -1641,8 +1812,10 @@ __all__ = [
     "resolve_allowlist_path",
     "resolve_deployment_adapter",
     "run_configured_deployment_adapter",
+    "open_output_dir_guard",
     "run_deployment_adapter",
     "unregister_deployment_adapter",
+    "verify_output_dir_guard",
     "validate_harness_output_paths",
     "validate_output_tree_symlinks",
 ]
