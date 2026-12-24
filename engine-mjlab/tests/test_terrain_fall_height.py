@@ -131,6 +131,67 @@ def test_ground_height_map_ignores_dynamic_bodies_and_uses_world_plane() -> None
     assert heights[2] == pytest.approx(0.25)  # outside the raster -> plane fallback
 
 
+def _box_scene(box_euler_deg: tuple[float, float, float], pos, size) -> tuple[mujoco.MjModel, mujoco.MjData]:
+    spec = mujoco.MjSpec()
+    spec.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[4.0, 4.0, 0.1], pos=[0, 0, -0.1])
+    box = spec.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=list(size), pos=list(pos))
+    box.quat = _euler_to_quat(box_euler_deg)
+    model = spec.compile()
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    return model, data
+
+
+def _euler_to_quat(deg: tuple[float, float, float]) -> np.ndarray:
+    quat = np.zeros(4)
+    mujoco.mju_euler2Quat(quat, np.radians(np.asarray(deg, dtype=np.float64)), "xyz")
+    return quat
+
+
+@pytest.mark.parametrize(
+    "euler,pos,size",
+    [
+        ((0.0, 0.0, 0.0), (0.5, 0.0, 0.4), (0.3, 0.6, 0.4)),  # edges not on the raster grid
+        ((0.0, 0.0, 33.0), (0.5, -0.2, 0.4), (0.7, 0.4, 0.4)),  # rotated about Z
+        ((30.0, 0.0, 0.0), (0.0, 0.0, 0.6), (1.0, 0.4, 0.05)),  # tilted slab
+        ((20.0, -15.0, 40.0), (-0.3, 0.4, 0.5), (0.6, 0.5, 0.3)),  # fully tilted
+    ],
+    ids=["offgrid", "z-rotated", "tilted-slab", "fully-tilted"],
+)
+def test_box_ground_is_a_tight_lower_bound(euler, pos, size) -> None:
+    model, data = _box_scene(euler, pos, size)
+    ground = build_ground_height_map(model, data)
+    rng = np.random.default_rng(1)
+    exact = 0
+    total = 0
+    for _ in range(600):
+        xy = rng.uniform(-3.0, 3.0, size=2)
+        expected = _ray_ground_z(model, data, xy)
+        assert expected is not None
+        actual = float(ground.height_at(xy[None, :])[0])
+        # Never invents ground (no phantom height, no false "fallen"); may miss it within a cell.
+        assert actual <= expected + 1e-6, (xy, actual, expected)
+        total += 1
+        exact += abs(actual - expected) <= 1e-6
+    # Away from box edges the map is exact: edge cells are a small fraction of the area.
+    assert exact / total > 0.85
+    assert ground.resolution <= 0.5 * float(min(size[:2]))
+    # A point well inside the box reads the box top (the review's misaligned-edge repro).
+    inside = np.array([[pos[0], pos[1]]])
+    # On a tilted top the corner minimum sits below the center by at most slope * cell size.
+    up = np.array(data.geom_xmat[model.ngeom - 1]).reshape(3, 3)[2, 2]
+    slope = float(np.sqrt(max(1.0 - up * up, 0.0)) / max(abs(up), 1e-6))
+    tolerance = 1e-6 + slope * ground.resolution * 1.5
+    assert float(ground.height_at(inside)[0]) == pytest.approx(_ray_ground_z(model, data, inside[0]), abs=tolerance)
+
+
+def test_box_edge_query_inside_box_does_not_read_floor_by_a_full_box_height() -> None:
+    # One box at x in [0.2, 0.8]; the old nearest-center raster read the floor at x=0.7.
+    model, data = _box_scene((0.0, 0.0, 0.0), (0.5, 0.0, 0.4), (0.3, 0.6, 0.4))
+    ground = build_ground_height_map(model, data)
+    assert float(ground.height_at(np.array([[0.7, 0.0]]))[0]) == pytest.approx(0.8, abs=1e-6)
+
+
 # ---------------------------------------------------------------- GPU (translated env)
 
 DEVICE = "cuda:0"
