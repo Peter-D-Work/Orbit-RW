@@ -41,7 +41,6 @@ import math
 from pathlib import Path
 from typing import Any
 
-from orbit_engine_mjlab.distillation_config import resolve_teacher_normalization
 from orbit_engine_mjlab.observation_contracts import observation_group_name
 from orbit_engine_mjlab.smoke_spec import SpecRejected, ensure_within_root
 from orbit_engine_mjlab.translate_checks import parse_uniform_vector_params
@@ -91,6 +90,51 @@ def warm_start_normalization_eps(normalization: dict[str, Any] | None) -> float:
             "warm_start_teacher.normalization.eps",
         )
     return value
+
+
+def _resolve_teacher_normalization_stats(
+    normalization: dict[str, Any],
+) -> tuple[list[float], list[float]] | None:
+    """Parse artifact-owned teacher normalization stats without sharing ORW-71 internals."""
+    mode = str(normalization.get("mode") or "none")
+    if mode == "none":
+        return None
+    if mode != "independent":
+        raise SpecRejected(
+            "OBS_MAPPING_INCOMPATIBLE",
+            f"unsupported teacher normalization mode {mode!r}",
+            "warm_start_teacher.normalization.mode",
+        )
+    mean = normalization.get("mean")
+    std = normalization.get("std")
+    if not isinstance(mean, list) or not isinstance(std, list) or not mean or len(mean) != len(std):
+        raise SpecRejected(
+            "OBS_MAPPING_INCOMPATIBLE",
+            "teacher normalization mean and std must be non-empty lists of equal length",
+            "warm_start_teacher.normalization",
+        )
+    for label, values in (("mean", mean), ("std", std)):
+        for index, value in enumerate(values):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                valid = False
+            else:
+                try:
+                    valid = math.isfinite(float(value))
+                except OverflowError:
+                    valid = False
+            if not valid:
+                raise SpecRejected(
+                    "OBS_MAPPING_INCOMPATIBLE",
+                    f"teacher normalization {label} contains an invalid value",
+                    f"warm_start_teacher.normalization.{label}[{index}]",
+                )
+            if label == "std" and float(value) <= 0.0:
+                raise SpecRejected(
+                    "OBS_MAPPING_INCOMPATIBLE",
+                    "teacher normalization std must be positive",
+                    f"warm_start_teacher.normalization.std[{index}]",
+                )
+    return ([float(value) for value in mean], [float(value) for value in std])
 
 
 def _layout_offsets(layout: list[tuple[str, int]], *, label: str) -> tuple[dict[str, tuple[int, int]], int]:
@@ -391,7 +435,7 @@ def plan_teacher_fold(
             "warm start teacher metadata is missing normalization",
             "warm_start_teacher.normalization",
         )
-    stats = resolve_teacher_normalization(teacher_normalization)
+    stats = _resolve_teacher_normalization_stats(teacher_normalization)
     if stats is None:
         if has_internal_normalizer:
             raise SpecRejected(
