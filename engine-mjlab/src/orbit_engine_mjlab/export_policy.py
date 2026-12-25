@@ -152,6 +152,49 @@ def _task_contract(task_revision: dict[str, Any]) -> dict[str, Any]:
     return contract
 
 
+def _resolved_joint_pos_semantics(env: Any, contract: dict[str, Any]) -> dict[str, Any]:
+    """Record the joint-position semantics and HOME vector actually used by ``env``."""
+    result: dict[str, Any] = {}
+    try:
+        manager = env.observation_manager
+    except AttributeError:
+        return result
+    for field in contract.get("fields") or []:
+        if not isinstance(field, dict) or str(field.get("component_type") or "") != "joint_pos":
+            continue
+        name = str(field.get("name") or "")
+        if not name:
+            continue
+        params = dict(field.get("params") or {})
+        if params.get("relative_to") is None:
+            result[name] = {"mode": "absolute"}
+            continue
+        try:
+            term = manager.get_term_cfg("actor", name)
+            asset_cfg = term.params["asset_cfg"]
+            asset = env.scene[asset_cfg.name]
+            all_names = list(asset.joint_names)
+            ids = asset_cfg.joint_ids
+            if isinstance(ids, slice):
+                joint_names = all_names[ids]
+                home_tensor = asset.data.default_joint_pos[0, ids]
+            else:
+                id_list = [int(item) for item in ids]
+                joint_names = [all_names[item] for item in id_list]
+                home_tensor = asset.data.default_joint_pos[0, id_list]
+            home = [round(float(value), 7) for value in home_tensor.detach().cpu().tolist()]
+        except Exception:  # noqa: BLE001 - fall back to the pure task-derived mapping
+            fallback = dict(contract.get("joint_pos_semantics") or {})
+            return fallback
+        result[name] = {
+            "mode": "relative",
+            "relative_to": "default",
+            "joint_names": joint_names,
+            "home": home,
+        }
+    return result
+
+
 def _action_clip_manifest(action_manager: Any) -> dict[str, dict[str, list[float]]]:
     """Per action term, the resolved per-joint ``[low, high]`` clip actually applied by mjlab."""
     result: dict[str, dict[str, list[float]]] = {}
@@ -501,6 +544,7 @@ def run_export(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -> di
     env_cfg = build_env_cfg(smoke)
     env_cfg.scene.num_envs = 1
     env = ManagerBasedRlEnv(cfg=env_cfg, device=device)
+    raw_env = env
     action_clip = _action_clip_manifest(env.action_manager)
     try:
         agent_cfg = build_ppo_runner_cfg(max_iterations=1, algorithm=smoke.algorithm, seed=int(raw.get("seed") or 0))
@@ -531,6 +575,13 @@ def run_export(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -> di
         observation_dim = _resolve_obs_dim(obs, onnx_input_shape=onnx_input_shape)
         action_dim = int(env.num_actions) if hasattr(env, "num_actions") else 0
 
+        observation_contract = student_input_contract(smoke.task_revision)
+        task_contract = _task_contract(smoke.task_revision)
+        resolved_semantics = _resolved_joint_pos_semantics(raw_env, observation_contract)
+        if resolved_semantics:
+            observation_contract["joint_pos_semantics"] = resolved_semantics
+            if isinstance(task_contract.get("observation_input"), dict):
+                task_contract["observation_input"]["joint_pos_semantics"] = resolved_semantics
         manifest = {
             "schema_version": MANIFEST_SCHEMA_VERSION,
             "created_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
@@ -539,9 +590,10 @@ def run_export(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -> di
             "checkpoint_sha256": raw.get("checkpoint_sha256") or _sha256_file(checkpoint),
             "model_revision_id": raw.get("model_revision_id"),
             "task_revision_id": smoke.task_revision.get("id"),
-            "task_revision": _task_contract(smoke.task_revision),
+            "task_revision": task_contract,
             "observation_dim": observation_dim,
-            "observation_contract": student_input_contract(smoke.task_revision),
+            "observation_contract": observation_contract,
+            "joint_pos_semantics": dict(observation_contract.get("joint_pos_semantics") or {}),
             "action_dim": action_dim,
             "action_clip": action_clip,
             "files": {

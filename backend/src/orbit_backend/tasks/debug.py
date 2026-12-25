@@ -19,6 +19,12 @@ import numpy as np
 from orbit_backend.domain import TaskComponentRef, TaskRevision
 from orbit_backend.ids import new_id
 from orbit_backend.tasks.binding import TaskRoleBinding, is_binding_empty
+from orbit_backend.tasks.joint_pos import (
+    JointPosParamError,
+    parse_joint_pos_relative_to,
+    resolve_joint_pos_home,
+    validate_relative_home,
+)
 from orbit_backend.tasks.observations import student_observation_fields
 from orbit_backend.tasks.registry import get_component
 from orbit_backend.tasks.scene import TaskScene
@@ -363,6 +369,19 @@ class TaskDebugSession:
                 fallback=list(self.binding.controlled_joints),
                 kind="joint",
             )
+            try:
+                relative_to = parse_joint_pos_relative_to(
+                    component.params, field_prefix=f"joint_pos.{component.name}"
+                )
+                if relative_to == "default":
+                    home_pose = validate_relative_home(self.scene.robot_init.joint_positions)
+                    home = resolve_joint_pos_home(names, home_pose)
+                    return [
+                        scale * (self._joint_pos(name) - offset)
+                        for name, offset in zip(names, home, strict=True)
+                    ]
+            except JointPosParamError as exc:
+                raise TaskDebugRejected(exc.message) from exc
             return [scale * self._joint_pos(name) for name in names]
         if ctype == "joint_vel":
             names = self._resolve_name_list(

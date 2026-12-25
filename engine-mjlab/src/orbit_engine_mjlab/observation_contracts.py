@@ -9,8 +9,10 @@ from typing import Any
 
 from orbit_engine_mjlab.smoke_spec import SpecRejected
 from orbit_engine_mjlab.translate_checks import (
+    joint_pos_semantics,
     parse_uniform_vector_params,
     resolve_vector_command_name,
+    validate_joint_pos_params,
 )
 
 LEGACY_SOURCE = "robot_state"
@@ -40,6 +42,40 @@ _DEFAULT_FRAMES: dict[str, str] = {
     "contact": "body",
     "sensor_reading": "sensor",
 }
+
+
+def _scene_robot_init_joint_positions(task_revision: dict[str, Any]) -> Any:
+    scene = task_revision.get("scene") or {}
+    if not isinstance(scene, dict):
+        return {}
+    robot_init = scene.get("robot_init") or {}
+    if not isinstance(robot_init, dict):
+        return {}
+    return robot_init.get("joint_positions") or {}
+
+
+def _default_joint_names(task_revision: dict[str, Any]) -> list[str]:
+    binding = task_revision.get("role_binding") or {}
+    if isinstance(binding, dict):
+        raw = binding.get("controlled_joints") or []
+        if isinstance(raw, list):
+            return [str(item) for item in raw if isinstance(item, str) and item]
+    return []
+
+
+def _attach_joint_pos_semantics(
+    payload: dict[str, Any],
+    task_revision: dict[str, Any],
+) -> dict[str, Any]:
+    fields = [item for item in (payload.get("fields") or []) if isinstance(item, dict)]
+    semantics = joint_pos_semantics(
+        fields,
+        robot_init_joint_positions=_scene_robot_init_joint_positions(task_revision),
+        default_joint_names=_default_joint_names(task_revision),
+    )
+    if semantics:
+        payload["joint_pos_semantics"] = semantics
+    return payload
 
 
 def _fields_from_observations(observations: list[Any]) -> list[dict[str, Any]]:
@@ -206,6 +242,12 @@ def validate_observation_bundle(task_revision: dict[str, Any]) -> list[dict[str,
                     f"observation field {name!r} is missing coordinate frame declaration",
                     f"{target}.frames.{name}",
                 )
+            if str(field.get("component_type") or "") == "joint_pos":
+                validate_joint_pos_params(
+                    field.get("params") or {},
+                    robot_init_joint_positions=_scene_robot_init_joint_positions(task_revision),
+                    field_prefix=f"{target}.fields[{field_index}]",
+                )
             if str(field.get("component_type") or "") == "vector_commands":
                 cmd_name = resolve_vector_command_name(
                     field.get("params") or {},
@@ -351,7 +393,7 @@ def student_input_contract(task_revision: dict[str, Any]) -> dict[str, Any]:
     ]
     payload = dict(student)
     payload["fields"] = fields
-    return payload
+    return _attach_joint_pos_semantics(payload, task_revision)
 
 
 def contract_field_names(contract: dict[str, Any]) -> frozenset[str]:
@@ -379,10 +421,10 @@ def policy_input_contract(task_revision: dict[str, Any], *, policy_id: str) -> d
     contracts = validate_observation_bundle(task_revision)
     for contract in contracts:
         if str(contract.get("contract_id") or "") == policy_id or str(contract.get("role") or "") == policy_id:
-            return dict(contract)
+            return _attach_joint_pos_semantics(dict(contract), task_revision)
     for contract in contracts:
         if str(contract.get("policy_id") or "") == policy_id:
-            return dict(contract)
+            return _attach_joint_pos_semantics(dict(contract), task_revision)
     raise SpecRejected(
         "OBS_MAPPING_INCOMPATIBLE",
         f"observation contract not found for policy {policy_id!r}",

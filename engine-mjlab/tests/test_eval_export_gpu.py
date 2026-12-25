@@ -237,6 +237,10 @@ def test_real_checkpoint_eval_and_onnx_export(tmp_path: Path) -> None:
     onnx_input_dim = int(session.get_inputs()[0].shape[-1])
     assert manifest["observation_dim"] == onnx_input_dim == 2
     assert manifest["action_dim"] == 2
+    assert manifest["joint_pos_semantics"] == {"q": {"mode": "absolute"}}
+    assert manifest["observation_contract"]["joint_pos_semantics"] == {
+        "q": {"mode": "absolute"}
+    }
     assert manifest["action_clip"] == {"a": {"shoulder": [-0.5, 0.5], "elbow": [-1.0, 1.0]}}
     assert manifest["task_revision"]["actions"][0]["params"]["clip"] == {
         "shoulder": [-0.5, 0.5],

@@ -17,6 +17,12 @@ from orbit_backend.domain import TaskComponentRef, TaskRevision
 from orbit_backend.mjcf.structure import Diagnostic
 from orbit_backend.tasks.action_clip import ActionClipError, parse_action_clip, resolve_action_clip
 from orbit_backend.tasks.finite import safe_float
+from orbit_backend.tasks.joint_pos import (
+    JointPosParamError,
+    parse_joint_pos_relative_to,
+    scene_robot_init_joint_positions,
+    validate_relative_home,
+)
 from orbit_backend.tasks.plugins import PluginLoadError, load_plugin_ref
 from orbit_backend.tasks.scene import (
     MAX_ACTUATOR_BACKLASH_RAD,
@@ -179,6 +185,8 @@ def validate_task_against_model(
                 target=target,
                 diagnostics=diagnostics,
             )
+            if resolved.component_type == "joint_pos":
+                _validate_joint_pos_relative(params, task=task, target=target, diagnostics=diagnostics)
 
             if resolved.component_type in _CLIP_COMPONENTS and params.get("clip") is not None:
                 _validate_action_clip(
@@ -679,6 +687,32 @@ def _validate_task_timing(
                     target="control_dt",
                 )
             )
+
+
+def _validate_joint_pos_relative(
+    params: dict[str, Any],
+    *,
+    task: TaskRevision,
+    target: str,
+    diagnostics: list[ValidationItem],
+) -> None:
+    """Validate ``joint_pos.params.relative_to`` and the HOME pose it needs."""
+    try:
+        relative_to = parse_joint_pos_relative_to(params, field_prefix=f"{target}.params")
+        if relative_to == "default":
+            validate_relative_home(
+                scene_robot_init_joint_positions(task.scene),
+                field_prefix=f"{target}.params",
+            )
+    except JointPosParamError as exc:
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code=exc.code,
+                message=exc.message,
+                target=f"{target}.params.relative_to",
+            )
+        )
 
 
 def _validate_params(
@@ -1871,6 +1905,8 @@ def _validate_heterogeneous_observations(
                 target=target,
                 diagnostics=diagnostics,
             )
+            if resolved.component_type == "joint_pos":
+                _validate_joint_pos_relative(params, task=task, target=target, diagnostics=diagnostics)
             field_dim = _compute_dim(
                 resolved,
                 params,

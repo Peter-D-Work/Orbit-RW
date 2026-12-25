@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -104,6 +105,12 @@ def build_manifest(
         "observation_contract": task_revision_contract(task_revision).get("observation_input"),
         "action_dim": int(action_dim),
         "files": files,
+        "joint_pos_semantics": dict(
+            (task_revision_contract(task_revision).get("observation_input") or {}).get(
+                "joint_pos_semantics"
+            )
+            or {}
+        ),
         "consistency": {
             "max_abs_error": max_err,
             "threshold": threshold,
@@ -172,7 +179,103 @@ def validate_manifest(manifest: dict[str, Any]) -> list[str]:
     else:
         problems.append("consistency must be an object")
     _validate_deployment_extensions(manifest, problems)
+    _validate_joint_pos_semantics(manifest, problems)
     return problems
+
+
+def _validate_joint_pos_semantics_entry(
+    entry: Any,
+    *,
+    label: str,
+    problems: list[str],
+) -> None:
+    if not isinstance(entry, dict):
+        problems.append(f"{label} must be an object")
+        return
+    mode = entry.get("mode")
+    if mode not in {"absolute", "relative"}:
+        problems.append(f"{label}.mode must be 'absolute' or 'relative'")
+        return
+    if mode == "absolute":
+        return
+    if entry.get("relative_to") != "default":
+        problems.append(f"{label}.relative_to must be 'default' for relative joint positions")
+    names = entry.get("joint_names")
+    home = entry.get("home")
+    if not isinstance(names, list) or not names or not all(
+        isinstance(item, str) and item for item in names
+    ):
+        problems.append(f"{label}.joint_names must be a non-empty list of strings")
+    if not isinstance(home, list):
+        problems.append(f"{label}.home must be a list")
+        return
+    if isinstance(names, list) and len(home) != len(names):
+        problems.append(f"{label}.home length must match joint_names length")
+    for index, value in enumerate(home):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            problems.append(f"{label}.home[{index}] must be a finite number")
+        elif not math.isfinite(float(value)):
+            problems.append(f"{label}.home[{index}] must be a finite number")
+
+
+def _validate_joint_pos_semantics_mapping(
+    mapping: Any,
+    *,
+    label: str,
+    problems: list[str],
+) -> None:
+    if not isinstance(mapping, dict):
+        problems.append(f"{label} must be an object")
+        return
+    for field_name, entry in mapping.items():
+        if not isinstance(field_name, str) or not field_name:
+            problems.append(f"{label} keys must be non-empty field names")
+            continue
+        _validate_joint_pos_semantics_entry(
+            entry,
+            label=f"{label}.{field_name}",
+            problems=problems,
+        )
+
+
+def _validate_joint_pos_semantics(manifest: dict[str, Any], problems: list[str]) -> None:
+    top = manifest.get("joint_pos_semantics")
+    contract = manifest.get("observation_contract")
+    contract_semantics = (
+        contract.get("joint_pos_semantics")
+        if isinstance(contract, dict) and "joint_pos_semantics" in contract
+        else None
+    )
+    if top is not None:
+        _validate_joint_pos_semantics_mapping(
+            top, label="joint_pos_semantics", problems=problems
+        )
+    if contract_semantics is not None:
+        _validate_joint_pos_semantics_mapping(
+            contract_semantics,
+            label="observation_contract.joint_pos_semantics",
+            problems=problems,
+        )
+    if top is not None and contract_semantics is not None and top != contract_semantics:
+        problems.append(
+            "joint_pos_semantics mismatch between manifest and observation_contract"
+        )
+    task = manifest.get("task_revision")
+    task_contract = task.get("observation_input") if isinstance(task, dict) else None
+    expected = (
+        task_contract.get("joint_pos_semantics")
+        if isinstance(task_contract, dict)
+        else None
+    )
+    if expected is not None:
+        if top is not None and top != expected:
+            problems.append(
+                "joint_pos_semantics mismatch between manifest and task_revision"
+            )
+        if contract_semantics is not None and contract_semantics != expected:
+            problems.append(
+                "joint_pos_semantics mismatch between observation_contract and task_revision"
+            )
 
 
 _PROTECTED_DEPLOYMENT_FILES = frozenset(

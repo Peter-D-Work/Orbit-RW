@@ -24,6 +24,12 @@ from orbit_backend.tasks.recovery_params import (
 )
 from orbit_backend.tasks.registry import BUILTIN_COMPONENTS, TASK_SECTIONS
 from orbit_backend.tasks.action_clip import ActionClipError, parse_action_clip, resolve_action_clip
+from orbit_backend.tasks.joint_pos import (
+    JointPosParamError,
+    parse_joint_pos_relative_to,
+    scene_robot_init_joint_positions,
+    validate_relative_home,
+)
 from orbit_backend.tasks.scene import (
     MAX_ACTUATOR_BACKLASH_RAD,
     MAX_ACTUATOR_DELAY_STEPS,
@@ -398,6 +404,27 @@ def _check_uniform_vector_params(params: Any) -> CapabilityRejection | None:
     return None
 
 
+def _check_joint_pos_params(
+    params: Any,
+    *,
+    task_snapshot: dict[str, Any],
+) -> CapabilityRejection | None:
+    try:
+        relative_to = parse_joint_pos_relative_to(params, field_prefix="joint_pos")
+        if relative_to == "default":
+            validate_relative_home(
+                scene_robot_init_joint_positions(task_snapshot.get("scene") or {}),
+                field_prefix="joint_pos",
+            )
+    except JointPosParamError as exc:
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message=exc.message,
+            target="joint_pos.relative_to",
+        )
+    return None
+
+
 def check_task_capabilities(
     task_snapshot: dict[str, Any],
     *,
@@ -501,6 +528,10 @@ def check_task_capabilities(
                     target=f"{ctype}.weight",
                 )
             params = item.get("params")
+            if ctype == "joint_pos" and section == "observations":
+                rej = _check_joint_pos_params(params, task_snapshot=task_snapshot)
+                if rej is not None:
+                    return rej
             if ctype in RECOVERY_COMPONENT_TYPES:
                 rej = _check_recovery_item(
                     ctype, params, task_snapshot=task_snapshot, model_structure=model_structure

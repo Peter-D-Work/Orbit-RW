@@ -163,13 +163,19 @@ class DeploymentAdapterError(Exception):
 
 @dataclass(frozen=True)
 class DeploymentExportContext:
-    """Input contract handed to a deployment export adapter."""
+    """Input contract handed to a deployment export adapter.
+
+    ``joint_pos_semantics`` mirrors ``manifest["observation_contract"]["joint_pos_semantics"]``
+    (per joint_pos observation field: absolute, or relative + the resolved HOME vector)
+    so preflight checks can compare it against the target runtime contract.
+    """
 
     output_dir: Path
     manifest: dict[str, Any]
     onnx_path: Path
     task_revision: dict[str, Any]
     adapter_config: dict[str, Any]
+    joint_pos_semantics: dict[str, Any] = field(default_factory=dict)
 
     def to_payload(self) -> dict[str, Any]:
         return {
@@ -178,7 +184,20 @@ class DeploymentExportContext:
             "onnx_path": str(self.onnx_path),
             "task_revision": self.task_revision,
             "adapter_config": self.adapter_config,
+            "joint_pos_semantics": self.joint_pos_semantics,
         }
+
+
+def _manifest_joint_pos_semantics(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    contract = manifest.get("observation_contract")
+    if isinstance(contract, Mapping):
+        semantics = contract.get("joint_pos_semantics")
+        if isinstance(semantics, Mapping):
+            return copy.deepcopy(dict(semantics))
+    top = manifest.get("joint_pos_semantics")
+    if isinstance(top, Mapping):
+        return copy.deepcopy(dict(top))
+    return {}
 
 
 @runtime_checkable
@@ -1658,6 +1677,8 @@ def run_deployment_adapter(
             onnx_path=context.onnx_path,
             task_revision=copy.deepcopy(context.task_revision),
             adapter_config=copy.deepcopy(context.adapter_config),
+            joint_pos_semantics=copy.deepcopy(context.joint_pos_semantics)
+            or _manifest_joint_pos_semantics(context.manifest),
         )
         kind, target = _resolve_adapter_target(spec, workspace_root=workspace_root)
         if kind == "subprocess":
@@ -1734,6 +1755,7 @@ def run_configured_deployment_adapter(
             onnx_path=onnx_path,
             task_revision=copy.deepcopy(dict(task_revision)),
             adapter_config=spec.config,
+            joint_pos_semantics=_manifest_joint_pos_semantics(manifest),
         )
         try:
             outcome = run_deployment_adapter(

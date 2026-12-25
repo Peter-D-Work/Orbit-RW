@@ -1,0 +1,60 @@
+[
+  {
+    "id": "absolute_legacy_unset",
+    "params": {"joint_names": ["hip", "knee"]},
+    "robot_init_joint_positions": {},
+    "valid": true
+  },
+  {
+    "id": "absolute_explicit_null",
+    "params": {"joint_names": ["hip"], "relative_to": null},
+    "robot_init_joint_positions": {},
+    "valid": true
+  },
+  {
+    "id": "relative_default_with_full_home",
+    "params": {"joint_names": ["hip", "knee"], "relative_to": "default"},
+    "robot_init_joint_positions": {"hip": 0.25, "knee": -0.5},
+    "valid": true,
+    "expected_home": {"hip": 0.25, "knee": -0.5}
+  },
+  {
+    "id": "relative_default_partial_home_defaults_to_asset_default",
+    "params": {"joint_names": ["hip", "knee"], "relative_to": "default"},
+    "robot_init_joint_positions": {"hip": 0.25},
+    "valid": true,
+    "expected_home": {"hip": 0.25, "knee": 0.0}
+  },
+  {
+    "id": "relative_default_star_uses_controlled_joints",
+    "params": {"joint_names": ["*"], "relative_to": "default"},
+    "robot_init_joint_positions": {"hip": 0.2},
+    "valid": true,
+    "expected_home": {"hip": 0.2, "knee": 0.0}
+  },
+  {
+    "id": "relative_default_with_scale",
+    "params": {"joint_names": ["hip"], "relative_to": "default", "scale": 2.0},
+    "robot_init_joint_positions": {"hip": 0.1},
+    "valid": true,
+    "expected_home": {"hip": 0.1}
+  },
+  {
+    "id": "relative_missing_home",
+    "params": {"joint_names": ["hip"], "relative_to": "default"},
+    "robot_init_joint_positions": {},
+    "valid": false
+  },
+  {
+    "id": "relative_unknown_target",
+    "params": {"joint_names": ["hip"], "relative_to": "home"},
+    "robot_init_joint_positions": {"hip": 0.1},
+    "valid": false
+  },
+  {
+    "id": "relative_wrong_type_bool",
+    "params": {"joint_names": ["hip"], "relative_to": true},
+    "robot_init_joint_positions": {"hip": 0.1},
+    "valid": false
+  }
+]
