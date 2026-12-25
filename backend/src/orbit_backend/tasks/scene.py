@@ -33,6 +33,8 @@ MAX_ACTUATOR_DELAY_PHYSICS_STEPS = 64
 MAX_ACTUATOR_JOINT_DAMPING = 1000.0  # N*m*s/rad
 MAX_ACTUATOR_JOINT_FRICTIONLOSS = 1000.0  # N*m
 MAX_ACTUATOR_FRICTION_NM = 1000.0  # N*m
+# Lower bound keeps the divisor safely normal in float32 (1e-50 underflows to 0 -> 0/0 NaN).
+MIN_ACTUATOR_STRIBECK_VELOCITY = 1e-3  # rad/s
 MAX_ACTUATOR_STRIBECK_VELOCITY = 1000.0  # rad/s
 MAX_ACTUATOR_STRIBECK_ALPHA = 16.0
 MAX_ACTUATOR_LOAD_FRICTION_GAIN = 1000.0
@@ -253,7 +255,10 @@ class SceneRandomization(DomainModel):
 def _validate_finite_float(value: Any, *, field_name: str, min_value: float | None = None, strictly_positive: bool = False) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{field_name} must be a finite number")
-    numeric = float(value)
+    try:
+        numeric = float(value)
+    except OverflowError:
+        numeric = math.inf
     if not math.isfinite(numeric):
         raise ValueError(f"{field_name} must be a finite number")
     if strictly_positive and numeric <= 0.0:
@@ -391,6 +396,7 @@ class SceneActuatorBacklash(DomainModel):
 
 _OPTIONAL_ACTUATOR_MODEL_FIELDS: tuple[str, ...] = (
     "backlash",
+    "friction_shape",
     "joint_damping",
     "joint_frictionloss",
     "friction_stribeck",
@@ -429,15 +435,21 @@ class SceneActuatorModel(DomainModel):
     - ``backlash``: optional deadband+hysteresis transmission gap configuration
     - ``joint_damping``, ``joint_frictionloss``: optional MJCF joint property overrides
       for ``parametric_servo`` (0.0 zeros the MJCF value; unset keeps the MJCF value).
-    - ``friction_stribeck`` (N*m), ``friction_stribeck_velocity`` (rad/s),
-      ``friction_stribeck_alpha``: optional Stribeck term replacing the legacy smooth
-      Coulomb blend when any extended friction parameter is set.
+    - ``friction_shape``: optional ``"tanh"`` (legacy smooth Coulomb, same as unset) or
+      ``"bam_m6"`` (Replica BAM M6 friction budget written into ``dof_frictionloss`` /
+      ``dof_damping`` every physics step, where MuJoCo's friction constraint supplies
+      static friction at rest).
+    - ``friction_stribeck`` (N*m), ``friction_stribeck_velocity`` (rad/s, >= 1e-3),
+      ``friction_stribeck_alpha``: optional Stribeck term for ``friction_shape="bam_m6"``.
+      ``friction_stribeck_velocity`` and ``friction_stribeck_alpha`` must be set as a pair.
     - ``load_friction_motor``, ``load_friction_external``,
       ``load_friction_motor_stribeck``, ``load_friction_external_stribeck``,
       ``load_friction_motor_quad``, ``load_friction_external_quad``: optional
-      directional load-dependent friction terms (M6 shape). Any extended friction
-      parameter switches ``parametric_servo`` to the M6 friction shape; leaving all
-      unset keeps the legacy ``tanh`` Coulomb law.
+      directional load-dependent friction terms for ``friction_shape="bam_m6"``.
+      Extended friction parameters are only allowed when ``friction_shape="bam_m6"``;
+      with ``friction_shape="bam_m6"`` the MJCF overrides ``joint_damping`` and
+      ``joint_frictionloss`` must both be explicitly 0.0 (the budget is written every
+      step, so non-zero MJCF values would be a configuration error).
     """
 
     name: str = Field(min_length=1, max_length=64)
@@ -459,6 +471,7 @@ class SceneActuatorModel(DomainModel):
     kp_scale: float = 1.0
     kd_scale: float = 1.0
     friction_scale: float = 1.0
+    friction_shape: Literal["tanh", "bam_m6"] | None = None
     torque_speed_curve: list[list[float]] | None = None
     calibration: dict[str, Any] | None = None
     delay_steps: int = 0
@@ -545,9 +558,8 @@ class SceneActuatorModel(DomainModel):
             return _validate_optional_bounded_float(
                 value,
                 field_name=field,
-                min_value=0.0,
+                min_value=MIN_ACTUATOR_STRIBECK_VELOCITY,
                 max_value=MAX_ACTUATOR_STRIBECK_VELOCITY,
-                strictly_positive=True,
             )
         if field == "friction_stribeck_alpha":
             return _validate_optional_bounded_float(
@@ -671,9 +683,7 @@ class SceneActuatorModel(DomainModel):
                     f"delay_steps ({self.delay_steps}) must fall within delay_steps_range [{lo}, {hi}]"
                 )
 
-        joint_and_friction_fields = (
-            "joint_damping",
-            "joint_frictionloss",
+        extended_friction_fields = (
             "friction_stribeck",
             "friction_stribeck_velocity",
             "friction_stribeck_alpha",
@@ -684,12 +694,34 @@ class SceneActuatorModel(DomainModel):
             "load_friction_motor_quad",
             "load_friction_external_quad",
         )
+        joint_and_friction_fields = (
+            "joint_damping",
+            "joint_frictionloss",
+            "friction_shape",
+            *extended_friction_fields,
+        )
         if any(getattr(self, fname) is not None for fname in joint_and_friction_fields):
             if self.kind != "parametric_servo":
                 raise ValueError(
-                    "joint damping/frictionloss overrides and Stribeck/load-dependent friction "
-                    f"are only supported for actuator kind 'parametric_servo' (got {self.kind!r})"
+                    "joint damping/frictionloss overrides, friction_shape and Stribeck/load-dependent "
+                    f"friction are only supported for actuator kind 'parametric_servo' (got {self.kind!r})"
                 )
+
+        if (self.friction_stribeck_velocity is None) != (self.friction_stribeck_alpha is None):
+            raise ValueError(
+                "friction_stribeck_velocity and friction_stribeck_alpha must be set as a pair"
+            )
+        if self.friction_shape == "bam_m6":
+            if self.joint_damping != 0.0 or self.joint_frictionloss != 0.0:
+                raise ValueError(
+                    "friction_shape='bam_m6' requires joint_damping=0.0 and "
+                    "joint_frictionloss=0.0 (unset or non-zero MJCF values would "
+                    "double-count friction/damping)"
+                )
+        elif any(getattr(self, fname) is not None for fname in extended_friction_fields):
+            raise ValueError(
+                "extended friction parameters require friction_shape='bam_m6'"
+            )
 
         stribeck_dependent = (
             "friction_stribeck",
@@ -765,7 +797,10 @@ class SceneActuatorModel(DomainModel):
 def _finite_number(value: Any, *, field_name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{field_name} must be a finite number")
-    numeric = float(value)
+    try:
+        numeric = float(value)
+    except OverflowError:
+        numeric = math.inf
     if not math.isfinite(numeric):
         raise ValueError(f"{field_name} must be a finite number")
     return numeric

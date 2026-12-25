@@ -1819,6 +1819,7 @@ def test_orw66_joint_override_m6_friction_and_physics_step_delay_smoke(tmp_path:
         effort_limit=10.0,
         friction_viscous=0.00031,
         friction_coulomb=0.015803365327573494,
+        friction_shape="bam_m6",
         frictionloss=0.0,
         viscous_damping=0.0,
         friction_stribeck=0.009590058942953754,
@@ -1859,6 +1860,7 @@ def test_orw66_joint_override_m6_friction_and_physics_step_delay_smoke(tmp_path:
     # 1) Joint override + M6 friction inside a live GPU env.
     m6_model = _servo_model(
         delay_steps=0,
+        friction_shape="bam_m6",
         joint_damping=0.0,
         joint_frictionloss=0.0,
         friction_stribeck=0.009590058942953754,
@@ -1887,15 +1889,23 @@ def test_orw66_joint_override_m6_friction_and_physics_step_delay_smoke(tmp_path:
         hip_joint = _spec_joint("hip")
         assert float(hip_joint.damping[0]) == 0.0
         assert float(hip_joint.frictionloss) == 0.0
+        assert [float(x) for x in hip_joint.solref_friction] == [-5.0e4, -2.0e2]
         wrapper = robot.actuators[0]
         assert isinstance(wrapper.inner_actuator.cfg, ParametricServoActuatorCfg)
-        assert wrapper.inner_actuator._extended_friction is True
+        assert wrapper.inner_actuator._bam_m6_friction is True
+        assert {"dof_frictionloss", "dof_damping"} <= set(env_m6.sim.expanded_fields)
         env_m6.reset()
         action = torch.ones((2, 2), device=DEVICE)
         for _ in range(4):
             obs, rew, _, _, _ = env_m6.step(action)
             assert torch.isfinite(obs["actor"]).all() and torch.isfinite(rew).all()
             assert torch.isfinite(env_m6.sim.data.ctrl[:, :2]).all()
+        frictionloss = env_m6.sim.model.dof_frictionloss
+        damping = env_m6.sim.model.dof_damping
+        dof_ids = wrapper.inner_actuator._dof_ids
+        assert torch.isfinite(frictionloss).all() and torch.isfinite(damping).all()
+        assert float(frictionloss[:, dof_ids].min()) > 0.0
+        assert float(damping[:, dof_ids].min()) > 0.0
     finally:
         env_m6.close()
 
@@ -1933,15 +1943,24 @@ def test_orw66_joint_override_m6_friction_and_physics_step_delay_smoke(tmp_path:
             }
         ],
         num_envs=4,
+        joint_positions={"hip": 0.4, "knee": -0.2},
     )
     try:
         env_delay.reset()
+        # Reset-time write_data_to_sim seeds history with default_target (HOME), not 0.0.
+        default_row = torch.tensor([0.4, -0.2], device=DEVICE)
+        assert torch.allclose(
+            env_delay.sim.data.ctrl[:, :2], default_row.expand(4, 2), atol=1e-6
+        )
         stage = env_delay.scene["robot"].actuators[0].delay_stage
         assert stage is not None and stage.physics_delay_mode is True
-        action = torch.full((4, 2), 2.0, device=DEVICE)  # scale=0.5 -> target 1.0
+        with pytest.raises(ValueError):
+            stage.set_delay_steps(torch.zeros((4,), dtype=torch.long, device=DEVICE))
+        action = torch.full((4, 2), 2.0, device=DEVICE)  # scale=0.5 -> target +1.0 over HOME
         env_delay.step(action)
         ctrl = env_delay.sim.data.ctrl[:, :2]
-        assert torch.allclose(ctrl, torch.full((4, 2), 1.0, device=DEVICE), atol=1e-6)
+        expected = (default_row + torch.ones(2, device=DEVICE)).expand(4, 2)
+        assert torch.allclose(ctrl, expected, atol=1e-6)
     finally:
         env_delay.close()
 
@@ -1971,3 +1990,88 @@ def test_orw66_joint_override_m6_friction_and_physics_step_delay_smoke(tmp_path:
         )
     finally:
         env_delay6.close()
+
+
+def test_orw66_physics_delay_range_resampling_and_per_env_reset_isolation() -> None:
+    """ORW-66: physics-step delay range resamples per physics step; reset only affects
+    the reset envs and seeds them with default_target on the next (reset-time) apply."""
+    from mjlab.actuator.actuator import ActuatorCmd
+    from orbit_engine_mjlab.actuators import CommandDelayStage
+
+    def _cmd(value: torch.Tensor) -> ActuatorCmd:
+        zeros = torch.zeros_like(value)
+        return ActuatorCmd(
+            position_target=value,
+            velocity_target=zeros,
+            effort_target=zeros,
+            pos=zeros,
+            vel=zeros,
+        )
+
+    # Resampling: every apply() re-draws the lag in [0, 6] for every env.
+    stage_range = CommandDelayStage(
+        command_field="position",
+        delay_physics_steps_range=(0, 6),
+    )
+    stage_range.initialize(
+        8, 2, DEVICE, torch.zeros((8, 2), device=DEVICE)
+    )
+    observed: set[int] = set()
+    for step in range(40):
+        out = stage_range.apply(_cmd(torch.full((8, 2), float(step), device=DEVICE)))
+        assert torch.isfinite(out.position_target).all()
+        lags = stage_range.delay_physics_steps.tolist()
+        assert all(0 <= lag <= 6 for lag in lags)
+        observed.update(lags)
+    assert len(observed) > 1, "delay_physics_steps_range should resample every physics step"
+
+    # Per-env reset isolation with a fixed lag of 2 physics steps.
+    stage = CommandDelayStage(command_field="position", delay_physics_steps=2)
+    stage.initialize(4, 2, DEVICE, torch.zeros((4, 2), device=DEVICE))
+    # Reset-time write for all envs seeds default_target (0); then actions 1, 2, 3.
+    assert torch.allclose(
+        stage.apply(_cmd(torch.zeros((4, 2), device=DEVICE))).position_target,
+        torch.zeros((4, 2), device=DEVICE),
+    )
+    for value in (1.0, 2.0):
+        out = stage.apply(_cmd(torch.full((4, 2), value, device=DEVICE)))
+        assert torch.allclose(out.position_target, torch.zeros((4, 2), device=DEVICE))
+    out = stage.apply(_cmd(torch.full((4, 2), 3.0, device=DEVICE)))
+    assert torch.allclose(out.position_target, torch.ones((4, 2), device=DEVICE))
+
+    # Reset only envs [0, 1]; envs [2, 3] keep propagating their delayed history.
+    stage.reset(
+        torch.tensor([0, 1], device=DEVICE),
+        default_target=torch.full((4, 2), -5.0, device=DEVICE),
+    )
+    out = stage.apply(_cmd(torch.full((4, 2), 4.0, device=DEVICE)))
+    # Reset envs get the default_target seed (-5.0); untouched envs see lag-2 -> 2.0.
+    assert torch.allclose(
+        out.position_target[:2], torch.full((2, 2), -5.0, device=DEVICE), atol=1e-6
+    )
+    assert torch.allclose(
+        out.position_target[2:], torch.full((2, 2), 2.0, device=DEVICE), atol=1e-6
+    )
+    out = stage.apply(_cmd(torch.full((4, 2), 5.0, device=DEVICE)))
+    assert torch.allclose(
+        out.position_target[:2], torch.full((2, 2), -5.0, device=DEVICE), atol=1e-6
+    )
+    assert torch.allclose(
+        out.position_target[2:], torch.full((2, 2), 3.0, device=DEVICE), atol=1e-6
+    )
+    out = stage.apply(_cmd(torch.full((4, 2), 6.0, device=DEVICE)))
+    # Reset envs: raw 4.0 was overridden by the -5.0 default_target seed, so their history
+    # is [-5.0, 5.0, 6.0] and lag 2 still returns -5.0.
+    assert torch.allclose(
+        out.position_target[:2], torch.full((2, 2), -5.0, device=DEVICE), atol=1e-6
+    )
+    assert torch.allclose(
+        out.position_target[2:], torch.full((2, 2), 4.0, device=DEVICE), atol=1e-6
+    )
+    out = stage.apply(_cmd(torch.full((4, 2), 7.0, device=DEVICE)))
+    assert torch.allclose(
+        out.position_target[:2], torch.full((2, 2), 5.0, device=DEVICE), atol=1e-6
+    )
+    assert torch.allclose(
+        out.position_target[2:], torch.full((2, 2), 5.0, device=DEVICE), atol=1e-6
+    )

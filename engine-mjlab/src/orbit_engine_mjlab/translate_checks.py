@@ -981,6 +981,8 @@ MAX_ACTUATOR_DELAY_PHYSICS_STEPS = 64
 MAX_ACTUATOR_JOINT_DAMPING = 1000.0
 MAX_ACTUATOR_JOINT_FRICTIONLOSS = 1000.0
 MAX_ACTUATOR_FRICTION_NM = 1000.0
+# Lower bound keeps the divisor safely normal in float32 (1e-50 underflows to 0 -> 0/0 NaN).
+MIN_ACTUATOR_STRIBECK_VELOCITY = 1e-3
 MAX_ACTUATOR_STRIBECK_VELOCITY = 1000.0
 MAX_ACTUATOR_STRIBECK_ALPHA = 16.0
 MAX_ACTUATOR_LOAD_FRICTION_GAIN = 1000.0
@@ -1009,6 +1011,7 @@ _ALLOWED_ACTUATOR_MODEL_KEYS: frozenset[str] = frozenset(
         "kp_scale",
         "kd_scale",
         "friction_scale",
+        "friction_shape",
         "torque_speed_curve",
         "calibration",
         "delay_steps",
@@ -1106,6 +1109,7 @@ class ActuatorModelSpec:
     delay_steps: int = 0
     delay_steps_range: tuple[int, int] | None = None
     backlash: ActuatorBacklashSpec | None = None
+    friction_shape: str | None = None
     joint_damping: float | None = None
     joint_frictionloss: float | None = None
     friction_stribeck: float | None = None
@@ -1146,6 +1150,7 @@ def _parse_optional_bounded_float(
     *,
     field_name: str,
     max_value: float,
+    min_value: float = 0.0,
     strictly_positive: bool = False,
 ) -> float | None:
     if value is None:
@@ -1157,10 +1162,10 @@ def _parse_optional_bounded_float(
             f"{field_name} must be > 0.0 (got {num})",
             field_name,
         )
-    if num < 0.0:
+    if num < min_value:
         raise SpecRejected(
             "UNSUPPORTED_BY_ENGINE",
-            f"{field_name} must be >= 0.0 (got {num})",
+            f"{field_name} must be >= {min_value} (got {num})",
             field_name,
         )
     if num > max_value:
@@ -1861,6 +1866,17 @@ def parse_scene_actuator_models(
 
         # Optional joint-property overrides and M6 friction shape (top-level only; they are
         # not calibration-table keys). All unset = legacy behavior.
+        raw_friction_shape = entry.get("friction_shape")
+        if raw_friction_shape is not None and (
+            not isinstance(raw_friction_shape, str)
+            or raw_friction_shape not in ("tanh", "bam_m6")
+        ):
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"{prefix}.friction_shape must be 'tanh' or 'bam_m6' (got {raw_friction_shape!r})",
+                f"{prefix}.friction_shape",
+            )
+        friction_shape = raw_friction_shape
         joint_damping = _parse_optional_bounded_float(
             entry.get("joint_damping"),
             field_name=f"{prefix}.joint_damping",
@@ -1880,7 +1896,7 @@ def parse_scene_actuator_models(
             entry.get("friction_stribeck_velocity"),
             field_name=f"{prefix}.friction_stribeck_velocity",
             max_value=MAX_ACTUATOR_STRIBECK_VELOCITY,
-            strictly_positive=True,
+            min_value=MIN_ACTUATOR_STRIBECK_VELOCITY,
         )
         friction_stribeck_alpha = _parse_optional_bounded_float(
             entry.get("friction_stribeck_alpha"),
@@ -1985,8 +2001,6 @@ def parse_scene_actuator_models(
             )
 
         extended_friction_values = (
-            joint_damping,
-            joint_frictionloss,
             friction_stribeck,
             friction_stribeck_velocity,
             friction_stribeck_alpha,
@@ -1997,14 +2011,46 @@ def parse_scene_actuator_models(
             load_friction_motor_quad,
             load_friction_external_quad,
         )
-        if any(value is not None for value in extended_friction_values) and kind != "parametric_servo":
+        joint_and_friction_values = (
+            joint_damping,
+            joint_frictionloss,
+            friction_shape,
+            *extended_friction_values,
+        )
+        if any(value is not None for value in joint_and_friction_values) and kind != "parametric_servo":
             raise SpecRejected(
                 "UNSUPPORTED_BY_ENGINE",
                 (
-                    "joint damping/frictionloss overrides and Stribeck/load-dependent friction "
-                    f"are only supported for actuator kind 'parametric_servo' (got {kind!r})"
+                    "joint damping/frictionloss overrides, friction_shape and Stribeck/load-dependent "
+                    f"friction are only supported for actuator kind 'parametric_servo' (got {kind!r})"
                 ),
                 f"{prefix}.kind",
+            )
+        if (friction_stribeck_velocity is None) != (friction_stribeck_alpha is None):
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                (
+                    f"{prefix}.friction_stribeck_velocity and {prefix}.friction_stribeck_alpha "
+                    "must be set as a pair"
+                ),
+                f"{prefix}.friction_stribeck_velocity",
+            )
+        if friction_shape == "bam_m6":
+            if joint_damping != 0.0 or joint_frictionloss != 0.0:
+                raise SpecRejected(
+                    "UNSUPPORTED_BY_ENGINE",
+                    (
+                        f"{prefix}.friction_shape='bam_m6' requires {prefix}.joint_damping=0.0 and "
+                        f"{prefix}.joint_frictionloss=0.0 (unset or non-zero MJCF values would "
+                        "double-count friction/damping)"
+                    ),
+                    f"{prefix}.joint_frictionloss",
+                )
+        elif any(value is not None for value in extended_friction_values):
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"{prefix}.extended friction parameters require friction_shape='bam_m6'",
+                f"{prefix}.friction_shape",
             )
         stribeck_dependent = (
             friction_stribeck,
@@ -2071,6 +2117,7 @@ def parse_scene_actuator_models(
                 kp_scale=kp_scale,
                 kd_scale=kd_scale,
                 friction_scale=friction_scale,
+                friction_shape=friction_shape,
                 torque_speed_curve=curve,
                 delay_steps=delay_steps,
                 delay_steps_range=delay_steps_range,

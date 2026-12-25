@@ -900,6 +900,7 @@ _ACTUATOR_CASES = json.loads(
     )
 )
 _NEW_OPTIONAL_ACTUATOR_FIELDS = (
+    "friction_shape",
     "joint_damping",
     "joint_frictionloss",
     "friction_stribeck",
@@ -967,6 +968,7 @@ def test_new_optional_actuator_fields_are_omitted_when_unset_and_pinned_hash_is_
     extended = SceneActuatorModel.model_validate(
         _parametric_servo_model(
             delay_steps=0,
+            friction_shape="bam_m6",
             joint_damping=0.0,
             joint_frictionloss=0.0,
             friction_stribeck=0.00959,
@@ -989,6 +991,7 @@ def test_new_optional_actuator_fields_are_omitted_when_unset_and_pinned_hash_is_
             assert key in extended_dump, key
             assert extended_dump[key] is not None, key
     assert extended_dump["delay_physics_steps"] == 4
+    assert extended_dump["friction_shape"] == "bam_m6"
     assert extended_dump["joint_damping"] == 0.0
     assert extended_dump["joint_frictionloss"] == 0.0
 
@@ -998,6 +1001,7 @@ def test_parse_scene_actuator_models_accepts_physics_delay_and_friction_shape() 
         _parametric_servo_model(
             delay_steps=0,
             delay_physics_steps_range=[3, 6],
+            friction_shape="bam_m6",
             joint_damping=0.0,
             joint_frictionloss=0.0,
             friction_stribeck=0.00959,
@@ -1012,6 +1016,7 @@ def test_parse_scene_actuator_models_accepts_physics_delay_and_friction_shape() 
         )
     )
     assert model.delay_physics_steps_range == [3, 6]
+    assert model.friction_shape == "bam_m6"
     assert model.friction_stribeck == 0.00959
     assert model.joint_frictionloss == 0.0
 
@@ -1049,3 +1054,78 @@ def test_dr_delay_steps_range_rejected_on_physics_step_delay_model() -> None:
     )
     assert validate_task_against_model(compatible, MODEL_STRUCTURE).status == "valid"
     assert check_task_capabilities(task_revision_snapshot(compatible)) is None
+
+
+def test_dr_delay_steps_range_accepts_list_and_tuple_equally() -> None:
+    scene = TaskScene(actuator_models=[SceneActuatorModel.model_validate(_parametric_servo_model())])
+    for rng in ([1, 3], (1, 3)):
+        task = _make_task(
+            scene=scene,
+            randomization=[
+                TaskComponentRef(
+                    name="servo_dr",
+                    component_type="actuator_dynamics_randomize",
+                    params={"actuator_model_name": "leg_servos", "delay_steps_range": rng},
+                )
+            ],
+        )
+        res = validate_task_against_model(task, MODEL_STRUCTURE)
+        assert res.status == "valid", (rng, res.diagnostics)
+        assert check_task_capabilities(task_revision_snapshot(task)) is None
+
+
+def test_friction_shape_bam_m6_requires_zero_joint_overrides_in_backend_schema() -> None:
+    # Unset overrides (MJCF values kept) are rejected.
+    with pytest.raises(ValidationError):
+        SceneActuatorModel.model_validate(_parametric_servo_model(friction_shape="bam_m6"))
+    # Non-zero joint damping override is rejected.
+    with pytest.raises(ValidationError):
+        SceneActuatorModel.model_validate(
+            _parametric_servo_model(
+                friction_shape="bam_m6", joint_damping=0.1, joint_frictionloss=0.0,
+                friction_stribeck=0.01, friction_stribeck_velocity=0.5, friction_stribeck_alpha=1.5,
+            )
+        )
+    # Tiny stribeck velocity (float32 underflow) is rejected.
+    with pytest.raises(ValidationError):
+        SceneActuatorModel.model_validate(
+            _parametric_servo_model(
+                friction_shape="bam_m6", joint_damping=0.0, joint_frictionloss=0.0,
+                friction_stribeck_velocity=1e-50, friction_stribeck_alpha=1.5,
+            )
+        )
+
+
+def test_second_legacy_actuator_shape_hash_is_pinned() -> None:
+    shape = {
+        "name": "leg_servos_v2",
+        "target_names_expr": ["hip", "knee"],
+        "kind": "parametric_servo",
+        "calibration": {
+            "stiffness": 25.0,
+            "damping": 1.2,
+            "effort_limit": 8.0,
+            "torque_speed_curve": [[0.0, 8.0], [6.0, 4.0], [10.0, 0.0]],
+        },
+        "delay_steps_range": [1, 3],
+        "backlash": {"half_gap_rad": 0.02},
+    }
+    scene = TaskScene(actuator_models=[SceneActuatorModel.model_validate(shape)])
+    dumped = scene_to_hash_dict(scene)["actuator_models"][0]
+    for key in _NEW_OPTIONAL_ACTUATOR_FIELDS:
+        assert key not in dumped, key
+    assert "friction_shape" not in dumped
+    h = task_content_sha256(
+        control_dt=0.02,
+        decimation=4,
+        commands=[],
+        observations=[],
+        actions=[],
+        rewards=[],
+        terminations=[],
+        events=[],
+        randomization=[],
+        curriculum=[],
+        scene=scene,
+    )
+    assert h == "6923ba34131d6ca6195a53755dd0639d1e679914e92f4912942065689b874e75"

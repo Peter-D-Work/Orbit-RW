@@ -419,6 +419,20 @@ def actuator_gain_randomize(
     )
 
 
+@requires_model_fields("dof_frictionloss", "dof_damping")
+def actuator_bam_m6_friction_fields(
+    env: Any,
+    env_ids: torch.Tensor | slice | None,
+) -> None:
+    """Startup no-op: require per-world dof_frictionloss/dof_damping for M6 friction.
+
+    ``parametric_servo`` with ``friction_shape='bam_m6'`` writes the per-env friction
+    budget into those model fields every physics step; mjlab expands them in
+    ``load_managers`` when an event term declares ``requires_model_fields``.
+    """
+    del env, env_ids
+
+
 @requires_model_fields("geom_friction")
 def scene_friction_randomize(
     env: Any,
@@ -1984,6 +1998,14 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
             func=scene_gravity_z_randomize,
             mode="reset",
             params={"gravity_z_range": scene_rand.gravity_z_range},
+        )
+    if actuator_models is not None and any(
+        model.friction_shape == "bam_m6" for model in actuator_models
+    ):
+        events[_unique_key(events, "actuator_bam_m6_friction_fields")] = EventTermCfg(
+            func=actuator_bam_m6_friction_fields,
+            mode="startup",
+            params={},
         )
 
     # Curriculum

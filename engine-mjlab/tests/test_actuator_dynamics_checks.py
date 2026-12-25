@@ -235,6 +235,7 @@ def test_parse_physics_step_delay_and_extended_friction_fields() -> None:
                 _servo_entry(
                     delay_steps=0,
                     delay_physics_steps_range=[3, 6],
+                    friction_shape="bam_m6",
                     joint_damping=0.0,
                     joint_frictionloss=0.0,
                     friction_stribeck=0.00959,
@@ -256,6 +257,7 @@ def test_parse_physics_step_delay_and_extended_friction_fields() -> None:
     assert model.delay_steps == 0
     assert model.delay_physics_steps is None
     assert model.delay_physics_steps_range == (3, 6)
+    assert model.friction_shape == "bam_m6"
     assert model.joint_damping == 0.0
     assert model.joint_frictionloss == 0.0
     assert model.friction_stribeck == 0.00959
@@ -284,3 +286,52 @@ def test_parse_physics_delay_boundaries_and_conflicts() -> None:
             },
             controlled_joints=["hip", "knee"],
         )
+
+
+def test_parse_friction_shape_gating_and_min_stribeck_velocity() -> None:
+    parsed = parse_scene_actuator_models(
+        {
+            "actuator_models": [
+                _servo_entry(friction_shape="tanh"),
+            ]
+        },
+        controlled_joints=["hip", "knee"],
+    )
+    assert parsed is not None and parsed[0].friction_shape == "tanh"
+    for bad in (
+        {"friction_shape": "unknown"},
+        {"friction_shape": True},
+        {"friction_stribeck": 0.01, "friction_stribeck_velocity": 0.5, "friction_stribeck_alpha": 1.5},
+        {
+            "friction_shape": "tanh",
+            "friction_stribeck": 0.01,
+            "friction_stribeck_velocity": 0.5,
+            "friction_stribeck_alpha": 1.5,
+        },
+        {"friction_shape": "bam_m6"},
+        {
+            "friction_shape": "bam_m6",
+            "joint_damping": 0.0,
+            "joint_frictionloss": 0.0,
+            "friction_stribeck_velocity": 0.0009,
+            "friction_stribeck_alpha": 1.5,
+        },
+        {
+            "friction_shape": "bam_m6",
+            "joint_damping": 0.0,
+            "joint_frictionloss": 0.0,
+            "friction_stribeck_velocity": 0.5,
+        },
+        {
+            "friction_shape": "bam_m6",
+            "joint_damping": 0.1,
+            "joint_frictionloss": 0.0,
+            "friction_stribeck_velocity": 0.5,
+            "friction_stribeck_alpha": 1.5,
+        },
+    ):
+        with pytest.raises(SpecRejected):
+            parse_scene_actuator_models(
+                {"actuator_models": [_servo_entry(**bad)]},
+                controlled_joints=["hip", "knee"],
+            )

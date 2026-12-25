@@ -2,10 +2,16 @@
 
 Reimplements only the friction-budget arithmetic of Replica's BAM M6 model
 (``coulomb base + Stribeck + directional load + quadratic + viscous``) so the
-GPU torque law and the CPU tests share one readable reference.  The exact
+GPU implementation and the CPU tests share one readable reference.  The exact
 formula and constants are documented in
 ``scripts/fidelity/actuator_models.py`` (``ReplicaBamM6.friction_budget``) and
 ``docs/reports/m6-hd1910-fidelity-reconciliation.md`` section 5 item 1.
+
+The returned magnitude is the per-step budget written into MuJoCo's
+``dof_frictionloss`` (and the viscous damping into ``dof_damping``) with the
+stiff friction constraint (``BAM_M6_FRICTION_SOLREF`` / ``SOLIMP``), exactly
+like Replica's BAM actuator.  MuJoCo's native friction constraint then supplies
+static friction at ``dq == 0``; no sign-based torque is subtracted.
 
 Parameter mapping (Replica BAM M6 -> ORBIT actuator model):
     friction_base                  -> friction_coulomb (existing field)
@@ -28,11 +34,21 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from orbit_engine_mjlab.translate_checks import MIN_ACTUATOR_STRIBECK_VELOCITY
+
+# Stiff direct-form joint-friction constraint (same values as Replica's BamActuator when
+# stiff_frictionloss=True and scripts/fidelity/step_response.py). MuJoCo Warp has no noslip
+# solver, so a soft frictionloss constraint creeps under static load; this makes the
+# friction constraint hold at rest.
+BAM_M6_FRICTION_SOLREF = (-5.0e4, -2.0e2)
+BAM_M6_FRICTION_SOLIMP = (0.99, 0.9999, 0.001, 0.5, 2.0)
+
 
 @dataclass(frozen=True)
 class ExtendedFrictionParams:
     """Optional extended friction-shape parameters (``None`` = unset)."""
 
+    friction_shape: str | None = None
     friction_coulomb: float = 0.0
     friction_viscous: float = 0.0
     friction_scale: float = 1.0
@@ -48,27 +64,16 @@ class ExtendedFrictionParams:
 
     @property
     def extended(self) -> bool:
-        """True when any optional M6 friction parameter is set (non-``None``).
+        """True only for explicit ``friction_shape="bam_m6"``.
 
-        When false, ``parametric_servo`` keeps the legacy
-        ``friction_coulomb * tanh(dq / 0.05)`` law.  When true, dry friction uses
-        the M6 shape: a velocity-independent Coulomb base plus Stribeck/load
-        terms applied against the sign of velocity.
+        Unset / ``"tanh"`` keeps the legacy
+        ``friction_coulomb * tanh(dq / 0.05)`` law.  For ``"bam_m6"`` the budget is
+        written into MuJoCo's ``dof_frictionloss`` / ``dof_damping`` every physics
+        step (exactly like Replica's BAM actuator), so the native friction
+        constraint supplies static friction at ``dq == 0`` instead of a sign law
+        that vanishes at rest.
         """
-        return any(
-            value is not None
-            for value in (
-                self.friction_stribeck,
-                self.friction_stribeck_velocity,
-                self.friction_stribeck_alpha,
-                self.load_friction_motor,
-                self.load_friction_external,
-                self.load_friction_motor_stribeck,
-                self.load_friction_external_stribeck,
-                self.load_friction_motor_quad,
-                self.load_friction_external_quad,
-            )
-        )
+        return self.friction_shape == "bam_m6"
 
 
 def _value(value: float | None) -> float:
@@ -80,10 +85,23 @@ def stribeck_coefficient(
     velocity: float | None,
     alpha: float | None,
 ) -> float:
-    """Stribeck decay ``exp(-(|dq| / dtheta_stribeck) ** alpha)``; 0 when unset."""
+    """Stribeck decay ``exp(-(|dq| / dtheta_stribeck) ** alpha)``; 0 when unset.
+
+    The divisor is clamped to ``MIN_ACTUATOR_STRIBECK_VELOCITY`` (1e-3 rad/s,
+    mirroring the torch implementation and the schema lower bound) so tiny
+    velocities cannot produce 0/0 NaN.  Overflow of the power term maps to 0.0,
+    matching ``torch.exp(-inf) == 0``.
+    """
     if velocity is None or alpha is None:
         return 0.0
-    return math.exp(-((abs_velocity / float(velocity)) ** float(alpha)))
+    safe_velocity = max(float(velocity), MIN_ACTUATOR_STRIBECK_VELOCITY)
+    try:
+        ratio_power = (float(abs_velocity) / safe_velocity) ** float(alpha)
+    except OverflowError:
+        return 0.0
+    if not math.isfinite(ratio_power):
+        return 0.0
+    return math.exp(-ratio_power)
 
 
 def extended_friction_budget(
@@ -129,17 +147,3 @@ def extended_friction_budget(
     frictionloss = frictionloss + stribeck * quad_term
 
     return frictionloss, float(params.friction_viscous)
-
-
-def extended_friction_torque(
-    dq: float,
-    motor_torque_prev: float,
-    external_torque: float,
-    params: ExtendedFrictionParams,
-) -> float:
-    """Passive friction torque opposing motion in the M6 shape (pure scalar)."""
-    magnitude, damping = extended_friction_budget(
-        dq, motor_torque_prev, external_torque, params
-    )
-    sign = 0.0 if dq == 0.0 else math.copysign(1.0, dq)
-    return float(params.friction_scale) * (damping * dq + sign * magnitude)

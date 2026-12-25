@@ -1183,7 +1183,7 @@ def _validate_actuator_dynamics_randomize(
     delay_range = params.get("delay_steps_range")
     if delay_range is not None:
         if (
-            not isinstance(delay_range, list)
+            not isinstance(delay_range, (list, tuple))
             or len(delay_range) != 2
             or any(isinstance(v, bool) or not isinstance(v, int) for v in delay_range)
         ):
@@ -1210,7 +1210,7 @@ def _validate_actuator_dynamics_randomize(
                     )
                 )
 
-    if delay_range is not None and isinstance(delay_range, list) and len(delay_range) == 2:
+    if delay_range is not None and isinstance(delay_range, (list, tuple)) and len(delay_range) == 2:
         model_name = params.get("actuator_model_name")
         for model_item in raw_models or []:
             item_name = (

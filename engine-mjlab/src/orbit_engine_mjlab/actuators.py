@@ -32,6 +32,10 @@ from mjlab.actuator.xml_actuator import XmlActuator, XmlActuatorCfg
 from mjlab.utils.mujoco import detect_command_field
 from mjlab.utils.spec import create_motor_actuator
 
+from orbit_engine_mjlab.actuator_friction import (
+    BAM_M6_FRICTION_SOLIMP,
+    BAM_M6_FRICTION_SOLREF,
+)
 from orbit_engine_mjlab.translate_checks import (
     ActuatorBacklashSpec,
     ActuatorModelSpec,
@@ -45,6 +49,7 @@ from orbit_engine_mjlab.translate_checks import (
     MAX_ACTUATOR_LOAD_FRICTION_QUAD,
     MAX_ACTUATOR_STRIBECK_ALPHA,
     MAX_ACTUATOR_STRIBECK_VELOCITY,
+    MIN_ACTUATOR_STRIBECK_VELOCITY,
 )
 
 if TYPE_CHECKING:
@@ -152,11 +157,12 @@ def extended_friction_budget_torch(
         return 0.0 if value is None else float(value)
 
     if cfg.friction_stribeck_velocity is not None and cfg.friction_stribeck_alpha is not None:
+        # Clamp the divisor defensively: tiny float32 values would underflow to 0 and 0/0 -> NaN.
+        safe_velocity = max(
+            float(cfg.friction_stribeck_velocity), MIN_ACTUATOR_STRIBECK_VELOCITY
+        )
         stribeck_coeff = torch.exp(
-            -torch.pow(
-                dq.abs() / float(cfg.friction_stribeck_velocity),
-                float(cfg.friction_stribeck_alpha),
-            )
+            -torch.pow(dq.abs() / safe_velocity, float(cfg.friction_stribeck_alpha))
         )
     else:
         stribeck_coeff = torch.zeros_like(dq)
@@ -265,15 +271,22 @@ class CommandDelayStage(ActuatorPipelineStage):
     ``delay_physics_steps_range``), mirroring mjlab's ``DelayBuffer`` used by
     Replica's BAM actuator:
         - Units are physics substeps (5 ms), independent of ``decimation``.
-        - ``apply()`` appends the current raw target to a per-env history and
-          returns the target from ``lag`` physics steps ago.  When
-          ``delay_physics_steps_range`` is set the lag is resampled uniformly for
-          every env on every physics step (``update_period=0``, ``hold_prob=0``).
-        - History is cleared on ``reset(env_ids)``; the reset-time
-          ``write_data_to_sim()`` call (which mjlab issues right after reset)
-          appends the first post-reset target, and the lag is clamped to the
-          available history length so the first action becomes effective as soon
-          as history exists instead of being held for ``lag`` whole control steps.
+        - ``apply()`` appends the current target to a per-env history and returns
+          the target from ``lag`` physics steps ago.  Every ``write_data_to_sim()``
+          call appends, including the reset-time write mjlab issues for ALL envs
+          after ``reset()`` (so on a partial auto-reset the non-reset envs also get
+          one extra appended frame, exactly like ``DelayBuffer.append`` in
+          ``_apply_actuator_controls``).  When ``delay_physics_steps_range`` is set
+          the lag is resampled uniformly for every env on every physics step
+          (``update_period=0``, ``hold_prob=0``).
+        - History is cleared on ``reset(env_ids)`` and marked pending.  Following
+          mjlab's reset -> ``write_data_to_sim()`` order, the first ``apply()`` for
+          those envs seeds the history with ``default_target`` instead of the
+          zeroed joint target (matching the control-step mode's reset hold and
+          avoiding a zero-target torque spike on robots whose HOME pose is
+          non-zero).  The lag is clamped to the available history length, so the
+          first action becomes effective as soon as history exists instead of
+          being held for ``lag`` whole control steps.
         - Cannot be combined with the control-step delay fields.
     """
 
@@ -363,6 +376,7 @@ class CommandDelayStage(ActuatorPipelineStage):
         self._phys_hist: torch.Tensor | None = None
         self._phys_len: torch.Tensor | None = None
         self._phys_delay: torch.Tensor | None = None
+        self._phys_pending_reset: torch.Tensor | None = None
         self._phys_ptr: int = -1
 
     @property
@@ -398,6 +412,7 @@ class CommandDelayStage(ActuatorPipelineStage):
                 dtype=torch.long,
                 device=device,
             )
+            self._phys_pending_reset = torch.zeros((num_envs,), dtype=torch.bool, device=device)
             self._phys_ptr = -1
             return
         self._delay_steps = torch.full(
@@ -423,7 +438,12 @@ class CommandDelayStage(ActuatorPipelineStage):
         lags: torch.Tensor,
         env_ids: torch.Tensor | slice | None = None,
     ) -> None:
-        """Update per-environment integer delay steps for ``env_ids``."""
+        """Update per-environment integer control-step delay for ``env_ids``."""
+        if self.physics_delay_mode:
+            raise ValueError(
+                "set_delay_steps (control steps) is not supported when physics-step delay "
+                "mode (delay_physics_steps / delay_physics_steps_range) is active"
+            )
         assert self._delay_steps is not None
         clamped = torch.clamp(lags.to(device=self._device, dtype=torch.long), 0, self.max_delay_steps)
         if env_ids is None:
@@ -449,7 +469,13 @@ class CommandDelayStage(ActuatorPipelineStage):
         assert self._phys_hist is not None
         assert self._phys_len is not None
         assert self._phys_delay is not None
+        assert self._default_target is not None
         raw = self._extract_target(cmd)
+        if self._phys_pending_reset is not None and bool(self._phys_pending_reset.any()):
+            raw = torch.where(
+                self._phys_pending_reset.unsqueeze(1), self._default_target, raw
+            )
+            self._phys_pending_reset.zero_()
         size = int(self._phys_hist.shape[1])
         self._phys_ptr = (self._phys_ptr + 1) % size
         self._phys_hist[:, self._phys_ptr, :] = raw
@@ -509,11 +535,17 @@ class CommandDelayStage(ActuatorPipelineStage):
         if self.physics_delay_mode:
             if self._phys_len is None or self._phys_delay is None:
                 return
+            if default_target is not None and self._default_target is not None:
+                self._default_target.copy_(
+                    default_target.to(device=self._device, dtype=torch.float32)
+                )
             resolved = _resolve_env_ids_tensor(self._num_envs, self._device, env_ids)
             if len(resolved) == 0:
                 return
             self._phys_len[resolved] = 0
             self._phys_delay[resolved] = self.initial_physics_delay_steps
+            if self._phys_pending_reset is not None:
+                self._phys_pending_reset[resolved] = True
             return
         if self._default_target is None or self._delay_steps is None:
             return
@@ -792,12 +824,20 @@ class ParametricServoActuatorCfg(ActuatorCfg):
       ``None`` keeps the MJCF value, ``0.0`` zeros it.
     - ``viscous_damping`` (inherited): MJCF joint damping override (N*m*s/rad,
       >= 0); ``None`` keeps the MJCF value, ``0.0`` zeros it.
-    - ``friction_stribeck`` (N*m), ``friction_stribeck_velocity`` (rad/s, > 0),
+    - ``friction_shape``: ``None`` / ``"tanh"`` keeps the legacy
+      ``friction_coulomb * tanh(dq / 0.05)`` friction torque.  ``"bam_m6"`` writes
+      the BAM M6 friction budget into the MuJoCo model's ``dof_frictionloss`` and
+      ``dof_damping`` for this actuator's DOFs every physics step (exactly like
+      Replica's ``BamActuator``), so the native friction constraint supplies static
+      friction at rest.  It requires explicit ``frictionloss=0.0`` and
+      ``viscous_damping=0.0`` (the MJCF values would otherwise double-count) and
+      the per-world model fields must be expanded (the translator adds a startup
+      event that does this).
+    - ``friction_stribeck`` (N*m), ``friction_stribeck_velocity`` (rad/s, >= 1e-3),
       ``friction_stribeck_alpha`` (> 0), and ``load_friction_{motor,external}`` /
       ``load_friction_{motor,external}_stribeck`` / ``load_friction_{motor,external}_quad``:
-      optional BAM M6 friction-shape terms. When any of them is set, dry friction
-      uses the M6 Coulomb + Stribeck + directional load shape (sign-based); when
-      all are ``None`` the legacy ``friction_coulomb * tanh(dq / 0.05)`` law is used.
+      optional BAM M6 terms, only allowed when ``friction_shape == "bam_m6"``.
+      Velocity and alpha must be set as a pair.
     """
 
     stiffness: float
@@ -814,6 +854,7 @@ class ParametricServoActuatorCfg(ActuatorCfg):
     kp_scale: float = 1.0
     kd_scale: float = 1.0
     friction_scale: float = 1.0
+    friction_shape: str | None = None
     torque_speed_curve: tuple[tuple[float, float], ...] | None = None
     friction_stribeck: float | None = None
     friction_stribeck_velocity: float | None = None
@@ -844,6 +885,10 @@ class ParametricServoActuatorCfg(ActuatorCfg):
         _check_finite(self.kp_scale, name="kp_scale", strictly_positive=True)
         _check_finite(self.kd_scale, name="kd_scale", min_value=0.0)
         _check_finite(self.friction_scale, name="friction_scale", min_value=0.0)
+        if self.friction_shape not in (None, "tanh", "bam_m6"):
+            raise ValueError(
+                f"friction_shape must be 'tanh' or 'bam_m6' (got {self.friction_shape!r})"
+            )
         if self.frictionloss is not None:
             _check_finite(self.frictionloss, name="frictionloss", min_value=0.0)
             if self.frictionloss > MAX_ACTUATOR_JOINT_FRICTIONLOSS:
@@ -870,15 +915,53 @@ class ParametricServoActuatorCfg(ActuatorCfg):
                 _check_finite(value, name=fname, min_value=0.0)
                 if float(value) > upper:
                     raise ValueError(f"{fname} must be <= {upper} (got {value})")
-        for fname, upper in (
-            ("friction_stribeck_velocity", MAX_ACTUATOR_STRIBECK_VELOCITY),
-            ("friction_stribeck_alpha", MAX_ACTUATOR_STRIBECK_ALPHA),
-        ):
-            value = getattr(self, fname)
-            if value is not None:
-                _check_finite(value, name=fname, strictly_positive=True)
-                if float(value) > upper:
-                    raise ValueError(f"{fname} must be <= {upper} (got {value})")
+        if self.friction_stribeck_velocity is not None:
+            _check_finite(
+                self.friction_stribeck_velocity,
+                name="friction_stribeck_velocity",
+                min_value=MIN_ACTUATOR_STRIBECK_VELOCITY,
+            )
+            if self.friction_stribeck_velocity > MAX_ACTUATOR_STRIBECK_VELOCITY:
+                raise ValueError(
+                    "friction_stribeck_velocity must be <= "
+                    f"{MAX_ACTUATOR_STRIBECK_VELOCITY} (got {self.friction_stribeck_velocity})"
+                )
+        if self.friction_stribeck_alpha is not None:
+            _check_finite(
+                self.friction_stribeck_alpha,
+                name="friction_stribeck_alpha",
+                strictly_positive=True,
+            )
+            if self.friction_stribeck_alpha > MAX_ACTUATOR_STRIBECK_ALPHA:
+                raise ValueError(
+                    f"friction_stribeck_alpha must be <= {MAX_ACTUATOR_STRIBECK_ALPHA} "
+                    f"(got {self.friction_stribeck_alpha})"
+                )
+        if (self.friction_stribeck_velocity is None) != (self.friction_stribeck_alpha is None):
+            raise ValueError(
+                "friction_stribeck_velocity and friction_stribeck_alpha must be set as a pair"
+            )
+        extended_friction_fields = (
+            "friction_stribeck",
+            "friction_stribeck_velocity",
+            "friction_stribeck_alpha",
+            "load_friction_motor",
+            "load_friction_external",
+            "load_friction_motor_stribeck",
+            "load_friction_external_stribeck",
+            "load_friction_motor_quad",
+            "load_friction_external_quad",
+        )
+        if self.friction_shape == "bam_m6":
+            if self.frictionloss != 0.0 or self.viscous_damping != 0.0:
+                raise ValueError(
+                    "friction_shape='bam_m6' requires frictionloss=0.0 and viscous_damping=0.0 "
+                    "(unset or non-zero MJCF values would double-count friction/damping)"
+                )
+        elif any(getattr(self, fname) is not None for fname in extended_friction_fields):
+            raise ValueError(
+                "extended friction parameters require friction_shape='bam_m6'"
+            )
         if any(
             getattr(self, fname) is not None
             for fname in (
@@ -905,21 +988,8 @@ class ParametricServoActuatorCfg(ActuatorCfg):
                 prev = spd
 
     @property
-    def has_extended_friction(self) -> bool:
-        return any(
-            getattr(self, fname) is not None
-            for fname in (
-                "friction_stribeck",
-                "friction_stribeck_velocity",
-                "friction_stribeck_alpha",
-                "load_friction_motor",
-                "load_friction_external",
-                "load_friction_motor_stribeck",
-                "load_friction_external_stribeck",
-                "load_friction_motor_quad",
-                "load_friction_external_quad",
-            )
-        )
+    def uses_bam_m6_friction(self) -> bool:
+        return self.friction_shape == "bam_m6"
 
     def build(
         self, entity: Entity, target_ids: list[int], target_names: list[str]
@@ -948,11 +1018,14 @@ class ParametricServoActuator(Actuator[ParametricServoActuatorCfg]):
         self.friction_scale: torch.Tensor | None = None
         self._curve_speeds: torch.Tensor | None = None
         self._curve_torques: torch.Tensor | None = None
-        self._extended_friction: bool = cfg.has_extended_friction
+        self._bam_m6_friction: bool = cfg.uses_bam_m6_friction
         self._prev_motor_torque: torch.Tensor | None = None
+        self._skip_prev_torque_update: torch.Tensor | None = None
         self._sim_data: Any = None
+        self._sim_model: Any = None
         self._dof_ids: torch.Tensor | None = None
         self._nv: int = 0
+        self._friction_fields_checked: bool = False
 
     def edit_spec(self, spec: mujoco.MjSpec, target_names: list[str]) -> None:
         for target_name in target_names:
@@ -965,6 +1038,10 @@ class ParametricServoActuator(Actuator[ParametricServoActuatorCfg]):
                 viscous_damping=self.cfg.viscous_damping,
                 transmission_type=self.cfg.transmission_type,
             )
+            if self.cfg.uses_bam_m6_friction:
+                joint = spec.joint(target_name)
+                joint.solref_friction = np.array(BAM_M6_FRICTION_SOLREF, dtype=float)
+                joint.solimp_friction = np.array(BAM_M6_FRICTION_SOLIMP, dtype=float)
             self._mjs_actuators.append(actuator)
 
     def initialize(
@@ -993,11 +1070,15 @@ class ParametricServoActuator(Actuator[ParametricServoActuatorCfg]):
             dtype=torch.float32,
             device=device,
         )
-        if self._extended_friction:
+        if self._bam_m6_friction:
             self._prev_motor_torque = torch.zeros(
                 (num_envs, num_targets), dtype=torch.float32, device=device
             )
+            self._skip_prev_torque_update = torch.zeros(
+                (num_envs,), dtype=torch.bool, device=device
+            )
             self._sim_data = data
+            self._sim_model = model
             self._nv = int(mj_model.nv)
             jnt_dofadr = mj_model.jnt_dofadr
             entity_joint_ids = self.entity.indexing.joint_ids
@@ -1023,12 +1104,38 @@ class ParametricServoActuator(Actuator[ParametricServoActuatorCfg]):
             return
         if env_ids is None:
             self._prev_motor_torque.zero_()
+            if self._skip_prev_torque_update is not None:
+                self._skip_prev_torque_update.fill_(True)
             return
         resolved = _resolve_env_ids_tensor(
             self._prev_motor_torque.shape[0], self._prev_motor_torque.device, env_ids
         )
         if len(resolved):
             self._prev_motor_torque[resolved] = 0.0
+            if self._skip_prev_torque_update is not None:
+                self._skip_prev_torque_update[resolved] = True
+
+    def _write_friction_budget(self, magnitude: torch.Tensor, damping: float) -> None:
+        """Write the per-step friction budget into dof_frictionloss/dof_damping."""
+        assert self._sim_model is not None and self._dof_ids is not None
+        if not self._friction_fields_checked:
+            frictionloss_field = self._sim_model.dof_frictionloss
+            damping_field = self._sim_model.dof_damping
+            if (
+                frictionloss_field.shape[0] != self._prev_motor_torque.shape[0]  # type: ignore[union-attr]
+                or damping_field.shape[0] != self._prev_motor_torque.shape[0]  # type: ignore[union-attr]
+            ):
+                raise RuntimeError(
+                    "parametric_servo friction_shape='bam_m6' writes per-env "
+                    "dof_frictionloss/dof_damping, but those model fields are not expanded "
+                    "per world; the translator adds a startup event requiring these fields. "
+                    "Call sim.expand_model_fields(('dof_frictionloss', 'dof_damping'))."
+                )
+            self._friction_fields_checked = True
+        scaled_magnitude = magnitude * self.friction_scale
+        scaled_damping = self.friction_scale * float(damping)
+        self._sim_model.dof_frictionloss[:, self._dof_ids] = scaled_magnitude
+        self._sim_model.dof_damping[:, self._dof_ids] = scaled_damping
 
     def _dof_friction_force(self, nv: int) -> torch.Tensor:
         """Per-DOF force of the previous solve's joint friction constraints."""
@@ -1133,19 +1240,37 @@ class ParametricServoActuator(Actuator[ParametricServoActuatorCfg]):
 
         tau_drive = torch.clamp(tau_raw, min=neg_lim, max=pos_lim)
 
-        # Viscous + Coulomb friction opposing joint motion.
-        if self._extended_friction:
+        # BAM M6 friction shape: write the friction budget into MuJoCo's native
+        # dof_frictionloss/dof_damping every physics step (like Replica's BamActuator) so the
+        # friction constraint supplies static friction at dq == 0; the returned torque is the
+        # pure motor torque.
+        if self._bam_m6_friction:
             assert self._prev_motor_torque is not None
             external_torque = self._external_torque()
             magnitude, damping = extended_friction_budget_torch(
                 cmd.vel, self._prev_motor_torque, external_torque, self.cfg
             )
-            tau_fric = self.friction_scale * (
-                damping * cmd.vel + torch.sign(cmd.vel) * magnitude
-            )
-            tau_out = tau_drive - tau_fric
-            self._prev_motor_torque.copy_(tau_drive.detach())
-        elif self.cfg.friction_viscous > 0.0 or self.cfg.friction_coulomb > 0.0:
+            self._write_friction_budget(magnitude, damping)
+            tau_motor = torch.clamp(tau_drive, min=-effort_lim, max=effort_lim)
+            torque_detached = tau_motor.detach()
+            if (
+                self._skip_prev_torque_update is not None
+                and bool(self._skip_prev_torque_update.any())
+            ):
+                self._prev_motor_torque.copy_(
+                    torch.where(
+                        self._skip_prev_torque_update.unsqueeze(1),
+                        self._prev_motor_torque,
+                        torque_detached,
+                    )
+                )
+                self._skip_prev_torque_update.zero_()
+            else:
+                self._prev_motor_torque.copy_(torque_detached)
+            return tau_motor
+
+        # Legacy tanh Coulomb + viscous friction torque opposing joint motion.
+        if self.cfg.friction_viscous > 0.0 or self.cfg.friction_coulomb > 0.0:
             tau_fric = self.friction_scale * (
                 self.cfg.friction_viscous * cmd.vel
                 + self.cfg.friction_coulomb * torch.tanh(cmd.vel / 0.05)
@@ -1502,6 +1627,7 @@ def build_actuator_cfgs(
                 kp_scale=spec.kp_scale,
                 kd_scale=spec.kd_scale,
                 friction_scale=spec.friction_scale,
+                friction_shape=spec.friction_shape,
                 torque_speed_curve=spec.torque_speed_curve,
                 armature=spec.armature,
                 frictionloss=spec.joint_frictionloss,
