@@ -199,14 +199,7 @@ class EvaluationService:
             status="running",
             summary_metrics={},
         )
-        try:
-            Repository(self._session, Evaluation).add(evaluation)
-        except IntegrityError as exc:
-            if resumed_from_evaluation_id is not None:
-                raise EvaluationConflict(
-                    f"evaluation {resumed_from_evaluation_id} is already being resumed"
-                ) from exc
-            raise
+        Repository(self._session, Evaluation).add(evaluation)
         self._session.flush()
 
         output_dir = (
@@ -321,7 +314,15 @@ class EvaluationService:
             status="running",
             summary_metrics={},
         )
-        Repository(self._session, Evaluation).add(evaluation)
+        try:
+            Repository(self._session, Evaluation).add(evaluation)
+        except IntegrityError as exc:
+            self._session.rollback()
+            if resumed_from_evaluation_id is not None:
+                raise EvaluationConflict(
+                    f"evaluation {resumed_from_evaluation_id} is already being resumed"
+                ) from exc
+            raise
         self._session.flush()
 
         output_dir = (

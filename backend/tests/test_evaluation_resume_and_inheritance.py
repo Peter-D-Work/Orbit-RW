@@ -591,3 +591,59 @@ def test_resumed_from_running_claim_is_uniquely_indexed(client) -> None:  # type
     assert conflict.status_code == 409, conflict.text
     assert conflict.json()["error"]["code"] == "EVALUATION_CONFLICT"
     assert running_id
+
+
+def test_concurrent_resume_integrity_error_maps_to_conflict(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:  # type: ignore[no-untyped-def]
+    ids = _seed_checkpoint(client, client.app.state.settings.workspace)
+    protocol = client.post(
+        f"/api/v1/projects/{ids['project_id']}/evaluation-protocols",
+        json=_protocol_body(ids),
+    ).json()
+    factory = client.app.state.session_factory
+    with session_scope(factory) as session:
+        source = Repository(session, Evaluation).add(
+            Evaluation(
+                checkpoint_id=ids["checkpoint_id"],
+                protocol_id=protocol["id"],
+                num_episodes=1,
+                seed=7,
+                status="failed",
+                summary_metrics={},
+            )
+        )
+        source_id = source.id
+
+    from orbit_backend.evaluation.service import EvaluationService
+
+    original_get_protocol = EvaluationService.get_protocol
+    inserted = {"done": False}
+
+    def racing_get_protocol(self, protocol_id: str):  # type: ignore[no-untyped-def]
+        protocol_row = original_get_protocol(self, protocol_id)
+        if not inserted["done"]:
+            # Simulate a competing resume inserting its running child after the
+            # service pre-check passed but before this request's insert.
+            inserted["done"] = True
+            Repository(self._session, Evaluation).add(
+                Evaluation(
+                    checkpoint_id=ids["checkpoint_id"],
+                    protocol_id=protocol_id,
+                    resumed_from_evaluation_id=source_id,
+                    num_episodes=1,
+                    seed=7,
+                    status="running",
+                    summary_metrics={},
+                )
+            )
+        return protocol_row
+
+    monkeypatch.setattr(EvaluationService, "get_protocol", racing_get_protocol)
+    response = client.post(
+        f"/api/v1/evaluations/{source_id}/resume",
+        json={"prefer_gpu": False},
+    )
+    assert inserted["done"] is True
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "EVALUATION_CONFLICT"

@@ -85,29 +85,14 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
 
 
-def _deep_merge_scene(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
-    merged = dict(base)
-    for key, value in overlay.items():
-        if isinstance(value, dict) and isinstance(merged.get(key), dict):
-            merged[key] = _deep_merge_scene(merged[key], value)
-        else:
-            merged[key] = value
-    return merged
-
-
-def _overlay_scene(
-    task_revision: dict[str, Any],
-    scene: dict[str, Any],
-    *,
-    inherit_task_scene: bool = False,
-) -> dict[str, Any]:
+def _overlay_scene(task_revision: dict[str, Any], scene: dict[str, Any]) -> dict[str, Any]:
     copied = json.loads(json.dumps(task_revision))
-    if inherit_task_scene and isinstance(copied.get("scene"), dict):
-        copied["scene"] = _deep_merge_scene(copied["scene"], scene)
-    else:
-        copied["scene"] = dict(scene)
+    copied["scene"] = dict(scene)
     return copied
 
+
+CELL_SCHEMA_VERSION = 2
+"""Version of persisted cell semantics; older cells are recomputed."""
 
 SUMMARY_META_KEYS = (
     "steps",
@@ -150,6 +135,8 @@ def _load_completed_cell(
         return None, {}
     if not isinstance(payload, dict) or payload.get("status") != "completed":
         return None, {}
+    if payload.get("cell_schema_version") != CELL_SCHEMA_VERSION:
+        return None, {}
     if payload.get("seed") != seed or payload.get("scene_id") != scene_id:
         return None, {}
     stored_hash = payload.get("protocol_content_sha256")
@@ -181,6 +168,7 @@ def _persist_completed_cell(
 ) -> None:
     payload: dict[str, Any] = {
         "status": "completed",
+        "cell_schema_version": CELL_SCHEMA_VERSION,
         "seed": cell["seed"],
         "scene_id": cell["scene_id"],
         "metrics": dict(cell["metrics"]),
@@ -420,8 +408,14 @@ def _run_protocol_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_di
     for seed in seeds:
         for scene_item in scenes:
             scene_id = str(scene_item.get("scene_id") or "")
+            if "inherit_task_scene" in scene_item:
+                raise SpecRejected(
+                    "UNSUPPORTED_BY_ENGINE",
+                    f"protocol scene {scene_id!r} carries inherit_task_scene; "
+                    "eval specs must contain scenes already resolved by the control plane",
+                    "protocol.scenes.inherit_task_scene",
+                )
             scene = dict(scene_item.get("scene") or {})
-            inherit_task_scene = bool(scene_item.get("inherit_task_scene"))
             cell_key = protocol_cell_key(seed, scene_id)
             completed, summary_meta = _load_completed_cell(
                 cells_dir,
@@ -440,9 +434,7 @@ def _run_protocol_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_di
             cell_raw = dict(raw)
             cell_raw["seed"] = seed
             cell_raw["record_video"] = False
-            cell_raw["task_revision"] = _overlay_scene(
-                base_task, scene, inherit_task_scene=inherit_task_scene
-            )
+            cell_raw["task_revision"] = _overlay_scene(base_task, scene)
             from dataclasses import replace
 
             cell_smoke = replace(smoke, task_revision=cell_raw["task_revision"], seed=seed)

@@ -14,7 +14,7 @@ import pytest
 
 from orbit_engine_mjlab import evaluate as evaluate_mod
 from orbit_engine_mjlab.evaluate import protocol_cell_key, _run_protocol_evaluation
-from orbit_engine_mjlab.smoke_spec import SmokeSpec
+from orbit_engine_mjlab.smoke_spec import SmokeSpec, SpecRejected
 
 
 def _task_revision() -> dict[str, Any]:
@@ -154,21 +154,15 @@ def test_stale_cell_from_other_protocol_hash_is_recomputed(tmp_path: Path, monke
     assert "resumed" not in result
 
 
-def test_inherit_task_scene_overlays_partial_scene_on_task_scene(
+def test_engine_rejects_unresolved_inherit_task_scene_eval_spec(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     smoke = _smoke(tmp_path)
-    smoke.task_revision["scene"] = {
-        "actuator_models": [{"name": "hip", "target_names_expr": ["hip"], "kind": "ideal_pd"}],
-        "ground": {"friction": 1.0, "size_x": 8.0, "size_y": 8.0},
-        "physics": {"gravity": {"x": 0.0, "y": 0.0, "z": -9.81}, "timestep": 0.005},
-    }
-    captured: list[dict[str, Any]] = []
+    calls: list[object] = []
 
     def fake_run_single(*, smoke, raw, output_dir, collect_protocol=False, protocol_metrics=None):  # type: ignore[no-untyped-def]
-        captured.append(smoke.task_revision)
-        np.savez_compressed(output_dir / "trajectory.npz", dt=np.asarray([0.02], dtype=np.float32))
-        return {"ok": True, "cell_metrics": {"locomotion_return": 1.0, "recovery_success": 1.0}}
+        calls.append(smoke)
+        return {"ok": True}
 
     monkeypatch.setattr(evaluate_mod, "_run_single_evaluation", fake_run_single)
     protocol = {
@@ -186,11 +180,10 @@ def test_inherit_task_scene_overlays_partial_scene_on_task_scene(
             {"metric_id": "recovery_success", "group": "recovery", "kind": "survival_rate"},
         ],
     }
-    _run_protocol_evaluation(smoke=smoke, raw={"protocol": protocol}, output_dir=smoke.output_dir)
-    scene = captured[0]["scene"]
-    assert scene["actuator_models"][0]["name"] == "hip"
-    assert scene["ground"] == {"friction": 0.4, "size_x": 8.0, "size_y": 8.0}
-    assert scene["physics"]["gravity"]["z"] == -9.81
+    with pytest.raises(SpecRejected, match="inherit_task_scene") as info:
+        _run_protocol_evaluation(smoke=smoke, raw={"protocol": protocol}, output_dir=smoke.output_dir)
+    assert info.value.code == "UNSUPPORTED_BY_ENGINE"
+    assert calls == []
 
 
 def test_cell_json_without_trajectory_npz_is_not_completed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -379,3 +372,35 @@ def test_scene_id_path_traversal_cannot_escape_output_dir(
     assert seen_dirs[0].parent == smoke.output_dir
     assert seen_dirs[0].name == f"cell_{protocol_cell_key(1, '../../escape')}"
     assert not (smoke.output_dir.parent / "escape").exists()
+
+
+def test_cell_without_cell_schema_version_is_recomputed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    smoke = _smoke(tmp_path)
+    protocol = {
+        "id": "epr_schema",
+        "content_sha256": "c" * 64,
+        "seeds": [1],
+        "scenes": [
+            {"scene_id": "flat", "scene": {"ground": {"friction": 1.0}}},
+            {"scene_id": "slip", "scene": {"ground": {"friction": 0.4}}},
+        ],
+        "metrics": [
+            {"metric_id": "locomotion_return", "group": "locomotion", "kind": "episode_return"},
+            {"metric_id": "recovery_success", "group": "recovery", "kind": "survival_rate"},
+        ],
+    }
+    calls: list[tuple[int, str]] = []
+    _install_fake_cell_runner(monkeypatch, calls)
+    _run_protocol_evaluation(smoke=smoke, raw={"protocol": protocol}, output_dir=smoke.output_dir)
+    cell_file = smoke.output_dir / "cells" / f"{protocol_cell_key(1, 'flat')}.json"
+    payload = json.loads(cell_file.read_text(encoding="utf-8"))
+    assert payload["cell_schema_version"] == evaluate_mod.CELL_SCHEMA_VERSION
+    payload.pop("cell_schema_version")
+    cell_file.write_text(json.dumps(payload), encoding="utf-8")
+    calls.clear()
+    result = _run_protocol_evaluation(smoke=smoke, raw={"protocol": protocol}, output_dir=smoke.output_dir)
+    # The legacy-schema cell is recomputed; the other cell stays reused.
+    assert calls == [(1, "flat")]
+    assert result["resumed"] == {"reused_cells": 1, "computed_cells": 1}
