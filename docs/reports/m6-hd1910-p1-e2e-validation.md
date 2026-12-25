@@ -96,7 +96,37 @@ Evidence of decoupling: in the medium run `ppo_lr` fell to 1e-5 while `distill_l
 Interpretation: both experts supply non-zero supervision throughout (the rare branch is the recovery expert early and the walking expert in the first iterations; coverage of each stays above 0.5% in every iteration). The per-expert BC loss falls early (medium run: recovery 0.55 to about 0.17 and overall 0.445 to 0.21 by iteration 80), but it is not monotonic. As the student learns to survive 1000-step episodes, the state distribution shifts toward upright states judged by the walking expert, and BC loss rises again (0.98 over the last 30 iterations). No tuning was done to change this. AC3 is therefore PARTIAL: throughput, finiteness, 2048-env heightfield fit and non-zero coverage are met, while a sustained per-expert BC loss decrease over the 300-iteration horizon is not.
 
 Not measured: maximum stable num_envs above 2048 (2048 with heightfield fits, so the fallback measurement was not required); flat-only 2048-env throughput.
-## 5. AC4 evaluation matrix: PENDING
-## 6. AC5 deployment export and preflight: PENDING
+## 5. AC4 multi-domain evaluation matrix (local CUDA): PARTIAL
+
+Protocol `epr_01MANTBAZPHY41TRYJQJ10NH8T` (task r6, model r2), 8 seeds (42 to 49), 1 episode per seed, 500 steps, created through the REST API. Scenes: `flat_nominal` (calibrated servo, flat ground), `heightfield_rough` (same actuators on `hf_random_uniform`, 3x3 patches, amplitude 0 to 0.03 m, seed 11), `harsh_backlash_lowV_lowkp` (backlash half gap 0.0349 rad = 2 degrees, operating voltage 7.0 V, kp_scale 0.75, delay 2 steps, flat ground). Cells, aggregates and a forensics artifact are produced per evaluation.
+
+| Target | Evaluation | flat_nominal survival (return) | heightfield_rough survival (return) | harsh survival (return) | Aggregate survival / mean return | Forensics artifact |
+| --- | --- | --- | --- | --- | --- | --- |
+| Student, checkpoint `ckpt_01MANVE0P4WY292KMBW7VXVZY5` (iteration 299 of the medium run) | `evl_01MANVGK6YAC44E6Z4WQN16P83` | 0.000 (0.23) | 0.000 (1.43) | 0.000 (1.29) | 0.000 / 0.98 | `art_01MANVJSF2C094FR1QG7F8M5H9` |
+| Walking teacher (reference), `par_01MANHASPQY52BFZAQZW4E04XS` | `evl_01MANXVMEFX06RSR3Z8JMDXE60` | 0.250, sd 0.433 (4.04) | 0.000 (-0.86) | 0.000 (-0.78) | 0.083 / 0.80 | `art_01MANXYG6SJRYVWGNS2XKFY4J6` |
+
+Trajectory artifacts: student `art_01MANVJSEYSQYK0YGB010WZEKE`, teacher `art_01MANXYG6GEJBZP3J0BNHWVSYB`. Per-seed survival of the teacher on flat ground: seeds 44 and 49 survive.
+
+Comparison with PET-115 (`docs/reports/pet-115-microduck-migration.md` section 6): PET-115 recorded flat survival 0.00 for both the walking teacher and a 10-iteration, 64-env student (single seed 42) and 1.00 survival on its box-rough scene. The scenes differ (PET-115 box obstacles, here a heightfield and a different actuator model), so the numbers are not directly comparable. The student here is a 300-iteration, 2048-env run and still falls in every scene and seed: survival 0.00 on all three domains, so the student is not usable as a locomotion policy. The expert gating tilt rule and the BC loss rise in late iterations (section 4) are consistent with the student failing to reproduce the walking expert. The matrix is complete and reproducible; the policy quality result is negative. This is reported as measured, with no tuning.
+
+## 6. AC5 deployment export and preflight loop: PASS (local contract preflight only)
+
+The adapter and its allowlist live outside the repository in the workspace: `/home/taeja/orbit-workspace/deployment_adapters/hd1910_preflight.py` and `/home/taeja/orbit-workspace/deployment_adapters.json` (entries `hd1910_preflight` and `hd1910_preflight_wrong_dim`). The export requests carry only the adapter name (`POST /api/v1/checkpoints/{id}/exports` with `{"prefer_gpu": false, "deployment_adapter": "hd1910_preflight"}`). The adapter reads the Replica `hardware_contract.json` (read only) and checks: action dim 14, task controlled_joints equal to the contract joint order, 14 distinct bus servo IDs, mouth servo excluded, student observation role with no teacher-only fields, control period 0.02 s, ONNX input [1, 51] and output [1, 14], and a finite zero-observation inference. It then writes `deployment/hd1910_deployment.json`.
+
+**This is a LOCAL CONTRACT preflight. It is NOT the real robotd preflight and NOT an on-robot (radxa board) preflight.** The generated file states this in its `notice` field.
+
+Positive export `xprt_01MANVM00EMXPF9RXE94N0YE4J` (checkpoint `ckpt_01MANVE0P4WY292KMBW7VXVZY5`): status completed, `max_abs_error` 9.54e-7 (threshold 1e-5, onnxruntime, 8 samples), observation_dim 51, action_dim 14, `preflight.passed == true` with 10 of 10 checks passed.
+
+| File | SHA-256 |
+| --- | --- |
+| policy.onnx | `025c5ef36af168180525a5c1f19a517b23e650f372c67f65680f5eb7df0d0332` |
+| policy.pt | `ac1687aae60047b7f8fcfece7a5c468f879852c362101647f4c07935e2c9a355` |
+| manifest.json | `45cc115159e23dbd9631b4fd17b56b48e39438ebf6d6e4dd33a1e1d309add8b4` |
+| deployment/hd1910_deployment.json | `296b861d16916b9669f17daf7314248712c7d60981c7f62f0e371fd960a2ce53` |
+
+The manifest registers these under `deployment_extensions` (adapter id `hd1910-local-contract-preflight`, version 0.1.0), and `bundle.zip` is built from the verified files.
+
+Negative case `xprt_01MANXT803BYR7CADXB3BRVJDN`: same checkpoint, adapter `hd1910_preflight_wrong_dim`, which points at a COPY of the contract in the workspace with `policy_action.dim` changed to 13 (`deployment_adapters/negative/hardware_contract_wrong_dim_copy.json`; the Replica file was not touched). Result: status failed, `EXPORT_ADAPTER_PREFLIGHT_FAILED`, failing check `action_dim: manifest 14 vs contract 13`. No `policy.onnx`, `manifest.json`, `bundle.zip` or deployment file was published for this export id (only a scratch `work/` directory remains), and no artifact ids were registered. The export fails closed.
+
 ## 7. Platform findings: PENDING
 ## 8. Pending manual acceptance: PENDING
