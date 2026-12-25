@@ -55,7 +55,47 @@ Findings:
 - Two earlier runs of the attempt-2 protocol were interrupted (`evl_01MANHCMEEJGTMMNK8RPXKQ5ER` after 19 of 32 cells by a session restart, `evl_01MANREW6C7B74ZQ4H34P3RARM` after 20 of 32 cells when the server died). Platform finding: protocol evaluations are not resumable; after a restart the run is marked failed and must restart from scratch.
 
 Verdict: PARTIAL.
-## 4. AC3 2048-env distillation: PENDING
+## 4. AC3 2048-env production distillation (local CUDA): PARTIAL
+
+Task revision `hd1910-velstand` r6 `trev_01MANSRBKZP2MAFBMZQ5N82WCY` (parent r5, model r2), created through the REST API (`POST /api/v1/tasks/{id}/revisions`), validated `valid`, 51-D student, 14-D action. Declarative content (all within the platform caps):
+
+| Capability | Configuration |
+| --- | --- |
+| Calibrated actuator | `parametric_servo` from section 1, `delay_steps` 1 with range [1, 2], static backlash half gap 0.017453 rad (evidence: AC2 attempt 2, delay 2 and backlash scenes had the highest survival, 0.50) |
+| Actuator DR | `actuator_dynamics_randomize` voltage_range [7.4, 8.0] V, delay_steps_range [1, 2] |
+| Per-joint action clip | `joint_position` clip: left_ankle and right_ankle +-70 deg (1.2217 rad), head_roll +-20 deg (0.3491 rad), from `hardware_contract.json` `joint_limit_policy` |
+| action_scale randomization | `action_scale_randomize` [0.88, 1.02] (`HD1910_HARDWARE_RUNTIME_SCALE_RANGE`) |
+| Heightfield terrain | `hf_random_uniform`, 3x3 patches of 8 m, horizontal_scale 0.05, vertical_scale 0.005, amplitude [0, 0.02] m, seed 7 |
+| 4-pose mixture reset | `reset_pose_mixture`: walk_stand 0.5, face_down 0.125, face_up 0.125, left_side 0.125, right_side 0.125 (quaternions from Replica `set_random_prone_orientation`; fallen joint offsets taken from the PET-115 fallen scene; `reset_root_state`, `reset_joints` and `robot_xy_range` removed as required by the platform) |
+| Recovery rewards | `orientation_progress` (w 5), `height_progress` (w 10), `upward_velocity` (w 1), `state_condition_penalty` (w -1), `recovery_success_bonus` (w 20), plus the existing walking rewards |
+| Push | `push_root_velocity` x, y +-0.5 m/s every 2 to 4 s (cap 3, rate 0.25/s), `event_param_curriculum` velocity_scale 0.2 to 1.0 over 300 iterations |
+| Teacher input transform | `teacher_input_transforms`: zero `velocity_commands` for `recovery_teacher` when projected_gravity z > -0.82 (pre_norm) |
+| Rule gating | walk_teacher when projected_gravity z <= -0.82, recovery_teacher otherwise |
+| Balancing and optimizer | AlgorithmProfile `distillation_orw63_p1b`: `sample_balancing` `balanced_oversample` (min 64, max ratio 10), `expert_weights` 1.0 each, `distill_optimizer` decoupled Adam lr 1e-3, cosine to 1e-4 |
+| Warm start from frozen teacher | NOT used, see findings |
+
+Runs (experiment `exp_01MANSYFSZR4YBJ522JBY7QTGV` short, `exp_01MANT5SAXKYHKVDMJQXCXW56S` medium; both `num_envs=2048`, `num_steps_per_env` 24, seed 42, mjlab_warp, smoke gate passed first):
+
+| Metric | Short run `run_01MANT1XM7DM1Z9ZD075PA0YTN` (20 iterations) | Medium run `run_01MANT6HSWPGBHYPF677MHHKJK` (300 iterations) |
+| --- | --- | --- |
+| Finite scalar metrics | all finite, 20/20 | all finite, 300/300 |
+| Throughput (env steps/s) | mean 13,939 (min 13,602, max 15,461) | mean 11,888 (min 7,887, max 15,148) |
+| Time per control step of 2048 envs | 147 ms | 172 ms |
+| Heightfield at 2048 envs | fits | fits |
+| Peak GPU memory (whole board) | not sampled | 5,638 MiB of 8,188 (about 2.3 GiB of this was held by other processes before the run) |
+| Wall time | about 70 s | about 25 min |
+| bc_loss first 2 / last 2 iterations (short), first 30 / last 30 (medium) | 0.440 to 0.292 | 0.372 to 0.981 (min 0.194) |
+| walk_teacher BC loss | 0.417 to 0.381 | 0.423 to 1.066 |
+| recovery_teacher BC loss | 0.476 to 0.280 | 0.369 to 0.883 |
+| Expert coverage (walk / recovery) | 0.22 / 0.78 to 0.01 / 0.99 | 0.02 / 0.98 to 0.91 / 0.09 |
+| ppo_lr vs distill_lr | ppo_lr 4e-5 to 1.0e-3 (adaptive), distill_lr 1.0e-3 to 1.06e-4 (cosine) | ppo_lr 1e-5 to 3e-4 (adaptive), distill_lr 1.0e-3 to 1.0e-4 (cosine) |
+| Episode length (mean) | 17 to 446 | 348 to 1000 (cap) |
+
+Evidence of decoupling: in the medium run `ppo_lr` fell to 1e-5 while `distill_lr` followed its own cosine schedule from 1e-3 to 1e-4. Teacher source and workspace weight SHA-256 are identical before and after the run (lineage `teacher_weight_sha256`: walk `b7f169f5...9dff`, recovery `b6a65e52...db44`).
+
+Interpretation: both experts supply non-zero supervision throughout (the rare branch is the recovery expert early and the walking expert in the first iterations; coverage of each stays above 0.5% in every iteration). The per-expert BC loss falls early (medium run: recovery 0.55 to about 0.17 and overall 0.445 to 0.21 by iteration 80), but it is not monotonic. As the student learns to survive 1000-step episodes, the state distribution shifts toward upright states judged by the walking expert, and BC loss rises again (0.98 over the last 30 iterations). No tuning was done to change this. AC3 is therefore PARTIAL: throughput, finiteness, 2048-env heightfield fit and non-zero coverage are met, while a sustained per-expert BC loss decrease over the 300-iteration horizon is not.
+
+Not measured: maximum stable num_envs above 2048 (2048 with heightfield fits, so the fallback measurement was not required); flat-only 2048-env throughput.
 ## 5. AC4 evaluation matrix: PENDING
 ## 6. AC5 deployment export and preflight: PENDING
 ## 7. Platform findings: PENDING
