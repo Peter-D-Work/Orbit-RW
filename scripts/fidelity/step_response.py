@@ -97,6 +97,8 @@ def build_model(xml_path: str, side: str) -> tuple[mujoco.MjModel, list[str], np
     model = spec.compile()
     model.opt.timestep = DT
     model.opt.gravity[:] = (0.0, 0.0, -9.81)
+    # Both mjlab envs use integrator="implicitfast", pyramidal cone, Newton solver.
+    model.opt.integrator = int(mujoco.mjtIntegrator.mjINT_IMPLICITFAST)
     model.opt.iterations = 10
     model.opt.ls_iterations = 20
     return model, names, np.array([HOME[n] for n in names], dtype=np.float64)
@@ -151,6 +153,7 @@ def simulate(
     total_steps = pre_roll_steps + post_steps
 
     q_hist = np.zeros((total_steps, n))
+    dq_hist = np.zeros((total_steps, n))
     tau_hist = np.zeros((total_steps, n))
     fl_hist = np.zeros((total_steps, n))
     t_hist = np.zeros(total_steps)
@@ -191,6 +194,7 @@ def simulate(
             torque = act.torque(q, dq, delayed)
             fl_hist[k] = ORBIT_XML_FRICTIONLOSS
         q_hist[k] = q
+        dq_hist[k] = dq
         tau_hist[k] = torque
         t_hist[k] = k * DT
         data.qfrc_applied[:] = 0.0
@@ -201,6 +205,7 @@ def simulate(
     return {
         "names": names,
         "q": q_hist,
+        "dq": dq_hist,
         "tau": tau_hist,
         "frictionloss": fl_hist,
         "t": t_hist,
@@ -213,6 +218,7 @@ def metrics_for_joint(sim: dict, j: int, step_index: int) -> dict:
     names = sim["names"]
     delta = sim["delta"]
     q = sim["q"][:, j]
+    dq = sim["dq"][:, j]
     tau = sim["tau"][:, j]
     fl = sim["frictionloss"][:, j]
     t = sim["t"]
@@ -220,6 +226,7 @@ def metrics_for_joint(sim: dict, j: int, step_index: int) -> dict:
     target = q0 + delta
     post = slice(step_index, None)
     qp = q[post]
+    dqp = dq[post]
     tp = tau[post]
     tt = t[post] - t[step_index]
     moved = np.abs(qp - q0) > 1e-5
@@ -256,6 +263,8 @@ def metrics_for_joint(sim: dict, j: int, step_index: int) -> dict:
         "achieved_delta_rad": round(achieved, 5),
         "sse_vs_command_rad": round(sse, 5),
         "first_motion_s": None if not math.isfinite(first_motion) else round(first_motion, 4),
+        "peak_velocity_rad_s": round(float(np.max(np.abs(dqp))), 4),
+        "final_velocity_rad_s": round(float(dqp[-1]), 5),
         "peak_torque_nm": round(float(np.max(np.abs(tp))), 4),
         "final_torque_nm": round(float(tp[-1]), 4),
         "frictionloss_rest_nm": round(float(fl[step_index]), 5),
@@ -307,8 +316,8 @@ def main() -> int:
             sim_r4 = simulate(args.model_xml, params, side="replica", delay=4, step_joints=step_joints, post_steps=horizon)
             sim_o1 = simulate(args.model_xml, params, side="orbit", delay=1, step_joints=step_joints, post_steps=horizon)
             # Isolate the step response: subtract the all-HOME trajectory (gravity sag / settling).
-            sim_r4 = dict(sim_r4, q=sim_r4["q"] - base_r["q"])
-            sim_o1 = dict(sim_o1, q=sim_o1["q"] - base_o["q"])
+            sim_r4 = dict(sim_r4, q=sim_r4["q"] - base_r["q"], dq=sim_r4["dq"] - base_r["dq"])
+            sim_o1 = dict(sim_o1, q=sim_o1["q"] - base_o["q"], dq=sim_o1["dq"] - base_o["dq"])
             si = sim_r4["step_index"]
             if mode == "single_joint":
                 j = JOINT_ORDER.index(case)
