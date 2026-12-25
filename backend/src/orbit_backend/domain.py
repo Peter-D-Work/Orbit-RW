@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_serializer
 
 from orbit_backend.ids import id_pattern, new_id
 from orbit_backend.storage.paths import validate_relative_path
@@ -59,7 +59,7 @@ RunStatus = Literal[
     "failed",
     "interrupted",
 ]
-EvaluationStatus = Literal["running", "completed", "failed"]
+EvaluationStatus = Literal["running", "completed", "failed", "interrupted"]
 # Derived display states for named policies. Never includes hardware verification.
 PolicyLifecycleStatus = Literal["unevaluated", "evaluated", "sim_accepted", "exported"]
 CompatibilityStatus = Literal["compatible", "incompatible", "unknown"]
@@ -283,9 +283,28 @@ class SimulationBackend(DomainModel):
 
 
 class AlgorithmProfile(DomainModel):
+    """Immutable algorithm configuration; a change creates a new versioned profile.
+
+    Metadata fields added in ORW-68 are optional and omitted from serialized JSON
+    when unset, so legacy/seeded profiles serialize exactly as before.
+    """
+
     id: AlgorithmId
     algorithm: str
     hyperparameters: dict[str, Any]
+    version: int | None = Field(default=None, ge=1)
+    parent_profile_id: AlgorithmId | None = None
+    content_sha256: Sha256 | None = None
+    created_at: datetime | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_optional_sections(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict):
+            for key in ("version", "parent_profile_id", "content_sha256", "created_at"):
+                if data.get(key) is None:
+                    data.pop(key, None)
+        return data
 
 
 class ExperimentSpec(DomainModel):
@@ -379,6 +398,7 @@ class Evaluation(DomainModel):
     checkpoint_id: CheckpointId | None = None
     policy_artifact_id: PolicyArtifactId | None = None
     protocol_id: EvaluationProtocolId | None = None
+    resumed_from_evaluation_id: EvaluationId | None = None
     num_episodes: int = Field(ge=1)
     seed: int
     status: EvaluationStatus

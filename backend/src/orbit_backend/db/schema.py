@@ -166,6 +166,10 @@ algorithm_profiles = Table(
     Column("id", String(64), primary_key=True),
     Column("algorithm", String(32), nullable=False),
     Column("hyperparameters", JSON, nullable=False),
+    Column("version", Integer, nullable=True),
+    Column("parent_profile_id", String(64), nullable=True),
+    Column("content_sha256", String(64), nullable=True),
+    Column("created_at", DateTime, nullable=True),
 )
 
 experiment_specs = Table(
@@ -240,6 +244,7 @@ evaluations = Table(
     Column("checkpoint_id", ID, ForeignKey("checkpoints.id"), nullable=True),
     Column("policy_artifact_id", ID, ForeignKey("policy_artifacts.id"), nullable=True),
     Column("protocol_id", ID, ForeignKey("evaluation_protocols.id"), nullable=True),
+    Column("resumed_from_evaluation_id", ID, nullable=True),
     Column("num_episodes", Integer, nullable=False),
     Column("seed", Integer, nullable=False),
     Column("status", String(16), nullable=False),

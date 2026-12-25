@@ -29,6 +29,11 @@ _ALLOWED_ALGORITHM_TOP_KEYS: frozenset[str] = frozenset(
         "id",
         "algorithm",
         "hyperparameters",
+        # Optional ORW-68 profile metadata; ignored for execution.
+        "version",
+        "parent_profile_id",
+        "content_sha256",
+        "created_at",
     }
 )
 

@@ -96,6 +96,16 @@ def build_parser() -> argparse.ArgumentParser:
     # 9. list_algorithm_profiles
     sub.add_parser("list-algorithm-profiles", aliases=["list_algorithm_profiles"])
 
+    p = sub.add_parser("get-algorithm-profile", aliases=["get_algorithm_profile"])
+    p.add_argument("--profile-id", required=True)
+
+    p = sub.add_parser("create-algorithm-profile", aliases=["create_algorithm_profile"])
+    p.add_argument(
+        "--payload-json",
+        required=True,
+        help="JSON object or @file.json: {id?, algorithm, hyperparameters, parent_profile_id?, dry_run?}",
+    )
+
     # 9. create_experiment
     p = sub.add_parser("create-experiment", aliases=["create_experiment"])
     p.add_argument("--project-id", required=True)
@@ -181,6 +191,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("get-evaluation", aliases=["get_evaluation"])
     p.add_argument("--evaluation-id", required=True)
+
+    p = sub.add_parser("resume-evaluation", aliases=["resume_evaluation"])
+    p.add_argument("--evaluation-id", required=True)
+    p.add_argument("--cpu", action="store_true")
 
     p = sub.add_parser("compare-protocol-regression", aliases=["compare_protocol_regression"])
     p.add_argument("--protocol-id", required=True)
@@ -284,6 +298,17 @@ def dispatch(args: argparse.Namespace, client: OrbitApiClient) -> Any:
         )
     if cmd == "list-algorithm-profiles":
         return client.list_algorithm_profiles()
+    if cmd == "get-algorithm-profile":
+        return client.get_algorithm_profile(profile_id=args.profile_id)
+    if cmd == "create-algorithm-profile":
+        payload = dict(_load_json_arg(args.payload_json))
+        return client.create_algorithm_profile(
+            algorithm=str(payload.get("algorithm") or ""),
+            hyperparameters=dict(payload.get("hyperparameters") or {}),
+            profile_id=payload.get("id"),
+            parent_profile_id=payload.get("parent_profile_id"),
+            dry_run=bool(payload.get("dry_run", False)),
+        )
     if cmd == "create-experiment":
         return client.create_experiment(
             project_id=args.project_id,
@@ -355,6 +380,11 @@ def dispatch(args: argparse.Namespace, client: OrbitApiClient) -> Any:
         )
     if cmd == "get-evaluation":
         return client.get_evaluation(evaluation_id=args.evaluation_id)
+    if cmd == "resume-evaluation":
+        return client.resume_evaluation(
+            evaluation_id=args.evaluation_id,
+            prefer_gpu=not bool(args.cpu),
+        )
     if cmd == "compare-protocol-regression":
         return client.compare_protocol_regression(
             protocol_id=args.protocol_id,

@@ -285,6 +285,29 @@ class OrbitApiClient:
     def list_algorithm_profiles(self) -> dict[str, Any]:
         return self._request("GET", "/api/v1/algorithm-profiles")
 
+    def get_algorithm_profile(self, *, profile_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/api/v1/algorithm-profiles/{profile_id}")
+
+    def create_algorithm_profile(
+        self,
+        *,
+        algorithm: str,
+        hyperparameters: dict[str, Any],
+        profile_id: str | None = None,
+        parent_profile_id: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "algorithm": algorithm,
+            "hyperparameters": hyperparameters,
+            "dry_run": dry_run,
+        }
+        if profile_id is not None:
+            body["id"] = profile_id
+        if parent_profile_id is not None:
+            body["parent_profile_id"] = parent_profile_id
+        return self._request("POST", "/api/v1/algorithm-profiles", json_body=body)
+
     def create_experiment(
         self,
         *,
@@ -404,6 +427,18 @@ class OrbitApiClient:
 
     def get_evaluation(self, *, evaluation_id: str) -> dict[str, Any]:
         return self._request("GET", f"/api/v1/evaluations/{evaluation_id}")
+
+    def resume_evaluation(
+        self,
+        *,
+        evaluation_id: str,
+        prefer_gpu: bool = True,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/api/v1/evaluations/{evaluation_id}/resume",
+            json_body={"prefer_gpu": prefer_gpu},
+        )
 
     def compare_protocol_regression(
         self,

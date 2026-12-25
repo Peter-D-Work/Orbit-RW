@@ -66,3 +66,18 @@ class InvalidApprovalToken(TrainingError):
 class TrainingConfigError(TrainingError):
     code = "TRAINING_CONFIG"
     http_status = 400
+
+
+class AlgorithmProfileNotFound(TrainingError):
+    code = "ALGORITHM_PROFILE_NOT_FOUND"
+    http_status = 404
+
+
+class AlgorithmProfileInvalid(TrainingError):
+    code = "ALGORITHM_PROFILE_INVALID"
+    http_status = 400
+
+
+class AlgorithmProfileConflict(TrainingError):
+    code = "ALGORITHM_PROFILE_CONFLICT"
+    http_status = 409

@@ -159,6 +159,41 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "list_algorithm_profiles",
+        "description": "[Read] List seeded and user-created AlgorithmProfiles with the algorithm registry.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_algorithm_profile",
+        "description": "[Read] Read one AlgorithmProfile including version, lineage and content hash.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"profile_id": {"type": "string"}},
+            "required": ["profile_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "create_algorithm_profile",
+        "description": "[Write (dry_run supported)] Validate and create an immutable, content-hashed AlgorithmProfile; use parent_profile_id to create a new version.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "algorithm": {"type": "string"},
+                "hyperparameters": {"type": "object"},
+                "id": {"type": "string"},
+                "parent_profile_id": {"type": "string"},
+                "dry_run": {"type": "boolean", "default": False},
+            },
+            "required": ["algorithm", "hyperparameters"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "create_experiment",
         "description": "[Write] Create an ExperimentSpec binding ModelRevision, TaskRevision, Algorithm, and Backend.",
         "inputSchema": {
@@ -356,6 +391,19 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "resume_evaluation",
+        "description": "[Compute] Resume an unfinished protocol evaluation, reusing completed (scene, seed) cells.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "evaluation_id": {"type": "string"},
+                "prefer_gpu": {"type": "boolean", "default": True},
+            },
+            "required": ["evaluation_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "compare_protocol_regression",
         "description": "[Read] Compare two protocol evaluations and mark metrics that exceed regression thresholds.",
         "inputSchema": {
@@ -472,6 +520,8 @@ class McpServer:
             payload = dict(args.get("payload") or {})
             payload.pop("confirm_external", None)
             args["payload"] = payload
+        if name == "create_algorithm_profile" and "id" in args:
+            args["profile_id"] = args.pop("id")
         method = getattr(self._client, name)
         return method(**args)
 
