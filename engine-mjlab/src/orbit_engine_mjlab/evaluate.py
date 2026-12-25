@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import sys
 import time
@@ -108,6 +109,20 @@ def _overlay_scene(
     return copied
 
 
+SUMMARY_META_KEYS = (
+    "steps",
+    "episodes",
+    "mean_reward",
+    "terminated_episodes",
+    "device",
+    "mujoco_gl",
+    "policy_id",
+    "observation_contract",
+    "observation_dim",
+    "observation_group",
+)
+
+
 def protocol_cell_key(seed: int, scene_id: str) -> str:
     digest = hashlib.sha1(scene_id.encode("utf-8")).hexdigest()[:12]
     return f"{seed}_{digest}"
@@ -121,29 +136,35 @@ def _load_completed_cell(
     scene_id: str,
     metric_ids: list[str],
     protocol_content_sha256: str,
-) -> dict[str, Any] | None:
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     path = cells_dir / f"{cell_key}.json"
     if not path.is_file():
-        return None
+        return None, {}
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return None
+        return None, {}
     if not isinstance(payload, dict) or payload.get("status") != "completed":
-        return None
+        return None, {}
     if payload.get("seed") != seed or payload.get("scene_id") != scene_id:
-        return None
+        return None, {}
     stored_hash = payload.get("protocol_content_sha256")
     if protocol_content_sha256 and stored_hash and stored_hash != protocol_content_sha256:
-        return None
+        return None, {}
     metrics = payload.get("metrics")
     if not isinstance(metrics, dict):
-        return None
+        return None, {}
     for metric_id in metric_ids:
         value = metrics.get(metric_id)
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return None
-    return {"seed": seed, "scene_id": scene_id, "metrics": dict(metrics)}
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+        ):
+            return None, {}
+    summary_meta = payload.get("summary_meta")
+    meta = dict(summary_meta) if isinstance(summary_meta, dict) else {}
+    return {"seed": seed, "scene_id": scene_id, "metrics": dict(metrics)}, meta
 
 
 def _persist_completed_cell(
@@ -152,6 +173,7 @@ def _persist_completed_cell(
     cell_key: str,
     cell: dict[str, Any],
     protocol_content_sha256: str,
+    summary_meta: dict[str, Any],
 ) -> None:
     payload: dict[str, Any] = {
         "status": "completed",
@@ -161,6 +183,10 @@ def _persist_completed_cell(
     }
     if protocol_content_sha256:
         payload["protocol_content_sha256"] = protocol_content_sha256
+    if summary_meta:
+        payload["summary_meta"] = {
+            key: value for key, value in summary_meta.items() if value is not None
+        }
     _atomic_write_json(cells_dir / f"{cell_key}.json", payload)
 
 
@@ -393,7 +419,7 @@ def _run_protocol_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_di
             scene = dict(scene_item.get("scene") or {})
             inherit_task_scene = bool(scene_item.get("inherit_task_scene"))
             cell_key = protocol_cell_key(seed, scene_id)
-            completed = _load_completed_cell(
+            completed, summary_meta = _load_completed_cell(
                 cells_dir,
                 cell_key=cell_key,
                 seed=seed,
@@ -402,6 +428,8 @@ def _run_protocol_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_di
                 protocol_content_sha256=protocol_content_sha256,
             )
             if completed is not None:
+                if not last_summary and summary_meta:
+                    last_summary = summary_meta
                 cells.append(completed)
                 reused_cells += 1
                 continue
@@ -434,6 +462,7 @@ def _run_protocol_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_di
                 cell_key=cell_key,
                 cell=cell,
                 protocol_content_sha256=protocol_content_sha256,
+                summary_meta={key: last_summary.get(key) for key in SUMMARY_META_KEYS},
             )
             cells.append(cell)
             computed_cells += 1

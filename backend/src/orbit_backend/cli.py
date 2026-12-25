@@ -303,8 +303,8 @@ def dispatch(args: argparse.Namespace, client: OrbitApiClient) -> Any:
     if cmd == "create-algorithm-profile":
         payload = dict(_load_json_arg(args.payload_json))
         return client.create_algorithm_profile(
-            algorithm=str(payload.get("algorithm") or ""),
-            hyperparameters=dict(payload.get("hyperparameters") or {}),
+            algorithm=payload.get("algorithm"),
+            hyperparameters=payload.get("hyperparameters"),
             profile_id=payload.get("id"),
             parent_profile_id=payload.get("parent_profile_id"),
             dry_run=bool(payload.get("dry_run", False)),

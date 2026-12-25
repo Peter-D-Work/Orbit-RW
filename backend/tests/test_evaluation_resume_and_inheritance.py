@@ -174,6 +174,22 @@ def test_protocol_scene_inheritance_and_omission_validation(client) -> None:  # 
     assert "actuator_models" not in cleared.json()["scenes"][0]["scene"]
     assert "inherit_task_scene" not in cleared.json()["scenes"][0]
 
+    top_level = client.post(
+        f"/api/v1/projects/{ids['project_id']}/evaluation-protocols",
+        json=_protocol_body(
+            ids,
+            name="top-level-inherit",
+            inherit_task_scene=True,
+            scenes=[{"scene_id": "top", "scene": {"robot_init": {"position": {"y": 0.2}}}}],
+        ),
+    )
+    assert top_level.status_code == 201, top_level.text
+    top_entry = top_level.json()["scenes"][0]
+    assert top_entry["inherit_task_scene"] is True
+    assert top_entry["scene"]["actuator_models"][0]["name"] == "hip_servo"
+    assert top_entry["scene"]["robot_init"]["position"]["y"] == 0.2
+    assert top_entry["scene"]["robot_init"]["position"]["z"] == 0.42
+
     invalid_flag = client.post(
         f"/api/v1/projects/{ids['project_id']}/evaluation-protocols",
         json=_protocol_body(

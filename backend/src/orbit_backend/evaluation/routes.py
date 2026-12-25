@@ -48,6 +48,7 @@ class EvaluationProtocolCreateIn(BaseModel):
     metrics: list[dict[str, Any]]
     regression_thresholds: dict[str, float]
     pass_criteria: list[dict[str, Any]] | None = None
+    inherit_task_scene: bool = False
 
 
 class ProtocolEvaluationCreateIn(BaseModel):

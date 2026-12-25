@@ -135,6 +135,9 @@ def test_resume_with_all_cells_done_restores_trajectory_without_recomputing(
     assert calls == []
     assert result["resumed"] == {"reused_cells": 4, "computed_cells": 0}
     assert (smoke.output_dir / "trajectory.npz").is_file()
+    summary = json.loads((smoke.output_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["mean_reward"] == pytest.approx(1.0)
+    assert summary["steps"] == 2
 
 
 def test_stale_cell_from_other_protocol_hash_is_recomputed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -366,11 +366,11 @@ class EvaluationOrchestrator:
                 )
                 Repository(session, Artifact).add(forensics_art)
             metrics = {
-                "mean_reward": float(summary.get("mean_reward", 0.0)),
-                "steps": float(summary.get("steps", 0)),
-                "episodes": float(summary.get("episodes", meta.get("num_episodes", 1))),
+                "mean_reward": float(summary.get("mean_reward") or 0.0),
+                "steps": float(summary.get("steps") or 0),
+                "episodes": float(summary.get("episodes") or meta.get("num_episodes", 1)),
             }
-            if "terminated_episodes" in summary:
+            if summary.get("terminated_episodes") is not None:
                 metrics["terminated_episodes"] = float(summary["terminated_episodes"])
             if protocol_result:
                 resumed_from = meta.get("resumed_from_evaluation_id")

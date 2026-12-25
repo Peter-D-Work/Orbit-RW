@@ -222,6 +222,11 @@ def validate_protocol_payload(
     seeds = [_as_int(item, field="seeds[]") for item in seeds_raw]
 
     task_scene = scene_to_hash_dict(TaskScene.model_validate(task.scene))
+    protocol_inherit = payload.get("inherit_task_scene", False)
+    if protocol_inherit is None:
+        protocol_inherit = False
+    if not isinstance(protocol_inherit, bool):
+        raise EvaluationConfigError("inherit_task_scene must be a boolean")
     scenes_raw = payload.get("scenes")
     if not isinstance(scenes_raw, list) or not scenes_raw:
         raise EvaluationConfigError("scenes must contain at least one scene")
@@ -236,7 +241,7 @@ def validate_protocol_payload(
         if scene_id in seen_scene_ids:
             raise EvaluationConfigError(f"duplicate scene_id: {scene_id}")
         seen_scene_ids.add(scene_id)
-        inherit_raw = item.get("inherit_task_scene", False)
+        inherit_raw = item.get("inherit_task_scene", protocol_inherit)
         if not isinstance(inherit_raw, bool):
             raise EvaluationConfigError("inherit_task_scene must be a boolean")
         parsed_scene = _validate_protocol_scene(
