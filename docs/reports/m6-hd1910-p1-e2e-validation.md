@@ -1,6 +1,6 @@
-# ORW-63 (PET-154): HD1910 P1 end-to-end validation on ORBIT M6 (WIP)
+# ORW-63 (PET-154): HD1910 P1 end-to-end validation on ORBIT M6
 
-Status: work in progress. This report is committed progressively; sections marked PENDING have no measured evidence yet.
+Status: complete as measured. AC2, AC3 and AC4 are PARTIAL and AC5 is PASS (local contract preflight only); see the status table.
 
 - Branch: `docs/orw-63-m6-hd1910-e2e-validation`, based on `origin/main` 1833f91
 - Workspace: `/home/taeja/orbit-workspace` (Alembic revision 0009 before and after; already at head, no upgrade needed). Backup: `/home/taeja/orbit-workspace.bak-orw63-20261225-102945`
@@ -27,9 +27,19 @@ Mapping to the ORBIT `parametric_servo` (linearised around the unsaturated regio
 | delay_steps | 0 to 2 tried | Replica delay [3, 6] is in physics steps (5 ms); control period is 20 ms, so about 1 control step |
 | backlash half_gap_rad | 0.017453 | Replica backlash hinges, 1 degree (robot_allcollisions_backlash.xml) |
 
-## 2. Fidelity gaps
+## 2. Fidelity gaps (Replica BAM actuator vs ORBIT declarative model)
 
-PENDING (to be filled: Stribeck and load-dependent friction not representable, `q_target_smooth` goal limiter (max_velocity 100) not represented, voltage sag model differs (previous-step total torque vs per-joint current), vin sampled per environment at startup in Replica vs per reset in ORBIT, per-joint ankle +-70 deg and head_roll +-20 deg clips).
+ORBIT cannot represent these Replica terms. No values were invented for them.
+
+- Stribeck friction, load-dependent (directional, quadratic) gearbox friction and the friction budget written into MuJoCo `dof_frictionloss` each step (`friction_base`, `friction_stribeck`, `load_friction_*`, `dtheta_stribeck`, `alpha` in `1910_m6.json`). Only constant Coulomb (`friction_base` 0.0158) and viscous (0.00031) friction are used.
+- The firmware goal limiter `q_target_smooth` clamped by `max_velocity` 100 rad/s (`bam/feetech/actuator.py`, `actuator/feetech_bam.py`) and the `q_offset` encoder bias. Not represented.
+- The affine duty law with clamp at max_pwm 0.97 was linearised into a stiffness and damping pair plus a voltage-dependent effort limit. The saturation shape differs.
+- Voltage sag: Replica subtracts `vin_drop_gain * sum(|previous torque|)` over all joints from a per-environment voltage, with `vin_min` 7.0 V, and samples `vin_range_v` [7.4, 8.0] once at start-up. ORBIT uses a per-joint series resistance (0.0624 ohm, derived from vin_drop_gain 0.1 * kt, the midpoint of Replica's (0, 0.2)) and samples voltage per reset through `actuator_dynamics_randomize`. The `vin_min` floor has no ORBIT counterpart.
+- Delay: Replica uses 3 to 6 simulation steps of 5 ms (`delay_min_lag` / `delay_max_lag`, ORBIT-side interpretation: 15 to 30 ms, about 1 control step of 20 ms). ORBIT delays whole control steps, so 1 to 2 steps (20 to 40 ms) was used. This is a judgment, backed only by the AC2 sweep.
+- Backlash: Replica adds unactuated hinge joints with 1 degree of play and feeds the firmware loop with the encoder reading through the backlash. ORBIT uses a deadband and hysteresis stage on the position command (`half_gap_rad`), with no encoder-through-backlash feedback.
+- Runtime action scale and target clamps: Replica `HardwareAlignedJointPositionActionCfg` scales runtime actions by a per-episode factor in (0.88, 1.02) and clamps targets for ankles (+-70 degrees) and head_roll (+-20 degrees). ORBIT `action_scale_randomize` and the `clip` parameter cover this; the numbers were taken from the Replica source and are applied only in task r6.
+- Joint damping and frictionloss from the MJCF stay active under `parametric_servo` (see findings), so model r2 sets joint damping to 0. The MJCF `frictionloss` (0.1 in the `microduck` default class, 0.0048 in `chosen_actuator`) was not changed.
+
 
 ## 3. AC2 physics fix (local CUDA): PARTIAL
 
@@ -128,5 +138,21 @@ The manifest registers these under `deployment_extensions` (adapter id `hd1910-l
 
 Negative case `xprt_01MANXT803BYR7CADXB3BRVJDN`: same checkpoint, adapter `hd1910_preflight_wrong_dim`, which points at a COPY of the contract in the workspace with `policy_action.dim` changed to 13 (`deployment_adapters/negative/hardware_contract_wrong_dim_copy.json`; the Replica file was not touched). Result: status failed, `EXPORT_ADAPTER_PREFLIGHT_FAILED`, failing check `action_dim: manifest 14 vs contract 13`. No `policy.onnx`, `manifest.json`, `bundle.zip` or deployment file was published for this export id (only a scratch `work/` directory remains), and no artifact ids were registered. The export fails closed.
 
-## 7. Platform findings: PENDING
-## 8. Pending manual acceptance: PENDING
+## 7. Platform findings (not fixed; no core edits)
+
+1. **Warm start from a frozen teacher is impossible for this teacher/student pair.** `warm_start_teacher_artifact_id` requires the teacher observation dimension to equal the student's (`backend/src/orbit_backend/training/distillation.py` about L520 to L545, error `WARM_START_TEACHER_INCOMPATIBLE`) and the same actor network. The walking teacher is 61-D and the student 51-D. Reproduction: create an experiment on task r6 with model r2 and start a smoke run with `warm_start_teacher_artifact_id` set to `par_01MANHASPQY52BFZAQZW4E04XS` (run `run_01MANSVAFJMNS0802MHQR4KWNK`, failed at preflight with "teacher observation dimension 61 does not match student observation dimension 51"). AC3 therefore ran without warm start. Each AC3 element except this one was exercised.
+2. **No REST route, CLI command or MCP tool creates an `AlgorithmProfile`.** The `distillation_orw63_p1b` profile (decoupled optimizer, `balanced_oversample`, actor/critic dims) was inserted through the backend `Repository` layer (`mk_profile.py` in the workspace log directory). This deviates from the supported-interfaces-only rule and is labelled as such. A first profile `distillation_orw63_p1` lacked `actor_hidden_dims` and was not used for training.
+3. **`parametric_servo` keeps the MJCF joint damping and frictionloss** (mjlab `create_motor_actuator` leaves XML values when None is passed). This double-counts damping against a BAM-style calibration. Workaround: model revision r2 sets joint damping to 0 (measured effect not isolated; see AC2).
+4. **Protocol evaluations are not resumable.** After a server death or restart the evaluation row stays `running` or is marked `failed` and must rerun from scratch (three AC2 runs and one AC4 run were lost this way).
+5. **An evaluation scene replaces the task scene entirely.** To select the baseline `XmlActuatorCfg` the scene simply omits `actuator_models`; to use calibrated actuators every protocol scene must restate them.
+6. **A formal training run requires a completed smoke run for the same experiment** (`SMOKE_GATE`), so every long run needs its own experiment plus a smoke run first (documented behavior; noted for planning).
+7. **Environment: WSL crashed under memory pressure** (kernel swap read errors). WSL was restarted with 9.7 GiB RAM and 8 GiB swap. Peak whole-system RAM during the AC4 teacher evaluation was about 6.1 GiB (15 s sampling); the 2048-env medium run peaked at 5.6 GiB GPU memory board-wide. Jobs were then run one at a time.
+
+## 8. Pending manual acceptance
+
+- On-robot (radxa board) and robotd preflight against real hardware: not performed. The adapter here is a local contract check only.
+- AC2 is PARTIAL: calibrated survival 0.375 to 0.50 vs 0.25 baseline, within seed noise; the walking teacher is not clearly recovered.
+- AC3 is PARTIAL: no frozen-teacher warm start (finding 1), per-expert BC loss falls early but rises over the 300-iteration horizon, and the `AlgorithmProfile` was written through the repository layer (finding 2).
+- AC4 is PARTIAL: the matrix, cells, aggregates and forensics are complete, but the student survives in no scene (0.00).
+- The exported student is not suitable for deployment. The export loop itself (ONNX consistency, manifest, hashes, adapter preflight, fail-closed negative case) is proven.
+- Decision for the user: open bug or feature issues for findings 1 to 4 if wanted.
