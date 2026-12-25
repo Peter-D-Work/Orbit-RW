@@ -216,11 +216,13 @@ def test_teacher_normalization_uses_artifact_stats_and_rejects_invalid_dimension
         resolve_teacher_normalization({"mode": "independent", "mean": [0.1], "std": [1.0, 1.0]})
     assert excinfo.value.code == "OBS_MAPPING_INCOMPATIBLE"
     for bad_eps in (-0.01, float("nan"), float("inf"), True):
-        with pytest.raises(SpecRejected) as eps_exc:
-            resolve_teacher_normalization(
-                {"mode": "independent", "mean": [0.1], "std": [1.0], "eps": bad_eps}
-            )
-        assert eps_exc.value.code == "OBS_MAPPING_INCOMPATIBLE"
+        for payload in (
+            {"mode": "independent", "mean": [0.1], "std": [1.0], "eps": bad_eps},
+            {"mode": "none", "eps": bad_eps},
+        ):
+            with pytest.raises(SpecRejected) as eps_exc:
+                resolve_teacher_normalization(payload)
+            assert eps_exc.value.code == "OBS_MAPPING_INCOMPATIBLE"
 
 
 def test_apply_teacher_normalization_eps_denominator() -> None:

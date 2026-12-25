@@ -480,6 +480,23 @@ def resolve_teacher_normalization(
     match a reference implementation such as Replica's ``/ (std + 0.01)``.
     """
     stats = dict(normalization or {})
+    raw_eps = stats.get("eps")
+    if raw_eps is None:
+        eps = 0.0
+    else:
+        if isinstance(raw_eps, bool) or not isinstance(raw_eps, (int, float)) or not _is_finite_real(raw_eps):
+            raise SpecRejected(
+                "OBS_MAPPING_INCOMPATIBLE",
+                "teacher normalization eps must be a finite number >= 0",
+                "normalization.eps",
+            )
+        eps = float(raw_eps)
+        if eps < 0.0:
+            raise SpecRejected(
+                "OBS_MAPPING_INCOMPATIBLE",
+                "teacher normalization eps must be a finite number >= 0",
+                "normalization.eps",
+            )
     mode = str(stats.get("mode") or "none")
     if mode == "none":
         return None
@@ -511,23 +528,6 @@ def resolve_teacher_normalization(
                     "teacher normalization std must be positive",
                     f"normalization.std[{index}]",
                 )
-    raw_eps = stats.get("eps")
-    if raw_eps is None:
-        eps = 0.0
-    else:
-        if isinstance(raw_eps, bool) or not isinstance(raw_eps, (int, float)) or not _is_finite_real(raw_eps):
-            raise SpecRejected(
-                "OBS_MAPPING_INCOMPATIBLE",
-                "teacher normalization eps must be a finite number >= 0",
-                "normalization.eps",
-            )
-        eps = float(raw_eps)
-        if eps < 0.0:
-            raise SpecRejected(
-                "OBS_MAPPING_INCOMPATIBLE",
-                "teacher normalization eps must be a finite number >= 0",
-                "normalization.eps",
-            )
     return TeacherNormalizationStats(
         mean=[float(value) for value in mean],
         std=[float(value) for value in std],
