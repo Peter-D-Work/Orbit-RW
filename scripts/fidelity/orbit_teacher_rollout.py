@@ -14,21 +14,52 @@ task's DR events disabled for a nominal comparison.  Use --actuator-mode xml
 for the task's default XML actuator, --delay-steps N, --keep-dr, or
 --backlash-half-gap-rad to explore variants.
 
-Run with the ORBIT engine venv Python.  Writes only --out.
+Run with the ORBIT engine venv Python.  Writes only --out; --out (and its
+output_dir) is refused if the resolved path lies inside the ORBIT workspace or
+the Replica checkout.
 """
 
 from __future__ import annotations
 
+import os
+import sys
+
+sys.dont_write_bytecode = True
+for _env_name, _env_default in (
+    ("PYTHONDONTWRITEBYTECODE", "1"),
+    ("MPLCONFIGDIR", "/tmp/fidelity/mpl"),
+    ("XDG_CACHE_HOME", "/tmp/fidelity/cache"),
+    ("TORCH_EXTENSIONS_DIR", "/tmp/fidelity/torch_ext"),
+    ("WARP_CACHE_PATH", "/tmp/fidelity/warp_cache"),
+    ("TRITON_CACHE_DIR", "/tmp/fidelity/triton_cache"),
+    ("TMPDIR", "/tmp/fidelity/tmp"),
+):
+    os.environ.setdefault(_env_name, _env_default)
+    if _env_name != "PYTHONDONTWRITEBYTECODE":
+        os.makedirs(os.environ[_env_name], exist_ok=True)
+
 import argparse
 import copy
 import json
-import sys
 from pathlib import Path
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from actuator_models import ORBIT_CALIBRATED  # noqa: E402
+
+FORBIDDEN_WRITE_ROOTS = (
+    Path("/home/taeja/orbit-workspace").resolve(),
+    Path("/home/taeja/microduck-replica").resolve(),
+)
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
 
 
 def _patch_joint_pos_relative(env_cfg) -> int:
@@ -111,6 +142,9 @@ def _prepare_task(
     pos["y"] = 0.0
     pos["z"] = float(z0)
     scene["robot_init"]["position"] = pos
+    # Task r5's scene.randomization is friction_range [0.7, 1.3] (per-env
+    # all-geom friction at reset, translate.scene_friction_randomize) and
+    # robot_xy_range [-0.2, 0.2]; clear both for the pinned nominal comparison.
     scene["randomization"] = {
         "friction_range": None,
         "gravity_z_range": None,
@@ -185,8 +219,17 @@ def main() -> int:
     parser.add_argument("--relative-joint-pos-obs", action="store_true")
     args = parser.parse_args()
 
+    workspace_root = Path(args.workspace_root).resolve()
     out = Path(args.out).resolve()
-    out.parent.mkdir(parents=True, exist_ok=True)
+    output_dir = out.parent
+    forbidden = (*FORBIDDEN_WRITE_ROOTS, workspace_root)
+    for candidate in (out, output_dir):
+        for root in forbidden:
+            if _is_within(candidate, root):
+                raise SystemExit(
+                    f"refusing to write inside a read-only tree: {candidate} is under {root}"
+                )
+    output_dir.mkdir(parents=True, exist_ok=True)
     import torch
 
     from mjlab.envs import ManagerBasedRlEnv
@@ -221,14 +264,14 @@ def main() -> int:
     reset["fall_height"] = float(args.fall_height)
 
     spec = SmokeSpec(
-        workspace_root=Path(args.workspace_root).resolve(),
+        workspace_root=workspace_root,
         compiled_mjcf_path=Path(args.compiled_mjcf).resolve(),
         task_revision=task,
         num_envs=1,
         max_iterations=1,
         seed=args.seed,
         resume_checkpoint=None,
-        output_dir=out.parent,
+        output_dir=output_dir,
         algorithm=None,
         raw={},
         model_assets_dir=Path(args.model_assets_dir).resolve(),
@@ -300,7 +343,7 @@ def main() -> int:
     obs = _sample_observations(env)
     rows = {k: [] for k in ("joint_pos", "joint_vel", "root_pos", "root_quat",
                            "projected_gravity", "twist", "action", "reward", "done")}
-    done_step = None
+    done_step = -1
     with torch.inference_mode():
         for step in range(1, args.steps + 1):
             act = policy(obs)
@@ -325,7 +368,7 @@ def main() -> int:
         "seed": args.seed,
         "steps_requested": args.steps,
         "steps_completed": len(rows["reward"]),
-        "done_step": done_step,
+        "done_step": int(done_step),
         "disable_dr": not args.keep_dr,
         "actuator_mode": args.actuator_mode,
         "delay_steps": args.delay_steps,
@@ -335,10 +378,11 @@ def main() -> int:
         "fall_height": args.fall_height,
         "relative_joint_pos_obs": bool(args.relative_joint_pos_obs),
         "relative_joint_pos_terms_patched": int(patched_obs),
-        "initial": {k: np.asarray(v) for k, v in initial.items()},
         "obs0": obs0,
         "joint_names": list(robot.joint_names),
     }
+    for key, value in initial.items():
+        payload[f"initial_{key}"] = np.asarray(value)
     for k, v in rows.items():
         payload[k] = np.asarray(v)
     np.savez_compressed(out, **payload)

@@ -3,9 +3,11 @@
 
 Run with the Replica training venv Python.  The script imports the Replica
 task package to build the *in-memory* environment config, but never writes to
-the Replica checkout: set PYTHONDONTWRITEBYTECODE=1 and point cache env vars
-at /tmp (see the report for the exact command).  The ``--out`` path must be
-outside /home/taeja/microduck-replica.
+the Replica checkout: it disables bytecode writing (sys.dont_write_bytecode)
+and defaults PYTHONDONTWRITEBYTECODE and the Warp/Torch/matplotlib caches to
+/tmp before importing numpy/torch/mjlab, so a plain rerun cannot write .pyc or
+caches into the Replica tree or its venv.  The ``--out`` path is refused if it
+resolves inside /home/taeja/microduck-replica.
 
 What is recorded per 20 ms control step (matching the ORBIT rollout script):
 root position/quaternion, joint positions/velocities, projected gravity,
@@ -20,14 +22,42 @@ actuator/contact physics.  Use --keep-dr to keep the Replica benchmark DR.
 
 from __future__ import annotations
 
-import argparse
 import os
 import sys
+
+# Safety: this script runs with the Replica venv Python.  Never let imports or
+# caches write into the Replica checkout or its .venv.  Must happen before any
+# third-party import.
+sys.dont_write_bytecode = True
+for _env_name, _env_default in (
+    ("PYTHONDONTWRITEBYTECODE", "1"),
+    ("MPLCONFIGDIR", "/tmp/fidelity/mpl"),
+    ("XDG_CACHE_HOME", "/tmp/fidelity/cache"),
+    ("TORCH_EXTENSIONS_DIR", "/tmp/fidelity/torch_ext"),
+    ("WARP_CACHE_PATH", "/tmp/fidelity/warp_cache"),
+    ("TRITON_CACHE_DIR", "/tmp/fidelity/triton_cache"),
+    ("TMPDIR", "/tmp/fidelity/tmp"),
+):
+    os.environ.setdefault(_env_name, _env_default)
+    if _env_name != "PYTHONDONTWRITEBYTECODE":
+        os.makedirs(os.environ[_env_name], exist_ok=True)
+
+import argparse
 from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
+
+REPLICA_ROOT = Path("/home/taeja/microduck-replica").resolve()
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
 
 
 def _pin_commands(cfg, twist, resample_s: float = 60.0) -> None:
@@ -122,8 +152,8 @@ def main() -> int:
     args = parser.parse_args()
 
     out = Path(args.out).resolve()
-    if str(out).startswith("/home/taeja/microduck-replica"):
-        raise SystemExit("refusing to write inside the Replica checkout")
+    if _is_within(out, REPLICA_ROOT) or _is_within(out, Path(args.replica_training_root)):
+        raise SystemExit(f"refusing to write inside the Replica checkout: {out}")
     out.parent.mkdir(parents=True, exist_ok=True)
 
     train_root = Path(args.replica_training_root).resolve()
@@ -182,7 +212,7 @@ def main() -> int:
         obs0 = np.zeros(0, dtype=np.float32)
     rows = {k: [] for k in ("joint_pos", "joint_vel", "root_pos", "root_quat",
                            "projected_gravity", "twist", "action", "reward", "done")}
-    done_step = None
+    done_step = -1
     with torch.inference_mode():
         for step in range(1, args.steps + 1):
             act = policy(obs)
@@ -207,14 +237,15 @@ def main() -> int:
         "seed": args.seed,
         "steps_requested": args.steps,
         "steps_completed": len(rows["reward"]),
-        "done_step": done_step,
+        "done_step": int(done_step),
         "disable_dr": not args.keep_dr,
         "twist": list(args.twist),
         "z0": args.z0,
-        "initial": {k: np.asarray(v) for k, v in initial.items()},
         "obs0": obs0,
         "joint_names": list(robot.joint_names),
     }
+    for key, value in initial.items():
+        payload[f"initial_{key}"] = np.asarray(value)
     for k, v in rows.items():
         payload[k] = np.asarray(v)
     np.savez_compressed(out, **payload)
