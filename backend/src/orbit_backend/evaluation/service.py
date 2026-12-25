@@ -289,6 +289,8 @@ class EvaluationService:
         policy_artifact_id: str | None = None,
         prefer_gpu: bool = True,
         argv_override: list[str] | None = None,
+        resumed_from_evaluation_id: str | None = None,
+        cells_source_dir: Path | None = None,
     ) -> Evaluation:
         protocol = self.get_protocol(protocol_id)
         target = self.resolve_protocol_target(
@@ -306,6 +308,7 @@ class EvaluationService:
             checkpoint_id=checkpoint_id,
             policy_artifact_id=policy_artifact_id,
             protocol_id=protocol.id,
+            resumed_from_evaluation_id=resumed_from_evaluation_id,
             num_episodes=protocol.num_episodes,
             seed=protocol.seeds[0],
             status="running",
@@ -322,6 +325,8 @@ class EvaluationService:
             / "work"
         )
         output_dir.mkdir(parents=True, exist_ok=True)
+        if cells_source_dir is not None and cells_source_dir.is_dir():
+            shutil.copytree(cells_source_dir, output_dir / "cells", dirs_exist_ok=True)
         weight_local = output_dir / "checkpoint.pt"
         shutil.copy2(weight_path, weight_local)
 
@@ -372,6 +377,8 @@ class EvaluationService:
                 or {}
             )
             spec["network_architecture"] = dict(target.get("network_architecture") or {})
+        if resumed_from_evaluation_id is not None:
+            spec["resumed_from_evaluation_id"] = resumed_from_evaluation_id
         spec_path = output_dir / "eval_spec.json"
         spec_path.write_text(json.dumps(spec, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
 
@@ -400,6 +407,7 @@ class EvaluationService:
                     "checkpoint_id": checkpoint_id,
                     "policy_artifact_id": policy_artifact_id,
                     "protocol_id": protocol.id,
+                    "resumed_from_evaluation_id": resumed_from_evaluation_id,
                     "protocol_content_sha256": protocol.content_sha256,
                     "target": {"kind": target["kind"], "id": target["id"]},
                     "model_revision_id": protocol.model_revision_id,
@@ -427,6 +435,51 @@ class EvaluationService:
         refreshed = Repository(self._session, Evaluation).get(evaluation.id)
         assert refreshed is not None
         return refreshed
+
+    def resume_protocol_evaluation(
+        self,
+        evaluation_id: str,
+        *,
+        prefer_gpu: bool = True,
+        argv_override: list[str] | None = None,
+    ) -> Evaluation:
+        source = self.get_evaluation(evaluation_id)
+        if source.protocol_id is None:
+            raise EvaluationConfigError("only protocol evaluations can be resumed")
+        if source.status == "completed":
+            raise EvaluationConflict(f"evaluation already completed: {evaluation_id}")
+        live = self._orchestrator.get_job(evaluation_id)
+        if live is not None and live.status == "running":
+            raise EvaluationConflict(f"evaluation is still running: {evaluation_id}")
+        for candidate in Repository(self._session, Evaluation).find(
+            resumed_from_evaluation_id=evaluation_id,
+            limit=10_000,
+        ):
+            candidate_live = self._orchestrator.get_job(candidate.id)
+            if candidate.status == "running" or (
+                candidate_live is not None and candidate_live.status == "running"
+            ):
+                raise EvaluationConflict(
+                    f"evaluation {evaluation_id} is already being resumed by {candidate.id}"
+                )
+        protocol = self.get_protocol(source.protocol_id)
+        source_work = (
+            self._settings.artifacts_root
+            / protocol.project_id
+            / "evaluations"
+            / source.id
+            / "work"
+        )
+        cells_source = source_work / "cells"
+        return self.start_protocol_evaluation(
+            protocol_id=protocol.id,
+            checkpoint_id=source.checkpoint_id,
+            policy_artifact_id=source.policy_artifact_id,
+            prefer_gpu=prefer_gpu,
+            argv_override=argv_override,
+            resumed_from_evaluation_id=source.id,
+            cells_source_dir=cells_source if cells_source.is_dir() else None,
+        )
 
     def _target_runtime_context(
         self,

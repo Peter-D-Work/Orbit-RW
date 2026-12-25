@@ -35,7 +35,7 @@
 | **Training** | `get_training_metrics` | `GET /api/v1/runs/{rid}/metrics` | Read | 获取结构化训练曲线、资源读数与日志尾部。 |
 | **Training** | `compare_experiments` | `POST /api/v1/runs/compare` | Read | 对比多组实验的配置 Diff 与关键指标曲线。 |
 | **Eval/Export** | `evaluate_checkpoint` | `POST /api/v1/checkpoints/{cid}/evaluations` | Compute | 旧入口：单 seed、单场景和 `mean_reward`。不走 Evaluation Protocol。 |
-| **Eval/Export** | `create_evaluation_protocol` | `POST /api/v1/projects/{pid}/evaluation-protocols` | Write | 创建不可变 Evaluation Protocol。字段为 `name`、`model_revision_id`、`task_revision_id`、`seeds`、`scenes`、`num_episodes`、`max_steps`、`metrics`、`regression_thresholds`、可选 `pass_criteria`。 |
+| **Eval/Export** | `create_evaluation_protocol` | `POST /api/v1/projects/{pid}/evaluation-protocols` | Write | 创建不可变 Evaluation Protocol。字段为 `name`、`model_revision_id`、`task_revision_id`、`seeds`、`scenes`、`num_episodes`、`max_steps`、`metrics`、`regression_thresholds`、可选 `pass_criteria`。每个 scene 可设 `inherit_task_scene=true` 继承任务场景（深度合并，未提供的部分沿用 TaskRevision scene）；未继承且省略任务场景中非默认的字段（如 `actuator_models`、`terrain`）时返回明确校验错误。 |
 | **Eval/Export** | `get_evaluation_protocol` | `GET /api/v1/evaluation-protocols/{id}` | Read | 读取协议。修改必须新建 protocol id。 |
 | **Eval/Export** | `evaluate_protocol` | `POST /api/v1/evaluation-protocols/{id}/evaluations` | Compute | body 含 `checkpoint_id` 或 `policy_artifact_id`，二选一。启动前核对 Model、Task、Observation Contract、Algorithm Snapshot。 |
 | **Eval/Export** | `get_evaluation` | `GET /api/v1/evaluations/{id}` | Read | 读取评估详情。协议评估包含分项 cells、aggregates 和 forensics。 |

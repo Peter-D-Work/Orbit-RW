@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -76,10 +77,91 @@ def _write_minimal_mp4(path: Path) -> None:
     )
 
 
-def _overlay_scene(task_revision: dict[str, Any], scene: dict[str, Any]) -> dict[str, Any]:
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def _deep_merge_scene(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for key, value in overlay.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge_scene(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _overlay_scene(
+    task_revision: dict[str, Any],
+    scene: dict[str, Any],
+    *,
+    inherit_task_scene: bool = False,
+) -> dict[str, Any]:
     copied = json.loads(json.dumps(task_revision))
-    copied["scene"] = dict(scene)
+    if inherit_task_scene and isinstance(copied.get("scene"), dict):
+        copied["scene"] = _deep_merge_scene(copied["scene"], scene)
+    else:
+        copied["scene"] = dict(scene)
     return copied
+
+
+def protocol_cell_key(seed: int, scene_id: str) -> str:
+    digest = hashlib.sha1(scene_id.encode("utf-8")).hexdigest()[:12]
+    return f"{seed}_{digest}"
+
+
+def _load_completed_cell(
+    cells_dir: Path,
+    *,
+    cell_key: str,
+    seed: int,
+    scene_id: str,
+    metric_ids: list[str],
+    protocol_content_sha256: str,
+) -> dict[str, Any] | None:
+    path = cells_dir / f"{cell_key}.json"
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict) or payload.get("status") != "completed":
+        return None
+    if payload.get("seed") != seed or payload.get("scene_id") != scene_id:
+        return None
+    stored_hash = payload.get("protocol_content_sha256")
+    if protocol_content_sha256 and stored_hash and stored_hash != protocol_content_sha256:
+        return None
+    metrics = payload.get("metrics")
+    if not isinstance(metrics, dict):
+        return None
+    for metric_id in metric_ids:
+        value = metrics.get(metric_id)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+    return {"seed": seed, "scene_id": scene_id, "metrics": dict(metrics)}
+
+
+def _persist_completed_cell(
+    cells_dir: Path,
+    *,
+    cell_key: str,
+    cell: dict[str, Any],
+    protocol_content_sha256: str,
+) -> None:
+    payload: dict[str, Any] = {
+        "status": "completed",
+        "seed": cell["seed"],
+        "scene_id": cell["scene_id"],
+        "metrics": dict(cell["metrics"]),
+    }
+    if protocol_content_sha256:
+        payload["protocol_content_sha256"] = protocol_content_sha256
+    _atomic_write_json(cells_dir / f"{cell_key}.json", payload)
 
 
 def _resolve_eval_contract(smoke: SmokeSpec, raw: dict[str, Any]) -> tuple[str, dict[str, Any], str]:
@@ -295,17 +377,40 @@ def _run_protocol_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_di
     metrics = list(protocol.get("metrics") or [])
     if not seeds or not scenes or not metrics:
         raise RuntimeError("protocol evaluation requires seeds, scenes and metrics")
+    metric_ids = [str(item["metric_id"]) for item in metrics]
+    protocol_content_sha256 = str(protocol.get("content_sha256") or "")
+    cells_dir = output_dir / "cells"
+    cells_dir.mkdir(parents=True, exist_ok=True)
+    root_traj = output_dir / "trajectory.npz"
     cells: list[dict[str, Any]] = []
     last_summary: dict[str, Any] = {}
     base_task = dict(smoke.task_revision)
+    reused_cells = 0
+    computed_cells = 0
     for seed in seeds:
         for scene_item in scenes:
             scene_id = str(scene_item.get("scene_id") or "")
             scene = dict(scene_item.get("scene") or {})
+            inherit_task_scene = bool(scene_item.get("inherit_task_scene"))
+            cell_key = protocol_cell_key(seed, scene_id)
+            completed = _load_completed_cell(
+                cells_dir,
+                cell_key=cell_key,
+                seed=seed,
+                scene_id=scene_id,
+                metric_ids=metric_ids,
+                protocol_content_sha256=protocol_content_sha256,
+            )
+            if completed is not None:
+                cells.append(completed)
+                reused_cells += 1
+                continue
             cell_raw = dict(raw)
             cell_raw["seed"] = seed
             cell_raw["record_video"] = False
-            cell_raw["task_revision"] = _overlay_scene(base_task, scene)
+            cell_raw["task_revision"] = _overlay_scene(
+                base_task, scene, inherit_task_scene=inherit_task_scene
+            )
             from dataclasses import replace
 
             cell_smoke = replace(smoke, task_revision=cell_raw["task_revision"], seed=seed)
@@ -318,22 +423,41 @@ def _run_protocol_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_di
                 collect_protocol=True,
                 protocol_metrics=metrics,
             )
-            cells.append(
-                {
-                    "seed": seed,
-                    "scene_id": scene_id,
-                    "metrics": dict(last_summary.get("cell_metrics") or {}),
-                }
+            cell = {
+                "seed": seed,
+                "scene_id": scene_id,
+                "metrics": dict(last_summary.get("cell_metrics") or {}),
+            }
+            # Persist each finished (scene, seed) cell so a restart can resume.
+            _persist_completed_cell(
+                cells_dir,
+                cell_key=cell_key,
+                cell=cell,
+                protocol_content_sha256=protocol_content_sha256,
             )
+            cells.append(cell)
+            computed_cells += 1
             # Keep a trajectory at the evaluation root for artifact registration.
             traj_src = cell_dir / "trajectory.npz"
             if traj_src.is_file():
-                (output_dir / "trajectory.npz").write_bytes(traj_src.read_bytes())
+                data = traj_src.read_bytes()
+                _atomic_write_bytes(cells_dir / f"{cell_key}.npz", data)
+                _atomic_write_bytes(root_traj, data)
 
-    metric_ids = [str(item["metric_id"]) for item in metrics]
+    if not root_traj.is_file():
+        for seed in seeds:
+            for scene_item in scenes:
+                scene_id = str(scene_item.get("scene_id") or "")
+                cell_traj = cells_dir / f"{protocol_cell_key(seed, scene_id)}.npz"
+                if cell_traj.is_file():
+                    _atomic_write_bytes(root_traj, cell_traj.read_bytes())
+                    break
+            if root_traj.is_file():
+                break
+
     aggregates = aggregate_cells(cells, metric_ids)
     passed = evaluate_pass_criteria(aggregates, protocol.get("pass_criteria"))
-    protocol_result = {
+    protocol_result: dict[str, Any] = {
         "protocol_id": protocol.get("id"),
         "target": raw.get("target"),
         "status": "completed",
@@ -341,7 +465,12 @@ def _run_protocol_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_di
         "aggregates": aggregates,
         "pass": passed,
     }
-    summary = {
+    if reused_cells:
+        protocol_result["resumed"] = {
+            "reused_cells": reused_cells,
+            "computed_cells": computed_cells,
+        }
+    summary: dict[str, Any] = {
         **{key: last_summary.get(key) for key in (
             "steps", "episodes", "mean_reward", "terminated_episodes", "device",
             "mujoco_gl", "policy_id", "observation_contract", "observation_dim",
@@ -353,8 +482,10 @@ def _run_protocol_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_di
         "protocol_result": protocol_result,
         "seeds": seeds,
     }
+    if reused_cells:
+        summary["resumed"] = {"reused_cells": reused_cells, "computed_cells": computed_cells}
     _atomic_write_json(output_dir / "summary.json", summary)
-    return {"ok": True, **summary, "trajectory_path": str(output_dir / "trajectory.npz"), "video_path": None}
+    return {"ok": True, **summary, "trajectory_path": str(root_traj), "video_path": None}
 
 
 def _run_single_evaluation(

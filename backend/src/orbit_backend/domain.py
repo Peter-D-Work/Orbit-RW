@@ -366,6 +366,16 @@ class EvaluationProtocolMetric(DomainModel):
 class EvaluationProtocolScene(DomainModel):
     scene_id: str = Field(min_length=1, max_length=120)
     scene: dict[str, Any]
+    inherit_task_scene: bool = False
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_optional_sections(self, handler: Any) -> Any:
+        # Default replacement scenes omit the flag so legacy payloads and
+        # content_sha256 values stay byte-identical.
+        data = handler(self)
+        if isinstance(data, dict) and not data.get("inherit_task_scene"):
+            data.pop("inherit_task_scene", None)
+        return data
 
 
 class EvaluationProtocolPassCriterion(DomainModel):
@@ -408,6 +418,13 @@ class Evaluation(DomainModel):
     video_artifact_id: ArtifactId | None = None
     forensics_artifact_id: ArtifactId | None = None
     created_at: datetime = Field(default_factory=utcnow)
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_optional_sections(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict) and data.get("resumed_from_evaluation_id") is None:
+            data.pop("resumed_from_evaluation_id", None)
+        return data
 
 
 class Artifact(ImmutableDomainModel):

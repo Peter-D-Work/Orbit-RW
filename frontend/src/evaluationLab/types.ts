@@ -25,7 +25,8 @@ export type Evaluation = {
   protocol_id?: string | null;
   num_episodes: number;
   seed: number;
-  status: "running" | "completed" | "failed";
+  status: "running" | "completed" | "failed" | "interrupted";
+  resumed_from_evaluation_id?: string;
   summary_metrics: Record<string, number>;
   protocol_result?: {
     protocol_id: string;
@@ -48,7 +49,7 @@ export type EvaluationProtocol = {
   model_revision_id: string;
   task_revision_id: string;
   seeds: number[];
-  scenes: Array<{ scene_id: string; scene: Record<string, unknown> }>;
+  scenes: Array<{ scene_id: string; scene: Record<string, unknown>; inherit_task_scene?: boolean }>;
   num_episodes: number;
   max_steps: number;
   metrics: Array<Record<string, unknown>>;
