@@ -20,6 +20,15 @@ Delays compared at equal latency: Replica lag 4 physics steps (20 ms) vs ORBIT
 delay_steps 1 control step (20 ms).  Replica lag 3 and 6 (15 ms, 30 ms) and
 ORBIT delay 0 and 2 are also reported.
 
+All reported metrics (including the latency variants) subtract each side's
+all-HOME baseline trajectory for the same horizon.
+
+Solver note: this offline CPU comparison runs both sides with integrator
+``implicitfast`` and the Replica velocity-env solver settings (iterations=10,
+ls_iterations=20).  The live ORBIT env uses mjlab defaults (iterations=100,
+ls_iterations=50), so the solver-iteration difference between the two real
+envs is not modeled here.
+
 Only reads the MJCF and the BAM JSON; writes only the requested --out JSON.
 Requires the MuJoCo Python package (engine-mjlab venv has 4.1.0).
 """
@@ -98,6 +107,8 @@ def build_model(xml_path: str, side: str) -> tuple[mujoco.MjModel, list[str], np
     model.opt.timestep = DT
     model.opt.gravity[:] = (0.0, 0.0, -9.81)
     # Both mjlab envs use integrator="implicitfast", pyramidal cone, Newton solver.
+    # Solver iterations here use Replica's velocity-env values (10/20) for BOTH
+    # sides; the live ORBIT env uses mjlab defaults (100/50).
     model.opt.integrator = int(mujoco.mjtIntegrator.mjINT_IMPLICITFAST)
     model.opt.iterations = 10
     model.opt.ls_iterations = 20
@@ -297,6 +308,7 @@ def main() -> int:
         "model_xml": args.model_xml,
         "bam_json": args.bam_json,
         "dt": DT,
+        "solver": {"integrator": "implicitfast", "iterations": 10, "ls_iterations": 20},
         "delay_semantics": {"replica_lag_physics_steps": 4, "orbit_delay_control_steps": 1, "latency_ms": 20.0},
         "orbit_params": dict(ORBIT_CALIBRATED),
         "replica_bam_params": params,
@@ -354,12 +366,15 @@ def main() -> int:
                     "max_abs_tau_diff_nm": round(float(max(r["diff_vs_orbit"]["max_abs_tau_nm"] for r in rows)), 5),
                     "mean_rmse_q_rad": round(float(np.mean([r["diff_vs_orbit"]["rmse_q_rad"] for r in rows])), 5),
                 }
-                # latency variants on the whole-body case (joint 0 reported as example)
+                # latency variants on the whole-body case (joint 0 reported as example),
+                # baseline-subtracted the same way as the matched rows above.
                 for lag in (3, 5, 6):
                     s = simulate(args.model_xml, params, side="replica", delay=lag, step_joints=step_joints, post_steps=horizon)
+                    s = dict(s, q=s["q"] - base_r["q"], dq=s["dq"] - base_r["dq"])
                     entry["replica_variants"][f"lag{lag}"] = metrics_for_joint(s, 0, s["step_index"])
                 for d in (0, 2):
                     s = simulate(args.model_xml, params, side="orbit", delay=d, step_joints=step_joints, post_steps=horizon)
+                    s = dict(s, q=s["q"] - base_o["q"], dq=s["dq"] - base_o["dq"])
                     entry["orbit_variants"][f"delay{d}"] = metrics_for_joint(s, 0, s["step_index"])
         results["modes"][mode] = entry
 

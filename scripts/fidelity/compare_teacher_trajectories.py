@@ -9,20 +9,48 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 from pathlib import Path
 
 import numpy as np
 
 
+_NEEDED_KEYS = frozenset(
+    {
+        "side",
+        "steps_completed",
+        "done_step",
+        "actuator_mode",
+        "delay_steps",
+        "relative_joint_pos_obs",
+        "joint_pos",
+        "projected_gravity",
+        "root_pos",
+        "action",
+        "reward",
+        "obs0",
+        "joint_names",
+    }
+)
+
+
 def _load(path: str) -> dict:
-    z = np.load(path, allow_pickle=True)
-    return {k: z[k] for k in z.files}
+    with np.load(path, allow_pickle=False) as z:
+        out = {}
+        for key in z.files:
+            if key not in _NEEDED_KEYS:
+                continue
+            value = z[key]
+            if value.dtype == object:
+                raise SystemExit(f"{path}: key {key!r} is an object array; regenerate the rollout")
+            out[key] = value
+        return out
 
 
-def _yaw(quat: np.ndarray) -> float:
-    w, x, y, z = (float(v) for v in quat)
-    return math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+def _done_step(value) -> int | None:
+    if value is None:
+        return None
+    step = int(value)
+    return None if step < 0 else step
 
 
 def _first_above(values: np.ndarray, threshold: float) -> int | None:
@@ -62,24 +90,30 @@ def compare(
     da = np.abs(a_t - a_r)
     dq_max = dq.max(axis=1)
 
+    rp_r_full = reference["root_pos"]
+    rp_t_full = target["root_pos"]
     out = {
         "steps_compared": n,
         "reference": {
             "side": str(reference["side"]),
             "steps_completed": int(reference["steps_completed"]),
-            "done_step": None if reference["done_step"] is None or str(reference["done_step"]) == "None" else int(reference["done_step"]),
-            "min_root_z_m": round(float(rp_r[:, 2].min()), 5),
-            "final_root_z_m": round(float(rp_r[-1, 2]), 5),
+            "done_step": _done_step(reference.get("done_step", -1)),
+            "full_min_root_z_m": round(float(rp_r_full[:, 2].min()), 5),
+            "full_final_root_z_m": round(float(rp_r_full[-1, 2]), 5),
+            "min_root_z_m_over_compared_steps": round(float(rp_r[:, 2].min()), 5),
+            "final_root_z_m_over_compared_steps": round(float(rp_r[-1, 2]), 5),
         },
         "target": {
             "side": str(target["side"]),
             "steps_completed": int(target["steps_completed"]),
-            "done_step": None if target["done_step"] is None or str(target["done_step"]) == "None" else int(target["done_step"]),
+            "done_step": _done_step(target.get("done_step", -1)),
             "actuator_mode": str(target.get("actuator_mode", "")),
             "delay_steps": int(target.get("delay_steps", -1)),
             "relative_joint_pos_obs": bool(target.get("relative_joint_pos_obs", False)),
-            "min_root_z_m": round(float(rp_t[:, 2].min()), 5),
-            "final_root_z_m": round(float(rp_t[-1, 2]), 5),
+            "full_min_root_z_m": round(float(rp_t_full[:, 2].min()), 5),
+            "full_final_root_z_m": round(float(rp_t_full[-1, 2]), 5),
+            "min_root_z_m_over_compared_steps": round(float(rp_t[:, 2].min()), 5),
+            "final_root_z_m_over_compared_steps": round(float(rp_t[-1, 2]), 5),
         },
         "first_divergence_step": {
             "action_max_gt_threshold": _first_above(da.max(axis=1), thresholds["action_max"]),
@@ -126,7 +160,7 @@ def compare(
         out["initial_obs_argmax"] = int(np.argmax(diff))
     for key in ("reward",):
         if key in reference and key in target and len(reference[key]) >= 1 and len(target[key]) >= 1:
-            out["mean_reward"] = {
+            out["mean_reward_over_compared_steps"] = {
                 "reference": round(float(np.mean(reference[key][:n])), 6),
                 "target": round(float(np.mean(target[key][:n])), 6),
             }
