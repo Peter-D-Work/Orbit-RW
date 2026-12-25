@@ -81,11 +81,13 @@ def _obs_group(obs: Any, name: str) -> torch.Tensor:
 
 def _apply_teacher_normalization(
     obs: torch.Tensor,
-    stats: tuple[list[float], list[float]] | None,
+    stats: Any,
 ) -> torch.Tensor:
     if stats is None:
         return obs
-    mean, std = stats
+    mean = list(stats.mean)
+    std = list(stats.std)
+    eps = float(stats.eps)
     if len(mean) != int(obs.shape[-1]) or len(std) != int(obs.shape[-1]):
         raise SpecRejected(
             "OBS_MAPPING_INCOMPATIBLE",
@@ -94,7 +96,7 @@ def _apply_teacher_normalization(
         )
     mean_t = torch.tensor(mean, dtype=obs.dtype, device=obs.device)
     std_t = torch.tensor(std, dtype=obs.dtype, device=obs.device)
-    return (obs - mean_t) / std_t
+    return (obs - mean_t) / (std_t + eps)
 
 
 def _load_teacher_actor(
@@ -801,7 +803,7 @@ def run_distillation(
                 "teachers.observation_contract.declared_dimension",
             )
         manual_stats = resolve_teacher_normalization(item.get("normalization"))
-        if manual_stats is not None and len(manual_stats[0]) != obs_dim:
+        if manual_stats is not None and len(manual_stats.mean) != obs_dim:
             raise SpecRejected(
                 "OBS_MAPPING_INCOMPATIBLE",
                 "teacher normalization dimension does not match teacher observation",

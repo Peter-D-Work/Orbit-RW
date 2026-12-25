@@ -59,12 +59,15 @@ def _canonical_normalization(value: Any) -> dict[str, Any]:
         return {"_raw": value}
     if not data:
         return {"mode": "none", "mean": [], "std": [], "count": 0}
-    return {
+    canonical = {
         "mode": data.get("mode", "none"),
         "mean": data.get("mean", []),
         "std": data.get("std", []),
         "count": data.get("count", 0),
     }
+    if data.get("eps") is not None:
+        canonical["eps"] = data["eps"]
+    return canonical
 
 
 def _normalization(contract: dict[str, Any]) -> dict[str, Any]:

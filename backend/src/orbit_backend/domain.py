@@ -6,6 +6,7 @@ immutable (``frozen``). Models forbid unknown fields so typos fail loudly.
 
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime
 from functools import partial
 from typing import Annotated, Any, Literal
@@ -155,6 +156,29 @@ class ObservationNormalization(DomainModel):
     mean: list[float] = Field(default_factory=list)
     std: list[float] = Field(default_factory=list)
     count: int = Field(default=0, ge=0)
+    # Optional denominator offset: (x - mean) / (std + eps). Unset = legacy / std.
+    eps: float | None = None
+
+    @field_validator("eps", mode="before")
+    @classmethod
+    def _finite_non_negative_eps(cls, value: Any) -> float | None:
+        if value is None:
+            return None
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+            or float(value) < 0.0
+        ):
+            raise ValueError("normalization eps must be a finite number >= 0")
+        return float(value)
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_eps(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        if isinstance(data, dict) and data.get("eps") is None:
+            data.pop("eps", None)
+        return data
 
 
 class ObservationContract(DomainModel):

@@ -300,7 +300,7 @@ def _build_frozen_policy_artifact_policy(
         )
     normalization = _policy_artifact_normalization(contract, raw)
     manual_stats = resolve_teacher_normalization(normalization)
-    if manual_stats is not None and len(manual_stats[0]) != int(obs_dim):
+    if manual_stats is not None and len(manual_stats.mean) != int(obs_dim):
         raise SpecRejected(
             "OBS_MAPPING_INCOMPATIBLE",
             "teacher normalization dimension does not match teacher observation",

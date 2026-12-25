@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from orbit_engine_mjlab.distillation_config import (
+    TeacherNormalizationStats,
     field_layouts_from_terms,
     resolve_teacher_normalization,
     split_vector_fields,
@@ -201,7 +202,11 @@ def test_teacher_normalization_uses_artifact_stats_and_rejects_invalid_dimension
     stats = resolve_teacher_normalization(
         {"mode": "independent", "mean": [0.1, 0.2], "std": [2.0, 4.0], "count": 5}
     )
-    assert stats == ([0.1, 0.2], [2.0, 4.0])
+    assert stats == TeacherNormalizationStats(mean=[0.1, 0.2], std=[2.0, 4.0], eps=0.0)
+    with_eps = resolve_teacher_normalization(
+        {"mode": "independent", "mean": [0.1, 0.2], "std": [2.0, 4.0], "count": 5, "eps": 0.01}
+    )
+    assert with_eps == TeacherNormalizationStats(mean=[0.1, 0.2], std=[2.0, 4.0], eps=0.01)
     other = resolve_teacher_normalization(
         {"mode": "independent", "mean": [5.0, 6.0], "std": [1.0, 1.0], "count": 5}
     )
@@ -210,6 +215,28 @@ def test_teacher_normalization_uses_artifact_stats_and_rejects_invalid_dimension
     with pytest.raises(SpecRejected) as excinfo:
         resolve_teacher_normalization({"mode": "independent", "mean": [0.1], "std": [1.0, 1.0]})
     assert excinfo.value.code == "OBS_MAPPING_INCOMPATIBLE"
+    for bad_eps in (-0.01, float("nan"), float("inf"), True):
+        with pytest.raises(SpecRejected) as eps_exc:
+            resolve_teacher_normalization(
+                {"mode": "independent", "mean": [0.1], "std": [1.0], "eps": bad_eps}
+            )
+        assert eps_exc.value.code == "OBS_MAPPING_INCOMPATIBLE"
+
+
+def test_apply_teacher_normalization_eps_denominator() -> None:
+    torch = pytest.importorskip("torch")
+    from orbit_engine_mjlab.distillation import _apply_teacher_normalization
+
+    obs = torch.tensor([[2.0, 4.0]])
+    legacy = TeacherNormalizationStats(mean=[0.0, 0.0], std=[1.0, 2.0])
+    torch.testing.assert_close(
+        _apply_teacher_normalization(obs, legacy), torch.tensor([[2.0, 2.0]])
+    )
+    with_eps = TeacherNormalizationStats(mean=[0.0, 0.0], std=[1.0, 2.0], eps=0.01)
+    torch.testing.assert_close(
+        _apply_teacher_normalization(obs, with_eps),
+        torch.tensor([[2.0 / 1.01, 4.0 / 2.01]]),
+    )
 
 
 def test_distillation_config_rejects_nonfinite_and_nonpositive_terms() -> None:

@@ -215,6 +215,24 @@ def test_legacy_payload_and_pinned_hashes_unchanged() -> None:
     assert task_content_sha256(**{**kwargs, "observations": relative}) != task_content_sha256(
         **kwargs
     )
+    with_eps = ObservationNormalization(
+        mode="independent", mean=[0.0], std=[1.0], count=1, eps=0.01
+    )
+    assert with_eps.model_dump(mode="json")["eps"] == 0.01
+
+
+def test_normalization_eps_is_optional_and_omitted_when_unset() -> None:
+    from pydantic import ValidationError
+
+    legacy = ObservationNormalization(mode="independent", mean=[0.0], std=[1.0], count=1)
+    assert "eps" not in legacy.model_dump(mode="json")
+    with_eps = ObservationNormalization(
+        mode="independent", mean=[0.0], std=[1.0], count=1, eps=0.01
+    )
+    assert with_eps.model_dump(mode="json")["eps"] == 0.01
+    for bad in (-0.001, float("inf"), float("nan"), True):
+        with pytest.raises(ValidationError):
+            ObservationNormalization(mode="independent", mean=[0.0], std=[1.0], eps=bad)
 
 
 def test_manifest_records_semantics_and_rejects_mismatch() -> None:
