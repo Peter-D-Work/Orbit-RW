@@ -156,3 +156,11 @@ Negative case `xprt_01MANXT803BYR7CADXB3BRVJDN`: same checkpoint, adapter `hd191
 - AC4 is PARTIAL: the matrix, cells, aggregates and forensics are complete, but the student survives in no scene (0.00).
 - The exported student is not suitable for deployment. The export loop itself (ONNX consistency, manifest, hashes, adapter preflight, fail-closed negative case) is proven.
 - Decision for the user: open bug or feature issues for findings 1 to 4 if wanted.
+
+## AC1 audit (zero core edits, no Replica assets)
+
+- `git diff --stat origin/main`: one file changed, `docs/reports/m6-hd1910-p1-e2e-validation.md` (158 insertions at audit time). Nothing under `backend/src`, `engine-mjlab/src`, `frontend/src` or any tests was touched.
+- `git ls-files` matches for model-like extensions are only the repository's own pre-existing test fixtures (`backend/tests/fixtures/mjcf/*/robot.xml`); no weights, meshes, ONNX files or Replica assets were added.
+- `python3 scripts/check_line_endings.py --base origin/main`: OK. The report has no CR characters.
+- Replica (`/home/taeja/microduck-replica`) still shows the original 51 modified files in `git status --porcelain`. The SHA-256 of both teacher source files is unchanged: walk `b7f169f5f99988d79551f5a183b76dc6506e148fd085516b34b7c8f86fde9dff`, recovery `b6a65e52577ffd375d853ce8527aaf26626a902866852c9a41e427696a35db44`.
+- Not committed by design (kept in `/home/taeja/orbit-workspace`): entity creation scripts, the deployment adapter and its allowlist, evaluation JSON, run metrics and logs.
