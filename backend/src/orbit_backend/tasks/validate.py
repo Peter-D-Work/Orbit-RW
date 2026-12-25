@@ -1210,6 +1210,40 @@ def _validate_actuator_dynamics_randomize(
                     )
                 )
 
+    if delay_range is not None and isinstance(delay_range, list) and len(delay_range) == 2:
+        model_name = params.get("actuator_model_name")
+        for model_item in raw_models or []:
+            item_name = (
+                str(model_item.get("name"))
+                if isinstance(model_item, dict)
+                else getattr(model_item, "name", None)
+            )
+            if isinstance(model_name, str) and model_name and item_name != model_name:
+                continue
+            item_delay_physics = (
+                model_item.get("delay_physics_steps")
+                if isinstance(model_item, dict)
+                else getattr(model_item, "delay_physics_steps", None)
+            )
+            item_delay_physics_range = (
+                model_item.get("delay_physics_steps_range")
+                if isinstance(model_item, dict)
+                else getattr(model_item, "delay_physics_steps_range", None)
+            )
+            if item_delay_physics is not None or item_delay_physics_range is not None:
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code="invalid_range",
+                        message=(
+                            "delay_steps_range (control steps) cannot be combined with "
+                            f"physics-step delay on actuator model {item_name!r}"
+                        ),
+                        target=f"{target}.params.delay_steps_range",
+                    )
+                )
+                break
+
     half_gap_range = params.get("half_gap_range")
     if half_gap_range is not None:
         if (

@@ -1797,3 +1797,177 @@ def test_action_target_hook_invalid_index_preserves_pending_and_error_type(
         robot.set_joint_position_target(pos, joint_ids=invalid_joint_ids)
     for stage in stages.values():
         assert stage.pending_action.all()
+
+
+def test_orw66_joint_override_m6_friction_and_physics_step_delay_smoke(tmp_path: Path) -> None:
+    """ORW-66 smoke: MJCF joint damping/frictionloss overrides, M6 friction shape on GPU,
+    and sub-control-step physics-step delay mirroring mjlab DelayBuffer."""
+    from orbit_engine_mjlab.actuator_friction import (
+        ExtendedFrictionParams,
+        extended_friction_budget,
+    )
+    from orbit_engine_mjlab.actuators import (
+        ParametricServoActuatorCfg,
+        extended_friction_budget_torch,
+    )
+
+    # Torch friction budget parity with the pure-Python M6 reference formula.
+    cfg = ParametricServoActuatorCfg(
+        target_names_expr=("hip", "knee"),
+        stiffness=25.0,
+        damping=1.0,
+        effort_limit=10.0,
+        friction_viscous=0.00031,
+        friction_coulomb=0.015803365327573494,
+        frictionloss=0.0,
+        viscous_damping=0.0,
+        friction_stribeck=0.009590058942953754,
+        friction_stribeck_velocity=0.946465692532126,
+        friction_stribeck_alpha=1.5220506664931566,
+        load_friction_motor=0.06851344455161522,
+        load_friction_external=0.15822186020023804,
+        load_friction_motor_stribeck=0.12202539397513879,
+        load_friction_external_stribeck=0.07862542939514451,
+        load_friction_motor_quad=0.001967982142115035,
+        load_friction_external_quad=0.0008854091803780388,
+    )
+    scalar_params = ExtendedFrictionParams(
+        friction_coulomb=cfg.friction_coulomb,
+        friction_viscous=cfg.friction_viscous,
+        friction_stribeck=cfg.friction_stribeck,
+        friction_stribeck_velocity=cfg.friction_stribeck_velocity,
+        friction_stribeck_alpha=cfg.friction_stribeck_alpha,
+        load_friction_motor=cfg.load_friction_motor,
+        load_friction_external=cfg.load_friction_external,
+        load_friction_motor_stribeck=cfg.load_friction_motor_stribeck,
+        load_friction_external_stribeck=cfg.load_friction_external_stribeck,
+        load_friction_motor_quad=cfg.load_friction_motor_quad,
+        load_friction_external_quad=cfg.load_friction_external_quad,
+    )
+    dq = torch.tensor([[0.0, 0.2], [-0.5, 1.0]], device=DEVICE)
+    prev = torch.tensor([[0.0, 0.12], [-0.05, 0.2]], device=DEVICE)
+    ext = torch.tensor([[0.0, -0.02], [0.15, 0.03]], device=DEVICE)
+    torch_mag, torch_damp = extended_friction_budget_torch(dq, prev, ext, cfg)
+    for i in range(2):
+        for j in range(2):
+            ref_mag, ref_damp = extended_friction_budget(
+                float(dq[i, j]), float(prev[i, j]), float(ext[i, j]), scalar_params
+            )
+            assert abs(float(torch_mag[i, j]) - ref_mag) < 1e-6
+            assert torch_damp == pytest.approx(ref_damp, abs=0.0, rel=0.0)
+
+    # 1) Joint override + M6 friction inside a live GPU env.
+    m6_model = _servo_model(
+        delay_steps=0,
+        joint_damping=0.0,
+        joint_frictionloss=0.0,
+        friction_stribeck=0.009590058942953754,
+        friction_stribeck_velocity=0.946465692532126,
+        friction_stribeck_alpha=1.5220506664931566,
+        load_friction_motor=0.06851344455161522,
+        load_friction_external=0.15822186020023804,
+        load_friction_motor_stribeck=0.12202539397513879,
+        load_friction_external_stribeck=0.07862542939514451,
+        load_friction_motor_quad=0.001967982142115035,
+        load_friction_external_quad=0.0008854091803780388,
+    )
+    for subdir in ("m6", "legacy", "phys_delay", "phys_delay6"):
+        (tmp_path / subdir).mkdir(parents=True, exist_ok=True)
+    env_m6 = _build_floating_env(tmp_path / "m6", actuator_models=[m6_model], num_envs=2)
+    try:
+        robot = env_m6.scene["robot"]
+
+        def _spec_joint(name: str):
+            return next(
+                j
+                for j in robot.spec.joints
+                if str(j.name).split("/")[-1] == name
+            )
+
+        hip_joint = _spec_joint("hip")
+        assert float(hip_joint.damping[0]) == 0.0
+        assert float(hip_joint.frictionloss) == 0.0
+        wrapper = robot.actuators[0]
+        assert isinstance(wrapper.inner_actuator.cfg, ParametricServoActuatorCfg)
+        assert wrapper.inner_actuator._extended_friction is True
+        env_m6.reset()
+        action = torch.ones((2, 2), device=DEVICE)
+        for _ in range(4):
+            obs, rew, _, _, _ = env_m6.step(action)
+            assert torch.isfinite(obs["actor"]).all() and torch.isfinite(rew).all()
+            assert torch.isfinite(env_m6.sim.data.ctrl[:, :2]).all()
+    finally:
+        env_m6.close()
+
+    # Legacy (unset) joint overrides keep the MJCF values from the fixture XML.
+    env_legacy = _build_floating_env(
+        tmp_path / "legacy",
+        actuator_models=[_servo_model(delay_steps=0, friction_viscous=0.0, friction_coulomb=0.0)],
+        num_envs=2,
+    )
+    try:
+        legacy_robot = env_legacy.scene["robot"]
+        legacy_joints = {
+            str(j.name).split("/")[-1]: j for j in legacy_robot.spec.joints
+        }
+        hip_joint = legacy_joints["hip"]
+        knee_joint = legacy_joints["knee"]
+        assert float(hip_joint.damping[0]) == pytest.approx(0.5)
+        assert float(hip_joint.frictionloss) == pytest.approx(0.4)
+        assert float(knee_joint.damping[0]) == pytest.approx(0.3)
+        assert float(knee_joint.frictionloss) == pytest.approx(0.2)
+    finally:
+        env_legacy.close()
+
+    # 2) Physics-step delay: first action becomes effective within the first control step
+    # (reset-time write_data_to_sim seeds the history, lag clamps to available history).
+    env_delay = _build_floating_env(
+        tmp_path / "phys_delay",
+        actuator_models=[
+            {
+                "name": "delayed_xml",
+                "target_names_expr": ["hip", "knee"],
+                "kind": "xml",
+                "delay_steps": 0,
+                "delay_physics_steps": 3,
+            }
+        ],
+        num_envs=4,
+    )
+    try:
+        env_delay.reset()
+        stage = env_delay.scene["robot"].actuators[0].delay_stage
+        assert stage is not None and stage.physics_delay_mode is True
+        action = torch.full((4, 2), 2.0, device=DEVICE)  # scale=0.5 -> target 1.0
+        env_delay.step(action)
+        ctrl = env_delay.sim.data.ctrl[:, :2]
+        assert torch.allclose(ctrl, torch.full((4, 2), 1.0, device=DEVICE), atol=1e-6)
+    finally:
+        env_delay.close()
+
+    env_delay6 = _build_floating_env(
+        tmp_path / "phys_delay6",
+        actuator_models=[
+            {
+                "name": "delayed_xml",
+                "target_names_expr": ["hip", "knee"],
+                "kind": "xml",
+                "delay_steps": 0,
+                "delay_physics_steps": 6,
+            }
+        ],
+        num_envs=2,
+    )
+    try:
+        env_delay6.reset()
+        action = torch.full((2, 2), 2.0, device=DEVICE)
+        env_delay6.step(action)
+        assert torch.allclose(
+            env_delay6.sim.data.ctrl[:, :2], torch.zeros((2, 2), device=DEVICE), atol=1e-6
+        )
+        env_delay6.step(action)
+        assert torch.allclose(
+            env_delay6.sim.data.ctrl[:, :2], torch.full((2, 2), 1.0, device=DEVICE), atol=1e-6
+        )
+    finally:
+        env_delay6.close()

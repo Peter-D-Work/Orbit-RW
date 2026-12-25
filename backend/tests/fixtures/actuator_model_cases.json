@@ -1,0 +1,1625 @@
+[
+  {
+    "id": "legacy_parametric_servo",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3
+    },
+    "valid": true
+  },
+  {
+    "id": "joint_overrides_zero",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "joint_damping": 0.0,
+      "joint_frictionloss": 0.0
+    },
+    "valid": true
+  },
+  {
+    "id": "joint_overrides_values",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "joint_damping": 0.5,
+      "joint_frictionloss": 0.02
+    },
+    "valid": true
+  },
+  {
+    "id": "m6_full_shape",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "friction_stribeck": 0.00959,
+      "friction_stribeck_velocity": 0.9465,
+      "friction_stribeck_alpha": 1.522,
+      "load_friction_motor": 0.06851,
+      "load_friction_external": 0.15822,
+      "load_friction_motor_stribeck": 0.12203,
+      "load_friction_external_stribeck": 0.07863,
+      "load_friction_motor_quad": 0.001968,
+      "load_friction_external_quad": 0.000885
+    },
+    "valid": true
+  },
+  {
+    "id": "m6_stribeck_only",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "friction_stribeck": 0.00959,
+      "friction_stribeck_velocity": 0.9465,
+      "friction_stribeck_alpha": 1.522
+    },
+    "valid": true
+  },
+  {
+    "id": "m6_load_only_no_stribeck",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "load_friction_motor": 0.0685,
+      "load_friction_external": 0.1582
+    },
+    "valid": true
+  },
+  {
+    "id": "stribeck_velocity_alpha_only",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "friction_stribeck_velocity": 0.9465,
+      "friction_stribeck_alpha": 1.522
+    },
+    "valid": true
+  },
+  {
+    "id": "m6_at_upper_caps",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "joint_damping": 1000.0,
+      "joint_frictionloss": 1000.0,
+      "friction_stribeck": 1000.0,
+      "friction_stribeck_velocity": 1000.0,
+      "friction_stribeck_alpha": 16.0,
+      "load_friction_motor": 1000.0,
+      "load_friction_external": 1000.0,
+      "load_friction_motor_stribeck": 1000.0,
+      "load_friction_external_stribeck": 1000.0,
+      "load_friction_motor_quad": 1000.0,
+      "load_friction_external_quad": 1000.0
+    },
+    "valid": true
+  },
+  {
+    "id": "m6_with_joint_overrides",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "joint_damping": 0.0,
+      "joint_frictionloss": 0.0,
+      "friction_stribeck": 0.00959,
+      "friction_stribeck_velocity": 0.9465,
+      "friction_stribeck_alpha": 1.522,
+      "load_friction_motor": 0.06851,
+      "load_friction_external": 0.15822,
+      "load_friction_motor_stribeck": 0.12203,
+      "load_friction_external_stribeck": 0.07863,
+      "load_friction_motor_quad": 0.001968,
+      "load_friction_external_quad": 0.000885
+    },
+    "valid": true
+  },
+  {
+    "id": "physics_delay_zero",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 0,
+      "delay_physics_steps": 0
+    },
+    "valid": true
+  },
+  {
+    "id": "physics_delay_fixed",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 0,
+      "delay_physics_steps": 4
+    },
+    "valid": true
+  },
+  {
+    "id": "physics_delay_range",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 0,
+      "delay_physics_steps_range": [
+        3,
+        6
+      ]
+    },
+    "valid": true
+  },
+  {
+    "id": "physics_delay_fixed_inside_range",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 0,
+      "delay_physics_steps": 4,
+      "delay_physics_steps_range": [
+        3,
+        6
+      ]
+    },
+    "valid": true
+  },
+  {
+    "id": "physics_delay_zero_inside_range",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 0,
+      "delay_physics_steps": 0,
+      "delay_physics_steps_range": [
+        0,
+        6
+      ]
+    },
+    "valid": true
+  },
+  {
+    "id": "physics_delay_at_cap",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 0,
+      "delay_physics_steps": 64
+    },
+    "valid": true
+  },
+  {
+    "id": "physics_delay_range_at_cap",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 0,
+      "delay_physics_steps_range": [
+        0,
+        64
+      ]
+    },
+    "valid": true
+  },
+  {
+    "id": "physics_delay_xml",
+    "model": {
+      "name": "leg_xml",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "xml",
+      "delay_physics_steps": 3
+    },
+    "valid": true
+  },
+  {
+    "id": "physics_delay_dc_motor",
+    "model": {
+      "name": "leg_dc",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "dc_motor",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "saturation_effort": 10.0,
+      "velocity_limit": 12.0,
+      "delay_physics_steps_range": [
+        2,
+        8
+      ]
+    },
+    "valid": true
+  },
+  {
+    "id": "ideal_pd_legacy_unchanged",
+    "model": {
+      "name": "leg_pd",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "ideal_pd",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0
+    },
+    "valid": true
+  },
+  {
+    "id": "joint_damping_negative",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "joint_damping": -0.1
+    },
+    "valid": false
+  },
+  {
+    "id": "joint_damping_nan",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "joint_damping": NaN
+    },
+    "valid": false
+  },
+  {
+    "id": "joint_damping_inf",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "joint_damping": Infinity
+    },
+    "valid": false
+  },
+  {
+    "id": "joint_damping_bool",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "joint_damping": true
+    },
+    "valid": false
+  },
+  {
+    "id": "joint_damping_string",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "joint_damping": "0.0"
+    },
+    "valid": false
+  },
+  {
+    "id": "joint_damping_above_cap",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "joint_damping": 1000.01
+    },
+    "valid": false
+  },
+  {
+    "id": "joint_frictionloss_negative",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "joint_frictionloss": -0.01
+    },
+    "valid": false
+  },
+  {
+    "id": "joint_frictionloss_above_cap",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "joint_frictionloss": 1000.01
+    },
+    "valid": false
+  },
+  {
+    "id": "joint_frictionloss_nan",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "joint_frictionloss": NaN
+    },
+    "valid": false
+  },
+  {
+    "id": "joint_frictionloss_on_xml",
+    "model": {
+      "name": "leg_xml",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "xml",
+      "joint_frictionloss": 0.0
+    },
+    "valid": false
+  },
+  {
+    "id": "joint_damping_on_dc_motor",
+    "model": {
+      "name": "leg_dc",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "dc_motor",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "saturation_effort": 10.0,
+      "velocity_limit": 12.0,
+      "joint_damping": 0.0
+    },
+    "valid": false
+  },
+  {
+    "id": "stribeck_negative",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "friction_stribeck": -0.01,
+      "friction_stribeck_velocity": 0.9465,
+      "friction_stribeck_alpha": 1.522
+    },
+    "valid": false
+  },
+  {
+    "id": "stribeck_nan",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "friction_stribeck": NaN,
+      "friction_stribeck_velocity": 0.9465,
+      "friction_stribeck_alpha": 1.522
+    },
+    "valid": false
+  },
+  {
+    "id": "stribeck_inf",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "friction_stribeck": Infinity,
+      "friction_stribeck_velocity": 0.9465,
+      "friction_stribeck_alpha": 1.522
+    },
+    "valid": false
+  },
+  {
+    "id": "stribeck_above_cap",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "friction_stribeck": 1000.01,
+      "friction_stribeck_velocity": 0.9465,
+      "friction_stribeck_alpha": 1.522
+    },
+    "valid": false
+  },
+  {
+    "id": "stribeck_on_ideal_pd",
+    "model": {
+      "name": "leg_pd",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "ideal_pd",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "friction_stribeck": 0.01,
+      "friction_stribeck_velocity": 0.9465,
+      "friction_stribeck_alpha": 1.522
+    },
+    "valid": false
+  },
+  {
+    "id": "stribeck_velocity_zero",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "friction_stribeck_velocity": 0.0,
+      "friction_stribeck_alpha": 1.522
+    },
+    "valid": false
+  },
+  {
+    "id": "stribeck_velocity_negative",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "friction_stribeck_velocity": -0.1,
+      "friction_stribeck_alpha": 1.522
+    },
+    "valid": false
+  },
+  {
+    "id": "stribeck_velocity_above_cap",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "friction_stribeck_velocity": 1000.01,
+      "friction_stribeck_alpha": 1.522
+    },
+    "valid": false
+  },
+  {
+    "id": "stribeck_velocity_bool",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "friction_stribeck_velocity": true,
+      "friction_stribeck_alpha": 1.522
+    },
+    "valid": false
+  },
+  {
+    "id": "stribeck_velocity_string",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "friction_stribeck_velocity": "0.9465",
+      "friction_stribeck_alpha": 1.522
+    },
+    "valid": false
+  },
+  {
+    "id": "stribeck_alpha_zero",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "friction_stribeck_velocity": 0.9465,
+      "friction_stribeck_alpha": 0.0
+    },
+    "valid": false
+  },
+  {
+    "id": "stribeck_alpha_negative",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "friction_stribeck_velocity": 0.9465,
+      "friction_stribeck_alpha": -1.0
+    },
+    "valid": false
+  },
+  {
+    "id": "stribeck_alpha_above_cap",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "friction_stribeck_velocity": 0.9465,
+      "friction_stribeck_alpha": 16.01
+    },
+    "valid": false
+  },
+  {
+    "id": "stribeck_missing_velocity",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "friction_stribeck": 0.00959,
+      "friction_stribeck_alpha": 1.522
+    },
+    "valid": false
+  },
+  {
+    "id": "stribeck_missing_alpha",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "friction_stribeck": 0.00959,
+      "friction_stribeck_velocity": 0.9465
+    },
+    "valid": false
+  },
+  {
+    "id": "load_motor_negative",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "load_friction_motor": -0.01
+    },
+    "valid": false
+  },
+  {
+    "id": "load_external_nan",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "load_friction_external": NaN
+    },
+    "valid": false
+  },
+  {
+    "id": "load_motor_stribeck_missing_stribeck_params",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "load_friction_motor_stribeck": 0.12203
+    },
+    "valid": false
+  },
+  {
+    "id": "load_external_stribeck_missing_alpha",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "load_friction_external_stribeck": 0.07863,
+      "friction_stribeck_velocity": 0.9465
+    },
+    "valid": false
+  },
+  {
+    "id": "load_motor_quad_missing_stribeck_params",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "load_friction_motor_quad": 0.001968
+    },
+    "valid": false
+  },
+  {
+    "id": "load_external_quad_above_cap",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "load_friction_external_quad": 1000.01,
+      "friction_stribeck_velocity": 0.9465,
+      "friction_stribeck_alpha": 1.522
+    },
+    "valid": false
+  },
+  {
+    "id": "load_external_on_xml",
+    "model": {
+      "name": "leg_xml",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "xml",
+      "load_friction_external": 0.1
+    },
+    "valid": false
+  },
+  {
+    "id": "load_motor_bool",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "load_friction_motor": true
+    },
+    "valid": false
+  },
+  {
+    "id": "load_motor_string",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "load_friction_motor": "0.01"
+    },
+    "valid": false
+  },
+  {
+    "id": "physics_delay_negative",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 0,
+      "delay_physics_steps": -1
+    },
+    "valid": false
+  },
+  {
+    "id": "physics_delay_above_cap",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 0,
+      "delay_physics_steps": 65
+    },
+    "valid": false
+  },
+  {
+    "id": "physics_delay_bool",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 0,
+      "delay_physics_steps": true
+    },
+    "valid": false
+  },
+  {
+    "id": "physics_delay_float",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 0,
+      "delay_physics_steps": 2.0
+    },
+    "valid": false
+  },
+  {
+    "id": "physics_delay_string",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 0,
+      "delay_physics_steps": "2"
+    },
+    "valid": false
+  },
+  {
+    "id": "physics_delay_combined_with_control_delay",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "delay_physics_steps": 2
+    },
+    "valid": false
+  },
+  {
+    "id": "physics_delay_range_combined_with_control_delay_range",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 0,
+      "delay_steps_range": [
+        0,
+        4
+      ],
+      "delay_physics_steps_range": [
+        3,
+        6
+      ]
+    },
+    "valid": false
+  },
+  {
+    "id": "physics_delay_combined_with_control_range",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 0,
+      "delay_steps_range": [
+        0,
+        4
+      ],
+      "delay_physics_steps": 2
+    },
+    "valid": false
+  },
+  {
+    "id": "physics_delay_range_reversed",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 0,
+      "delay_physics_steps_range": [
+        6,
+        3
+      ]
+    },
+    "valid": false
+  },
+  {
+    "id": "physics_delay_range_negative",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 0,
+      "delay_physics_steps_range": [
+        -1,
+        3
+      ]
+    },
+    "valid": false
+  },
+  {
+    "id": "physics_delay_range_above_cap",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 0,
+      "delay_physics_steps_range": [
+        0,
+        65
+      ]
+    },
+    "valid": false
+  },
+  {
+    "id": "physics_delay_range_bool",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 0,
+      "delay_physics_steps_range": [
+        true,
+        4
+      ]
+    },
+    "valid": false
+  },
+  {
+    "id": "physics_delay_range_float",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 0,
+      "delay_physics_steps_range": [
+        1.0,
+        4
+      ]
+    },
+    "valid": false
+  },
+  {
+    "id": "physics_delay_range_non_pair",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 0,
+      "delay_physics_steps_range": [
+        1,
+        2,
+        3
+      ]
+    },
+    "valid": false
+  },
+  {
+    "id": "physics_delay_outside_range",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 0,
+      "delay_physics_steps": 1,
+      "delay_physics_steps_range": [
+        3,
+        6
+      ]
+    },
+    "valid": false
+  },
+  {
+    "id": "unknown_new_field",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "friction_stribeck_extra": 0.01
+    },
+    "valid": false
+  },
+  {
+    "id": "new_field_not_allowed_in_calibration",
+    "model": {
+      "name": "leg_servos",
+      "target_names_expr": [
+        "hip",
+        "knee"
+      ],
+      "kind": "parametric_servo",
+      "stiffness": 25.0,
+      "damping": 1.2,
+      "effort_limit": 8.0,
+      "velocity_limit": 10.0,
+      "nominal_voltage": 12.0,
+      "voltage_sag_resistance": 0.25,
+      "friction_viscous": 0.00031,
+      "friction_coulomb": 0.0158,
+      "delay_steps": 3,
+      "calibration": {
+        "friction_stribeck": 0.01
+      }
+    },
+    "valid": false
+  }
+]

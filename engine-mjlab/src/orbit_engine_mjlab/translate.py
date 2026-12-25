@@ -1900,6 +1900,19 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                             f"randomization.{name}.half_gap_range",
                         )
             if dr_spec.delay_steps_range is not None:
+                for model in actuator_models or ():
+                    if dr_spec.actuator_model_name not in (None, model.name):
+                        continue
+                    if (
+                        model.delay_physics_steps is not None
+                        or model.delay_physics_steps_range is not None
+                    ):
+                        raise SpecRejected(
+                            "UNSUPPORTED_BY_ENGINE",
+                            f"randomization.{name}.delay_steps_range (control steps) cannot be "
+                            f"combined with physics-step delay on actuator model {model.name!r}",
+                            f"randomization.{name}.delay_steps_range",
+                        )
                 if dr_spec.actuator_model_name is not None:
                     prev = extra_max_delay_by_model.get(dr_spec.actuator_model_name, 0)
                     extra_max_delay_by_model[dr_spec.actuator_model_name] = max(

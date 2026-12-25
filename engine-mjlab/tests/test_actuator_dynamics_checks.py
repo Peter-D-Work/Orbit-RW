@@ -2,14 +2,29 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+from typing import Any
+
 import pytest
 
 from orbit_engine_mjlab.smoke_spec import SpecRejected
 from orbit_engine_mjlab.translate_checks import (
     MAX_ACTUATOR_BACKLASH_RAD,
+    MAX_ACTUATOR_DELAY_PHYSICS_STEPS,
     MAX_ACTUATOR_DELAY_STEPS,
     parse_actuator_dynamics_randomize,
     parse_scene_actuator_models,
+)
+
+ACTUATOR_MODEL_CASES: list[dict[str, Any]] = json.loads(
+    (
+        Path(__file__).resolve().parents[2]
+        / "backend"
+        / "tests"
+        / "fixtures"
+        / "actuator_model_cases.json"
+    ).read_text(encoding="utf-8")
 )
 
 
@@ -199,3 +214,73 @@ def test_parse_actuator_dynamics_randomize_valid_and_invalid() -> None:
                 model_names=frozenset({"servo_group"}),
                 field_name="randomization.dr",
             )
+
+
+@pytest.mark.parametrize("case", ACTUATOR_MODEL_CASES, ids=[c["id"] for c in ACTUATOR_MODEL_CASES])
+def test_translator_actuator_model_validator_matches_shared_fixture(case: dict[str, Any]) -> None:
+    scene = {"actuator_models": [case["model"]]}
+    if case["valid"]:
+        parsed = parse_scene_actuator_models(scene, controlled_joints=["hip", "knee"])
+        assert parsed is not None and len(parsed) == 1
+        return
+    with pytest.raises(SpecRejected) as excinfo:
+        parse_scene_actuator_models(scene, controlled_joints=["hip", "knee"])
+    assert excinfo.value.target and excinfo.value.code == "UNSUPPORTED_BY_ENGINE"
+
+
+def test_parse_physics_step_delay_and_extended_friction_fields() -> None:
+    parsed = parse_scene_actuator_models(
+        {
+            "actuator_models": [
+                _servo_entry(
+                    delay_steps=0,
+                    delay_physics_steps_range=[3, 6],
+                    joint_damping=0.0,
+                    joint_frictionloss=0.0,
+                    friction_stribeck=0.00959,
+                    friction_stribeck_velocity=0.9465,
+                    friction_stribeck_alpha=1.522,
+                    load_friction_motor=0.06851,
+                    load_friction_external=0.15822,
+                    load_friction_motor_stribeck=0.12203,
+                    load_friction_external_stribeck=0.07863,
+                    load_friction_motor_quad=0.001968,
+                    load_friction_external_quad=0.000885,
+                )
+            ]
+        },
+        controlled_joints=["hip", "knee"],
+    )
+    assert parsed is not None
+    model = parsed[0]
+    assert model.delay_steps == 0
+    assert model.delay_physics_steps is None
+    assert model.delay_physics_steps_range == (3, 6)
+    assert model.joint_damping == 0.0
+    assert model.joint_frictionloss == 0.0
+    assert model.friction_stribeck == 0.00959
+    assert model.friction_stribeck_velocity == 0.9465
+    assert model.friction_stribeck_alpha == 1.522
+    assert model.load_friction_motor == 0.06851
+    assert model.load_friction_external == 0.15822
+    assert model.load_friction_motor_stribeck == 0.12203
+    assert model.load_friction_external_stribeck == 0.07863
+    assert model.load_friction_motor_quad == 0.001968
+    assert model.load_friction_external_quad == 0.000885
+
+
+def test_parse_physics_delay_boundaries_and_conflicts() -> None:
+    parsed = parse_scene_actuator_models(
+        {"actuator_models": [_servo_entry(delay_steps=0, delay_physics_steps=MAX_ACTUATOR_DELAY_PHYSICS_STEPS)]},
+        controlled_joints=["hip", "knee"],
+    )
+    assert parsed is not None and parsed[0].delay_physics_steps == MAX_ACTUATOR_DELAY_PHYSICS_STEPS
+    with pytest.raises(SpecRejected):
+        parse_scene_actuator_models(
+            {
+                "actuator_models": [
+                    _servo_entry(delay_steps=1, delay_physics_steps=2),
+                ]
+            },
+            controlled_joints=["hip", "knee"],
+        )

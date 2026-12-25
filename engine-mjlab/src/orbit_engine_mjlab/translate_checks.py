@@ -972,6 +972,19 @@ def check_constant_reward_gpu_params(params: dict[str, Any]) -> float:
 
 MAX_ACTUATOR_DELAY_STEPS = 16
 MAX_ACTUATOR_BACKLASH_RAD = 0.5
+# Sub-control-step delay is expressed in physics steps (decimation substeps). The cap matches
+# MAX_ACTUATOR_DELAY_STEPS control steps x decimation 4 so total latency stays bounded.
+MAX_ACTUATOR_DELAY_PHYSICS_STEPS = 64
+# Upper bounds for the optional actuator friction / joint-override parameters. They sit far
+# below float32 limits even after squaring torques or multiplying by velocities, so accepted
+# configs cannot overflow GPU float32 math.
+MAX_ACTUATOR_JOINT_DAMPING = 1000.0
+MAX_ACTUATOR_JOINT_FRICTIONLOSS = 1000.0
+MAX_ACTUATOR_FRICTION_NM = 1000.0
+MAX_ACTUATOR_STRIBECK_VELOCITY = 1000.0
+MAX_ACTUATOR_STRIBECK_ALPHA = 16.0
+MAX_ACTUATOR_LOAD_FRICTION_GAIN = 1000.0
+MAX_ACTUATOR_LOAD_FRICTION_QUAD = 1000.0
 ACTUATOR_MODEL_KINDS: frozenset[str] = frozenset(
     {"xml", "ideal_pd", "dc_motor", "parametric_servo"}
 )
@@ -1000,7 +1013,20 @@ _ALLOWED_ACTUATOR_MODEL_KEYS: frozenset[str] = frozenset(
         "calibration",
         "delay_steps",
         "delay_steps_range",
+        "delay_physics_steps",
+        "delay_physics_steps_range",
         "backlash",
+        "joint_damping",
+        "joint_frictionloss",
+        "friction_stribeck",
+        "friction_stribeck_velocity",
+        "friction_stribeck_alpha",
+        "load_friction_motor",
+        "load_friction_external",
+        "load_friction_motor_stribeck",
+        "load_friction_external_stribeck",
+        "load_friction_motor_quad",
+        "load_friction_external_quad",
     }
 )
 _ALLOWED_BACKLASH_KEYS: frozenset[str] = frozenset(
@@ -1080,6 +1106,19 @@ class ActuatorModelSpec:
     delay_steps: int = 0
     delay_steps_range: tuple[int, int] | None = None
     backlash: ActuatorBacklashSpec | None = None
+    joint_damping: float | None = None
+    joint_frictionloss: float | None = None
+    friction_stribeck: float | None = None
+    friction_stribeck_velocity: float | None = None
+    friction_stribeck_alpha: float | None = None
+    load_friction_motor: float | None = None
+    load_friction_external: float | None = None
+    load_friction_motor_stribeck: float | None = None
+    load_friction_external_stribeck: float | None = None
+    load_friction_motor_quad: float | None = None
+    load_friction_external_quad: float | None = None
+    delay_physics_steps: int | None = None
+    delay_physics_steps_range: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -1100,6 +1139,77 @@ def _parse_non_negative_float(value: Any, *, field_name: str) -> float:
     if num < 0.0:
         raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"{field_name} must be >= 0.0 (got {num})", field_name)
     return num
+
+
+def _parse_optional_bounded_float(
+    value: Any,
+    *,
+    field_name: str,
+    max_value: float,
+    strictly_positive: bool = False,
+) -> float | None:
+    if value is None:
+        return None
+    num = _finite_float(value, field_name=field_name, target=field_name)
+    if strictly_positive and num <= 0.0:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} must be > 0.0 (got {num})",
+            field_name,
+        )
+    if num < 0.0:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} must be >= 0.0 (got {num})",
+            field_name,
+        )
+    if num > max_value:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} must be <= {max_value} (got {num})",
+            field_name,
+        )
+    return num
+
+
+def _parse_optional_delay_physics_steps(value: Any, *, field_name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} must be an integer in [0, {MAX_ACTUATOR_DELAY_PHYSICS_STEPS}]",
+            field_name,
+        )
+    if not (0 <= value <= MAX_ACTUATOR_DELAY_PHYSICS_STEPS):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} must be in [0, {MAX_ACTUATOR_DELAY_PHYSICS_STEPS}] (got {value})",
+            field_name,
+        )
+    return int(value)
+
+
+def _parse_delay_physics_int_pair(value: Any, *, field_name: str) -> tuple[int, int]:
+    if (
+        not isinstance(value, (list, tuple))
+        or len(value) != 2
+        or any(isinstance(v, bool) or not isinstance(v, int) for v in value)
+    ):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} must be a [min_lag, max_lag] integer pair",
+            field_name,
+        )
+    lo, hi = int(value[0]), int(value[1])
+    if lo < 0 or hi > MAX_ACTUATOR_DELAY_PHYSICS_STEPS or lo > hi:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} must satisfy 0 <= min_lag <= max_lag <= "
+            f"{MAX_ACTUATOR_DELAY_PHYSICS_STEPS} (got [{lo}, {hi}])",
+            field_name,
+        )
+    return (lo, hi)
 
 
 def _parse_delay_int_pair(value: Any, *, field_name: str) -> tuple[int, int]:
@@ -1749,6 +1859,66 @@ def parse_scene_actuator_models(
             else None
         )
 
+        # Optional joint-property overrides and M6 friction shape (top-level only; they are
+        # not calibration-table keys). All unset = legacy behavior.
+        joint_damping = _parse_optional_bounded_float(
+            entry.get("joint_damping"),
+            field_name=f"{prefix}.joint_damping",
+            max_value=MAX_ACTUATOR_JOINT_DAMPING,
+        )
+        joint_frictionloss = _parse_optional_bounded_float(
+            entry.get("joint_frictionloss"),
+            field_name=f"{prefix}.joint_frictionloss",
+            max_value=MAX_ACTUATOR_JOINT_FRICTIONLOSS,
+        )
+        friction_stribeck = _parse_optional_bounded_float(
+            entry.get("friction_stribeck"),
+            field_name=f"{prefix}.friction_stribeck",
+            max_value=MAX_ACTUATOR_FRICTION_NM,
+        )
+        friction_stribeck_velocity = _parse_optional_bounded_float(
+            entry.get("friction_stribeck_velocity"),
+            field_name=f"{prefix}.friction_stribeck_velocity",
+            max_value=MAX_ACTUATOR_STRIBECK_VELOCITY,
+            strictly_positive=True,
+        )
+        friction_stribeck_alpha = _parse_optional_bounded_float(
+            entry.get("friction_stribeck_alpha"),
+            field_name=f"{prefix}.friction_stribeck_alpha",
+            max_value=MAX_ACTUATOR_STRIBECK_ALPHA,
+            strictly_positive=True,
+        )
+        load_friction_motor = _parse_optional_bounded_float(
+            entry.get("load_friction_motor"),
+            field_name=f"{prefix}.load_friction_motor",
+            max_value=MAX_ACTUATOR_LOAD_FRICTION_GAIN,
+        )
+        load_friction_external = _parse_optional_bounded_float(
+            entry.get("load_friction_external"),
+            field_name=f"{prefix}.load_friction_external",
+            max_value=MAX_ACTUATOR_LOAD_FRICTION_GAIN,
+        )
+        load_friction_motor_stribeck = _parse_optional_bounded_float(
+            entry.get("load_friction_motor_stribeck"),
+            field_name=f"{prefix}.load_friction_motor_stribeck",
+            max_value=MAX_ACTUATOR_LOAD_FRICTION_GAIN,
+        )
+        load_friction_external_stribeck = _parse_optional_bounded_float(
+            entry.get("load_friction_external_stribeck"),
+            field_name=f"{prefix}.load_friction_external_stribeck",
+            max_value=MAX_ACTUATOR_LOAD_FRICTION_GAIN,
+        )
+        load_friction_motor_quad = _parse_optional_bounded_float(
+            entry.get("load_friction_motor_quad"),
+            field_name=f"{prefix}.load_friction_motor_quad",
+            max_value=MAX_ACTUATOR_LOAD_FRICTION_QUAD,
+        )
+        load_friction_external_quad = _parse_optional_bounded_float(
+            entry.get("load_friction_external_quad"),
+            field_name=f"{prefix}.load_friction_external_quad",
+            max_value=MAX_ACTUATOR_LOAD_FRICTION_QUAD,
+        )
+
         raw_delay = entry.get("delay_steps", 0)
         if isinstance(raw_delay, bool) or not isinstance(raw_delay, int) or not (0 <= raw_delay <= MAX_ACTUATOR_DELAY_STEPS):
             raise SpecRejected(
@@ -1770,6 +1940,90 @@ def parse_scene_actuator_models(
                     f"{prefix}.delay_steps ({delay_steps}) must be inside delay_steps_range {list(delay_steps_range)}",
                     f"{prefix}.delay_steps",
                 )
+        delay_physics_steps = _parse_optional_delay_physics_steps(
+            entry.get("delay_physics_steps"),
+            field_name=f"{prefix}.delay_physics_steps",
+        )
+        raw_delay_physics_range = entry.get("delay_physics_steps_range")
+        delay_physics_steps_range = (
+            _parse_delay_physics_int_pair(
+                raw_delay_physics_range,
+                field_name=f"{prefix}.delay_physics_steps_range",
+            )
+            if raw_delay_physics_range is not None
+            else None
+        )
+        physics_delay_set = (
+            delay_physics_steps is not None or delay_physics_steps_range is not None
+        )
+        if physics_delay_set and (delay_steps > 0 or delay_steps_range is not None):
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                (
+                    f"{prefix}.delay_physics_steps / delay_physics_steps_range (physics steps) "
+                    "cannot be combined with delay_steps / delay_steps_range (control steps)"
+                ),
+                f"{prefix}.delay_physics_steps",
+            )
+        if (
+            delay_physics_steps_range is not None
+            and delay_physics_steps is not None
+            and delay_physics_steps > 0
+            and not (
+                delay_physics_steps_range[0]
+                <= delay_physics_steps
+                <= delay_physics_steps_range[1]
+            )
+        ):
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                (
+                    f"{prefix}.delay_physics_steps ({delay_physics_steps}) must be inside "
+                    f"delay_physics_steps_range {list(delay_physics_steps_range)}"
+                ),
+                f"{prefix}.delay_physics_steps",
+            )
+
+        extended_friction_values = (
+            joint_damping,
+            joint_frictionloss,
+            friction_stribeck,
+            friction_stribeck_velocity,
+            friction_stribeck_alpha,
+            load_friction_motor,
+            load_friction_external,
+            load_friction_motor_stribeck,
+            load_friction_external_stribeck,
+            load_friction_motor_quad,
+            load_friction_external_quad,
+        )
+        if any(value is not None for value in extended_friction_values) and kind != "parametric_servo":
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                (
+                    "joint damping/frictionloss overrides and Stribeck/load-dependent friction "
+                    f"are only supported for actuator kind 'parametric_servo' (got {kind!r})"
+                ),
+                f"{prefix}.kind",
+            )
+        stribeck_dependent = (
+            friction_stribeck,
+            load_friction_motor_stribeck,
+            load_friction_external_stribeck,
+            load_friction_motor_quad,
+            load_friction_external_quad,
+        )
+        if any(value is not None for value in stribeck_dependent) and (
+            friction_stribeck_velocity is None or friction_stribeck_alpha is None
+        ):
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                (
+                    f"{prefix}.friction_stribeck_velocity and {prefix}.friction_stribeck_alpha "
+                    "are required when any Stribeck-dependent friction parameter is set"
+                ),
+                f"{prefix}.friction_stribeck_velocity",
+            )
 
         backlash = _parse_backlash(
             entry.get("backlash"),
@@ -1821,6 +2075,19 @@ def parse_scene_actuator_models(
                 delay_steps=delay_steps,
                 delay_steps_range=delay_steps_range,
                 backlash=backlash,
+                joint_damping=joint_damping,
+                joint_frictionloss=joint_frictionloss,
+                friction_stribeck=friction_stribeck,
+                friction_stribeck_velocity=friction_stribeck_velocity,
+                friction_stribeck_alpha=friction_stribeck_alpha,
+                load_friction_motor=load_friction_motor,
+                load_friction_external=load_friction_external,
+                load_friction_motor_stribeck=load_friction_motor_stribeck,
+                load_friction_external_stribeck=load_friction_external_stribeck,
+                load_friction_motor_quad=load_friction_motor_quad,
+                load_friction_external_quad=load_friction_external_quad,
+                delay_physics_steps=delay_physics_steps,
+                delay_physics_steps_range=delay_physics_steps_range,
             )
         )
 

@@ -24,6 +24,19 @@ from orbit_backend.domain import DomainModel
 MAX_BOX_OBSTACLES = 8
 MAX_ACTUATOR_DELAY_STEPS = 16
 MAX_ACTUATOR_BACKLASH_RAD = 0.5
+# Sub-control-step delay is expressed in physics steps (decimation substeps). The cap matches
+# MAX_ACTUATOR_DELAY_STEPS control steps x decimation 4 so total latency stays bounded.
+MAX_ACTUATOR_DELAY_PHYSICS_STEPS = 64
+# Upper bounds for the optional actuator friction / joint-override parameters. They sit far
+# below float32 limits even after squaring torques or multiplying by velocities, so accepted
+# configs cannot overflow GPU float32 math.
+MAX_ACTUATOR_JOINT_DAMPING = 1000.0  # N*m*s/rad
+MAX_ACTUATOR_JOINT_FRICTIONLOSS = 1000.0  # N*m
+MAX_ACTUATOR_FRICTION_NM = 1000.0  # N*m
+MAX_ACTUATOR_STRIBECK_VELOCITY = 1000.0  # rad/s
+MAX_ACTUATOR_STRIBECK_ALPHA = 16.0
+MAX_ACTUATOR_LOAD_FRICTION_GAIN = 1000.0
+MAX_ACTUATOR_LOAD_FRICTION_QUAD = 1000.0  # 1/N*m
 ACTUATOR_MODEL_KINDS = ("xml", "ideal_pd", "dc_motor", "parametric_servo")
 ActuatorModelKind = Literal["xml", "ideal_pd", "dc_motor", "parametric_servo"]
 
@@ -250,6 +263,27 @@ def _validate_finite_float(value: Any, *, field_name: str, min_value: float | No
     return numeric
 
 
+def _validate_optional_bounded_float(
+    value: Any,
+    *,
+    field_name: str,
+    min_value: float,
+    max_value: float,
+    strictly_positive: bool = False,
+) -> float | None:
+    if value is None:
+        return None
+    numeric = _validate_finite_float(
+        value,
+        field_name=field_name,
+        min_value=min_value,
+        strictly_positive=strictly_positive,
+    )
+    if numeric > max_value:
+        raise ValueError(f"{field_name} must be <= {max_value} (got {numeric})")
+    return numeric
+
+
 def _validate_torque_speed_curve(raw: Any, *, field_name: str = "torque_speed_curve") -> list[list[float]]:
     if not isinstance(raw, list) or len(raw) < 2:
         raise ValueError(f"{field_name} must be a list of at least 2 [speed_rad_s, max_torque_nm] points")
@@ -355,6 +389,24 @@ class SceneActuatorBacklash(DomainModel):
         return self
 
 
+_OPTIONAL_ACTUATOR_MODEL_FIELDS: tuple[str, ...] = (
+    "backlash",
+    "joint_damping",
+    "joint_frictionloss",
+    "friction_stribeck",
+    "friction_stribeck_velocity",
+    "friction_stribeck_alpha",
+    "load_friction_motor",
+    "load_friction_external",
+    "load_friction_motor_stribeck",
+    "load_friction_external_stribeck",
+    "load_friction_motor_quad",
+    "load_friction_external_quad",
+    "delay_physics_steps",
+    "delay_physics_steps_range",
+)
+
+
 class SceneActuatorModel(DomainModel):
     """Declarative physical actuator dynamics model for a group of controlled joints.
 
@@ -371,7 +423,21 @@ class SceneActuatorModel(DomainModel):
     - ``voltage_sag_resistance``: Ohm (>= 0)
     - ``torque_constant``: N*m/A (> 0)
     - ``delay_steps``, ``delay_steps_range``: control steps (integer in [0, 16])
+    - ``delay_physics_steps``, ``delay_physics_steps_range``: physics substeps
+      (integer in [0, 64]); sub-control-step delay that resamples every physics step.
+      Cannot be combined with the control-step delay fields.
     - ``backlash``: optional deadband+hysteresis transmission gap configuration
+    - ``joint_damping``, ``joint_frictionloss``: optional MJCF joint property overrides
+      for ``parametric_servo`` (0.0 zeros the MJCF value; unset keeps the MJCF value).
+    - ``friction_stribeck`` (N*m), ``friction_stribeck_velocity`` (rad/s),
+      ``friction_stribeck_alpha``: optional Stribeck term replacing the legacy smooth
+      Coulomb blend when any extended friction parameter is set.
+    - ``load_friction_motor``, ``load_friction_external``,
+      ``load_friction_motor_stribeck``, ``load_friction_external_stribeck``,
+      ``load_friction_motor_quad``, ``load_friction_external_quad``: optional
+      directional load-dependent friction terms (M6 shape). Any extended friction
+      parameter switches ``parametric_servo`` to the M6 friction shape; leaving all
+      unset keeps the legacy ``tanh`` Coulomb law.
     """
 
     name: str = Field(min_length=1, max_length=64)
@@ -398,6 +464,19 @@ class SceneActuatorModel(DomainModel):
     delay_steps: int = 0
     delay_steps_range: list[int] | None = None
     backlash: SceneActuatorBacklash | None = None
+    joint_damping: float | None = None
+    joint_frictionloss: float | None = None
+    friction_stribeck: float | None = None
+    friction_stribeck_velocity: float | None = None
+    friction_stribeck_alpha: float | None = None
+    load_friction_motor: float | None = None
+    load_friction_external: float | None = None
+    load_friction_motor_stribeck: float | None = None
+    load_friction_external_stribeck: float | None = None
+    load_friction_motor_quad: float | None = None
+    load_friction_external_quad: float | None = None
+    delay_physics_steps: int | None = None
+    delay_physics_steps_range: list[int] | None = None
 
     @field_validator("target_names_expr")
     @classmethod
@@ -444,6 +523,84 @@ class SceneActuatorModel(DomainModel):
         if value is None:
             return None
         return _validate_torque_speed_curve(value)
+
+    @field_validator(
+        "joint_damping",
+        "joint_frictionloss",
+        "friction_stribeck",
+        "friction_stribeck_velocity",
+        "friction_stribeck_alpha",
+        "load_friction_motor",
+        "load_friction_external",
+        "load_friction_motor_stribeck",
+        "load_friction_external_stribeck",
+        "load_friction_motor_quad",
+        "load_friction_external_quad",
+        mode="before",
+    )
+    @classmethod
+    def _valid_optional_friction_fields(cls, value: Any, info: ValidationInfo) -> float | None:
+        field = str(info.field_name)
+        if field == "friction_stribeck_velocity":
+            return _validate_optional_bounded_float(
+                value,
+                field_name=field,
+                min_value=0.0,
+                max_value=MAX_ACTUATOR_STRIBECK_VELOCITY,
+                strictly_positive=True,
+            )
+        if field == "friction_stribeck_alpha":
+            return _validate_optional_bounded_float(
+                value,
+                field_name=field,
+                min_value=0.0,
+                max_value=MAX_ACTUATOR_STRIBECK_ALPHA,
+                strictly_positive=True,
+            )
+        max_value = {
+            "joint_damping": MAX_ACTUATOR_JOINT_DAMPING,
+            "joint_frictionloss": MAX_ACTUATOR_JOINT_FRICTIONLOSS,
+            "friction_stribeck": MAX_ACTUATOR_FRICTION_NM,
+            "load_friction_motor": MAX_ACTUATOR_LOAD_FRICTION_GAIN,
+            "load_friction_external": MAX_ACTUATOR_LOAD_FRICTION_GAIN,
+            "load_friction_motor_stribeck": MAX_ACTUATOR_LOAD_FRICTION_GAIN,
+            "load_friction_external_stribeck": MAX_ACTUATOR_LOAD_FRICTION_GAIN,
+            "load_friction_motor_quad": MAX_ACTUATOR_LOAD_FRICTION_QUAD,
+            "load_friction_external_quad": MAX_ACTUATOR_LOAD_FRICTION_QUAD,
+        }[field]
+        return _validate_optional_bounded_float(
+            value, field_name=field, min_value=0.0, max_value=max_value
+        )
+
+    @field_validator("delay_physics_steps", mode="before")
+    @classmethod
+    def _valid_delay_physics_steps(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("delay_physics_steps must be an integer")
+        if not (0 <= value <= MAX_ACTUATOR_DELAY_PHYSICS_STEPS):
+            raise ValueError(
+                f"delay_physics_steps must be in [0, {MAX_ACTUATOR_DELAY_PHYSICS_STEPS}]"
+            )
+        return value
+
+    @field_validator("delay_physics_steps_range", mode="before")
+    @classmethod
+    def _valid_delay_physics_steps_range(cls, value: Any) -> list[int] | None:
+        if value is None:
+            return None
+        if not isinstance(value, (list, tuple)) or len(value) != 2:
+            raise ValueError("delay_physics_steps_range must be [min_lag, max_lag]")
+        lo, hi = value[0], value[1]
+        if isinstance(lo, bool) or isinstance(hi, bool) or not isinstance(lo, int) or not isinstance(hi, int):
+            raise ValueError("delay_physics_steps_range bounds must be integers")
+        if lo < 0 or hi > MAX_ACTUATOR_DELAY_PHYSICS_STEPS or lo > hi:
+            raise ValueError(
+                "delay_physics_steps_range must satisfy 0 <= min_lag <= max_lag <= "
+                f"{MAX_ACTUATOR_DELAY_PHYSICS_STEPS}"
+            )
+        return [lo, hi]
 
     @field_validator("calibration")
     @classmethod
@@ -514,6 +671,60 @@ class SceneActuatorModel(DomainModel):
                     f"delay_steps ({self.delay_steps}) must fall within delay_steps_range [{lo}, {hi}]"
                 )
 
+        joint_and_friction_fields = (
+            "joint_damping",
+            "joint_frictionloss",
+            "friction_stribeck",
+            "friction_stribeck_velocity",
+            "friction_stribeck_alpha",
+            "load_friction_motor",
+            "load_friction_external",
+            "load_friction_motor_stribeck",
+            "load_friction_external_stribeck",
+            "load_friction_motor_quad",
+            "load_friction_external_quad",
+        )
+        if any(getattr(self, fname) is not None for fname in joint_and_friction_fields):
+            if self.kind != "parametric_servo":
+                raise ValueError(
+                    "joint damping/frictionloss overrides and Stribeck/load-dependent friction "
+                    f"are only supported for actuator kind 'parametric_servo' (got {self.kind!r})"
+                )
+
+        stribeck_dependent = (
+            "friction_stribeck",
+            "load_friction_motor_stribeck",
+            "load_friction_external_stribeck",
+            "load_friction_motor_quad",
+            "load_friction_external_quad",
+        )
+        if any(getattr(self, fname) is not None for fname in stribeck_dependent):
+            if self.friction_stribeck_velocity is None or self.friction_stribeck_alpha is None:
+                raise ValueError(
+                    "friction_stribeck_velocity and friction_stribeck_alpha are required when "
+                    "any Stribeck-dependent friction parameter is set"
+                )
+
+        physics_delay_set = (
+            self.delay_physics_steps is not None or self.delay_physics_steps_range is not None
+        )
+        if physics_delay_set and (self.delay_steps > 0 or self.delay_steps_range is not None):
+            raise ValueError(
+                "delay_physics_steps / delay_physics_steps_range (physics steps) cannot be "
+                "combined with delay_steps / delay_steps_range (control steps)"
+            )
+        if (
+            self.delay_physics_steps_range is not None
+            and self.delay_physics_steps is not None
+            and self.delay_physics_steps > 0
+        ):
+            lo, hi = self.delay_physics_steps_range
+            if not (lo <= self.delay_physics_steps <= hi):
+                raise ValueError(
+                    f"delay_physics_steps ({self.delay_physics_steps}) must fall within "
+                    f"delay_physics_steps_range [{lo}, {hi}]"
+                )
+
         cal = self.calibration or {}
 
         def _eff(key: str) -> Any:
@@ -540,12 +751,14 @@ class SceneActuatorModel(DomainModel):
         return self
 
     @model_serializer(mode="wrap")
-    def _omit_unset_backlash(self, handler: SerializerFunctionWrapHandler) -> Any:
-        # Backlash was added after existing actuator model tasks were hashed; omit the
-        # key when unset so legacy payloads and content_sha256 stay byte-identical.
+    def _omit_unset_optional_fields(self, handler: SerializerFunctionWrapHandler) -> Any:
+        # Optional fields added after existing actuator model tasks were hashed are omitted
+        # when unset so legacy payloads and content_sha256 stay byte-identical.
         data = handler(self)
-        if isinstance(data, dict) and data.get("backlash") is None:
-            data.pop("backlash", None)
+        if isinstance(data, dict):
+            for key in _OPTIONAL_ACTUATOR_MODEL_FIELDS:
+                if data.get(key) is None:
+                    data.pop(key, None)
         return data
 
 
