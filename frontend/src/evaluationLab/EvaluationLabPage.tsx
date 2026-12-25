@@ -483,7 +483,7 @@ export function EvaluationLabPage(props: Props) {
                     if (item.id === detail?.evaluation.id && running) setMonitor(true);
                     else void onSelectEvaluation(item.id);
                   }}>
-                    …{item.id.slice(-10)} <Badge tone="violet">{t(item.status === "failed" ? "Failed" : item.status === "completed" ? "Completed" : "Running")}</Badge>
+                    …{item.id.slice(-10)} <Badge tone="violet">{t(item.status === "failed" ? "Failed" : item.status === "completed" ? "Completed" : item.status === "interrupted" ? "Interrupted" : "Running")}</Badge>
                   </Button>
                 </li>
               ))}
@@ -536,6 +536,7 @@ export function EvaluationLabPage(props: Props) {
               </div> : <p className="evaluation-hint">{running ? t("Waiting for simulation…") : t("Run evaluation to monitor this checkpoint.")}</p>)}
               {!monitor && !trajectory && <p className="evaluation-hint">
                 {detail?.evaluation.status === "failed" ? t("Evaluation failed. No trajectory is available.") :
+                  detail?.evaluation.status === "interrupted" ? t("Interrupted") :
                   detail?.evaluation.status === "running" ? t("Running") : t("Select a completed evaluation to replay.")}
               </p>}
               {!monitor && <div className="evaluation-controls">

@@ -82,6 +82,11 @@ _ALLOWED_ALGORITHM_TOP_KEYS: frozenset[str] = frozenset(
         "id",
         "algorithm",
         "hyperparameters",
+        # Optional ORW-68 profile metadata; ignored for execution.
+        "version",
+        "parent_profile_id",
+        "content_sha256",
+        "created_at",
     }
 )
 
@@ -1449,6 +1454,14 @@ def check_algorithm_profile(
             code="UNSUPPORTED_BY_ENGINE",
             message=f"mjlab engine does not support algorithm profile field '{key}'",
             target=f"algorithm.{key}",
+        )
+
+    raw_id = algorithm_payload.get("id")
+    if raw_id is not None and (not isinstance(raw_id, str) or not raw_id.strip()):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message="algorithm profile 'id' must be a non-empty string",
+            target="algorithm.id",
         )
 
     algo_kind = algorithm_payload.get("algorithm")

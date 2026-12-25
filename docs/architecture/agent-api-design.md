@@ -24,6 +24,9 @@
 | **Task** | `create_task` | `POST /api/v1/projects/{pid}/tasks` | Write (`dry_run`) | 创建或更新结构化 `TaskRevision`。 |
 | **Task** | `validate_task` | `POST /api/v1/tasks/{tid}/revisions/{rid}/validate` | Read | 校验维度、类型、单位、关节/传感器引用。 |
 | **Task** | `run_smoke_test` | `POST /api/v1/experiments/{eid}/runs` (`kind=smoke`) | Compute (Low) | 运行固定小规模（64 envs / 5 iters）短试跑验证链路。蒸馏实验同时提交 `teachers`、`expert_rule_config`，可选 `warm_start_checkpoint_id`。 |
+| **Training** | `list_algorithm_profiles` / CLI `list-algorithm-profiles` | `GET /api/v1/algorithm-profiles` | Read | 列出已注册算法与 AlgorithmProfile（含 version、content_sha256）。 |
+| **Training** | `get_algorithm_profile` / CLI `get-algorithm-profile` | `GET /api/v1/algorithm-profiles/{id}` | Read | 读取单个 AlgorithmProfile。 |
+| **Training** | `create_algorithm_profile` / CLI `create-algorithm-profile` | `POST /api/v1/algorithm-profiles` | Write (`dry_run`) | 校验并创建不可变 AlgorithmProfile；body 为 `algorithm`、`hyperparameters`，可选 `id`（省略自动生成）、`parent_profile_id`（创建新版本 `version = parent.version + 1`、记录 lineage）、`dry_run`。同 id 同内容幂等返回 200，不同内容返回 409 冲突；计算 `content_sha256`，写操作记审计。 |
 | **Training** | `create_experiment` | `POST /api/v1/projects/{pid}/experiments` | Write | 绑定 ModelRevision + TaskRevision + Algorithm + Backend。 |
 | **Training** | `start_training` | `POST /api/v1/experiments/{eid}/runs` (`kind=train`) | **High-Cost (需确认)** | 创建正式训练任务；若由 Agent 发起且超过资源阈值，进入 `pending_approval`。蒸馏启动字段与 smoke 相同；蒸馏拒绝 `resume_checkpoint_id`。MCP 不能自审批。 |
 | **Training** | `pause_training` | `POST /api/v1/runs/{rid}/pause` | Write | 发送 Linux 进程组 `SIGSTOP`（保留显存）。 |
@@ -32,10 +35,11 @@
 | **Training** | `get_training_metrics` | `GET /api/v1/runs/{rid}/metrics` | Read | 获取结构化训练曲线、资源读数与日志尾部。 |
 | **Training** | `compare_experiments` | `POST /api/v1/runs/compare` | Read | 对比多组实验的配置 Diff 与关键指标曲线。 |
 | **Eval/Export** | `evaluate_checkpoint` | `POST /api/v1/checkpoints/{cid}/evaluations` | Compute | 旧入口：单 seed、单场景和 `mean_reward`。不走 Evaluation Protocol。 |
-| **Eval/Export** | `create_evaluation_protocol` | `POST /api/v1/projects/{pid}/evaluation-protocols` | Write | 创建不可变 Evaluation Protocol。字段为 `name`、`model_revision_id`、`task_revision_id`、`seeds`、`scenes`、`num_episodes`、`max_steps`、`metrics`、`regression_thresholds`、可选 `pass_criteria`。 |
+| **Eval/Export** | `create_evaluation_protocol` | `POST /api/v1/projects/{pid}/evaluation-protocols` | Write | 创建不可变 Evaluation Protocol。字段为 `name`、`model_revision_id`、`task_revision_id`、`seeds`、`scenes`、`num_episodes`、`max_steps`、`metrics`、`regression_thresholds`、可选 `pass_criteria`。`scene_id` 必须匹配 `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$` 且不含 `..`。每个 scene 可设 `inherit_task_scene=true` 继承任务场景（深度合并，未提供的部分沿用 TaskRevision scene）；未继承且省略任务场景中非默认的字段（如 `actuator_models`、`terrain`）时返回明确校验错误。 |
 | **Eval/Export** | `get_evaluation_protocol` | `GET /api/v1/evaluation-protocols/{id}` | Read | 读取协议。修改必须新建 protocol id。 |
 | **Eval/Export** | `evaluate_protocol` | `POST /api/v1/evaluation-protocols/{id}/evaluations` | Compute | body 含 `checkpoint_id` 或 `policy_artifact_id`，二选一。启动前核对 Model、Task、Observation Contract、Algorithm Snapshot。 |
 | **Eval/Export** | `get_evaluation` | `GET /api/v1/evaluations/{id}` | Read | 读取评估详情。协议评估包含分项 cells、aggregates 和 forensics。 |
+| **Eval/Export** | `resume_evaluation` / CLI `resume-evaluation` | `POST /api/v1/evaluations/{id}/resume` | Compute | 续跑未完成的协议评估：每个 (scene, seed) 单元结果已落盘到 `cells/`，续跑创建新 Evaluation 并记录 `resumed_from_evaluation_id`，已完成单元不重算。服务重启时协议评估标记为 `interrupted` 而非 `failed`。 |
 | **Eval/Export** | `compare_protocol_regression` | `POST /api/v1/evaluation-protocols/{id}/regressions` | Read | 比较同一协议下两次结果，标出超出阈值的分项。 |
 | **Eval/Export** | `export_policy` | `POST /api/v1/checkpoints/{cid}/exports` | Compute | 导出 ONNX/PT 与 Manifest，并校验 PT/ONNX 数值一致性。 |
 | **Teacher** | `import_teacher` | `POST /api/v1/projects/{pid}/teachers/import` | Write（外部权重需确认） | 导入本仓库或外部 checkpoint，校验契约后登记为冻结 Policy Artifact。 |

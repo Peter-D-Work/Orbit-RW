@@ -66,9 +66,19 @@ class EvaluationOrchestrator:
             repo = Repository(session, Evaluation)
             while pending := repo.find(status="running", limit=100):
                 for item in pending:
-                    repo.update(item.id, status="failed", summary_metrics={
-                        **item.summary_metrics, "error": "interrupted by server restart",
-                    })
+                    if item.protocol_id is not None:
+                        # Protocol cells persist to disk per (scene, seed); keep the
+                        # evaluation resumable instead of marking it failed.
+                        repo.update(item.id, status="interrupted", summary_metrics={
+                            **item.summary_metrics,
+                            "interrupted": True,
+                            "resumable": True,
+                            "error": "interrupted by server restart",
+                        })
+                    else:
+                        repo.update(item.id, status="failed", summary_metrics={
+                            **item.summary_metrics, "error": "interrupted by server restart",
+                        })
                     count += 1
         return count
 
@@ -178,7 +188,7 @@ class EvaluationOrchestrator:
                             job.status = "failed"
                             job.last_error = f"process exited with code {code}"
                             if kind == "evaluation":
-                                self._fail_evaluation(job_id, job.last_error)
+                                self._fail_evaluation(job_id, job.last_error, meta=meta)
                             else:
                                 detail = _read_export_error_detail(output_dir, code)
                                 if detail is not None:
@@ -195,7 +205,7 @@ class EvaluationOrchestrator:
                         job.status = "failed"
                         job.last_error = f"{type(exc).__name__}: {exc}"
                         if kind == "evaluation":
-                            self._fail_evaluation(job_id, job.last_error)
+                            self._fail_evaluation(job_id, job.last_error, meta=meta)
                         else:
                             self._fail_export(job_id, job.last_error, meta)
                     self._cleanup(job_id, use_gpu=use_gpu)
@@ -209,13 +219,21 @@ class EvaluationOrchestrator:
         if use_gpu and self._gpu_lock is not None:
             self._gpu_lock.release(job_id)
 
-    def _fail_evaluation(self, evaluation_id: str, message: str) -> None:
+    def _fail_evaluation(
+        self,
+        evaluation_id: str,
+        message: str,
+        *,
+        meta: dict[str, Any] | None = None,
+    ) -> None:
         with session_scope(self._session_factory) as session:
             evl = Repository(session, Evaluation).get(evaluation_id)
             if evl is None:
                 return
             summary = dict(evl.summary_metrics)
             summary["error"] = message
+            if meta is not None and meta.get("protocol_id") is not None:
+                summary["resumable"] = True
             Repository(session, Evaluation).update(
                 evaluation_id,
                 status="failed",
@@ -289,7 +307,8 @@ class EvaluationOrchestrator:
             sha_after = None
             if weight_path.is_file():
                 sha_after = hashlib.sha256(weight_path.read_bytes()).hexdigest()
-            forensics = {
+            resumed_from = meta.get("resumed_from_evaluation_id")
+            forensics: dict[str, Any] = {
                 "evaluation_id": evaluation_id,
                 "protocol_id": protocol_id,
                 "protocol_content_sha256": meta.get("protocol_content_sha256"),
@@ -306,6 +325,8 @@ class EvaluationOrchestrator:
                 "weight_sha256_before": meta.get("weight_sha256_before"),
                 "weight_sha256_after": sha_after,
             }
+            if resumed_from:
+                forensics["resumed_from_evaluation_id"] = resumed_from
             forensics_rel = f"{project_id}/evaluations/{evaluation_id}/forensics.json"
             forensics_stored = self._artifact_store.write_bytes_atomic(
                 forensics_rel,
@@ -345,15 +366,22 @@ class EvaluationOrchestrator:
                 )
                 Repository(session, Artifact).add(forensics_art)
             metrics = {
-                "mean_reward": float(summary.get("mean_reward", 0.0)),
-                "steps": float(summary.get("steps", 0)),
-                "episodes": float(summary.get("episodes", meta.get("num_episodes", 1))),
+                "mean_reward": float(summary.get("mean_reward") or 0.0),
+                "steps": float(summary.get("steps") or 0),
+                "episodes": float(summary.get("episodes") or meta.get("num_episodes", 1)),
             }
-            if "terminated_episodes" in summary:
+            if summary.get("terminated_episodes") is not None:
                 metrics["terminated_episodes"] = float(summary["terminated_episodes"])
-            if protocol_result and isinstance(protocol_result.get("aggregates"), dict):
-                for key, value in protocol_result["aggregates"].items():
-                    metrics[str(key)] = float(value)
+            if protocol_result:
+                resumed_from = meta.get("resumed_from_evaluation_id")
+                if resumed_from:
+                    protocol_result = {
+                        **protocol_result,
+                        "resumed_from_evaluation_id": resumed_from,
+                    }
+                if isinstance(protocol_result.get("aggregates"), dict):
+                    for key, value in protocol_result["aggregates"].items():
+                        metrics[str(key)] = float(value)
             Repository(session, Evaluation).update(
                 evaluation_id,
                 status="completed",

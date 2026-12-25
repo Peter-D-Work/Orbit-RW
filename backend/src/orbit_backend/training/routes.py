@@ -4,17 +4,36 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from fastapi import APIRouter, Body, Request
+from fastapi import APIRouter, Body, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from orbit_backend.agent.audit import record_audit, resolve_actor
 from orbit_backend.db.engine import session_scope
-from orbit_backend.domain import Checkpoint, CreatedBy, ExperimentRun, ExperimentSpec, RunKind
-from orbit_backend.training.algorithms import list_registered_algorithms
+from orbit_backend.domain import (
+    AlgorithmId,
+    AlgorithmProfile,
+    Checkpoint,
+    CreatedBy,
+    ExperimentRun,
+    ExperimentSpec,
+    RunKind,
+)
+from orbit_backend.training.algorithms import get_algorithm_kind, list_registered_algorithms
 from orbit_backend.training.errors import TrainingError
+from orbit_backend.training.profiles import create_algorithm_profile, get_algorithm_profile
 from orbit_backend.training.service import ExperimentService
 
 router = APIRouter(prefix="/api/v1", tags=["training"])
+
+
+class AlgorithmProfileCreateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: AlgorithmId | None = None
+    algorithm: str = Field(min_length=1, max_length=64)
+    hyperparameters: dict[str, Any]
+    parent_profile_id: AlgorithmId | None = None
+    dry_run: bool = False
 
 
 class ExperimentCreateIn(BaseModel):
@@ -110,6 +129,17 @@ def _service(request: Request, session: Any) -> ExperimentService:
     )
 
 
+def _profile_implemented(algorithm: str) -> bool:
+    kind = get_algorithm_kind(algorithm)
+    return bool(kind is not None and kind.implemented)
+
+
+def _profile_payload(profile: AlgorithmProfile) -> dict[str, Any]:
+    payload = profile.model_dump(mode="json")
+    payload["implemented"] = _profile_implemented(profile.algorithm)
+    return payload
+
+
 @router.get("/algorithm-profiles")
 def list_algorithm_profiles(request: Request) -> dict[str, Any]:
     with session_scope(request.app.state.session_factory) as session:
@@ -119,6 +149,76 @@ def list_algorithm_profiles(request: Request) -> dict[str, Any]:
             "registry": list_registered_algorithms(),
             "profiles": profiles,
         }
+
+
+@router.post(
+    "/algorithm-profiles",
+    status_code=201,
+    response_model=dict,
+)
+def create_algorithm_profile_route(
+    body: AlgorithmProfileCreateIn,
+    request: Request,
+    response: Response,
+) -> dict[str, Any]:
+    actor = resolve_actor(request, fallback="gui")
+    bus = getattr(request.app.state, "event_bus", None)
+    with session_scope(request.app.state.session_factory) as session:
+        result = create_algorithm_profile(
+            session,
+            algorithm=body.algorithm,
+            hyperparameters=body.hyperparameters,
+            profile_id=body.id,
+            parent_profile_id=body.parent_profile_id,
+            dry_run=body.dry_run,
+        )
+        profile = result.profile
+        audit_status = "dry_run" if result.dry_run else ("ok" if result.created else "noop")
+        record_audit(
+            session,
+            actor=actor,
+            tool="create_algorithm_profile",
+            request_payload=body.model_dump(mode="json"),
+            diff_summary={
+                "profile_id": profile.id,
+                "algorithm": profile.algorithm,
+                "version": profile.version,
+                "parent_profile_id": profile.parent_profile_id,
+                "content_sha256": profile.content_sha256,
+                "dry_run": result.dry_run,
+                "created": result.created,
+                "diff": {
+                    "algorithm": {"from": None, "to": profile.algorithm},
+                    "hyperparameters": {"from": None, "to": profile.hyperparameters},
+                },
+            },
+            status=audit_status,
+            event_bus=bus,
+            request=request,
+        )
+        if result.created and not result.dry_run:
+            if bus is not None:
+                bus.publish(
+                    "algorithm_profile.created",
+                    {
+                        "profile_id": profile.id,
+                        "algorithm": profile.algorithm,
+                        "version": profile.version,
+                        "actor": actor,
+                    },
+                )
+        elif not result.created:
+            # Idempotent repeat of an existing identical profile.
+            response.status_code = 200
+        payload = _profile_payload(profile)
+        payload["dry_run"] = result.dry_run
+        return payload
+
+
+@router.get("/algorithm-profiles/{profile_id}")
+def get_algorithm_profile_route(profile_id: str, request: Request) -> dict[str, Any]:
+    with session_scope(request.app.state.session_factory) as session:
+        return _profile_payload(get_algorithm_profile(session, profile_id))
 
 
 @router.get("/projects/{project_id}/experiments", response_model=list[ExperimentSpec])

@@ -841,13 +841,16 @@ def test_create_protocol_loads_model_structure_only_when_actuator_models_present
     monkeypatch.setattr(ModelImportService, "validate_revision", fake_validate_revision)
     scene = default_task_scene().model_dump(mode="json")
 
-    def payload(name: str) -> dict[str, Any]:
+    def payload(name: str, *, inherit: bool = False) -> dict[str, Any]:
+        scene_entry: dict[str, Any] = {"scene_id": "flat", "scene": scene}
+        if inherit:
+            scene_entry["inherit_task_scene"] = True
         return {
             "name": name,
             "model_revision_id": ids["model_revision_id"],
             "task_revision_id": ids["task_revision_id"],
             "seeds": [0],
-            "scenes": [{"scene_id": "flat", "scene": scene}],
+            "scenes": [scene_entry],
             "num_episodes": 1,
             "max_steps": 8,
             "metrics": [
@@ -883,5 +886,6 @@ def test_create_protocol_loads_model_structure_only_when_actuator_models_present
                 ],
             },
         )
-        service.create_protocol(ids["project_id"], payload("with-backlash"))
+        # Task scenes with actuator_models require explicit inheritance (ORW-68).
+        service.create_protocol(ids["project_id"], payload("with-backlash", inherit=True))
         assert len(calls) == 1

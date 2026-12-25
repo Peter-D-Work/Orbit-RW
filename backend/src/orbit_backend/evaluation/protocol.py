@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any
 
 from pydantic import ValidationError
@@ -20,7 +21,7 @@ from orbit_backend.domain import (
 )
 from orbit_backend.evaluation.errors import EvaluationConfigError
 from orbit_backend.tasks.observations import resolve_observation_contracts
-from orbit_backend.tasks.scene import TaskScene, scene_to_hash_dict
+from orbit_backend.tasks.scene import TaskScene, default_task_scene, scene_to_hash_dict
 from orbit_backend.training.capabilities import check_task_capabilities
 from orbit_backend.training.service import task_revision_snapshot
 
@@ -33,6 +34,7 @@ METRIC_KINDS = frozenset(
         "field_threshold_rate",
     }
 )
+SCENE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 UNSUPPORTED_SCENE_KEYS = frozenset(
     {
         "heightfield",
@@ -79,6 +81,50 @@ def _contract_field_names(task: TaskRevision, contract_id: str) -> set[str]:
     )
 
 
+OPTIONAL_TASK_SCENE_SECTIONS = ("actuator_models", "terrain")
+
+
+def _deep_merge_scene(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for key, value in overlay.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge_scene(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _dropped_task_sections(
+    task_value: Any,
+    default_value: Any,
+    raw_value: Any,
+    *,
+    path: str = "",
+) -> list[str]:
+    """Return task scene paths that a replacement scene would silently discard."""
+    if not isinstance(task_value, dict) or not isinstance(raw_value, dict):
+        return []
+    dropped: list[str] = []
+    default_dict = default_value if isinstance(default_value, dict) else {}
+    for key, task_item in task_value.items():
+        child_path = f"{path}.{key}" if path else key
+        if key not in raw_value:
+            if (not path and key in OPTIONAL_TASK_SCENE_SECTIONS) or task_item != default_dict.get(key):
+                dropped.append(child_path)
+            continue
+        raw_item = raw_value[key]
+        if isinstance(task_item, dict) and isinstance(raw_item, dict):
+            dropped.extend(
+                _dropped_task_sections(
+                    task_item,
+                    default_dict.get(key),
+                    raw_item,
+                    path=child_path,
+                )
+            )
+    return dropped
+
+
 def _validate_scene(scene_id: str, raw_scene: Any) -> dict[str, Any]:
     if not isinstance(raw_scene, dict):
         raise EvaluationConfigError(f"scene {scene_id!r} must be an object")
@@ -94,6 +140,40 @@ def _validate_scene(scene_id: str, raw_scene: Any) -> dict[str, Any]:
     except ValidationError as exc:
         raise EvaluationConfigError(f"scene {scene_id!r} is invalid: {exc}") from exc
     return scene_to_hash_dict(parsed)
+
+
+def _validate_protocol_scene(
+    scene_id: str,
+    raw_scene: Any,
+    *,
+    task_scene: dict[str, Any],
+    inherit_task_scene: bool,
+) -> dict[str, Any]:
+    if not isinstance(raw_scene, dict):
+        raise EvaluationConfigError(f"scene {scene_id!r} must be an object")
+    unknown = sorted(set(raw_scene) - set(TaskScene.model_fields))
+    unsupported = sorted(set(raw_scene) & UNSUPPORTED_SCENE_KEYS)
+    if unknown or unsupported:
+        names = ", ".join(unknown + unsupported)
+        raise EvaluationConfigError(
+            f"scene {scene_id!r} contains unsupported fields: {names}"
+        )
+    if inherit_task_scene:
+        merged = _deep_merge_scene(task_scene, raw_scene)
+        try:
+            parsed = TaskScene.model_validate(merged)
+        except ValidationError as exc:
+            raise EvaluationConfigError(f"scene {scene_id!r} is invalid: {exc}") from exc
+        return scene_to_hash_dict(parsed)
+    default_scene = scene_to_hash_dict(default_task_scene())
+    dropped = _dropped_task_sections(task_scene, default_scene, raw_scene)
+    if dropped:
+        raise EvaluationConfigError(
+            f"scene {scene_id!r} does not inherit the task scene and omits task scene "
+            f"section(s) {', '.join(sorted(dropped))}; set inherit_task_scene=true to "
+            "inherit them, provide them explicitly, or use null to clear an optional section"
+        )
+    return _validate_scene(scene_id, raw_scene)
 
 
 def _reject_unexecutable_scene(
@@ -143,6 +223,12 @@ def validate_protocol_payload(
         raise EvaluationConfigError("seeds must contain at least one integer")
     seeds = [_as_int(item, field="seeds[]") for item in seeds_raw]
 
+    task_scene = scene_to_hash_dict(TaskScene.model_validate(task.scene))
+    protocol_inherit = payload.get("inherit_task_scene", False)
+    if protocol_inherit is None:
+        protocol_inherit = False
+    if not isinstance(protocol_inherit, bool):
+        raise EvaluationConfigError("inherit_task_scene must be a boolean")
     scenes_raw = payload.get("scenes")
     if not isinstance(scenes_raw, list) or not scenes_raw:
         raise EvaluationConfigError("scenes must contain at least one scene")
@@ -154,14 +240,29 @@ def validate_protocol_payload(
         scene_id = str(item.get("scene_id") or "").strip()
         if not scene_id:
             raise EvaluationConfigError("scene_id is required")
+        if ".." in scene_id or not SCENE_ID_PATTERN.fullmatch(scene_id):
+            raise EvaluationConfigError(
+                "scene_id must match ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$ and must not contain '..'"
+            )
         if scene_id in seen_scene_ids:
             raise EvaluationConfigError(f"duplicate scene_id: {scene_id}")
         seen_scene_ids.add(scene_id)
-        parsed_scene = _validate_scene(scene_id, item.get("scene"))
+        inherit_raw = item.get("inherit_task_scene", protocol_inherit)
+        if not isinstance(inherit_raw, bool):
+            raise EvaluationConfigError("inherit_task_scene must be a boolean")
+        parsed_scene = _validate_protocol_scene(
+            scene_id,
+            item.get("scene"),
+            task_scene=task_scene,
+            inherit_task_scene=inherit_raw,
+        )
         _reject_unexecutable_scene(
             task, scene_id, parsed_scene, model_structure=model_structure
         )
-        scenes.append({"scene_id": scene_id, "scene": parsed_scene})
+        entry: dict[str, Any] = {"scene_id": scene_id, "scene": parsed_scene}
+        if inherit_raw:
+            entry["inherit_task_scene"] = True
+        scenes.append(entry)
 
     num_episodes = _as_int(payload.get("num_episodes"), field="num_episodes")
     if num_episodes < 1 or num_episodes > 16:
