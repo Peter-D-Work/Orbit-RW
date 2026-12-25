@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any
 
 from pydantic import ValidationError
@@ -33,6 +34,7 @@ METRIC_KINDS = frozenset(
         "field_threshold_rate",
     }
 )
+SCENE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 UNSUPPORTED_SCENE_KEYS = frozenset(
     {
         "heightfield",
@@ -238,6 +240,10 @@ def validate_protocol_payload(
         scene_id = str(item.get("scene_id") or "").strip()
         if not scene_id:
             raise EvaluationConfigError("scene_id is required")
+        if ".." in scene_id or not SCENE_ID_PATTERN.fullmatch(scene_id):
+            raise EvaluationConfigError(
+                "scene_id must match ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$ and must not contain '..'"
+            )
         if scene_id in seen_scene_ids:
             raise EvaluationConfigError(f"duplicate scene_id: {scene_id}")
         seen_scene_ids.add(scene_id)

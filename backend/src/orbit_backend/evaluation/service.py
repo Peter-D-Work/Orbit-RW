@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from orbit_backend.config import Settings
@@ -41,7 +42,6 @@ from orbit_backend.evaluation.errors import (
 from orbit_backend.evaluation.orchestrator import EvaluationOrchestrator
 from orbit_backend.evaluation.protocol import (
     compare_protocol_results,
-    overlay_scene,
     validate_protocol_payload,
 )
 from orbit_backend.evaluation.snapshots import (
@@ -199,7 +199,14 @@ class EvaluationService:
             status="running",
             summary_metrics={},
         )
-        Repository(self._session, Evaluation).add(evaluation)
+        try:
+            Repository(self._session, Evaluation).add(evaluation)
+        except IntegrityError as exc:
+            if resumed_from_evaluation_id is not None:
+                raise EvaluationConflict(
+                    f"evaluation {resumed_from_evaluation_id} is already being resumed"
+                ) from exc
+            raise
         self._session.flush()
 
         output_dir = (
@@ -333,14 +340,16 @@ class EvaluationService:
         use_gpu = prefer_gpu and self._gpu_available_for_eval()
         gl = "egl" if use_gpu else "osmesa"
         device = "cuda:0" if use_gpu else "cpu"
-        first_scene = protocol.scenes[0].scene
         spec = {
             "workspace_root": str(self._settings.workspace),
             "compiled_mjcf_path": str(ctx["compiled_mjcf_path"]),
             "model_assets_dir": (
                 str(ctx["model_assets_dir"]) if ctx["model_assets_dir"] is not None else None
             ),
-            "task_revision": overlay_scene(checked["task_revision"], first_scene),
+            # Keep the ORIGINAL task scene: each protocol scene is applied per cell
+            # by the engine against this base, so inherited sections never leak
+            # between scenes.
+            "task_revision": checked["task_revision"],
             "policy_id": target["policy_id"],
             "observation_contract": checked["observation_contract"],
             "observation_group": checked["observation_group"],
@@ -358,7 +367,13 @@ class EvaluationService:
                 "id": protocol.id,
                 "content_sha256": protocol.content_sha256,
                 "seeds": protocol.seeds,
-                "scenes": [item.model_dump(mode="json") for item in protocol.scenes],
+                # Scenes are stored already resolved against the task scene at
+                # protocol creation; pass them as complete per-cell scenes so the
+                # engine applies each one exactly once without re-inheriting.
+                "scenes": [
+                    {"scene_id": item.scene_id, "scene": item.scene}
+                    for item in protocol.scenes
+                ],
                 "metrics": [item.model_dump(mode="json") for item in protocol.metrics],
                 "pass_criteria": (
                     [item.model_dump(mode="json") for item in protocol.pass_criteria]

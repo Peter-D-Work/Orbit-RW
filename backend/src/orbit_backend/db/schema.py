@@ -254,6 +254,14 @@ evaluations = Table(
     Column("video_artifact_id", ID, ForeignKey("artifacts.id"), nullable=True),
     Column("forensics_artifact_id", ID, ForeignKey("artifacts.id"), nullable=True),
     _ts("created_at"),
+    Index(
+        "uq_evaluations_resumed_from_running",
+        "resumed_from_evaluation_id",
+        unique=True,
+        sqlite_where=text(
+            "resumed_from_evaluation_id IS NOT NULL AND status = 'running'"
+        ),
+    ),
 )
 
 policies = Table(

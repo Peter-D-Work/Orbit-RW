@@ -191,3 +191,191 @@ def test_inherit_task_scene_overlays_partial_scene_on_task_scene(
     assert scene["actuator_models"][0]["name"] == "hip"
     assert scene["ground"] == {"friction": 0.4, "size_x": 8.0, "size_y": 8.0}
     assert scene["physics"]["gravity"]["z"] == -9.81
+
+
+def test_cell_json_without_trajectory_npz_is_not_completed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    smoke = _smoke(tmp_path)
+    protocol = {
+        "id": "epr_npz",
+        "content_sha256": "c" * 64,
+        "seeds": [1],
+        "scenes": [
+            {"scene_id": "flat", "scene": {"ground": {"friction": 1.0}}},
+            {"scene_id": "slip", "scene": {"ground": {"friction": 0.4}}},
+        ],
+        "metrics": [
+            {"metric_id": "locomotion_return", "group": "locomotion", "kind": "episode_return"},
+            {"metric_id": "recovery_success", "group": "recovery", "kind": "survival_rate"},
+        ],
+    }
+    calls: list[tuple[int, str]] = []
+    _install_fake_cell_runner(monkeypatch, calls)
+    _run_protocol_evaluation(smoke=smoke, raw={"protocol": protocol}, output_dir=smoke.output_dir)
+    cells_dir = smoke.output_dir / "cells"
+    flat_json = cells_dir / f"{protocol_cell_key(1, 'flat')}.json"
+    flat_npz = cells_dir / f"{protocol_cell_key(1, 'flat')}.npz"
+    slip_json = cells_dir / f"{protocol_cell_key(1, 'slip')}.json"
+    slip_npz = cells_dir / f"{protocol_cell_key(1, 'slip')}.npz"
+    assert flat_json.is_file() and flat_npz.is_file()
+    assert slip_json.is_file() and slip_npz.is_file()
+    # Simulate a crash state: JSON committed without npz, and npz written without
+    # the JSON commit point. Both cells must be recomputed.
+    flat_npz.unlink()
+    slip_json.unlink()
+    calls.clear()
+    result = _run_protocol_evaluation(smoke=smoke, raw={"protocol": protocol}, output_dir=smoke.output_dir)
+    assert calls == [(1, "flat"), (1, "slip")]
+    assert "resumed" not in result
+    assert flat_npz.is_file() and slip_json.is_file()
+
+
+def test_cell_json_is_written_after_cell_trajectory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    smoke = _smoke(tmp_path)
+    protocol = {
+        "id": "epr_commit",
+        "content_sha256": "c" * 64,
+        "seeds": [1],
+        "scenes": [{"scene_id": "flat", "scene": {"ground": {"friction": 1.0}}}],
+        "metrics": [
+            {"metric_id": "locomotion_return", "group": "locomotion", "kind": "episode_return"},
+            {"metric_id": "recovery_success", "group": "recovery", "kind": "survival_rate"},
+        ],
+    }
+    calls: list[tuple[int, str]] = []
+    _install_fake_cell_runner(monkeypatch, calls)
+    original_write = evaluate_mod._atomic_write_bytes
+
+    def fail_on_cell_npz(path: Path, data: bytes) -> None:
+        if path.parent.name == "cells" and path.suffix == ".npz":
+            raise OSError("simulated crash before trajectory commit")
+        original_write(path, data)
+
+    monkeypatch.setattr(evaluate_mod, "_atomic_write_bytes", fail_on_cell_npz)
+    with pytest.raises(OSError, match="simulated crash"):
+        _run_protocol_evaluation(smoke=smoke, raw={"protocol": protocol}, output_dir=smoke.output_dir)
+    cells_dir = smoke.output_dir / "cells"
+    assert list(cells_dir.glob("*.json")) == []
+    monkeypatch.setattr(evaluate_mod, "_atomic_write_bytes", original_write)
+    result = _run_protocol_evaluation(smoke=smoke, raw={"protocol": protocol}, output_dir=smoke.output_dir)
+    assert len(result["cells"]) == 1
+    assert (cells_dir / f"{protocol_cell_key(1, 'flat')}.json").is_file()
+    assert (cells_dir / f"{protocol_cell_key(1, 'flat')}.npz").is_file()
+
+
+def test_cell_result_without_stored_protocol_hash_is_recomputed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    smoke = _smoke(tmp_path)
+    protocol = {
+        "id": "epr_hash",
+        "content_sha256": "c" * 64,
+        "seeds": [1],
+        "scenes": [
+            {"scene_id": "flat", "scene": {"ground": {"friction": 1.0}}},
+            {"scene_id": "slip", "scene": {"ground": {"friction": 0.4}}},
+        ],
+        "metrics": [
+            {"metric_id": "locomotion_return", "group": "locomotion", "kind": "episode_return"},
+            {"metric_id": "recovery_success", "group": "recovery", "kind": "survival_rate"},
+        ],
+    }
+    calls: list[tuple[int, str]] = []
+    _install_fake_cell_runner(monkeypatch, calls)
+    _run_protocol_evaluation(smoke=smoke, raw={"protocol": protocol}, output_dir=smoke.output_dir)
+    cell_file = smoke.output_dir / "cells" / f"{protocol_cell_key(1, 'flat')}.json"
+    payload = json.loads(cell_file.read_text(encoding="utf-8"))
+    payload.pop("protocol_content_sha256")
+    cell_file.write_text(json.dumps(payload), encoding="utf-8")
+    calls.clear()
+    result = _run_protocol_evaluation(smoke=smoke, raw={"protocol": protocol}, output_dir=smoke.output_dir)
+    assert calls == [(1, "flat")]
+    assert result["resumed"] == {"reused_cells": 1, "computed_cells": 1}
+
+
+def test_multi_scene_engine_overlay_does_not_leak_sections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    smoke = _smoke(tmp_path)
+    task_scene = {
+        "ground": {"friction": 1.0, "size_x": 10.0, "size_y": 10.0},
+        "robot_init": {
+            "position": {"x": 0.0, "y": 0.0, "z": 0.0},
+            "orientation": {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0},
+            "joint_positions": {},
+        },
+    }
+    from dataclasses import replace
+
+    smoke = replace(smoke, task_revision={"id": "trev_x", "scene": task_scene, "observations": []})
+    captured: list[tuple[str, dict[str, Any]]] = []
+    metrics = [
+        {"metric_id": "locomotion_return", "group": "locomotion", "kind": "episode_return"},
+        {"metric_id": "recovery_success", "group": "recovery", "kind": "survival_rate"},
+    ]
+
+    # Backend-resolved scenes: each stored protocol scene is complete and applied once.
+    stored_scenes = [
+        {
+            "scene_id": "s0",
+            "scene": {
+                **task_scene,
+                "terrain": {"kind": "plane"},
+                "actuator_models": [
+                    {"name": "hip_servo", "target_names_expr": ["hip"], "kind": "xml"}
+                ],
+            },
+        },
+        {"scene_id": "s1", "scene": {**task_scene, "robot_init": {**task_scene["robot_init"], "position": {"x": 0.1, "y": 0.0, "z": 0.0}}}},
+        {"scene_id": "s2", "scene": dict(task_scene)},
+    ]
+    # Make the fake runner report which scene ran by hashing the scene content.
+    def fake_run_with_id(*, smoke, raw, output_dir, collect_protocol=False, protocol_metrics=None):  # type: ignore[no-untyped-def]
+        scene = smoke.task_revision["scene"]
+        captured.append((json.dumps(scene, sort_keys=True), scene))
+        np.savez_compressed(output_dir / "trajectory.npz", dt=np.asarray([0.02], dtype=np.float32))
+        return {"ok": True, "cell_metrics": {"locomotion_return": 1.0, "recovery_success": 1.0}}
+
+    monkeypatch.setattr(evaluate_mod, "_run_single_evaluation", fake_run_with_id)
+    task_copy = json.loads(json.dumps(task_scene))
+    _run_protocol_evaluation(
+        smoke=smoke,
+        raw={"protocol": {"id": "epr_multi", "seeds": [1], "scenes": stored_scenes, "metrics": metrics}},
+        output_dir=smoke.output_dir,
+    )
+    assert smoke.task_revision["scene"] == task_copy
+    for item in stored_scenes:
+        expected = json.dumps(item["scene"], sort_keys=True)
+        assert any(key == expected and scene == item["scene"] for key, scene in captured), item["scene_id"]
+    # No inherited section from s0 leaked into s1 or s2.
+    by_scene = {json.dumps(scene, sort_keys=True): scene for _key, scene in captured}
+    s1 = next(item["scene"] for item in stored_scenes if item["scene_id"] == "s1")
+    assert "terrain" not in by_scene[json.dumps(s1, sort_keys=True)]
+    assert "actuator_models" not in by_scene[json.dumps(s1, sort_keys=True)]
+
+
+def test_scene_id_path_traversal_cannot_escape_output_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    smoke = _smoke(tmp_path)
+    seen_dirs: list[Path] = []
+
+    def fake_run(*, smoke, raw, output_dir, collect_protocol=False, protocol_metrics=None):  # type: ignore[no-untyped-def]
+        seen_dirs.append(output_dir)
+        np.savez_compressed(output_dir / "trajectory.npz", dt=np.asarray([0.02], dtype=np.float32))
+        return {"ok": True, "cell_metrics": {"locomotion_return": 1.0, "recovery_success": 1.0}}
+
+    monkeypatch.setattr(evaluate_mod, "_run_single_evaluation", fake_run)
+    protocol = {
+        "id": "epr_escape",
+        "seeds": [1],
+        "scenes": [{"scene_id": "../../escape", "scene": {"ground": {"friction": 1.0}}}],
+        "metrics": [
+            {"metric_id": "locomotion_return", "group": "locomotion", "kind": "episode_return"},
+            {"metric_id": "recovery_success", "group": "recovery", "kind": "survival_rate"},
+        ],
+    }
+    _run_protocol_evaluation(smoke=smoke, raw={"protocol": protocol}, output_dir=smoke.output_dir)
+    assert len(seen_dirs) == 1
+    assert seen_dirs[0].parent == smoke.output_dir
+    assert seen_dirs[0].name == f"cell_{protocol_cell_key(1, '../../escape')}"
+    assert not (smoke.output_dir.parent / "escape").exists()

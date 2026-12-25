@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 
 from orbit_backend.db.engine import session_scope
 from orbit_backend.db.repository import Repository
@@ -414,3 +415,179 @@ def test_restart_marks_protocol_evaluation_interrupted_and_resumable(client, tmp
     )
     assert len(completed["evaluation"]["protocol_result"]["cells"]) == 4
     assert counter.read_text(encoding="utf-8").split() == ["7_flat", "7_offset", "11_flat", "11_offset"]
+
+
+def test_protocol_scene_id_pattern_blocks_path_traversal(client) -> None:  # type: ignore[no-untyped-def]
+    ids = _seed_checkpoint(client, client.app.state.settings.workspace)
+    default_scene = scene_to_hash_dict(default_task_scene())
+    for bad in ("../escape", "a/b", "a..b", ".hidden", "bad id", "x" * 65):
+        response = client.post(
+            f"/api/v1/projects/{ids['project_id']}/evaluation-protocols",
+            json=_protocol_body(
+                ids,
+                name=f"bad-{abs(hash(bad))}",
+                scenes=[{"scene_id": bad, "scene": default_scene}],
+            ),
+        )
+        assert response.status_code == 400, (bad, response.text)
+        assert "scene_id" in response.json()["error"]["message"]
+    safe = client.post(
+        f"/api/v1/projects/{ids['project_id']}/evaluation-protocols",
+        json=_protocol_body(
+            ids,
+            name="safe-id",
+            scenes=[{"scene_id": "flat-1_x.y", "scene": default_scene}],
+        ),
+    )
+    assert safe.status_code == 201, safe.text
+
+
+def test_multi_scene_inheritance_does_not_leak_and_spec_keeps_original_task_scene(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:  # type: ignore[no-untyped-def]
+    ids = _seed_checkpoint(client, client.app.state.settings.workspace)
+    scenes = [
+        {
+            "scene_id": "s0",
+            "scene": {
+                "terrain": {"kind": "plane"},
+                "actuator_models": [
+                    {"name": "hip_servo", "target_names_expr": ["hip"], "kind": "xml"}
+                ],
+            },
+            "inherit_task_scene": True,
+        },
+        {
+            "scene_id": "s1",
+            "scene": {"robot_init": {"position": {"x": 0.1}}},
+            "inherit_task_scene": True,
+        },
+        {
+            "scene_id": "s2",
+            "scene": {"terrain": None},
+            "inherit_task_scene": True,
+        },
+    ]
+    created = client.post(
+        f"/api/v1/projects/{ids['project_id']}/evaluation-protocols",
+        json=_protocol_body(ids, name="multi-scene", scenes=scenes),
+    )
+    assert created.status_code == 201, created.text
+    protocol = created.json()
+    stored = {item["scene_id"]: item for item in protocol["scenes"]}
+    assert all(item["inherit_task_scene"] is True for item in protocol["scenes"])
+    assert stored["s0"]["scene"]["terrain"]["kind"] == "plane"
+    assert stored["s0"]["scene"]["actuator_models"][0]["name"] == "hip_servo"
+    assert "terrain" not in stored["s1"]["scene"]
+    assert "actuator_models" not in stored["s1"]["scene"]
+    assert "terrain" not in stored["s2"]["scene"]
+    assert "actuator_models" not in stored["s2"]["scene"]
+
+    jobs: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        client.app.state.evaluation_orchestrator,
+        "start_job",
+        lambda **kwargs: jobs.append(kwargs),
+    )
+    from orbit_backend.evaluation import service as service_mod
+
+    monkeypatch.setattr(
+        service_mod.EvaluationService,
+        "_build_engine_argv",
+        lambda self, *, module, spec_path, output_dir: ["true"],
+    )
+    started = client.post(
+        f"/api/v1/evaluation-protocols/{protocol['id']}/evaluations",
+        json={"checkpoint_id": ids["checkpoint_id"], "prefer_gpu": False},
+    )
+    assert started.status_code == 201, started.text
+    spec = json.loads((Path(jobs[-1]["output_dir"]) / "eval_spec.json").read_text(encoding="utf-8"))
+    original_task_scene = scene_to_hash_dict(default_task_scene())
+    assert spec["task_revision"]["scene"] == original_task_scene
+    assert "terrain" not in spec["task_revision"]["scene"]
+    assert "actuator_models" not in spec["task_revision"]["scene"]
+    spec_scenes = spec["protocol"]["scenes"]
+    assert [item["scene_id"] for item in spec_scenes] == ["s0", "s1", "s2"]
+    assert all("inherit_task_scene" not in item for item in spec_scenes)
+    for item in spec_scenes:
+        # The engine applies each spec scene as a complete per-cell scene, so the
+        # engine-overlaid scene equals this stored protocol scene for every cell.
+        assert item["scene"] == stored[item["scene_id"]]["scene"]
+
+
+def test_resumed_from_running_claim_is_uniquely_indexed(client) -> None:  # type: ignore[no-untyped-def]
+    ids = _seed_checkpoint(client, client.app.state.settings.workspace)
+    protocol = client.post(
+        f"/api/v1/projects/{ids['project_id']}/evaluation-protocols",
+        json=_protocol_body(ids),
+    ).json()
+    factory = client.app.state.session_factory
+    with session_scope(factory) as session:
+        source = Repository(session, Evaluation).add(
+            Evaluation(
+                checkpoint_id=ids["checkpoint_id"],
+                protocol_id=protocol["id"],
+                num_episodes=1,
+                seed=7,
+                status="failed",
+                summary_metrics={},
+            )
+        )
+        running = Repository(session, Evaluation).add(
+            Evaluation(
+                checkpoint_id=ids["checkpoint_id"],
+                protocol_id=protocol["id"],
+                resumed_from_evaluation_id=source.id,
+                num_episodes=1,
+                seed=7,
+                status="running",
+                summary_metrics={},
+            )
+        )
+    source_id = source.id
+    running_id = running.id
+    with session_scope(factory) as session:
+        with pytest.raises(IntegrityError):
+            Repository(session, Evaluation).add(
+                Evaluation(
+                    checkpoint_id=ids["checkpoint_id"],
+                    protocol_id=protocol["id"],
+                    resumed_from_evaluation_id=source_id,
+                    num_episodes=1,
+                    seed=7,
+                    status="running",
+                    summary_metrics={},
+                )
+            )
+        session.rollback()
+    with session_scope(factory) as session:
+        # Non-running rows do not hold the in-flight claim.
+        Repository(session, Evaluation).add(
+            Evaluation(
+                checkpoint_id=ids["checkpoint_id"],
+                protocol_id=protocol["id"],
+                resumed_from_evaluation_id=source_id,
+                num_episodes=1,
+                seed=7,
+                status="failed",
+                summary_metrics={},
+            )
+        )
+        Repository(session, Evaluation).add(
+            Evaluation(
+                checkpoint_id=ids["checkpoint_id"],
+                protocol_id=protocol["id"],
+                resumed_from_evaluation_id=source_id,
+                num_episodes=1,
+                seed=7,
+                status="completed",
+                summary_metrics={},
+            )
+        )
+    conflict = client.post(
+        f"/api/v1/evaluations/{source_id}/resume",
+        json={"prefer_gpu": False},
+    )
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.json()["error"]["code"] == "EVALUATION_CONFLICT"
+    assert running_id

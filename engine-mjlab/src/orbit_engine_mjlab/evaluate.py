@@ -140,6 +140,10 @@ def _load_completed_cell(
     path = cells_dir / f"{cell_key}.json"
     if not path.is_file():
         return None, {}
+    # The JSON is the commit point, written after cells/<key>.npz: a cell without
+    # its trajectory artifact is incomplete and must be recomputed.
+    if not (cells_dir / f"{cell_key}.npz").is_file():
+        return None, {}
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -149,7 +153,7 @@ def _load_completed_cell(
     if payload.get("seed") != seed or payload.get("scene_id") != scene_id:
         return None, {}
     stored_hash = payload.get("protocol_content_sha256")
-    if protocol_content_sha256 and stored_hash and stored_hash != protocol_content_sha256:
+    if protocol_content_sha256 and stored_hash != protocol_content_sha256:
         return None, {}
     metrics = payload.get("metrics")
     if not isinstance(metrics, dict):
@@ -442,7 +446,9 @@ def _run_protocol_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_di
             from dataclasses import replace
 
             cell_smoke = replace(smoke, task_revision=cell_raw["task_revision"], seed=seed)
-            cell_dir = output_dir / f"cell_{seed}_{scene_id}"
+            # Derive the work directory from the hashed cell key so an untrusted
+            # scene_id can never escape output_dir.
+            cell_dir = output_dir / f"cell_{cell_key}"
             cell_dir.mkdir(parents=True, exist_ok=True)
             last_summary = _run_single_evaluation(
                 smoke=cell_smoke,
@@ -456,7 +462,17 @@ def _run_protocol_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_di
                 "scene_id": scene_id,
                 "metrics": dict(last_summary.get("cell_metrics") or {}),
             }
+            # Keep a trajectory at the evaluation root for artifact registration.
+            traj_src = cell_dir / "trajectory.npz"
+            if not traj_src.is_file():
+                raise RuntimeError(
+                    f"protocol cell seed={seed} scene={scene_id} did not produce trajectory.npz"
+                )
+            data = traj_src.read_bytes()
+            _atomic_write_bytes(cells_dir / f"{cell_key}.npz", data)
+            _atomic_write_bytes(root_traj, data)
             # Persist each finished (scene, seed) cell so a restart can resume.
+            # The JSON is written last and is the cell's commit point.
             _persist_completed_cell(
                 cells_dir,
                 cell_key=cell_key,
@@ -466,12 +482,6 @@ def _run_protocol_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_di
             )
             cells.append(cell)
             computed_cells += 1
-            # Keep a trajectory at the evaluation root for artifact registration.
-            traj_src = cell_dir / "trajectory.npz"
-            if traj_src.is_file():
-                data = traj_src.read_bytes()
-                _atomic_write_bytes(cells_dir / f"{cell_key}.npz", data)
-                _atomic_write_bytes(root_traj, data)
 
     if not root_traj.is_file():
         for seed in seeds:
