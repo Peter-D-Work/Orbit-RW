@@ -194,6 +194,15 @@ class ObservationContract(DomainModel):
     frames: dict[str, str] = Field(default_factory=dict)
     normalization: ObservationNormalization = Field(default_factory=ObservationNormalization)
     declared_dimension: int | None = None
+    # Derived relative joint_pos semantics + resolved HOME; omitted when unset.
+    joint_pos_semantics: dict[str, Any] | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_joint_pos_semantics(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        if isinstance(data, dict) and data.get("joint_pos_semantics") is None:
+            data.pop("joint_pos_semantics", None)
+        return data
 
 
 class ObservationFieldMap(DomainModel):

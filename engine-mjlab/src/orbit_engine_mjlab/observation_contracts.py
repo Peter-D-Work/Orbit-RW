@@ -9,9 +9,11 @@ from typing import Any
 
 from orbit_engine_mjlab.smoke_spec import SpecRejected
 from orbit_engine_mjlab.translate_checks import (
+    default_joint_names_from_task,
     joint_pos_semantics,
     parse_uniform_vector_params,
     resolve_vector_command_name,
+    semantics_has_relative,
     validate_joint_pos_params,
 )
 
@@ -55,12 +57,7 @@ def _scene_robot_init_joint_positions(task_revision: dict[str, Any]) -> Any:
 
 
 def _default_joint_names(task_revision: dict[str, Any]) -> list[str]:
-    binding = task_revision.get("role_binding") or {}
-    if isinstance(binding, dict):
-        raw = binding.get("controlled_joints") or []
-        if isinstance(raw, list):
-            return [str(item) for item in raw if isinstance(item, str) and item]
-    return []
+    return default_joint_names_from_task(task_revision)
 
 
 def _attach_joint_pos_semantics(
@@ -73,7 +70,7 @@ def _attach_joint_pos_semantics(
         robot_init_joint_positions=_scene_robot_init_joint_positions(task_revision),
         default_joint_names=_default_joint_names(task_revision),
     )
-    if semantics:
+    if semantics_has_relative(semantics):
         payload["joint_pos_semantics"] = semantics
     return payload
 

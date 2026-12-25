@@ -198,6 +198,54 @@ def _reject_unexecutable_scene(
         )
 
 
+def _reject_relative_home_change(
+    task: TaskRevision,
+    scene_id: str,
+    scene: dict[str, Any],
+    *,
+    model_structure: dict[str, Any] | None = None,
+) -> None:
+    """Reject protocol scenes that change the HOME vector of a relative joint_pos field."""
+    from orbit_backend.tasks.joint_pos import (
+        default_joint_names_from_task,
+        joint_pos_semantics,
+        model_structure_movable_joint_names,
+        semantics_has_relative,
+    )
+
+    task_scene = scene_to_hash_dict(TaskScene.model_validate(task.scene))
+    fields: list[Any] = list(task.observations)
+    for contract in resolve_observation_contracts(task):
+        fields.extend(contract.fields)
+    default_names = default_joint_names_from_task(task)
+    available = model_structure_movable_joint_names(model_structure)
+    task_semantics = joint_pos_semantics(
+        fields,
+        scene=task_scene,
+        default_joint_names=default_names,
+        available_joint_names=available,
+    )
+    if not semantics_has_relative(task_semantics):
+        return
+    scene_semantics = joint_pos_semantics(
+        fields,
+        scene=scene,
+        default_joint_names=default_names,
+        available_joint_names=available,
+    )
+    changed = sorted(
+        name
+        for name, entry in task_semantics.items()
+        if entry.get("mode") == "relative" and scene_semantics.get(name) != entry
+    )
+    if changed:
+        raise EvaluationConfigError(
+            f"scene {scene_id!r} changes the HOME pose used by relative joint_pos "
+            f"observation field(s) {', '.join(changed)}; protocol scenes must preserve "
+            "scene.robot_init.joint_positions HOME for relative observations"
+        )
+
+
 def validate_protocol_payload(
     payload: dict[str, Any],
     *,
@@ -257,6 +305,9 @@ def validate_protocol_payload(
             inherit_task_scene=inherit_raw,
         )
         _reject_unexecutable_scene(
+            task, scene_id, parsed_scene, model_structure=model_structure
+        )
+        _reject_relative_home_change(
             task, scene_id, parsed_scene, model_structure=model_structure
         )
         entry: dict[str, Any] = {"scene_id": scene_id, "scene": parsed_scene}

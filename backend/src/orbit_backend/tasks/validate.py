@@ -20,6 +20,7 @@ from orbit_backend.tasks.finite import safe_float
 from orbit_backend.tasks.joint_pos import (
     JointPosParamError,
     parse_joint_pos_relative_to,
+    resolve_joint_patterns,
     scene_robot_init_joint_positions,
     validate_relative_home,
 )
@@ -186,7 +187,9 @@ def validate_task_against_model(
                 diagnostics=diagnostics,
             )
             if resolved.component_type == "joint_pos":
-                _validate_joint_pos_relative(params, task=task, target=target, diagnostics=diagnostics)
+                _validate_joint_pos_relative(
+                    params, task=task, catalog=catalog, target=target, diagnostics=diagnostics
+                )
 
             if resolved.component_type in _CLIP_COMPONENTS and params.get("clip") is not None:
                 _validate_action_clip(
@@ -470,17 +473,26 @@ class _ModelCatalog:
         ]
         self.joints_known = isinstance(structure.get("joints"), list)
         self.free_joint_count = sum(1 for item in self.joint_items if item.get("type") == "free")
+        self.movable_joint_names = [
+            str(item.get("name") or "")
+            for item in self.joint_items
+            if item.get("name") and item.get("type") != "free"
+        ]
         self.hinge_joints = {
             str(item.get("name") or "")
             for item in structure.get("joints") or []
             if isinstance(item, dict) and item.get("type") == "hinge" and item.get("name")
         }
         self.actuators = _named_set(structure.get("actuators"))
+        self.actuator_targets: dict[str, str] = {}
         # target joint -> MJCF command field ("position" | "velocity" | "effort" | "unsupported")
         self.actuator_command_fields: dict[str, str] = {}
         for item in structure.get("actuators") or []:
-            if isinstance(item, dict) and item.get("target") and item.get("command_field"):
-                self.actuator_command_fields.setdefault(str(item["target"]), str(item["command_field"]))
+            if isinstance(item, dict):
+                if item.get("name") and item.get("target"):
+                    self.actuator_targets[str(item["name"])] = str(item["target"])
+                if item.get("target") and item.get("command_field"):
+                    self.actuator_command_fields.setdefault(str(item["target"]), str(item["command_field"]))
         self.sensors = _named_set(structure.get("sensors"))
         self.sensor_dims: dict[str, int] = {}
         for item in structure.get("sensors") or []:
@@ -517,6 +529,15 @@ class _ModelCatalog:
         if bound:
             return list(bound)
         if kind == "joint":
+            if self.role_lists.get("actuator"):
+                fallback = [
+                    self.actuator_targets[actuator]
+                    for actuator in self.role_lists["actuator"]
+                    if actuator in self.actuator_targets
+                    and self.actuator_targets[actuator] in self.joints
+                ]
+                if fallback:
+                    return fallback
             return sorted(self.hinge_joints)
         if kind == "body":
             return sorted(name for name in self.bodies if name != "world")
@@ -693,6 +714,7 @@ def _validate_joint_pos_relative(
     params: dict[str, Any],
     *,
     task: TaskRevision,
+    catalog: _ModelCatalog,
     target: str,
     diagnostics: list[ValidationItem],
 ) -> None:
@@ -703,14 +725,20 @@ def _validate_joint_pos_relative(
             validate_relative_home(
                 scene_robot_init_joint_positions(task.scene),
                 field_prefix=f"{target}.params",
+                available_joint_names=catalog.movable_joint_names,
             )
     except JointPosParamError as exc:
+        target_suffix = (
+            "scene.robot_init.joint_positions"
+            if exc.code == "relative_joint_pos_home_unmatched"
+            else "relative_to"
+        )
         diagnostics.append(
             ValidationItem(
                 level="ERROR",
                 code=exc.code,
                 message=exc.message,
-                target=f"{target}.params.relative_to",
+                target=f"{target}.params.{target_suffix}",
             )
         )
 
@@ -1709,9 +1737,11 @@ def _resolve_and_check_refs(
                 continue
         names: list[str]
         if isinstance(raw, str):
+            patterns = [raw]
             names = [raw]
         elif isinstance(raw, list) and raw == ["*"]:
             names = catalog.expand_star(kind)
+            patterns = list(names)
             if not names:
                 diagnostics.append(
                     ValidationItem(
@@ -1722,21 +1752,54 @@ def _resolve_and_check_refs(
                     )
                 )
         elif isinstance(raw, list):
-            names = [str(item) for item in raw]
+            patterns = [str(item) for item in raw]
+            names = list(patterns)
         else:
             continue
 
-        known = catalog.names_for(kind)
-        for name in names:
-            if name not in known:
-                diagnostics.append(
-                    ValidationItem(
-                        level="ERROR",
-                        code=f"unknown_{kind}",
-                        message=f"{kind} {name!r} does not exist on the bound ModelRevision",
-                        target=f"{target}.params.{param_name}",
+        if component.component_type == "joint_pos" and kind == "joint":
+            if raw != ["*"]:
+                try:
+                    names = resolve_joint_patterns(
+                        patterns,
+                        catalog.movable_joint_names,
+                        preserve_order=True,
                     )
-                )
+                except JointPosParamError as exc:
+                    diagnostics.append(
+                        ValidationItem(
+                            level="ERROR",
+                            code=exc.code,
+                            message=exc.message,
+                            target=f"{target}.params.{param_name}",
+                        )
+                    )
+                    resolved[param_name] = names
+                    params[param_name] = names
+                    continue
+            else:
+                for name in names:
+                    if name not in catalog.joints:
+                        diagnostics.append(
+                            ValidationItem(
+                                level="ERROR",
+                                code="unknown_joint",
+                                message=f"joint {name!r} does not exist on the bound ModelRevision",
+                                target=f"{target}.params.{param_name}",
+                            )
+                        )
+        else:
+            known = catalog.names_for(kind)
+            for name in names:
+                if name not in known:
+                    diagnostics.append(
+                        ValidationItem(
+                            level="ERROR",
+                            code=f"unknown_{kind}",
+                            message=f"{kind} {name!r} does not exist on the bound ModelRevision",
+                            target=f"{target}.params.{param_name}",
+                        )
+                    )
         resolved[param_name] = names
         params[param_name] = names
     return resolved
@@ -1906,7 +1969,9 @@ def _validate_heterogeneous_observations(
                 diagnostics=diagnostics,
             )
             if resolved.component_type == "joint_pos":
-                _validate_joint_pos_relative(params, task=task, target=target, diagnostics=diagnostics)
+                _validate_joint_pos_relative(
+                    params, task=task, catalog=catalog, target=target, diagnostics=diagnostics
+                )
             field_dim = _compute_dim(
                 resolved,
                 params,

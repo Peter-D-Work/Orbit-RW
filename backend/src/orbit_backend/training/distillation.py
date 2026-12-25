@@ -113,10 +113,14 @@ def _mapping_between(
 
 
 def _payloads_align(left: dict[str, Any], right: dict[str, Any]) -> str | None:
+    from orbit_backend.tasks.joint_pos import contract_joint_pos_semantics
+
     if _contract_names(left) != _contract_names(right):
         return "fields[].name"
     if left.get("declared_dimension") != right.get("declared_dimension"):
         return "declared_dimension"
+    if contract_joint_pos_semantics(left) != contract_joint_pos_semantics(right):
+        return "joint_pos_semantics"
     left_timestep = str(left.get("timestep") or "")
     right_timestep = str(right.get("timestep") or "")
     if not left_timestep or left_timestep != right_timestep:

@@ -1931,6 +1931,9 @@ def parse_actuator_dynamics_randomize(
 
 
 RELATIVE_TO_DEFAULT = "default"
+# Shared with backend tasks/joint_pos.py: float32 default_joint_pos values are
+# rounded to this many decimals before being written to contracts/manifests.
+JOINT_POS_HOME_DECIMALS = 7
 
 
 def parse_joint_pos_relative_to(
@@ -1957,8 +1960,13 @@ def validate_joint_pos_home(
     robot_init_joint_positions: Any,
     *,
     field_prefix: str = "joint_pos",
+    available_joint_names: list[str] | None = None,
 ) -> dict[str, float]:
-    """Validate the explicit HOME pose required by ``relative_to='default'``."""
+    """Validate the explicit HOME pose required by ``relative_to='default'``.
+
+    When ``available_joint_names`` is known, every HOME pattern must match at
+    least one model joint so a typo cannot silently resolve to 0.0.
+    """
     if not isinstance(robot_init_joint_positions, dict) or not robot_init_joint_positions:
         raise SpecRejected(
             "BINDING_INCOMPLETE",
@@ -1977,13 +1985,24 @@ def validate_joint_pos_home(
                 "scene.robot_init.joint_positions",
             )
         try:
-            re.compile(raw_name)
+            pattern = re.compile(raw_name)
         except re.error as exc:
             raise SpecRejected(
                 "UNSUPPORTED_BY_ENGINE",
                 f"scene.robot_init.joint_positions key {raw_name!r} is not a valid pattern: {exc}",
                 "scene.robot_init.joint_positions",
             ) from exc
+        if available_joint_names is not None and not any(
+            pattern.match(name) for name in available_joint_names
+        ):
+            raise SpecRejected(
+                "BINDING_INCOMPLETE",
+                (
+                    f"scene.robot_init.joint_positions key {raw_name!r} matches no joint "
+                    f"of the bound model ({sorted(available_joint_names)})"
+                ),
+                "scene.robot_init.joint_positions",
+            )
         value = _finite_float(
             raw_value,
             field_name=f"scene.robot_init.joint_positions.{raw_name}",
@@ -1997,17 +2016,70 @@ def resolve_joint_pos_home(
     joint_names: list[str],
     joint_positions: dict[str, float],
 ) -> list[float]:
-    """Resolve HOME values with mjlab ``resolve_expr`` semantics (match, default 0.0)."""
+    """Resolve HOME values with mjlab ``resolve_expr`` semantics (match, default 0.0).
+
+    Values are rounded to the shared contract precision
+    ``JOINT_POS_HOME_DECIMALS``.
+    """
     patterns = [(re.compile(pattern), float(value)) for pattern, value in joint_positions.items()]
     resolved: list[float] = []
     for name in joint_names:
         for pattern, value in patterns:
             if pattern.match(name):
-                resolved.append(value)
+                resolved.append(round(value, JOINT_POS_HOME_DECIMALS))
                 break
         else:
             resolved.append(0.0)
     return resolved
+
+
+def resolve_joint_patterns(
+    patterns: list[str],
+    available_joint_names: list[str],
+    *,
+    preserve_order: bool = True,
+) -> list[str]:
+    """Mirror mjlab ``resolve_matching_names`` for joint name/pattern lists."""
+    matches: list[list[str]] = []
+    seen: dict[str, str] = {}
+    for pattern_text in patterns:
+        if not isinstance(pattern_text, str) or not pattern_text:
+            raise SpecRejected(
+                "UNKNOWN_COMPONENT",
+                "joint name patterns must be non-empty strings",
+                "joint_names",
+            )
+        try:
+            pattern = re.compile(pattern_text)
+        except re.error as exc:
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"joint name pattern {pattern_text!r} is not a valid regex: {exc}",
+                "joint_names",
+            ) from exc
+        matched = [name for name in available_joint_names if pattern.fullmatch(name)]
+        if not matched:
+            raise SpecRejected(
+                "NAME_MISSING",
+                f"joint {pattern_text!r} does not exist on the model",
+                pattern_text,
+            )
+        for name in matched:
+            if name in seen:
+                raise SpecRejected(
+                    "UNSUPPORTED_BY_ENGINE",
+                    (
+                        f"joint {name!r} matches multiple joint name patterns: "
+                        f"{seen[name]!r} and {pattern_text!r}"
+                    ),
+                    "joint_names",
+                )
+            seen[name] = pattern_text
+        matches.append(matched)
+    if preserve_order:
+        return [name for matched in matches for name in matched]
+    matched_set = {name for matched in matches for name in matched}
+    return [name for name in available_joint_names if name in matched_set]
 
 
 def validate_joint_pos_params(
@@ -2015,11 +2087,24 @@ def validate_joint_pos_params(
     *,
     robot_init_joint_positions: Any,
     field_prefix: str = "joint_pos",
+    available_joint_names: list[str] | None = None,
 ) -> str | None:
     """Validate ``joint_pos.params`` semantics; returns relative target or ``None``."""
     relative_to = parse_joint_pos_relative_to(params, field_prefix=field_prefix)
+    if available_joint_names is not None and isinstance(params, dict):
+        raw_names = params.get("joint_names")
+        if isinstance(raw_names, list) and raw_names != ["*"]:
+            resolve_joint_patterns(
+                [str(item) for item in raw_names],
+                available_joint_names,
+                preserve_order=True,
+            )
     if relative_to == RELATIVE_TO_DEFAULT:
-        validate_joint_pos_home(robot_init_joint_positions, field_prefix=field_prefix)
+        validate_joint_pos_home(
+            robot_init_joint_positions,
+            field_prefix=field_prefix,
+            available_joint_names=available_joint_names,
+        )
     return relative_to
 
 
@@ -2028,17 +2113,68 @@ def relative_joint_pos_values(asset_data: Any, joint_ids: Any) -> Any:
     return asset_data.joint_pos[:, joint_ids] - asset_data.default_joint_pos[:, joint_ids]
 
 
-def _selected_joint_names(params: dict[str, Any], default_joint_names: list[str] | None) -> list[str]:
+def default_joint_names_from_task(task_revision: dict[str, Any]) -> list[str]:
+    """Best-effort controlled-joint fallback shared with the translator order."""
+    binding = task_revision.get("role_binding") or {}
+    if isinstance(binding, dict):
+        controlled = binding.get("controlled_joints") or []
+        if isinstance(controlled, list):
+            names = [str(item) for item in controlled if isinstance(item, str) and item]
+            if names:
+                return names
+    for contract in task_revision.get("action_contracts") or []:
+        if not isinstance(contract, dict):
+            continue
+        mapping = contract.get("joint_actuator_mapping") or []
+        names = []
+        for item in mapping:
+            joint = item.get("joint") if isinstance(item, dict) else None
+            if isinstance(joint, str) and joint and joint not in names:
+                names.append(joint)
+        if names:
+            return names
+    for action in task_revision.get("actions") or []:
+        if not isinstance(action, dict):
+            continue
+        params = action.get("params") or {}
+        raw = params.get("actuator_names") if isinstance(params, dict) else None
+        if isinstance(raw, list) and raw != ["*"]:
+            names = [str(item) for item in raw if isinstance(item, str) and item]
+            if names:
+                return names
+    if isinstance(binding, dict):
+        actuators = binding.get("actuators") or []
+        if isinstance(actuators, list):
+            names = [str(item) for item in actuators if isinstance(item, str) and item]
+            if names:
+                return names
+    return []
+
+
+def _selected_joint_names(
+    params: dict[str, Any],
+    default_joint_names: list[str] | None,
+    available_joint_names: list[str] | None,
+) -> list[str]:
     raw = params.get("joint_names")
     if isinstance(raw, str):
-        names = [raw]
+        patterns = [raw]
     elif isinstance(raw, list):
-        names = [str(item) for item in raw]
+        patterns = [str(item) for item in raw]
     else:
-        names = list(default_joint_names or [])
-    if names == ["*"]:
-        names = list(default_joint_names or [])
-    return names
+        patterns = list(default_joint_names or [])
+    if patterns == ["*"]:
+        patterns = list(default_joint_names or [])
+    if available_joint_names is not None:
+        return resolve_joint_patterns(patterns, available_joint_names, preserve_order=True)
+    if default_joint_names and any(
+        re.search(r"[.^$*+?{}\[\]\\|()]", pattern) for pattern in patterns
+    ):
+        try:
+            return resolve_joint_patterns(patterns, list(default_joint_names), preserve_order=True)
+        except SpecRejected:
+            return patterns
+    return patterns
 
 
 def joint_pos_semantics(
@@ -2046,6 +2182,7 @@ def joint_pos_semantics(
     *,
     robot_init_joint_positions: Any = None,
     default_joint_names: list[str] | None = None,
+    available_joint_names: list[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Build the manifest/contract ``joint_pos_semantics`` mapping per field."""
     joint_positions = robot_init_joint_positions if isinstance(robot_init_joint_positions, dict) else {}
@@ -2063,8 +2200,12 @@ def joint_pos_semantics(
         if relative_to is None:
             result[name] = {"mode": "absolute"}
             continue
-        home_map = validate_joint_pos_home(joint_positions, field_prefix=f"joint_pos.{name}")
-        names = _selected_joint_names(params, default_joint_names)
+        home_map = validate_joint_pos_home(
+            joint_positions,
+            field_prefix=f"joint_pos.{name}",
+            available_joint_names=available_joint_names,
+        )
+        names = _selected_joint_names(params, default_joint_names, available_joint_names)
         result[name] = {
             "mode": "relative",
             "relative_to": RELATIVE_TO_DEFAULT,
@@ -2072,3 +2213,12 @@ def joint_pos_semantics(
             "home": resolve_joint_pos_home(names, home_map),
         }
     return result
+
+
+def semantics_has_relative(semantics: dict[str, Any] | None) -> bool:
+    if not isinstance(semantics, dict):
+        return False
+    return any(
+        isinstance(entry, dict) and entry.get("mode") == "relative"
+        for entry in semantics.values()
+    )

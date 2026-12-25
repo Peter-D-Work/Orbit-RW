@@ -168,6 +168,9 @@ class DeploymentExportContext:
     ``joint_pos_semantics`` mirrors ``manifest["observation_contract"]["joint_pos_semantics"]``
     (per joint_pos observation field: absolute, or relative + the resolved HOME vector)
     so preflight checks can compare it against the target runtime contract.
+
+    Context payloads are versioned and additive: adapters must ignore unknown
+    keys in the context and manifest rather than rejecting them.
     """
 
     output_dir: Path

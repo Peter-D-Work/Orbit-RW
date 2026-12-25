@@ -179,6 +179,7 @@ class MjcfNameCatalog:
     non_scalar_joints: frozenset[str] = frozenset()
     free_joint_count: int = 0
     free_joint_bodies: tuple[str | None, ...] = ()
+    joint_order: tuple[str, ...] = ()
 
 
 def extract_mjcf_names(compiled_mjcf_path: Path) -> MjcfNameCatalog:
@@ -212,16 +213,21 @@ def extract_mjcf_names(compiled_mjcf_path: Path) -> MjcfNameCatalog:
         for child in body:
             if child.tag == "freejoint" or (child.tag == "joint" and child.get("type") == "free"):
                 free_joint_bodies.append(body.get("name"))
+    joint_order: list[str] = []
     for joint in root.iter("joint"):
         name = joint.get("name")
         if name:
             joints.add(name)
+            if name not in joint_order:
+                joint_order.append(name)
             if joint.get("type", "hinge") not in ("hinge", "slide"):
                 non_scalar_joints.add(name)
     for freejoint in root.iter("freejoint"):
         name = freejoint.get("name")
         if name:
             joints.add(name)
+            if name not in joint_order:
+                joint_order.append(name)
             non_scalar_joints.add(name)
     for site in root.iter("site"):
         name = site.get("name")
@@ -256,6 +262,7 @@ def extract_mjcf_names(compiled_mjcf_path: Path) -> MjcfNameCatalog:
         non_scalar_joints=frozenset(non_scalar_joints),
         free_joint_count=len(free_joint_bodies),
         free_joint_bodies=tuple(free_joint_bodies),
+        joint_order=tuple(joint_order),
         root_body=root_body,
     )
 

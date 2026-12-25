@@ -22,6 +22,7 @@ from orbit_backend.tasks.binding import TaskRoleBinding, is_binding_empty
 from orbit_backend.tasks.joint_pos import (
     JointPosParamError,
     parse_joint_pos_relative_to,
+    resolve_joint_patterns,
     resolve_joint_pos_home,
     validate_relative_home,
 )
@@ -187,7 +188,9 @@ class TaskDebugSession:
             data.qpos[4] = float(init.orientation.x)
             data.qpos[5] = float(init.orientation.y)
             data.qpos[6] = float(init.orientation.z)
-        for joint_name, position in init.joint_positions.items():
+        joint_names = self._all_movable_joints()
+        home_values = resolve_joint_pos_home(joint_names, dict(init.joint_positions))
+        for joint_name, position in zip(joint_names, home_values, strict=True):
             joint_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, joint_name)
             if joint_id < 0:
                 continue
@@ -374,7 +377,10 @@ class TaskDebugSession:
                     component.params, field_prefix=f"joint_pos.{component.name}"
                 )
                 if relative_to == "default":
-                    home_pose = validate_relative_home(self.scene.robot_init.joint_positions)
+                    home_pose = validate_relative_home(
+                        self.scene.robot_init.joint_positions,
+                        available_joint_names=self._all_movable_joints(),
+                    )
                     home = resolve_joint_pos_home(names, home_pose)
                     return [
                         scale * (self._joint_pos(name) - offset)
@@ -631,10 +637,39 @@ class TaskDebugSession:
                 return list(fallback) if fallback else self._all_sensors()
             return list(fallback)
         if isinstance(raw, list):
-            return [str(item) for item in raw if str(item)]
+            patterns = [str(item) for item in raw if str(item)]
+            if kind == "joint":
+                try:
+                    return resolve_joint_patterns(
+                        patterns,
+                        self._all_movable_joints(),
+                        preserve_order=True,
+                    )
+                except JointPosParamError as exc:
+                    raise TaskDebugRejected(exc.message) from exc
+            return patterns
         if isinstance(raw, str) and raw:
+            if kind == "joint":
+                try:
+                    return resolve_joint_patterns(
+                        [raw],
+                        self._all_movable_joints(),
+                        preserve_order=True,
+                    )
+                except JointPosParamError as exc:
+                    raise TaskDebugRejected(exc.message) from exc
             return [raw]
         return list(fallback)
+
+    def _all_movable_joints(self) -> list[str]:
+        names: list[str] = []
+        for index in range(self.model.njnt):
+            if int(self.model.jnt_type[index]) == int(mujoco.mjtJoint.mjJNT_FREE):
+                continue
+            name = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_JOINT, index)
+            if name:
+                names.append(name)
+        return names
 
     def _all_hinge_joints(self) -> list[str]:
         names: list[str] = []

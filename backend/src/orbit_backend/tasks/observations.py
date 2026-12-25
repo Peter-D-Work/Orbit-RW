@@ -201,23 +201,22 @@ def policy_input_contract(
         "normalization": dict(selected.get("normalization") or {}),
         "declared_dimension": selected.get("declared_dimension"),
     }
+    from orbit_backend.tasks.joint_pos import (
+        default_joint_names_from_task,
+        semantics_has_relative,
+    )
+
     if isinstance(task, TaskRevision):
         scene = task.scene
-        binding: Any = task.role_binding
     else:
         scene = task.get("scene") or {}
-        binding = task.get("role_binding") or {}
-    if hasattr(binding, "model_dump"):
-        binding = binding.model_dump(mode="json")
-    default_joint_names = (
-        list(binding.get("controlled_joints") or []) if isinstance(binding, dict) else []
-    )
+    default_joint_names = default_joint_names_from_task(task)
     semantics = joint_pos_semantics(
         selected_fields,
         scene=scene,
         default_joint_names=default_joint_names,
     )
-    if semantics:
+    if semantics_has_relative(semantics):
         result["joint_pos_semantics"] = semantics
     return result
 

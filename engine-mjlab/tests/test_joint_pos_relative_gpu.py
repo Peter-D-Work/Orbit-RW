@@ -71,6 +71,11 @@ def _task() -> dict:
                 "component_type": "joint_pos",
                 "params": {"joint_names": ["shoulder", "elbow"], "relative_to": "default"},
             },
+            {
+                "name": "q_rev",
+                "component_type": "joint_pos",
+                "params": {"joint_names": ["elbow", "shoulder"], "relative_to": "default"},
+            },
         ],
         "actions": [
             {
@@ -142,6 +147,8 @@ def test_relative_joint_pos_matches_q_minus_home(tmp_path: Path) -> None:
         q = asset.data.joint_pos[:, :2]
         torch.testing.assert_close(obs[:, 0:2], q)
         torch.testing.assert_close(obs[:, 2:4], q - default_q)
+        # Params order ["elbow", "shoulder"] must be preserved by the engine.
+        torch.testing.assert_close(obs[:, 4:6], (q - default_q)[:, [1, 0]])
         from orbit_engine_mjlab.export_policy import _resolved_joint_pos_semantics
         from orbit_engine_mjlab.observation_contracts import student_input_contract
 
@@ -153,6 +160,12 @@ def test_relative_joint_pos_matches_q_minus_home(tmp_path: Path) -> None:
                 "relative_to": "default",
                 "joint_names": ["shoulder", "elbow"],
                 "home": [0.2, -0.3],
+            },
+            "q_rev": {
+                "mode": "relative",
+                "relative_to": "default",
+                "joint_names": ["elbow", "shoulder"],
+                "home": [-0.3, 0.2],
             },
         }
     finally:

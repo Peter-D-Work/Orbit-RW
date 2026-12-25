@@ -26,6 +26,7 @@ from orbit_backend.tasks.registry import BUILTIN_COMPONENTS, TASK_SECTIONS
 from orbit_backend.tasks.action_clip import ActionClipError, parse_action_clip, resolve_action_clip
 from orbit_backend.tasks.joint_pos import (
     JointPosParamError,
+    model_structure_movable_joint_names,
     parse_joint_pos_relative_to,
     scene_robot_init_joint_positions,
     validate_relative_home,
@@ -408,6 +409,7 @@ def _check_joint_pos_params(
     params: Any,
     *,
     task_snapshot: dict[str, Any],
+    model_structure: dict[str, Any] | None = None,
 ) -> CapabilityRejection | None:
     try:
         relative_to = parse_joint_pos_relative_to(params, field_prefix="joint_pos")
@@ -415,6 +417,7 @@ def _check_joint_pos_params(
             validate_relative_home(
                 scene_robot_init_joint_positions(task_snapshot.get("scene") or {}),
                 field_prefix="joint_pos",
+                available_joint_names=model_structure_movable_joint_names(model_structure),
             )
     except JointPosParamError as exc:
         return CapabilityRejection(
@@ -529,7 +532,11 @@ def check_task_capabilities(
                 )
             params = item.get("params")
             if ctype == "joint_pos" and section == "observations":
-                rej = _check_joint_pos_params(params, task_snapshot=task_snapshot)
+                rej = _check_joint_pos_params(
+                    params,
+                    task_snapshot=task_snapshot,
+                    model_structure=model_structure,
+                )
                 if rej is not None:
                     return rej
             if ctype in RECOVERY_COMPONENT_TYPES:
