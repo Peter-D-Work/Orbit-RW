@@ -1,0 +1,286 @@
+[
+  {
+    "id": "ppo_default_valid",
+    "payload": {
+      "id": "ppo_default",
+      "algorithm": "rsl_rl_ppo",
+      "hyperparameters": {"learning_rate": 3e-4, "num_steps_per_env": 24, "clip_param": 0.2}
+    },
+    "valid": true
+  },
+  {
+    "id": "ppo_partial_valid",
+    "payload": {"id": "ppo_partial", "algorithm": "rsl_rl_ppo", "hyperparameters": {}},
+    "valid": true
+  },
+  {
+    "id": "ppo_network_valid",
+    "payload": {
+      "id": "ppo_net",
+      "algorithm": "rsl_rl_ppo",
+      "hyperparameters": {
+        "actor_hidden_dims": [128, 64],
+        "critic_hidden_dims": [256],
+        "activation": "relu",
+        "obs_normalization": true
+      }
+    },
+    "valid": true
+  },
+  {
+    "id": "profile_metadata_tolerated",
+    "payload": {
+      "id": "ppo_with_metadata",
+      "algorithm": "rsl_rl_ppo",
+      "hyperparameters": {"learning_rate": 1e-4},
+      "version": 2,
+      "parent_profile_id": "ppo_default",
+      "content_sha256": "a0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "created_at": "2026-12-25T00:00:00Z"
+    },
+    "valid": true
+  },
+  {
+    "id": "default_algorithm_missing_defaults_to_ppo",
+    "payload": {"hyperparameters": {"learning_rate": 1e-4}},
+    "valid": true
+  },
+  {
+    "id": "ppo_unknown_top_level_key",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {}, "gamma": 0.99},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.gamma"
+  },
+  {
+    "id": "ppo_unknown_hyperparameter",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"gamma": 0.99}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.gamma"
+  },
+  {
+    "id": "invalid_profile_id_empty",
+    "payload": {"id": "  ", "algorithm": "rsl_rl_ppo", "hyperparameters": {}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.id"
+  },
+  {
+    "id": "invalid_profile_id_type",
+    "payload": {"id": 7, "algorithm": "rsl_rl_ppo", "hyperparameters": {}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.id"
+  },
+  {
+    "id": "unknown_algorithm_kind",
+    "payload": {"id": "sac_1", "algorithm": "sac", "hyperparameters": {}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.algorithm"
+  },
+  {
+    "id": "hyperparameters_not_object",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": []},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters"
+  },
+  {
+    "id": "learning_rate_zero",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"learning_rate": 0}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.learning_rate"
+  },
+  {
+    "id": "learning_rate_bool",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"learning_rate": true}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.learning_rate"
+  },
+  {
+    "id": "learning_rate_overflow_int",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"learning_rate": 1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.learning_rate"
+  },
+  {
+    "id": "clip_param_negative",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"clip_param": -0.2}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.clip_param"
+  },
+  {
+    "id": "num_steps_per_env_bool",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"num_steps_per_env": true}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.num_steps_per_env"
+  },
+  {
+    "id": "actor_hidden_dims_empty",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"actor_hidden_dims": []}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.actor_hidden_dims"
+  },
+  {
+    "id": "activation_invalid",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"activation": "gelu"}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.activation"
+  },
+  {
+    "id": "obs_normalization_not_bool",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"obs_normalization": 1}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.obs_normalization"
+  },
+  {
+    "id": "distillation_default_valid",
+    "payload": {
+      "id": "distillation_default",
+      "algorithm": "distillation",
+      "hyperparameters": {"learning_rate": 3e-4, "distill_coef": 1.0, "bc_coef": 1.0}
+    },
+    "valid": true
+  },
+  {
+    "id": "distillation_balancing_valid",
+    "payload": {
+      "id": "distillation_balanced",
+      "algorithm": "distillation",
+      "hyperparameters": {
+        "learning_rate": 1e-3,
+        "actor_hidden_dims": [64, 64],
+        "distill_coef": 1.0,
+        "bc_coef": 1.0,
+        "expert_weights": {"walk_teacher": {"bc_weight": 1.0, "distill_weight": 0.5}},
+        "sample_balancing": {
+          "mode": "balanced_oversample",
+          "min_expert_samples_per_minibatch": 64,
+          "max_oversample_ratio": 10.0
+        },
+        "distill_optimizer": {
+          "mode": "decoupled",
+          "learning_rate": 1e-3,
+          "lr_schedule": "cosine",
+          "min_learning_rate": 1e-4
+        }
+      }
+    },
+    "valid": true
+  },
+  {
+    "id": "distillation_ppo_key_rejected",
+    "payload": {"id": "distill_x", "algorithm": "distillation", "hyperparameters": {"distill_coef": 1.0, "gamma": 0.9}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.gamma"
+  },
+  {
+    "id": "distillation_zero_coefficients",
+    "payload": {"id": "distill_x", "algorithm": "distillation", "hyperparameters": {}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.distill_coef"
+  },
+  {
+    "id": "distillation_negative_bc_coef",
+    "payload": {
+      "id": "distill_x",
+      "algorithm": "distillation",
+      "hyperparameters": {"distill_coef": 1.0, "bc_coef": -0.1}
+    },
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.bc_coef"
+  },
+  {
+    "id": "distillation_bad_optimizer_schedule",
+    "payload": {
+      "id": "distill_x",
+      "algorithm": "distillation",
+      "hyperparameters": {
+        "distill_coef": 1.0,
+        "bc_coef": 1.0,
+        "distill_optimizer": {"mode": "decoupled", "learning_rate": 1e-3, "lr_schedule": "exponential"}
+      }
+    },
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.distill_optimizer.lr_schedule"
+  },
+  {
+    "id": "distillation_optimizer_min_lr_with_constant",
+    "payload": {
+      "id": "distill_x",
+      "algorithm": "distillation",
+      "hyperparameters": {
+        "distill_coef": 1.0,
+        "bc_coef": 1.0,
+        "distill_optimizer": {
+          "mode": "decoupled",
+          "learning_rate": 1e-3,
+          "lr_schedule": "constant",
+          "min_learning_rate": 1e-4
+        }
+      }
+    },
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.distill_optimizer.min_learning_rate"
+  },
+  {
+    "id": "distillation_oversample_ratio_below_one",
+    "payload": {
+      "id": "distill_x",
+      "algorithm": "distillation",
+      "hyperparameters": {
+        "distill_coef": 1.0,
+        "bc_coef": 1.0,
+        "sample_balancing": {"mode": "balanced_oversample", "max_oversample_ratio": 0.5}
+      }
+    },
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.sample_balancing.max_oversample_ratio"
+  },
+  {
+    "id": "distillation_bad_expert_weight_key",
+    "payload": {
+      "id": "distill_x",
+      "algorithm": "distillation",
+      "hyperparameters": {
+        "distill_coef": 1.0,
+        "bc_coef": 1.0,
+        "expert_weights": {"walk_teacher": {"weight": 1.0}}
+      }
+    },
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.expert_weights.walk_teacher.weight"
+  },
+  {
+    "id": "distillation_sample_balancing_key_requires_mode",
+    "payload": {
+      "id": "distill_x",
+      "algorithm": "distillation",
+      "hyperparameters": {
+        "distill_coef": 1.0,
+        "bc_coef": 1.0,
+        "sample_balancing": {"mode": "global_mean", "max_oversample_ratio": 2.0}
+      }
+    },
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.sample_balancing.max_oversample_ratio"
+  }
+]

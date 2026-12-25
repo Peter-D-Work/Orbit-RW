@@ -7,6 +7,8 @@ math stays inside the engine adapter.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
 from typing import Any
 
@@ -83,6 +85,17 @@ def get_algorithm_kind(kind: str | None) -> AlgorithmKind | None:
     if not isinstance(kind, str):
         return None
     return REGISTERED_ALGORITHMS.get(kind)
+
+
+def algorithm_profile_content_sha256(algorithm: str, hyperparameters: dict[str, Any]) -> str:
+    """Stable content hash for an AlgorithmProfile (id/lineage excluded)."""
+    canonical = json.dumps(
+        {"algorithm": algorithm, "hyperparameters": hyperparameters},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def list_registered_algorithms() -> list[dict[str, Any]]:

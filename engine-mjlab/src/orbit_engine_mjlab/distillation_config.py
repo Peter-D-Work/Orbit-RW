@@ -16,7 +16,18 @@ from orbit_engine_mjlab.algorithms.registry import (
 from orbit_engine_mjlab.observation_contracts import observation_group_name
 from orbit_engine_mjlab.smoke_spec import SpecRejected
 
-_ALLOWED_TOP_KEYS = frozenset({"id", "algorithm", "hyperparameters"})
+_ALLOWED_TOP_KEYS = frozenset(
+    {
+        "id",
+        "algorithm",
+        "hyperparameters",
+        # Optional ORW-68 profile metadata; ignored for execution.
+        "version",
+        "parent_profile_id",
+        "content_sha256",
+        "created_at",
+    }
+)
 PPO_NETWORK_KEYS = (
     "learning_rate",
     "num_steps_per_env",
@@ -367,6 +378,13 @@ def validate_distillation_config(algorithm_payload: dict[str, Any] | None) -> di
             "UNSUPPORTED_BY_ENGINE",
             f"mjlab engine does not support algorithm profile field '{key}'",
             f"algorithm.{key}",
+        )
+    raw_id = algorithm_payload.get("id")
+    if raw_id is not None and (not isinstance(raw_id, str) or not raw_id.strip()):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            "algorithm profile 'id' must be a non-empty string",
+            "algorithm.id",
         )
     hparams = algorithm_payload.get("hyperparameters")
     if hparams is None:

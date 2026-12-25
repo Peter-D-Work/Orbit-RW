@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from orbit_backend.config import Settings
@@ -41,7 +42,6 @@ from orbit_backend.evaluation.errors import (
 from orbit_backend.evaluation.orchestrator import EvaluationOrchestrator
 from orbit_backend.evaluation.protocol import (
     compare_protocol_results,
-    overlay_scene,
     validate_protocol_payload,
 )
 from orbit_backend.evaluation.snapshots import (
@@ -289,6 +289,8 @@ class EvaluationService:
         policy_artifact_id: str | None = None,
         prefer_gpu: bool = True,
         argv_override: list[str] | None = None,
+        resumed_from_evaluation_id: str | None = None,
+        cells_source_dir: Path | None = None,
     ) -> Evaluation:
         protocol = self.get_protocol(protocol_id)
         target = self.resolve_protocol_target(
@@ -306,12 +308,21 @@ class EvaluationService:
             checkpoint_id=checkpoint_id,
             policy_artifact_id=policy_artifact_id,
             protocol_id=protocol.id,
+            resumed_from_evaluation_id=resumed_from_evaluation_id,
             num_episodes=protocol.num_episodes,
             seed=protocol.seeds[0],
             status="running",
             summary_metrics={},
         )
-        Repository(self._session, Evaluation).add(evaluation)
+        try:
+            Repository(self._session, Evaluation).add(evaluation)
+        except IntegrityError as exc:
+            self._session.rollback()
+            if resumed_from_evaluation_id is not None:
+                raise EvaluationConflict(
+                    f"evaluation {resumed_from_evaluation_id} is already being resumed"
+                ) from exc
+            raise
         self._session.flush()
 
         output_dir = (
@@ -322,20 +333,24 @@ class EvaluationService:
             / "work"
         )
         output_dir.mkdir(parents=True, exist_ok=True)
+        if cells_source_dir is not None and cells_source_dir.is_dir():
+            shutil.copytree(cells_source_dir, output_dir / "cells", dirs_exist_ok=True)
         weight_local = output_dir / "checkpoint.pt"
         shutil.copy2(weight_path, weight_local)
 
         use_gpu = prefer_gpu and self._gpu_available_for_eval()
         gl = "egl" if use_gpu else "osmesa"
         device = "cuda:0" if use_gpu else "cpu"
-        first_scene = protocol.scenes[0].scene
         spec = {
             "workspace_root": str(self._settings.workspace),
             "compiled_mjcf_path": str(ctx["compiled_mjcf_path"]),
             "model_assets_dir": (
                 str(ctx["model_assets_dir"]) if ctx["model_assets_dir"] is not None else None
             ),
-            "task_revision": overlay_scene(checked["task_revision"], first_scene),
+            # Keep the ORIGINAL task scene: each protocol scene is applied per cell
+            # by the engine against this base, so inherited sections never leak
+            # between scenes.
+            "task_revision": checked["task_revision"],
             "policy_id": target["policy_id"],
             "observation_contract": checked["observation_contract"],
             "observation_group": checked["observation_group"],
@@ -353,7 +368,13 @@ class EvaluationService:
                 "id": protocol.id,
                 "content_sha256": protocol.content_sha256,
                 "seeds": protocol.seeds,
-                "scenes": [item.model_dump(mode="json") for item in protocol.scenes],
+                # Scenes are stored already resolved against the task scene at
+                # protocol creation; pass them as complete per-cell scenes so the
+                # engine applies each one exactly once without re-inheriting.
+                "scenes": [
+                    {"scene_id": item.scene_id, "scene": item.scene}
+                    for item in protocol.scenes
+                ],
                 "metrics": [item.model_dump(mode="json") for item in protocol.metrics],
                 "pass_criteria": (
                     [item.model_dump(mode="json") for item in protocol.pass_criteria]
@@ -372,6 +393,8 @@ class EvaluationService:
                 or {}
             )
             spec["network_architecture"] = dict(target.get("network_architecture") or {})
+        if resumed_from_evaluation_id is not None:
+            spec["resumed_from_evaluation_id"] = resumed_from_evaluation_id
         spec_path = output_dir / "eval_spec.json"
         spec_path.write_text(json.dumps(spec, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
 
@@ -400,6 +423,7 @@ class EvaluationService:
                     "checkpoint_id": checkpoint_id,
                     "policy_artifact_id": policy_artifact_id,
                     "protocol_id": protocol.id,
+                    "resumed_from_evaluation_id": resumed_from_evaluation_id,
                     "protocol_content_sha256": protocol.content_sha256,
                     "target": {"kind": target["kind"], "id": target["id"]},
                     "model_revision_id": protocol.model_revision_id,
@@ -427,6 +451,51 @@ class EvaluationService:
         refreshed = Repository(self._session, Evaluation).get(evaluation.id)
         assert refreshed is not None
         return refreshed
+
+    def resume_protocol_evaluation(
+        self,
+        evaluation_id: str,
+        *,
+        prefer_gpu: bool = True,
+        argv_override: list[str] | None = None,
+    ) -> Evaluation:
+        source = self.get_evaluation(evaluation_id)
+        if source.protocol_id is None:
+            raise EvaluationConfigError("only protocol evaluations can be resumed")
+        if source.status == "completed":
+            raise EvaluationConflict(f"evaluation already completed: {evaluation_id}")
+        live = self._orchestrator.get_job(evaluation_id)
+        if live is not None and live.status == "running":
+            raise EvaluationConflict(f"evaluation is still running: {evaluation_id}")
+        for candidate in Repository(self._session, Evaluation).find(
+            resumed_from_evaluation_id=evaluation_id,
+            limit=10_000,
+        ):
+            candidate_live = self._orchestrator.get_job(candidate.id)
+            if candidate.status == "running" or (
+                candidate_live is not None and candidate_live.status == "running"
+            ):
+                raise EvaluationConflict(
+                    f"evaluation {evaluation_id} is already being resumed by {candidate.id}"
+                )
+        protocol = self.get_protocol(source.protocol_id)
+        source_work = (
+            self._settings.artifacts_root
+            / protocol.project_id
+            / "evaluations"
+            / source.id
+            / "work"
+        )
+        cells_source = source_work / "cells"
+        return self.start_protocol_evaluation(
+            protocol_id=protocol.id,
+            checkpoint_id=source.checkpoint_id,
+            policy_artifact_id=source.policy_artifact_id,
+            prefer_gpu=prefer_gpu,
+            argv_override=argv_override,
+            resumed_from_evaluation_id=source.id,
+            cells_source_dir=cells_source if cells_source.is_dir() else None,
+        )
 
     def _target_runtime_context(
         self,

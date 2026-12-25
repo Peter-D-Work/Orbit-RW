@@ -48,6 +48,7 @@ class EvaluationProtocolCreateIn(BaseModel):
     metrics: list[dict[str, Any]]
     regression_thresholds: dict[str, float]
     pass_criteria: list[dict[str, Any]] | None = None
+    inherit_task_scene: bool = False
 
 
 class ProtocolEvaluationCreateIn(BaseModel):
@@ -55,6 +56,12 @@ class ProtocolEvaluationCreateIn(BaseModel):
 
     checkpoint_id: str | None = None
     policy_artifact_id: str | None = None
+    prefer_gpu: bool = True
+
+
+class EvaluationResumeIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     prefer_gpu: bool = True
 
 
@@ -192,6 +199,53 @@ def create_protocol_evaluation(
             event_bus=bus,
             request=request,
         )
+        return evl
+
+
+@router.post(
+    "/evaluations/{evaluation_id}/resume",
+    status_code=201,
+    response_model=Evaluation,
+)
+def resume_evaluation(
+    evaluation_id: str,
+    request: Request,
+    body: EvaluationResumeIn | None = None,
+) -> Evaluation:
+    actor = resolve_actor(request, fallback="gui")
+    bus = getattr(request.app.state, "event_bus", None)
+    prefer_gpu = body.prefer_gpu if body is not None else True
+    with session_scope(request.app.state.session_factory) as session:
+        evl = _service(request, session).resume_protocol_evaluation(
+            evaluation_id,
+            prefer_gpu=prefer_gpu,
+        )
+        record_audit(
+            session,
+            actor=actor,
+            tool="resume_evaluation",
+            request_payload={"evaluation_id": evaluation_id, "prefer_gpu": prefer_gpu},
+            diff_summary={
+                "resumed_from_evaluation_id": evaluation_id,
+                "evaluation_id": evl.id,
+                "protocol_id": evl.protocol_id,
+                "status": evl.status,
+            },
+            status=evl.status,
+            event_bus=bus,
+            request=request,
+        )
+        if bus is not None:
+            bus.publish(
+                "evaluation.resumed",
+                {
+                    "resumed_from_evaluation_id": evaluation_id,
+                    "evaluation_id": evl.id,
+                    "protocol_id": evl.protocol_id,
+                    "status": evl.status,
+                    "actor": actor,
+                },
+            )
         return evl
 
 

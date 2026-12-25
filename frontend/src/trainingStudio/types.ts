@@ -3,6 +3,10 @@ export type AlgorithmProfile = {
   algorithm: string;
   hyperparameters: Record<string, unknown>;
   implemented?: boolean;
+  version?: number;
+  parent_profile_id?: string;
+  content_sha256?: string;
+  created_at?: string;
 };
 
 export type AlgorithmProfileList = {

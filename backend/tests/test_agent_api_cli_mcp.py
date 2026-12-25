@@ -144,6 +144,9 @@ def test_mcp_exposes_whitelisted_tools_and_blocks_shell_or_self_approve(client) 
         "create_task",
         "validate_task",
         "run_smoke_test",
+        "list_algorithm_profiles",
+        "get_algorithm_profile",
+        "create_algorithm_profile",
         "create_experiment",
         "start_training",
         "pause_training",
@@ -157,6 +160,7 @@ def test_mcp_exposes_whitelisted_tools_and_blocks_shell_or_self_approve(client) 
         "get_evaluation_protocol",
         "evaluate_protocol",
         "get_evaluation",
+        "resume_evaluation",
         "compare_protocol_regression",
         "import_teacher",
         "list_teachers",
@@ -521,5 +525,62 @@ def test_openapi_3_1_exposes_agent_contracts(client) -> None:  # type: ignore[no
         "/api/v1/approvals",
         "/api/v1/audit-logs",
         "/api/v1/events/stream",
+        "/api/v1/algorithm-profiles",
+        "/api/v1/algorithm-profiles/{profile_id}",
+        "/api/v1/evaluations/{evaluation_id}/resume",
     ):
         assert required in paths, required
+
+
+def test_algorithm_profile_cli_and_mcp_create_get_list(client) -> None:  # type: ignore[no-untyped-def]
+    payload = {
+        "id": "distill_orw68_cli",
+        "algorithm": "distillation",
+        "hyperparameters": {"learning_rate": 1e-3, "distill_coef": 1.0, "bc_coef": 1.0},
+    }
+    mcp_client = OrbitApiClient(actor="mcp", http_client=client)
+    server = McpServer(mcp_client)
+    created = _mcp_call(server, 1, "create_algorithm_profile", payload)
+    assert created["id"] == "distill_orw68_cli"
+    assert created["version"] == 1
+    assert len(created["content_sha256"]) == 64
+    fetched_mcp = _mcp_call(server, 2, "get_algorithm_profile", {"profile_id": "distill_orw68_cli"})
+    assert fetched_mcp["content_sha256"] == created["content_sha256"]
+    listed_mcp = _mcp_call(server, 3, "list_algorithm_profiles", {})
+    assert any(item["id"] == "distill_orw68_cli" for item in listed_mcp["profiles"])
+
+    cli_client = OrbitApiClient(actor="cli", http_client=client)
+
+    def _run_json(argv: list[str]) -> Any:
+        out = io.StringIO()
+        err = io.StringIO()
+        code = run_cli(argv, client=cli_client, stdout=out, stderr=err)
+        assert code == 0, err.getvalue()
+        return json.loads(out.getvalue())
+
+    cli_created = _run_json(
+        [
+            "create-algorithm-profile",
+            "--payload-json",
+            json.dumps(
+                {
+                    "id": "ppo_orw68_cli",
+                    "algorithm": "rsl_rl_ppo",
+                    "hyperparameters": {"learning_rate": 1e-4, "clip_param": 0.2},
+                }
+            ),
+        ]
+    )
+    assert cli_created["id"] == "ppo_orw68_cli"
+    assert _run_json(["get-algorithm-profile", "--profile-id", "ppo_orw68_cli"])["algorithm"] == "rsl_rl_ppo"
+    listed_cli = _run_json(["list-algorithm-profiles"])
+    assert any(item["id"] == "ppo_orw68_cli" for item in listed_cli["profiles"])
+
+    from orbit_backend.db.engine import session_scope
+    from orbit_backend.db.repository import Repository
+    from orbit_backend.domain import AuditLog
+
+    with session_scope(client.app.state.session_factory) as session:
+        audits = Repository(session, AuditLog).find(tool="create_algorithm_profile")
+        actors = {row.actor for row in audits}
+        assert {"mcp", "cli"} <= actors

@@ -359,8 +359,10 @@ def test_ac2_ac3_ppo_smoke_and_protocol_eval_on_heightfield_scenes(tmp_path: Pat
     assert result["aggregates"]
     summary = json.loads((eval_out / "summary.json").read_text(encoding="utf-8"))
     assert summary["cells"] == cells and summary["aggregates"] == result["aggregates"]
+    from orbit_engine_mjlab.evaluate import protocol_cell_key
+
     for sid in ("rough_fixed", "slope_fixed", "flat"):
-        assert (eval_out / f"cell_1_{sid}" / "trajectory.npz").is_file()
+        assert (eval_out / f"cell_{protocol_cell_key(1, sid)}" / "trajectory.npz").is_file()
 
 
 _BOUNDARY_CASES = json.loads(
