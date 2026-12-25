@@ -1,0 +1,676 @@
+"""Control-plane tests for relative joint_pos observations (PET-176 / ORW-71).
+
+The shared boundary table ``fixtures/joint_pos_relative_cases.json`` is also
+consumed by ``engine-mjlab/tests/test_joint_pos_relative.py``.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import mujoco
+import pytest
+
+from orbit_backend.domain import (
+    ObservationContract,
+    ObservationNormalization,
+    TaskComponentRef,
+    TaskRevision,
+)
+from orbit_backend.ids import new_id
+from orbit_backend.mjcf.structure import extract_structure
+from orbit_backend.tasks.binding import TaskRoleBinding
+from orbit_backend.tasks.debug import TaskDebugSession
+from orbit_backend.tasks.hashing import task_content_sha256
+from orbit_backend.tasks.joint_pos import resolve_joint_patterns, resolve_joint_pos_home
+from orbit_backend.tasks.registry import get_component
+from orbit_backend.tasks.scene import SceneRobotInit, TaskScene
+from orbit_backend.tasks.validate import (
+    bind_walking_template,
+    validate_task_against_model,
+    walking_task_template,
+)
+from orbit_backend.training.capabilities import check_task_capabilities
+from orbit_backend.training.service import task_revision_snapshot
+
+FIXTURES = Path(__file__).parent / "fixtures"
+CASES: list[dict[str, Any]] = json.loads(
+    (FIXTURES / "joint_pos_relative_cases.json").read_text(encoding="utf-8")
+)
+PLACEHOLDER_SHA = "0" * 64
+DEFAULT_JOINT_NAMES = ["hip", "knee"]
+MODEL_STRUCTURE: dict[str, Any] = {
+    "bodies": [{"name": "world"}, {"name": "base"}],
+    "joints": [
+        {"name": "root", "type": "free"},
+        {"name": "hip", "type": "hinge"},
+        {"name": "knee", "type": "hinge"},
+    ],
+    "actuators": [],
+    "sensors": [],
+    "geoms": [],
+    "sites": [],
+}
+
+
+def _task_for_case(case: dict[str, Any]) -> TaskRevision:
+    return TaskRevision(
+        task_id=new_id("tsk"),
+        revision_number=1,
+        control_dt=0.02,
+        decimation=4,
+        observations=[
+            TaskComponentRef(name="q", component_type="joint_pos", params=dict(case["params"]))
+        ],
+        scene=TaskScene(
+            robot_init=SceneRobotInit(
+                joint_positions=dict(case["robot_init_joint_positions"])
+            )
+        ),
+        role_binding=TaskRoleBinding(
+            base_body="base",
+            controlled_joints=list(DEFAULT_JOINT_NAMES),
+        ),
+        content_sha256=PLACEHOLDER_SHA,
+    )
+
+
+@pytest.mark.parametrize("case", CASES, ids=[case["id"] for case in CASES])
+def test_validator_matches_shared_expectation(case: dict[str, Any]) -> None:
+    task = _task_for_case(case)
+    result = validate_task_against_model(task, MODEL_STRUCTURE)
+    errors = [item for item in result.diagnostics if item.level == "ERROR"]
+    if case["valid"]:
+        assert errors == [], [item.as_dict() for item in errors]
+    else:
+        assert errors, "expected a structured validation error"
+        assert all(item.code and item.target for item in errors)
+
+
+@pytest.mark.parametrize("case", CASES, ids=[case["id"] for case in CASES])
+def test_capability_gate_matches_shared_expectation(case: dict[str, Any]) -> None:
+    task = _task_for_case(case)
+    snapshot = task_revision_snapshot(task)
+    rejection = check_task_capabilities(snapshot, model_structure=MODEL_STRUCTURE)
+    if case["valid"]:
+        assert rejection is None, rejection
+    else:
+        assert rejection is not None
+        assert rejection.code == "UNSUPPORTED_BY_ENGINE"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [case for case in CASES if "expected_home" in case],
+    ids=[case["id"] for case in CASES if "expected_home" in case],
+)
+def test_resolved_home_values(case: dict[str, Any]) -> None:
+    params = case["params"]
+    names = params["joint_names"]
+    if names == ["*"]:
+        names = list(DEFAULT_JOINT_NAMES)
+    else:
+        names = resolve_joint_patterns(names, DEFAULT_JOINT_NAMES, preserve_order=True)
+    home = resolve_joint_pos_home(names, case["robot_init_joint_positions"])
+    expected = case["expected_home"]
+    assert dict(zip(names, home, strict=True)) == expected
+
+
+def test_registry_declares_relative_to_unset_by_default() -> None:
+    component = get_component("joint_pos")
+    assert component is not None
+    spec = component.params_schema["relative_to"]
+    assert spec.type == "string"
+    assert spec.required is False
+    assert spec.default is None
+
+
+def test_legacy_payload_and_pinned_hashes_unchanged() -> None:
+    observations = [
+        TaskComponentRef(
+            name="q",
+            component_type="joint_pos",
+            params={"joint_names": ["hip", "knee"]},
+        )
+    ]
+    kwargs: dict[str, Any] = dict(
+        control_dt=0.02,
+        decimation=4,
+        commands=[],
+        observations=observations,
+        actions=[],
+        rewards=[],
+        terminations=[],
+        events=[],
+        randomization=[],
+        curriculum=[],
+    )
+    assert observations[0].model_dump(mode="json")["params"] == {"joint_names": ["hip", "knee"]}
+    assert task_content_sha256(**kwargs) == (
+        "fa75c02d02a2aad4e471969c5d24442ecb279ce93173b0608fab6051c8ecc409"
+    )
+
+    template = bind_walking_template(
+        walking_task_template(task_id=new_id("tsk"), content_sha256=PLACEHOLDER_SHA),
+        base_body="trunk",
+    )
+    assert task_content_sha256(
+        control_dt=template.control_dt,
+        decimation=template.decimation,
+        commands=list(template.commands),
+        observations=list(template.observations),
+        actions=list(template.actions),
+        rewards=list(template.rewards),
+        terminations=list(template.terminations),
+        events=list(template.events),
+        randomization=list(template.randomization),
+        curriculum=list(template.curriculum),
+        scene=template.scene,
+        role_binding=template.role_binding,
+    ) == "4169efb6e2468c9af6675206cbf2db8e5508d6eaaad889caf970e2c808b5a0a2"
+
+    contract = ObservationContract(
+        contract_id="student",
+        role="student",
+        policy_id="student",
+        fields=observations,
+        source="robot_state",
+        timestep="control_step",
+        units={"q": "rad"},
+        frames={"q": "joint"},
+        normalization=ObservationNormalization(),
+    )
+    dumped = contract.model_dump(mode="json")
+    assert "eps" not in dumped["normalization"]
+    assert dumped == {
+        "contract_id": "student",
+        "role": "student",
+        "policy_id": "student",
+        "fields": [
+            {
+                "name": "q",
+                "component_type": "joint_pos",
+                "params": {"joint_names": ["hip", "knee"]},
+                "weight": None,
+            }
+        ],
+        "source": "robot_state",
+        "timestep": "control_step",
+        "units": {"q": "rad"},
+        "frames": {"q": "joint"},
+        "normalization": {"mode": "none", "mean": [], "std": [], "count": 0},
+        "declared_dimension": None,
+    }
+    assert task_content_sha256(**kwargs, observation_contracts=[contract]) == (
+        "d8bb26f20e7bf103ab4e89c9f92283d03d92d368fff081f74855b820f01ea710"
+    )
+
+    relative = [
+        TaskComponentRef(
+            name="q",
+            component_type="joint_pos",
+            params={"joint_names": ["hip", "knee"], "relative_to": "default"},
+        )
+    ]
+    assert task_content_sha256(**{**kwargs, "observations": relative}) != task_content_sha256(
+        **kwargs
+    )
+    with_eps = ObservationNormalization(
+        mode="independent", mean=[0.0], std=[1.0], count=1, eps=0.01
+    )
+    assert with_eps.model_dump(mode="json")["eps"] == 0.01
+
+
+def test_normalization_eps_is_optional_and_omitted_when_unset() -> None:
+    from pydantic import ValidationError
+
+    legacy = ObservationNormalization(mode="independent", mean=[0.0], std=[1.0], count=1)
+    assert "eps" not in legacy.model_dump(mode="json")
+    with_eps = ObservationNormalization(
+        mode="independent", mean=[0.0], std=[1.0], count=1, eps=0.01
+    )
+    assert with_eps.model_dump(mode="json")["eps"] == 0.01
+    for bad in (-0.001, float("inf"), float("nan"), True):
+        with pytest.raises(ValidationError):
+            ObservationNormalization(mode="independent", mean=[0.0], std=[1.0], eps=bad)
+
+
+def test_manifest_records_semantics_and_rejects_mismatch() -> None:
+    from orbit_backend.evaluation.manifest import build_manifest, validate_manifest
+
+    task = {
+        "id": "trev_test",
+        "task_id": "tsk_test",
+        "revision_number": 1,
+        "control_dt": 0.02,
+        "decimation": 4,
+        "content_sha256": PLACEHOLDER_SHA,
+        "scene": {"robot_init": {"joint_positions": {"hip": 0.25}}},
+        "role_binding": {"base_body": "base", "controlled_joints": ["hip", "knee"]},
+        "observations": [
+            {
+                "name": "q",
+                "component_type": "joint_pos",
+                "params": {"joint_names": ["*"], "relative_to": "default"},
+            }
+        ],
+        "actions": [{"name": "act", "component_type": "joint_position", "params": {}}],
+    }
+    kwargs: dict[str, Any] = dict(
+        checkpoint_id="ckpt_test",
+        checkpoint_sha256="b" * 64,
+        model_revision_id="mrev_test",
+        task_revision=task,
+        observation_dim=2,
+        action_dim=2,
+        files={
+            "policy.onnx": {"sha256": "c" * 64, "size_bytes": 1},
+            "policy.pt": {"sha256": "d" * 64, "size_bytes": 1},
+        },
+        consistency={"max_abs_error": 1e-6, "passed": True, "num_samples": 2},
+        export_id="xprt_test",
+    )
+    manifest = build_manifest(**kwargs)
+    expected = {
+        "q": {
+            "mode": "relative",
+            "relative_to": "default",
+            "joint_names": ["hip", "knee"],
+            "home": [0.25, 0.0],
+        }
+    }
+    assert manifest["joint_pos_semantics"] == expected
+    assert manifest["observation_contract"]["joint_pos_semantics"] == expected
+    assert validate_manifest(manifest) == []
+
+    tampered = json.loads(json.dumps(manifest))
+    tampered["observation_contract"]["joint_pos_semantics"]["q"]["home"] = [0.0, 0.0]
+    problems = validate_manifest(tampered)
+    assert any("joint_pos_semantics mismatch" in item for item in problems)
+
+    tampered_top = json.loads(json.dumps(manifest))
+    tampered_top["joint_pos_semantics"]["q"]["mode"] = "absolute"
+    problems = validate_manifest(tampered_top)
+    assert any("joint_pos_semantics mismatch" in item for item in problems)
+
+
+def test_debug_observation_subtracts_home_in_relative_mode() -> None:
+    arm = FIXTURES / "mjcf" / "arm" / "robot.xml"
+    spec = mujoco.MjSpec.from_file(str(arm))
+    model = spec.compile()
+    scene = TaskScene(
+        robot_init=SceneRobotInit(joint_positions={"shoulder": 0.2, "elbow": -0.3})
+    )
+    binding = TaskRoleBinding(
+        base_body="base",
+        controlled_joints=["shoulder", "elbow"],
+        actuators=["shoulder_motor", "elbow_motor"],
+    )
+
+    def _debug(relative: bool) -> dict[str, Any]:
+        params: dict[str, Any] = {"joint_names": ["shoulder", "elbow"]}
+        if relative:
+            params["relative_to"] = "default"
+        task = TaskRevision(
+            task_id=new_id("tsk"),
+            revision_number=1,
+            control_dt=0.02,
+            decimation=4,
+            observations=[
+                TaskComponentRef(name="q", component_type="joint_pos", params=params)
+            ],
+            actions=[
+                TaskComponentRef(
+                    name="act",
+                    component_type="joint_position",
+                    params={"actuator_names": ["shoulder_motor", "elbow_motor"]},
+                )
+            ],
+            scene=scene,
+            role_binding=binding,
+            content_sha256=PLACEHOLDER_SHA,
+        )
+        session = TaskDebugSession(
+            model_id="mdl_test",
+            model_revision_id="mrev_test",
+            task_id=task.task_id,
+            task_revision_id=task.id,
+            task=task,
+            scene=scene,
+            binding=binding,
+            model=model,
+        )
+        return session.snapshot()
+
+    absolute = _debug(False)
+    relative = _debug(True)
+    abs_q = dict(zip(["shoulder", "elbow"], absolute["observation_vector"], strict=True))
+    rel_q = dict(zip(["shoulder", "elbow"], relative["observation_vector"], strict=True))
+    assert abs_q == pytest.approx({"shoulder": 0.2, "elbow": -0.3})
+    assert rel_q == pytest.approx({"shoulder": 0.0, "elbow": 0.0})
+
+
+def test_debug_observation_supports_regex_home_and_out_of_order_names() -> None:
+    arm = FIXTURES / "mjcf" / "arm" / "robot.xml"
+    spec = mujoco.MjSpec.from_file(str(arm))
+    model = spec.compile()
+    scene = TaskScene(
+        robot_init=SceneRobotInit(joint_positions={"sh.*": 0.2, "elb.*": -0.3})
+    )
+    binding = TaskRoleBinding(
+        base_body="base",
+        controlled_joints=["shoulder", "elbow"],
+        actuators=["shoulder_motor", "elbow_motor"],
+    )
+
+    def _observe(relative: bool, names: list[str]) -> list[float]:
+        params: dict[str, Any] = {"joint_names": names}
+        if relative:
+            params["relative_to"] = "default"
+        task = TaskRevision(
+            task_id=new_id("tsk"),
+            revision_number=1,
+            control_dt=0.02,
+            decimation=4,
+            observations=[
+                TaskComponentRef(name="q", component_type="joint_pos", params=params)
+            ],
+            actions=[
+                TaskComponentRef(
+                    name="act",
+                    component_type="joint_position",
+                    params={"actuator_names": ["shoulder_motor", "elbow_motor"]},
+                )
+            ],
+            scene=scene,
+            role_binding=binding,
+            content_sha256=PLACEHOLDER_SHA,
+        )
+        session = TaskDebugSession(
+            model_id="mdl_test",
+            model_revision_id="mrev_test",
+            task_id=task.task_id,
+            task_revision_id=task.id,
+            task=task,
+            scene=scene,
+            binding=binding,
+            model=model,
+        )
+        return list(session.snapshot()["observation_vector"])
+
+    assert _observe(True, ["elbow", "shoulder"]) == pytest.approx([0.0, 0.0])
+    assert _observe(False, ["elbow", "shoulder"]) == pytest.approx([-0.3, 0.2])
+    assert _observe(False, ["el.*"]) == pytest.approx([-0.3])
+
+
+def test_manifest_requires_semantics_keys_for_relative_tasks() -> None:
+    from orbit_backend.evaluation.manifest import build_manifest, validate_manifest
+
+    task = {
+        "id": "trev_test",
+        "task_id": "tsk_test",
+        "revision_number": 1,
+        "control_dt": 0.02,
+        "decimation": 4,
+        "content_sha256": PLACEHOLDER_SHA,
+        "scene": {"robot_init": {"joint_positions": {"hip": 0.25}}},
+        "role_binding": {"base_body": "base", "controlled_joints": ["hip", "knee"]},
+        "observations": [
+            {
+                "name": "q",
+                "component_type": "joint_pos",
+                "params": {"joint_names": ["hip", "knee"], "relative_to": "default"},
+            }
+        ],
+        "actions": [{"name": "act", "component_type": "joint_position", "params": {}}],
+    }
+    manifest = build_manifest(
+        checkpoint_id="ckpt_test",
+        checkpoint_sha256="b" * 64,
+        model_revision_id="mrev_test",
+        task_revision=task,
+        observation_dim=2,
+        action_dim=2,
+        files={
+            "policy.onnx": {"sha256": "c" * 64, "size_bytes": 1},
+            "policy.pt": {"sha256": "d" * 64, "size_bytes": 1},
+        },
+        consistency={"max_abs_error": 1e-6, "passed": True, "num_samples": 2},
+        export_id="xprt_test",
+    )
+    missing_top = json.loads(json.dumps(manifest))
+    del missing_top["joint_pos_semantics"]
+    assert any("missing from manifest" in item for item in validate_manifest(missing_top))
+
+    missing_contract = json.loads(json.dumps(manifest))
+    del missing_contract["observation_contract"]["joint_pos_semantics"]
+    assert any(
+        "observation_contract.joint_pos_semantics is missing" in item
+        for item in validate_manifest(missing_contract)
+    )
+
+    extra_field = json.loads(json.dumps(manifest))
+    extra_field["joint_pos_semantics"]["q"]["extra"] = 1
+    assert any("must contain exactly" in item for item in validate_manifest(extra_field))
+
+
+def test_legacy_absolute_manifest_omits_semantics_and_rejects_stray_fields() -> None:
+    from orbit_backend.evaluation.manifest import build_manifest, validate_manifest
+
+    task = {
+        "id": "trev_test",
+        "task_id": "tsk_test",
+        "revision_number": 1,
+        "control_dt": 0.02,
+        "decimation": 4,
+        "content_sha256": PLACEHOLDER_SHA,
+        "scene": {"robot_init": {"joint_positions": {}}},
+        "role_binding": {"base_body": "base", "controlled_joints": ["hip", "knee"]},
+        "observations": [
+            {
+                "name": "q",
+                "component_type": "joint_pos",
+                "params": {"joint_names": ["hip", "knee"]},
+            }
+        ],
+        "actions": [{"name": "act", "component_type": "joint_position", "params": {}}],
+    }
+    manifest = build_manifest(
+        checkpoint_id="ckpt_test",
+        checkpoint_sha256="b" * 64,
+        model_revision_id="mrev_test",
+        task_revision=task,
+        observation_dim=2,
+        action_dim=2,
+        files={
+            "policy.onnx": {"sha256": "c" * 64, "size_bytes": 1},
+            "policy.pt": {"sha256": "d" * 64, "size_bytes": 1},
+        },
+        consistency={"max_abs_error": 1e-6, "passed": True, "num_samples": 2},
+        export_id="xprt_test",
+    )
+    assert "joint_pos_semantics" not in manifest
+    assert "joint_pos_semantics" not in manifest["observation_contract"]
+    assert validate_manifest(manifest) == []
+
+    stray = json.loads(json.dumps(manifest))
+    stray["joint_pos_semantics"] = {"q": {"mode": "absolute", "relative_to": "default"}}
+    problems = validate_manifest(stray)
+    assert any("absolute entry must contain only 'mode'" in item for item in problems)
+
+
+def test_protocol_scene_cannot_change_relative_home() -> None:
+    from orbit_backend.evaluation.errors import EvaluationConfigError
+    from orbit_backend.evaluation.protocol import validate_protocol_payload
+
+    task = TaskRevision(
+        task_id=new_id("tsk"),
+        revision_number=1,
+        control_dt=0.02,
+        decimation=4,
+        observations=[
+            TaskComponentRef(
+                name="q",
+                component_type="joint_pos",
+                params={"joint_names": ["hip"], "relative_to": "default"},
+            )
+        ],
+        scene=TaskScene(robot_init=SceneRobotInit(joint_positions={"hip": 0.25})),
+        role_binding=TaskRoleBinding(base_body="base", controlled_joints=["hip"]),
+        content_sha256=PLACEHOLDER_SHA,
+    )
+    base_scene = task.scene.model_dump(mode="json")
+    changed_scene = {
+        **base_scene,
+        "robot_init": {**base_scene["robot_init"], "joint_positions": {"hip": 0.5}},
+    }
+    payload = {
+        "name": "rel-protocol",
+        "model_revision_id": "mrev_test",
+        "task_revision_id": task.id,
+        "seeds": [1],
+        "scenes": [{"scene_id": "changed", "scene": changed_scene}],
+        "num_episodes": 1,
+        "max_steps": 4,
+        "metrics": [
+            {"metric_id": "locomotion", "group": "locomotion", "kind": "mean_reward"},
+            {"metric_id": "recovery", "group": "recovery", "kind": "survival_rate"},
+        ],
+        "regression_thresholds": {"locomotion": 0.1, "recovery": 0.05},
+    }
+    with pytest.raises(EvaluationConfigError, match="HOME pose"):
+        validate_protocol_payload(payload, task=task)
+
+
+def test_normalization_eps_zero_matches_unset_and_contract_validation_accepts_relative() -> None:
+    from orbit_backend.evaluation.snapshots import _canonical_normalization, contracts_match
+    from orbit_backend.tasks.observations import policy_input_contract
+
+    assert _canonical_normalization(
+        {"mode": "independent", "mean": [0.0], "std": [1.0], "count": 1, "eps": 0.0}
+    ) == _canonical_normalization({"mode": "independent", "mean": [0.0], "std": [1.0], "count": 1})
+    base = ObservationContract(
+        contract_id="student",
+        role="student",
+        policy_id="student",
+        fields=[TaskComponentRef(name="q", component_type="joint_pos", params={"joint_names": ["hip"]})],
+        source="robot_state",
+        timestep="control_step",
+        units={"q": "rad"},
+        frames={"q": "joint"},
+    )
+    with_stray = base.model_copy(update={"joint_pos_semantics": {"q": {"mode": "absolute"}}})
+    assert contracts_match(base.model_dump(mode="json"), with_stray.model_dump(mode="json"))
+    relative = base.model_copy(
+        update={
+            "fields": [
+                TaskComponentRef(
+                    name="q",
+                    component_type="joint_pos",
+                    params={"joint_names": ["hip"], "relative_to": "default"},
+                )
+            ],
+            "joint_pos_semantics": {
+                "q": {
+                    "mode": "relative",
+                    "relative_to": "default",
+                    "joint_names": ["hip"],
+                    "home": [0.25],
+                }
+            },
+        }
+    )
+    assert not contracts_match(base.model_dump(mode="json"), relative.model_dump(mode="json"))
+
+    task = {
+        "scene": {"robot_init": {"joint_positions": {"hip": 0.25}}},
+        "role_binding": {"controlled_joints": ["hip"]},
+        "observations": [
+            {
+                "name": "q",
+                "component_type": "joint_pos",
+                "params": {"joint_names": ["hip"], "relative_to": "default"},
+            }
+        ],
+    }
+    payload = policy_input_contract(task, policy_id="student")
+    parsed = ObservationContract.model_validate(payload)
+    assert parsed.joint_pos_semantics == payload["joint_pos_semantics"]
+
+
+def test_distillation_payload_alignment_compares_joint_pos_semantics() -> None:
+    from orbit_backend.training.distillation import _payloads_align
+
+    absolute = {
+        "fields": [{"name": "q", "component_type": "joint_pos", "params": {"joint_names": ["hip"]}}],
+        "declared_dimension": 1,
+        "timestep": "control_step",
+    }
+    relative = {
+        "fields": [
+            {
+                "name": "q",
+                "component_type": "joint_pos",
+                "params": {"joint_names": ["hip"], "relative_to": "default"},
+            }
+        ],
+        "declared_dimension": 1,
+        "timestep": "control_step",
+        "joint_pos_semantics": {
+            "q": {
+                "mode": "relative",
+                "relative_to": "default",
+                "joint_names": ["hip"],
+                "home": [0.25],
+            }
+        },
+    }
+    assert _payloads_align(absolute, relative) == "joint_pos_semantics"
+
+
+def test_contract_builder_uses_action_contract_joint_fallback_for_wildcard() -> None:
+    from orbit_backend.tasks.observations import policy_input_contract
+
+    task = {
+        "scene": {"robot_init": {"joint_positions": {"shoulder": 0.2}}},
+        "role_binding": {
+            "base_body": "base",
+            "controlled_joints": [],
+            "actuators": ["shoulder_motor"],
+        },
+        "actions": [
+            {
+                "name": "a",
+                "component_type": "joint_position",
+                "params": {"actuator_names": ["shoulder_motor"]},
+            }
+        ],
+        "action_contracts": [
+            {
+                "policy_id": "student",
+                "dimension": 1,
+                "semantic": "joint_position",
+                "joint_actuator_mapping": [
+                    {"joint": "shoulder", "actuator": "shoulder_motor"}
+                ],
+            }
+        ],
+        "observations": [
+            {
+                "name": "q",
+                "component_type": "joint_pos",
+                "params": {"joint_names": ["*"], "relative_to": "default"},
+            }
+        ],
+    }
+    payload = policy_input_contract(task, policy_id="student")
+    assert payload["joint_pos_semantics"] == {
+        "q": {
+            "mode": "relative",
+            "relative_to": "default",
+            "joint_names": ["shoulder"],
+            "home": [0.2],
+        }
+    }

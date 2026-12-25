@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from orbit_engine_mjlab.algorithms.registry import (
@@ -459,16 +460,43 @@ def validate_distillation_config(algorithm_payload: dict[str, Any] | None) -> di
     return resolved
 
 
+@dataclass(frozen=True)
+class TeacherNormalizationStats:
+    """Resolved artifact-owned normalization: ``(x - mean) / (std + eps)``."""
+
+    mean: list[float]
+    std: list[float]
+    eps: float = 0.0
+
+
 def resolve_teacher_normalization(
     normalization: dict[str, Any] | None,
-) -> tuple[list[float], list[float]] | None:
+) -> TeacherNormalizationStats | None:
     """Return artifact-owned normalization statistics, or None when normalization is off.
 
     The Policy Artifact normalization is authoritative for teacher inputs. When
     it is active, the checkpoint's internal observation normalizer must not be
-    applied a second time.
+    applied a second time. ``eps`` defaults to 0.0 (legacy ``/ std``); set it to
+    match a reference implementation such as Replica's ``/ (std + 0.01)``.
     """
     stats = dict(normalization or {})
+    raw_eps = stats.get("eps")
+    if raw_eps is None:
+        eps = 0.0
+    else:
+        if isinstance(raw_eps, bool) or not isinstance(raw_eps, (int, float)) or not _is_finite_real(raw_eps):
+            raise SpecRejected(
+                "OBS_MAPPING_INCOMPATIBLE",
+                "teacher normalization eps must be a finite number >= 0",
+                "normalization.eps",
+            )
+        eps = float(raw_eps)
+        if eps < 0.0:
+            raise SpecRejected(
+                "OBS_MAPPING_INCOMPATIBLE",
+                "teacher normalization eps must be a finite number >= 0",
+                "normalization.eps",
+            )
     mode = str(stats.get("mode") or "none")
     if mode == "none":
         return None
@@ -500,7 +528,11 @@ def resolve_teacher_normalization(
                     "teacher normalization std must be positive",
                     f"normalization.std[{index}]",
                 )
-    return ([float(value) for value in mean], [float(value) for value in std])
+    return TeacherNormalizationStats(
+        mean=[float(value) for value in mean],
+        std=[float(value) for value in std],
+        eps=eps,
+    )
 
 
 def field_layouts_from_terms(

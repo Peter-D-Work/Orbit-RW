@@ -123,6 +123,7 @@ from orbit_engine_mjlab.translate_checks import (
     parse_scene_randomization,
     parse_uniform_vector_params,
     parse_vec3,
+    relative_joint_pos_values,
     reject_unsupported_scene_fields,
     resolve_action_clip,
     resolve_decimation,
@@ -130,6 +131,7 @@ from orbit_engine_mjlab.translate_checks import (
     resolve_reset_root_body,
     resolve_target_body,
     resolve_vector_command_name,
+    validate_joint_pos_params,
 )
 
 _SUPPORTED_TYPES: frozenset[str] = load_engine_capabilities().components
@@ -315,6 +317,15 @@ def joint_pos(
     """Absolute joint positions for selected joints."""
     asset: Entity = env.scene[asset_cfg.name]
     return asset.data.joint_pos[:, asset_cfg.joint_ids]
+
+
+def joint_pos_rel(
+    env: Any,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg(_ROBOT_ENTITY),
+) -> torch.Tensor:
+    """Joint positions relative to the default (HOME) pose for selected joints."""
+    asset: Entity = env.scene[asset_cfg.name]
+    return relative_joint_pos_values(asset.data, asset_cfg.joint_ids)
 
 
 def joint_vel(
@@ -660,18 +671,28 @@ def _robot_asset_cfg(
     *,
     body_name: str | None = None,
     joint_names: list[str] | None = None,
+    preserve_order: bool = False,
 ) -> SceneEntityCfg:
     if body_name is not None and joint_names is not None:
         return SceneEntityCfg(
             _ROBOT_ENTITY,
             body_names=(_body_name_pattern(body_name),),
             joint_names=tuple(joint_names),
+            preserve_order=preserve_order,
         )
     if body_name is not None:
-        return SceneEntityCfg(_ROBOT_ENTITY, body_names=(_body_name_pattern(body_name),))
+        return SceneEntityCfg(
+            _ROBOT_ENTITY,
+            body_names=(_body_name_pattern(body_name),),
+            preserve_order=preserve_order,
+        )
     if joint_names is not None:
-        return SceneEntityCfg(_ROBOT_ENTITY, joint_names=tuple(joint_names))
-    return SceneEntityCfg(_ROBOT_ENTITY)
+        return SceneEntityCfg(
+            _ROBOT_ENTITY,
+            joint_names=tuple(joint_names),
+            preserve_order=preserve_order,
+        )
+    return SceneEntityCfg(_ROBOT_ENTITY, preserve_order=preserve_order)
 
 
 def _require_free_joint_root(catalog: Any, component_type: str, root_body: str | None) -> None:
@@ -1222,9 +1243,25 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
             )
             if ctype == "joint_pos":
                 joint_names = _string_list(params.get("joint_names"), default=controlled_joints)
+                robot_init = scene.get("robot_init") or {}
+                home_positions = (
+                    robot_init.get("joint_positions") if isinstance(robot_init, dict) else {}
+                )
+                available_joint_names = list(catalog.joint_order) or sorted(catalog.joints)
+                relative_to = validate_joint_pos_params(
+                    params,
+                    robot_init_joint_positions=home_positions,
+                    field_prefix=f"observations.{group_name}.{name}",
+                    available_joint_names=available_joint_names,
+                )
                 obs_terms[name] = ObservationTermCfg(
-                    func=joint_pos,
-                    params={"asset_cfg": _robot_asset_cfg(joint_names=joint_names)},
+                    func=joint_pos_rel if relative_to == "default" else joint_pos,
+                    params={
+                        "asset_cfg": _robot_asset_cfg(
+                            joint_names=joint_names,
+                            preserve_order=True,
+                        )
+                    },
                     scale=scale,
                 )
             elif ctype == "joint_vel":

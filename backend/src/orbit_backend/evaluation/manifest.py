@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -91,6 +92,8 @@ def build_manifest(
     threshold = float(consistency.get("threshold", ONNX_MAX_ABS_ERROR_THRESHOLD))
     max_err = float(consistency["max_abs_error"])
     passed = bool(consistency.get("passed", max_err < threshold))
+    task_contract = task_revision_contract(task_revision)
+    observation_contract = task_contract.get("observation_input")
     manifest = {
         "schema_version": MANIFEST_SCHEMA_VERSION,
         "created_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
@@ -99,9 +102,9 @@ def build_manifest(
         "checkpoint_sha256": checkpoint_sha256,
         "model_revision_id": model_revision_id,
         "task_revision_id": task_revision.get("id"),
-        "task_revision": task_revision_contract(task_revision),
+        "task_revision": task_contract,
         "observation_dim": int(observation_dim),
-        "observation_contract": task_revision_contract(task_revision).get("observation_input"),
+        "observation_contract": observation_contract,
         "action_dim": int(action_dim),
         "files": files,
         "consistency": {
@@ -112,6 +115,8 @@ def build_manifest(
             "backend": consistency.get("backend", "onnxruntime"),
         },
     }
+    if isinstance(observation_contract, dict) and observation_contract.get("joint_pos_semantics"):
+        manifest["joint_pos_semantics"] = dict(observation_contract["joint_pos_semantics"])
     if deployment_extensions is not None:
         manifest["deployment_extensions"] = deployment_extensions
     return manifest
@@ -172,7 +177,196 @@ def validate_manifest(manifest: dict[str, Any]) -> list[str]:
     else:
         problems.append("consistency must be an object")
     _validate_deployment_extensions(manifest, problems)
+    _validate_joint_pos_semantics(manifest, problems)
     return problems
+
+
+def _validate_joint_pos_semantics_entry(
+    entry: Any,
+    *,
+    label: str,
+    problems: list[str],
+) -> None:
+    if not isinstance(entry, dict):
+        problems.append(f"{label} must be an object")
+        return
+    mode = entry.get("mode")
+    if mode not in {"absolute", "relative"}:
+        problems.append(f"{label}.mode must be 'absolute' or 'relative'")
+        return
+    if mode == "absolute":
+        if set(entry) != {"mode"}:
+            problems.append(f"{label} absolute entry must contain only 'mode'")
+        return
+    expected_keys = {"mode", "relative_to", "joint_names", "home"}
+    if set(entry) != expected_keys:
+        problems.append(
+            f"{label} relative entry must contain exactly "
+            f"{sorted(expected_keys)} (got {sorted(entry)})"
+        )
+    if entry.get("relative_to") != "default":
+        problems.append(f"{label}.relative_to must be 'default' for relative joint positions")
+    names = entry.get("joint_names")
+    home = entry.get("home")
+    if not isinstance(names, list) or not names or not all(
+        isinstance(item, str) and item for item in names
+    ):
+        problems.append(f"{label}.joint_names must be a non-empty list of strings")
+    if not isinstance(home, list):
+        problems.append(f"{label}.home must be a list")
+        return
+    if isinstance(names, list) and len(home) != len(names):
+        problems.append(f"{label}.home length must match joint_names length")
+    for index, value in enumerate(home):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            problems.append(f"{label}.home[{index}] must be a finite number")
+        elif not math.isfinite(float(value)):
+            problems.append(f"{label}.home[{index}] must be a finite number")
+
+
+def _validate_joint_pos_semantics_mapping(
+    mapping: Any,
+    *,
+    label: str,
+    expected_keys: set[str] | None,
+    problems: list[str],
+) -> None:
+    if not isinstance(mapping, dict):
+        problems.append(f"{label} must be an object")
+        return
+    if expected_keys is not None and set(mapping) != expected_keys:
+        problems.append(
+            f"{label} keys must match joint_pos field names "
+            f"{sorted(expected_keys)} (got {sorted(str(key) for key in mapping)})"
+        )
+    for field_name, entry in mapping.items():
+        if not isinstance(field_name, str) or not field_name:
+            problems.append(f"{label} keys must be non-empty field names")
+            continue
+        _validate_joint_pos_semantics_entry(
+            entry,
+            label=f"{label}.{field_name}",
+            problems=problems,
+        )
+
+
+def _joint_pos_field_names(fields: Any) -> set[str]:
+    names: set[str] = set()
+    if not isinstance(fields, list):
+        return names
+    for field in fields:
+        if isinstance(field, dict) and field.get("component_type") == "joint_pos":
+            name = str(field.get("name") or "")
+            if name:
+                names.add(name)
+    return names
+
+
+def _validate_joint_pos_semantics(manifest: dict[str, Any], problems: list[str]) -> None:
+    from orbit_backend.tasks.joint_pos import (
+        default_joint_names_from_task,
+        joint_pos_semantics,
+        semantics_has_relative,
+    )
+
+    top = manifest.get("joint_pos_semantics")
+    contract = manifest.get("observation_contract")
+    contract_semantics = (
+        contract.get("joint_pos_semantics")
+        if isinstance(contract, dict) and "joint_pos_semantics" in contract
+        else None
+    )
+    contract_joint_fields = (
+        _joint_pos_field_names(contract.get("fields"))
+        if isinstance(contract, dict)
+        else None
+    )
+    task = manifest.get("task_revision")
+    task_dict = task if isinstance(task, dict) else {}
+    task_contract = (
+        task_dict.get("observation_input")
+        if isinstance(task_dict.get("observation_input"), dict)
+        else {}
+    )
+    task_fields = task_contract.get("fields") or task_dict.get("observations") or []
+    expected: dict[str, Any] = {}
+    if isinstance(task_fields, list) and task_fields:
+        from orbit_backend.tasks.joint_pos import (
+            resolve_joint_pos_home,
+            scene_robot_init_joint_positions,
+            validate_relative_home,
+        )
+
+        default_names = default_joint_names_from_task(task_dict)
+        try:
+            expected = joint_pos_semantics(
+                task_fields,
+                scene=task_dict.get("scene"),
+                default_joint_names=default_names,
+            )
+            recorded = task_contract.get("joint_pos_semantics")
+            if isinstance(recorded, dict):
+                home_map = validate_relative_home(
+                    scene_robot_init_joint_positions(task_dict.get("scene")),
+                )
+                for field_name, entry in list(expected.items()):
+                    if not isinstance(entry, dict) or entry.get("mode") != "relative":
+                        continue
+                    recorded_entry = recorded.get(field_name)
+                    if not isinstance(recorded_entry, dict):
+                        continue
+                    names = recorded_entry.get("joint_names")
+                    if isinstance(names, list) and names and all(
+                        isinstance(item, str) and item for item in names
+                    ):
+                        expected[field_name] = {
+                            "mode": "relative",
+                            "relative_to": "default",
+                            "joint_names": list(names),
+                            "home": resolve_joint_pos_home(list(names), home_map),
+                        }
+        except Exception as exc:  # noqa: BLE001 - surface as a manifest problem
+            problems.append(f"joint_pos_semantics cannot be derived from task_revision: {exc}")
+    has_relative = semantics_has_relative(expected)
+    expected_keys = set(expected) if expected else (
+        _joint_pos_field_names(task_fields) if isinstance(task_fields, list) else set()
+    )
+
+    if has_relative:
+        if top is None:
+            problems.append("joint_pos_semantics is missing from manifest")
+        if contract_semantics is None:
+            problems.append("observation_contract.joint_pos_semantics is missing")
+    elif top is None and contract_semantics is None:
+        return
+
+    if top is not None:
+        _validate_joint_pos_semantics_mapping(
+            top,
+            label="joint_pos_semantics",
+            expected_keys=expected_keys,
+            problems=problems,
+        )
+    if contract_semantics is not None:
+        _validate_joint_pos_semantics_mapping(
+            contract_semantics,
+            label="observation_contract.joint_pos_semantics",
+            expected_keys=contract_joint_fields if contract_joint_fields is not None else expected_keys,
+            problems=problems,
+        )
+    if top is not None and contract_semantics is not None and top != contract_semantics:
+        problems.append(
+            "joint_pos_semantics mismatch between manifest and observation_contract"
+        )
+    if has_relative:
+        if top is not None and top != expected:
+            problems.append(
+                "joint_pos_semantics mismatch between manifest and task_revision"
+            )
+        if contract_semantics is not None and contract_semantics != expected:
+            problems.append(
+                "joint_pos_semantics mismatch between observation_contract and task_revision"
+            )
 
 
 _PROTECTED_DEPLOYMENT_FILES = frozenset(
