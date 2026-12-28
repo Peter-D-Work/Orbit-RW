@@ -30,6 +30,8 @@ from orbit_backend.tasks.scene import (
     MAX_ACTUATOR_BACKLASH_RAD,
     MAX_ACTUATOR_DELAY_STEPS,
     SceneActuatorBacklash,
+    TaskScene,
+    check_scene_collision_geoms,
 )
 from orbit_backend.tasks.recovery_params import (
     RECOVERY_COMPONENT_TYPES,
@@ -137,6 +139,7 @@ def validate_task_against_model(
 
     _validate_task_timing(task, diagnostics=diagnostics)
     _validate_scene_actuator_models(task, catalog=catalog, diagnostics=diagnostics)
+    _validate_scene_collision_geoms(task, model_structure, diagnostics=diagnostics)
     _validate_recovery_event_graph(task, diagnostics=diagnostics)
 
     from orbit_backend.tasks.observations import student_observation_fields
@@ -943,6 +946,26 @@ def _validate_action_clip(
         resolve_action_clip(clip, joint_pool)
     except ActionClipError as exc:
         diagnostics.append(ValidationItem(level="ERROR", code=exc.code, message=exc.message, target=target))
+
+
+def _validate_scene_collision_geoms(
+    task: TaskRevision,
+    model_structure: dict[str, Any],
+    *,
+    diagnostics: list[ValidationItem],
+) -> None:
+    scene = task.scene if isinstance(task.scene, TaskScene) else TaskScene.model_validate(task.scene)
+    geoms = {
+        str(item["name"]): not item.get("visual")
+        for item in model_structure.get("geoms") or []
+        if isinstance(item, dict) and item.get("name")
+    }
+    problem = check_scene_collision_geoms(scene, geoms)
+    if problem is not None:
+        target, message = problem
+        diagnostics.append(
+            ValidationItem(level="ERROR", code="invalid_scene_collisions", message=message, target=target)
+        )
 
 
 def _validate_scene_actuator_models(

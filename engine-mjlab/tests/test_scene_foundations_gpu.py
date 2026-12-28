@@ -38,7 +38,7 @@ _MJCF = f"""<mujoco model="mini_biped">
       <inertial pos="0 0 0" mass="1.0" diaginertia="0.01 0.01 0.01"/>
       <freejoint name="root"/>
       <geom name="torso_collision" type="box" size="0.05 0.08 0.04"/>
-      <geom name="torso_visual" type="sphere" size="0.02"/>
+      <geom name="torso_visual" type="sphere" size="0.02" contype="0" conaffinity="0"/>
       <site name="imu" pos="0 0 0" size="0.01"/>{_LEG.format(s="right", y=-0.06, j="knee", extra=_BUMPER)}{_LEG.format(s="left", y=0.06, j="hip", extra="")}
     </body>
   </worldbody>
@@ -47,6 +47,8 @@ _MJCF = f"""<mujoco model="mini_biped">
     <motor name="knee_motor" joint="knee" gear="1" ctrlrange="-1 1"/>
   </actuator>
   <sensor>
+    <!-- Same type and name a task might expect to be free. -->
+    <subtreeangmom name="angular_momentum" body="base"/>
     <jointpos name="hip_pos_sensor" joint="hip"/>
     <gyro name="imu_gyro" site="imu"/>
   </sensor>
@@ -80,6 +82,18 @@ def _task() -> dict:
             if "body_names" in item["params"]:
                 item["params"]["body_names"] = ["base"]
     return task
+
+
+def test_collisions_that_disable_the_feet_are_rejected(tmp_path: Path) -> None:
+    from orbit_engine_mjlab.smoke_spec import SpecRejected
+    from orbit_engine_mjlab.translate import build_env_cfg
+
+    task = _task()
+    task["scene"]["sensors"] = _FOUNDATIONS["sensors"]
+    # Keeps the other geoms, but the visual-only one selected here has no collision.
+    task["scene"]["collisions"] = {"geom_names": ["torso_visual"], "disable_other_geoms": False}
+    with pytest.raises(SpecRejected, match="non-collision"):
+        build_env_cfg(_smoke_spec(tmp_path, task, mjcf_xml=_MJCF, num_envs=4))
 
 
 def test_scene_foundations_smoke(tmp_path: Path) -> None:

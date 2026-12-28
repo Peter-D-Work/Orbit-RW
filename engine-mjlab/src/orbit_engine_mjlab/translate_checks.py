@@ -518,7 +518,11 @@ def _overrides(value: Any, target: str) -> tuple[dict[str, Any], ...]:
     if not isinstance(value, list) or len(value) > 16:
         raise _scene_reject(target, "must be a list of at most 16 objects")
     rule = _object(_OVERRIDE_RULES, required=("geom_names",))
-    return tuple(rule(item, f"{target}.{idx}") for idx, item in enumerate(value))
+    parsed = tuple(rule(item, f"{target}.{idx}") for idx, item in enumerate(value))
+    patterns = [p for item in parsed for p in item["geom_names"]]
+    if len(set(patterns)) != len(patterns):
+        raise _scene_reject(target, "a geom_names pattern may appear in only one override")
+    return parsed
 
 
 _FOUNDATION_RULES = {
@@ -564,11 +568,85 @@ _FOUNDATION_RULES = {
 
 def parse_scene_foundations(scene: dict[str, Any]) -> dict[str, Any]:
     """Validated ``sensors`` / ``collisions`` / ``solver`` / soft limit factor; unset keys are absent."""
-    return {
+    out = {
         key: rule(scene[key], f"scene.{key}")
         for key, rule in _FOUNDATION_RULES.items()
         if scene.get(key) is not None
     }
+    # What the scene alone decides; model-dependent rules are in check_collision_geoms.
+    col = out.get("collisions")
+    if col is None:
+        return out
+    if col["disable_other_geoms"] and not (
+        col["contype"] or col["conaffinity"] or any(o.get("contype") or o.get("conaffinity") for o in col["overrides"])
+    ):
+        raise _scene_reject("scene.collisions", "disables every robot geom")
+    for name in _feet_geoms(out):
+        if _matches(col["geom_names"], name):
+            if not _touches_terrain(col, name):
+                raise _scene_reject("scene.collisions", f"leaves feet_contact geom {name!r} without terrain contact")
+        elif col["disable_other_geoms"]:
+            raise _scene_reject("scene.collisions", f"disables feet_contact geom {name!r}")
+    return out
+
+
+def _feet_geoms(foundations: dict[str, Any]) -> tuple[str, ...]:
+    feet = (foundations.get("sensors") or {}).get("feet_contact")
+    return feet["geom_names"] if feet else ()
+
+
+def _matches(patterns: tuple[str, ...], name: str) -> bool:
+    return any(re.match(pattern, name) for pattern in patterns)
+
+
+def _touches_terrain(col: dict[str, Any], name: str) -> bool:
+    """Effective contype/conaffinity bit 1 (the terrain's) for a geom in the base set."""
+
+    def value(key: str) -> int:
+        for item in col["overrides"]:
+            if item.get(key) is not None and _matches(item["geom_names"], name):
+                return item[key]
+        return col[key]
+
+    return bool((value("contype") | value("conaffinity")) & 1)
+
+
+def check_collision_geoms(foundations: dict[str, Any], geoms: dict[str, tuple[int, int]]) -> None:
+    """Reject collision setups that would silently lose contacts on this model.
+
+    ``geoms`` maps each named MJCF geom to its (contype, conaffinity). The backend applies the
+    same rules (tasks/scene.check_scene_collision_geoms) with a collides / does-not flag.
+    """
+    col = foundations.get("collisions")
+    base: list[str] = []
+    if col is not None:
+        base = [name for name in geoms if _matches(col["geom_names"], name)]
+        for pattern in col["geom_names"]:
+            if not any(re.match(pattern, name) for name in geoms):
+                raise _scene_reject("scene.collisions.geom_names", f"pattern {pattern!r} matches no geom")
+        if not any(any(geoms[name]) for name in base):
+            raise _scene_reject("scene.collisions.geom_names", "patterns match only non-collision geoms")
+        for idx, item in enumerate(col["overrides"]):
+            for pattern in item["geom_names"]:
+                if not any(re.match(pattern, name) for name in base):
+                    raise _scene_reject(
+                        f"scene.collisions.overrides.{idx}.geom_names",
+                        f"pattern {pattern!r} matches no geom selected by collisions.geom_names",
+                    )
+        if col["disable_other_geoms"] and not any(_touches_terrain(col, name) for name in base):
+            raise _scene_reject("scene.collisions", "no robot geom can touch the terrain")
+    for name in _feet_geoms(foundations):
+        if name not in geoms:
+            collides = False
+        elif col is not None and name in base:
+            collides = _touches_terrain(col, name)
+        else:
+            contype, conaffinity = geoms[name]
+            collides = bool((contype | conaffinity) & 1) and not (col is not None and col["disable_other_geoms"])
+        if not collides:
+            raise _scene_reject(
+                "scene.sensors.feet_contact.geom_names", f"geom {name!r} is missing or does not collide"
+            )
 
 
 def reject_unsupported_scene_fields(scene: dict[str, Any]) -> None:

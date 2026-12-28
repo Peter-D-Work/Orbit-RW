@@ -113,6 +113,7 @@ from orbit_engine_mjlab.smoke_spec import (
 )
 from orbit_engine_mjlab.translate_checks import (
     ActuatorModelSpec,
+    check_collision_geoms,
     check_constant_reward_gpu_params,
     collect_mjcf_assets,
     compute_curriculum_weight,
@@ -888,8 +889,10 @@ def _robot_entity_cfg(
 FEET_CONTACT_SENSOR = "feet_contact"
 SELF_COLLISION_SENSOR = "self_collision"
 FOOT_HEIGHT_SENSOR = "foot_height"
-# mjlab keys builtin sensors by "<entity>/<name>".
-ANGULAR_MOMENTUM_SENSOR = f"{_ROBOT_ENTITY}/angular_momentum"
+# mjlab keys builtin sensors by "<entity>/<name>". Prefixed so it cannot clash with a
+# subtreeangmom sensor the MJCF already declares.
+_ANGULAR_MOMENTUM_NAME = "orbit_angular_momentum"
+ANGULAR_MOMENTUM_SENSOR = f"{_ROBOT_ENTITY}/{_ANGULAR_MOMENTUM_NAME}"
 
 
 def _foundation_sensors(params: dict[str, Any], catalog: Any) -> list[SensorCfg]:
@@ -964,7 +967,7 @@ def _foundation_sensors(params: dict[str, Any], catalog: Any) -> list[SensorCfg]
         # Added even when the MJCF declares its own subtreeangmom, so the name is stable.
         out.append(
             BuiltinSensorCfg(
-                name="angular_momentum",
+                name=_ANGULAR_MOMENTUM_NAME,
                 sensor_type="subtreeangmom",
                 obj=ObjRef(type="body", name=body, entity=_ROBOT_ENTITY),
             )
@@ -972,20 +975,10 @@ def _foundation_sensors(params: dict[str, Any], catalog: Any) -> list[SensorCfg]
     return out
 
 
-def _collision_cfgs(params: dict[str, Any] | None, geoms: frozenset[str]) -> tuple[CollisionCfg, ...]:
+def _collision_cfgs(params: dict[str, Any] | None) -> tuple[CollisionCfg, ...]:
     if params is None:
         return ()
     overrides = params["overrides"]
-    for idx, item in enumerate((params, *overrides)):
-        field = "scene.collisions" if idx == 0 else f"scene.collisions.overrides.{idx - 1}"
-        for pattern in item["geom_names"]:
-            # A pattern matching nothing would silently disable every robot collision.
-            if not any(re.match(pattern, name) for name in geoms):
-                raise SpecRejected(
-                    "NAME_MISSING",
-                    f"{field}.geom_names pattern {pattern!r} matches no geom",
-                    f"{field}.geom_names",
-                )
 
     def value(key: str) -> Any:
         # mjlab resolves dicts first-match-wins, so overrides go before the catch-all base.
@@ -2243,9 +2236,19 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
             extra_max_half_gap_by_model=extra_max_half_gap_by_model,
             global_extra_max_half_gap=global_extra_max_half_gap,
             soft_joint_pos_limit_factor=foundations.get("soft_joint_pos_limit_factor", 1.0),
-            collisions=_collision_cfgs(foundations.get("collisions"), catalog.geoms),
+            collisions=_collision_cfgs(foundations.get("collisions")),
         )
     }
+    if "collisions" in foundations or (foundations.get("sensors") or {}).get("feet_contact"):
+        # The MjSpec carries the effective (default-class resolved) contype/conaffinity.
+        check_collision_geoms(
+            foundations,
+            {
+                g.name: (int(g.contype), int(g.conaffinity))
+                for g in entities[_ROBOT_ENTITY].spec_fn().geoms
+                if g.name
+            },
+        )
     obstacles = scene.get("obstacles") or []
     if isinstance(obstacles, list):
         for idx, obstacle in enumerate(obstacles[:8]):

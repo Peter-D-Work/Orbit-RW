@@ -1162,6 +1162,13 @@ class SceneCollisions(SceneCollisionOverride):
     disable_other_geoms: StrictBool = True
     overrides: list[SceneCollisionOverride] = Field(default_factory=list, max_length=16)
 
+    @model_validator(mode="after")
+    def _distinct_override_patterns(self) -> SceneCollisions:
+        patterns = [p for item in self.overrides for p in item.geom_names]
+        if len(set(patterns)) != len(patterns):
+            raise ValueError("a geom_names pattern may appear in only one override")
+        return self
+
 
 class SceneSolver(DomainModel):
     iterations: StrictInt | None = Field(None, ge=1, le=1000)
@@ -1186,6 +1193,59 @@ OPTIONAL_SCENE_SECTIONS = (
 )
 
 
+def _matches(patterns: list[str], name: str) -> bool:
+    return any(re.match(pattern, name) for pattern in patterns)
+
+
+def _touches_terrain(col: SceneCollisions, name: str) -> bool:
+    """Effective contype/conaffinity bit 1 (the terrain's) for a geom in the base set."""
+
+    def value(key: str) -> int:
+        for item in col.overrides:
+            if getattr(item, key) is not None and _matches(item.geom_names, name):
+                return getattr(item, key)
+        return getattr(col, key)
+
+    return bool((value("contype") | value("conaffinity")) & 1)
+
+
+def check_scene_collision_geoms(scene: TaskScene, geoms: dict[str, bool]) -> tuple[str, str] | None:
+    """``(target, message)`` if the scene's collision setup breaks on a model, else None.
+
+    ``geoms`` maps each named model geom to whether it collides in the MJCF. The engine
+    applies the same rules (translate_checks.check_collision_geoms).
+    """
+    col = scene.collisions
+    feet = scene.sensors.feet_contact if scene.sensors else None
+    base: list[str] = []
+    if col is not None:
+        base = [name for name in geoms if _matches(col.geom_names, name)]
+        for pattern in col.geom_names:
+            if not any(re.match(pattern, name) for name in geoms):
+                return "scene.collisions.geom_names", f"pattern {pattern!r} matches no geom"
+        if not any(geoms[name] for name in base):
+            return "scene.collisions.geom_names", "patterns match only non-collision geoms"
+        for idx, item in enumerate(col.overrides):
+            for pattern in item.geom_names:
+                if not any(re.match(pattern, name) for name in base):
+                    return (
+                        f"scene.collisions.overrides.{idx}.geom_names",
+                        f"pattern {pattern!r} matches no geom selected by collisions.geom_names",
+                    )
+        if col.disable_other_geoms and not any(_touches_terrain(col, name) for name in base):
+            return "scene.collisions", "no robot geom can touch the terrain"
+    for name in feet.geom_names if feet else []:
+        if name not in geoms:
+            collides = False
+        elif col is not None and name in base:
+            collides = _touches_terrain(col, name)
+        else:
+            collides = geoms[name] and not (col is not None and col.disable_other_geoms)
+        if not collides:
+            return "scene.sensors.feet_contact.geom_names", f"geom {name!r} is missing or does not collide"
+    return None
+
+
 class TaskScene(DomainModel):
     ground: SceneGround = Field(default_factory=SceneGround)
     robot_init: SceneRobotInit = Field(default_factory=SceneRobotInit)
@@ -1200,6 +1260,25 @@ class TaskScene(DomainModel):
     collisions: SceneCollisions | None = None
     solver: SceneSolver | None = None
     soft_joint_pos_limit_factor: StrictFloat | None = Field(None, gt=0, le=1.0)
+
+    @model_validator(mode="after")
+    def _collisions_leave_contacts(self) -> TaskScene:
+        # What the scene alone decides; model-dependent rules are in check_scene_collision_geoms.
+        col = self.collisions
+        if col is None:
+            return self
+        if col.disable_other_geoms and not (
+            col.contype or col.conaffinity or any(o.contype or o.conaffinity for o in col.overrides)
+        ):
+            raise ValueError("collisions disables every robot geom")
+        feet = self.sensors.feet_contact if self.sensors else None
+        for name in feet.geom_names if feet else []:
+            if _matches(col.geom_names, name):
+                if not _touches_terrain(col, name):
+                    raise ValueError(f"collisions leave feet_contact geom {name!r} without terrain contact")
+            elif col.disable_other_geoms:
+                raise ValueError(f"collisions disables feet_contact geom {name!r}")
+        return self
 
     @field_validator("obstacles")
     @classmethod

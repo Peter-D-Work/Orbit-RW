@@ -1,5 +1,5 @@
 [
-  {"id": "full", "valid": true, "scene": {"sensors": {"feet_contact": {"geom_names": ["l", "r"]}, "self_collision": {"body_name": "base"}, "foot_height": {"site_names": ["ls", "rs"], "ring_radius": 0.04, "ring_samples": 2, "max_distance": 1}, "angular_momentum": {"body_name": "base"}}, "collisions": {"geom_names": [".*_collision"], "condim": 1, "overrides": [{"geom_names": [".*foot.*"], "condim": 3, "priority": 1, "friction": [1.0]}]}, "solver": {"iterations": 10, "ls_iterations": 20, "ccd_iterations": 50, "impratio": 1, "integrator": "implicitfast", "cone": "pyramidal", "solver": "newton", "nconmax": 35, "njmax": 1500, "contact_sensor_maxmatch": 64}, "soft_joint_pos_limit_factor": 0.9}},
+  {"id": "full", "valid": true, "scene": {"sensors": {"feet_contact": {"geom_names": ["l_foot_collision", "r_foot_collision"]}, "self_collision": {"body_name": "base"}, "foot_height": {"site_names": ["ls", "rs"], "ring_radius": 0.04, "ring_samples": 2, "max_distance": 1}, "angular_momentum": {"body_name": "base"}}, "collisions": {"geom_names": [".*_collision"], "condim": 1, "overrides": [{"geom_names": [".*foot.*"], "condim": 3, "priority": 1, "friction": [1.0]}]}, "solver": {"iterations": 10, "ls_iterations": 20, "ccd_iterations": 50, "impratio": 1, "integrator": "implicitfast", "cone": "pyramidal", "solver": "newton", "nconmax": 35, "njmax": 1500, "contact_sensor_maxmatch": 64}, "soft_joint_pos_limit_factor": 0.9}},
   {"id": "unset", "valid": true, "scene": {}},
   {"id": "explicit_nulls", "valid": true, "scene": {"sensors": null, "collisions": null, "solver": null, "soft_joint_pos_limit_factor": null}},
   {"id": "empty_sections", "valid": true, "scene": {"sensors": {}, "solver": {}}},
@@ -44,5 +44,13 @@
   {"id": "solver_pgs", "valid": false, "scene": {"solver": {"solver": "pgs"}}},
   {"id": "solver_integrator", "valid": false, "scene": {"solver": {"integrator": "rk4"}}},
   {"id": "solver_impratio_zero", "valid": false, "scene": {"solver": {"impratio": 0}}},
-  {"id": "solver_unknown", "valid": false, "scene": {"solver": {"tolerance": 1e-08}}}
+  {"id": "solver_unknown", "valid": false, "scene": {"solver": {"tolerance": 1e-08}}},
+  {"id": "feet_disabled_by_base_patterns", "valid": false, "scene": {"sensors": {"feet_contact": {"geom_names": ["l_foot"]}}, "collisions": {"geom_names": ["torso_collision"]}}},
+  {"id": "feet_unmatched_but_others_kept", "valid": true, "scene": {"sensors": {"feet_contact": {"geom_names": ["l_foot"]}}, "collisions": {"geom_names": ["torso_collision"], "disable_other_geoms": false}}},
+  {"id": "feet_zeroed_by_base", "valid": false, "scene": {"sensors": {"feet_contact": {"geom_names": ["l_foot"]}}, "collisions": {"geom_names": ["l_foot"], "contype": 0, "conaffinity": 0, "disable_other_geoms": false}}},
+  {"id": "feet_zeroed_by_override", "valid": false, "scene": {"sensors": {"feet_contact": {"geom_names": ["l_foot"]}}, "collisions": {"geom_names": [".*"], "overrides": [{"geom_names": ["l_foot"], "contype": 0, "conaffinity": 0}]}}},
+  {"id": "feet_off_terrain_bit", "valid": false, "scene": {"sensors": {"feet_contact": {"geom_names": ["l_foot"]}}, "collisions": {"geom_names": [".*"], "contype": 2, "conaffinity": 2}}},
+  {"id": "feet_enabled_by_override", "valid": true, "scene": {"sensors": {"feet_contact": {"geom_names": ["l_foot"]}}, "collisions": {"geom_names": [".*"], "contype": 0, "conaffinity": 0, "overrides": [{"geom_names": ["l_foot"], "contype": 1}]}}},
+  {"id": "everything_disabled", "valid": false, "scene": {"collisions": {"geom_names": [".*"], "contype": 0, "conaffinity": 0}}},
+  {"id": "duplicate_override_pattern", "valid": false, "scene": {"collisions": {"geom_names": [".*"], "overrides": [{"geom_names": ["a"], "condim": 1}, {"geom_names": ["a"], "condim": 3}]}}}
 ]
