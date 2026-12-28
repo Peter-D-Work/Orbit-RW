@@ -38,8 +38,8 @@ Structured rejection codes (no silent fallback):
   ``uniform_vector`` command, so its contribution cannot be folded.
 * ``WARM_START_NORMALIZATION_UNSUPPORTED`` - student normalization is active,
   the teacher checkpoint carries an embedded ``obs_normalizer`` while the
-  artifact normalization mode is ``none``, normalization ``eps`` is invalid or
-  not honored by the current teacher loader, or stats dimensions disagree.
+  artifact normalization mode is ``none``, normalization ``eps`` is invalid, or
+  stats dimensions disagree.
 * ``WARM_START_TRANSFORMS_UNSUPPORTED`` - a teacher_input_transform targets the
   warm-start expert and is not an exact no-op on dropped aux fields.
 
@@ -52,16 +52,12 @@ import math
 from pathlib import Path
 from typing import Any
 
+from orbit_engine_mjlab.distillation_config import TeacherNormalizationStats, resolve_teacher_normalization
 from orbit_engine_mjlab.observation_contracts import observation_group_name
 from orbit_engine_mjlab.smoke_spec import SpecRejected, ensure_within_root
 from orbit_engine_mjlab.translate_checks import parse_uniform_vector_params
 
 WARM_START_FOLD_MODE = "teacher_fold"
-# ORW-71 hook: on this base the teacher loader applies (x - mean) / std and
-# ignores ``normalization.eps``. Flip to True and delegate to the shared
-# ``resolve_teacher_normalization`` when ORW-71's std+eps loader is merged.
-TEACHER_LOADER_HONORS_EPS = False
-
 
 def _field_names(contract: dict[str, Any]) -> list[str]:
     return [
@@ -170,6 +166,26 @@ def _check_mapped_field_semantics(
             )
 
 
+def _check_artifact_field_params(artifact_contract: dict[str, Any], teacher_contract: dict[str, Any]) -> None:
+    """The frozen artifact must declare each field exactly as the task teacher contract does."""
+    artifact_fields = _field_declarations(artifact_contract)
+    for name, task_field in _field_declarations(teacher_contract).items():
+        artifact_field = artifact_fields.get(name) or {}
+        if str(artifact_field.get("component_type") or "") != str(
+            task_field.get("component_type") or ""
+        ) or _canonical_params(artifact_field.get("params") or {}) != _canonical_params(
+            task_field.get("params") or {}
+        ):
+            raise SpecRejected(
+                "WARM_START_TEACHER_INCOMPATIBLE",
+                (
+                    f"warm start teacher artifact field {name!r} does not match the task teacher "
+                    "contract component_type/params"
+                ),
+                f"warm_start_teacher.observation_contract.fields.{name}",
+            )
+
+
 def check_teacher_input_transforms(
     expert_rule_config: dict[str, Any] | None,
     *,
@@ -217,85 +233,13 @@ def check_teacher_input_transforms(
     return active, "equivalent_noop_pre_norm_zero_on_dropped_aux"
 
 
-def warm_start_normalization_eps(normalization: dict[str, Any] | None) -> float:
-    """Teacher normalization eps hook (ORW-71).
-
-    ORW-71 adds an optional ``normalization.eps``. When the field is absent the
-    legacy rule ``(x - mean) / std`` applies, i.e. ``eps = 0``. When present it
-    must be a finite non-negative real and the denominator becomes ``std + eps``.
-    """
-    if not isinstance(normalization, dict) or "eps" not in normalization:
-        return 0.0
-    raw = normalization["eps"]
-    if raw is None:
-        # Optional field serialized as null means legacy /std (ORW-71).
-        return 0.0
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-        raise SpecRejected(
-            "WARM_START_NORMALIZATION_UNSUPPORTED",
-            "teacher normalization eps must be a finite non-negative number",
-            "warm_start_teacher.normalization.eps",
-        )
+def _resolve_fold_normalization(normalization: dict[str, Any]) -> TeacherNormalizationStats | None:
+    """The teacher loader's normalization rule, with warm-start targets and codes."""
     try:
-        value = float(raw)
-    except OverflowError as exc:
-        raise SpecRejected(
-            "WARM_START_NORMALIZATION_UNSUPPORTED",
-            "teacher normalization eps must be a finite non-negative number",
-            "warm_start_teacher.normalization.eps",
-        ) from exc
-    if not math.isfinite(value) or value < 0.0:
-        raise SpecRejected(
-            "WARM_START_NORMALIZATION_UNSUPPORTED",
-            "teacher normalization eps must be a finite non-negative number",
-            "warm_start_teacher.normalization.eps",
-        )
-    return value
-
-
-def _resolve_teacher_normalization_stats(
-    normalization: dict[str, Any],
-) -> tuple[list[float], list[float]] | None:
-    """Parse artifact-owned teacher normalization stats without sharing ORW-71 internals."""
-    mode = str(normalization.get("mode") or "none")
-    if mode == "none":
-        return None
-    if mode != "independent":
-        raise SpecRejected(
-            "OBS_MAPPING_INCOMPATIBLE",
-            f"unsupported teacher normalization mode {mode!r}",
-            "warm_start_teacher.normalization.mode",
-        )
-    mean = normalization.get("mean")
-    std = normalization.get("std")
-    if not isinstance(mean, list) or not isinstance(std, list) or not mean or len(mean) != len(std):
-        raise SpecRejected(
-            "OBS_MAPPING_INCOMPATIBLE",
-            "teacher normalization mean and std must be non-empty lists of equal length",
-            "warm_start_teacher.normalization",
-        )
-    for label, values in (("mean", mean), ("std", std)):
-        for index, value in enumerate(values):
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                valid = False
-            else:
-                try:
-                    valid = math.isfinite(float(value))
-                except OverflowError:
-                    valid = False
-            if not valid:
-                raise SpecRejected(
-                    "OBS_MAPPING_INCOMPATIBLE",
-                    f"teacher normalization {label} contains an invalid value",
-                    f"warm_start_teacher.normalization.{label}[{index}]",
-                )
-            if label == "std" and float(value) <= 0.0:
-                raise SpecRejected(
-                    "OBS_MAPPING_INCOMPATIBLE",
-                    "teacher normalization std must be positive",
-                    f"warm_start_teacher.normalization.std[{index}]",
-                )
-    return ([float(value) for value in mean], [float(value) for value in std])
+        return resolve_teacher_normalization(normalization)
+    except SpecRejected as exc:
+        code = "WARM_START_NORMALIZATION_UNSUPPORTED" if exc.target == "normalization.eps" else exc.code
+        raise SpecRejected(code, exc.message, f"warm_start_teacher.{exc.target}") from exc
 
 
 def _layout_offsets(layout: list[tuple[str, int]], *, label: str) -> tuple[dict[str, tuple[int, int]], int]:
@@ -596,23 +540,14 @@ def plan_teacher_fold(
         )
     dropped_teacher_columns = [column for column in range(teacher_total) if column not in copied_set]
 
-    eps = warm_start_normalization_eps(teacher_normalization)
     if not isinstance(teacher_normalization, dict):
         raise SpecRejected(
             "WARM_START_TEACHER_INCOMPATIBLE",
             "warm start teacher metadata is missing normalization",
             "warm_start_teacher.normalization",
         )
-    if eps != 0.0 and not TEACHER_LOADER_HONORS_EPS:
-        raise SpecRejected(
-            "WARM_START_NORMALIZATION_UNSUPPORTED",
-            (
-                f"teacher normalization eps={eps} is not honored by the base teacher loader "
-                "(legacy /std); warm start cannot fold it consistently"
-            ),
-            "warm_start_teacher.normalization.eps",
-        )
-    stats = _resolve_teacher_normalization_stats(teacher_normalization)
+    stats = _resolve_fold_normalization(teacher_normalization)
+    eps = 0.0 if stats is None else stats.eps
     if stats is None:
         if has_internal_normalizer:
             raise SpecRejected(
@@ -627,7 +562,7 @@ def plan_teacher_fold(
         mean = [0.0] * teacher_total
         denominator = [1.0] * teacher_total
     else:
-        mean_values, std_values = stats
+        mean_values, std_values = stats.mean, stats.std
         if len(mean_values) != teacher_total or len(std_values) != teacher_total:
             raise SpecRejected(
                 "WARM_START_NORMALIZATION_UNSUPPORTED",
@@ -959,6 +894,7 @@ def fold_teacher_warm_start(
             ),
             "warm_start_teacher.observation_contract.declared_dimension",
         )
+    _check_artifact_field_params(artifact_contract, teacher_contract)
     student_contract = next(
         (contract for contract in contracts if str(contract.get("role") or "") == "student"),
         None,

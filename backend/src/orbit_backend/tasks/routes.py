@@ -15,7 +15,7 @@ from orbit_backend.domain import (
     ObservationMapping,
     TaskComponentRef,
 )
-from orbit_backend.tasks.observations import resolve_observation_contracts
+from orbit_backend.tasks.observations import resolved_contract_payloads
 from orbit_backend.tasks.binding import BindingValidationError, TaskRoleBinding
 from orbit_backend.tasks.debug import MAX_DEBUG_STEPS, TaskDebugError
 from orbit_backend.tasks.registry import TASK_SECTIONS, TaskSection, list_components
@@ -845,9 +845,7 @@ def _to_task_response(
         observation_contracts=[item.model_dump(mode="json") for item in revision.observation_contracts],
         observation_mappings=[item.model_dump(mode="json") for item in revision.observation_mappings],
         action_contracts=[item.model_dump(mode="json") for item in revision.action_contracts],
-        resolved_observation_contracts=[
-            item.model_dump(mode="json") for item in resolve_observation_contracts(revision)
-        ],
+        resolved_observation_contracts=resolved_contract_payloads(revision),
         actions=[item.model_dump() for item in revision.actions],
         rewards=[item.model_dump() for item in revision.rewards],
         terminations=[item.model_dump() for item in revision.terminations],

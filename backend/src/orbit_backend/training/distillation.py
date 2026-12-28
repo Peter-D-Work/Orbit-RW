@@ -20,6 +20,7 @@ from orbit_backend.domain import (
     ExperimentSpec,
     ObservationContract,
     ObservationMapping,
+    ObservationNormalization,
     PolicyArtifact,
     TaskRevision,
     TeacherStudentMapping,
@@ -47,10 +48,6 @@ from orbit_backend.training.capabilities import (
 
 DISTILLATION_START_KEYS = ("teachers", "expert_rule_config")
 WARM_START_TEACHER_FOLD = "teacher_fold"
-# ORW-71 hook: the base teacher loader applies (x - mean) / std and ignores
-# normalization.eps. Flip to True when ORW-71's std+eps loader is merged.
-WARM_START_TEACHER_LOADER_HONORS_EPS = False
-
 
 def algorithm_kind(algorithm_payload: dict[str, Any] | None) -> str:
     if not isinstance(algorithm_payload, dict):
@@ -121,6 +118,16 @@ def _mapping_between(
         if {mapping.source_contract_id, mapping.target_contract_id} == wanted:
             return mapping
     return None
+
+
+def _same_joint_pos_semantics(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    """Compare relative joint_pos semantics in field order; absolute contracts compare equal."""
+    try:
+        return list(contract_joint_pos_semantics(left).values()) == list(
+            contract_joint_pos_semantics(right).values()
+        )
+    except JointPosSemanticsMissing:
+        return False
 
 
 def _payloads_align(left: dict[str, Any], right: dict[str, Any]) -> str | None:
@@ -545,41 +552,6 @@ def _actor_network(hyperparameters: dict[str, Any]) -> tuple[list[int], str]:
     return [int(item) for item in hidden], str(hyperparameters.get("activation") or "elu")
 
 
-def _warm_start_normalization_eps(
-    normalization: dict[str, Any],
-) -> tuple[CapabilityRejection | None, float]:
-    """Mirror orbit_engine_mjlab.warm_start.warm_start_normalization_eps (ORW-71 hook)."""
-    if "eps" not in normalization:
-        return None, 0.0
-    raw = normalization["eps"]
-    if raw is None:
-        # Optional field serialized as null means legacy /std (ORW-71).
-        return None, 0.0
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-        return (
-            _reject(
-                "WARM_START_NORMALIZATION_UNSUPPORTED",
-                "teacher normalization eps must be a finite non-negative number",
-                "warm_start_teacher.normalization.eps",
-            ),
-            None,
-        )
-    try:
-        value = float(raw)
-    except OverflowError:
-        value = math.inf
-    if not math.isfinite(value) or value < 0.0:
-        return (
-            _reject(
-                "WARM_START_NORMALIZATION_UNSUPPORTED",
-                "teacher normalization eps must be a finite non-negative number",
-                "warm_start_teacher.normalization.eps",
-            ),
-            None,
-        )
-    return None, value
-
-
 def _check_constant_zero_aux_field(field: Any, task: TaskRevision) -> CapabilityRejection | None:
     name = str(field.name or "")
     target = f"warm_start_teacher.observation_contract.fields.{name}"
@@ -832,17 +804,14 @@ def _check_warm_start_fold_contracts(
             ),
             None,
         )
-    eps_rejection, eps = _warm_start_normalization_eps(teacher_normalization)
-    if eps_rejection is not None:
-        return eps_rejection, None
-    if eps != 0.0 and not WARM_START_TEACHER_LOADER_HONORS_EPS:
+    try:
+        # Same eps rule as the engine teacher loader: (x - mean) / (std + eps).
+        ObservationNormalization.model_validate({"eps": teacher_normalization.get("eps")})
+    except (ValidationError, OverflowError):
         return (
             _reject(
                 "WARM_START_NORMALIZATION_UNSUPPORTED",
-                (
-                    f"teacher normalization eps={eps} is not honored by the base teacher loader "
-                    "(legacy /std); warm start cannot fold it consistently"
-                ),
+                "teacher normalization eps must be a finite number >= 0",
                 "warm_start_teacher.normalization.eps",
             ),
             None,
@@ -927,6 +896,38 @@ def _check_warm_start_fold_contracts(
                 "WARM_START_TEACHER_INCOMPATIBLE",
                 "warm start teacher observation contract fields do not match the task teacher contract",
                 "warm_start_teacher.observation_contract.fields",
+            ),
+            None,
+        )
+    artifact_fields = _field_declarations(teacher_obs)
+    for name, task_field in _field_declarations(task_teacher_payload).items():
+        artifact_field = artifact_fields.get(name) or {}
+        if str(artifact_field.get("component_type") or "") != str(
+            task_field.get("component_type") or ""
+        ) or _canonical_params(artifact_field.get("params") or {}) != _canonical_params(
+            task_field.get("params") or {}
+        ):
+            return (
+                _reject(
+                    "WARM_START_TEACHER_INCOMPATIBLE",
+                    (
+                        f"warm start teacher artifact field {name!r} does not match the task teacher "
+                        "contract component_type/params"
+                    ),
+                    f"warm_start_teacher.observation_contract.fields.{name}",
+                ),
+                None,
+            )
+    try:
+        task_semantics = with_task_semantics(task_teacher_payload, task.scene)
+    except JointPosParamError as exc:
+        return _reject("TASK_INVALID", exc.message, "observation_contracts"), None
+    if not _same_joint_pos_semantics(teacher_obs, task_semantics):
+        return (
+            _reject(
+                "WARM_START_TEACHER_INCOMPATIBLE",
+                "warm start teacher joint_pos semantics (HOME) do not match the task teacher contract",
+                "warm_start_teacher.observation_contract.joint_pos_semantics",
             ),
             None,
         )
@@ -1189,6 +1190,23 @@ def _check_warm_start_teacher(
                         f"teacher observation dimension {teacher_dim} does not match student "
                         f"observation dimension {student.declared_dimension}"
                     ),
+                    target,
+                ),
+                None,
+            )
+        try:
+            student_payload = (
+                policy_input_contract(task, policy_id="student")
+                if task is not None
+                else student.model_dump(mode="json")
+            )
+        except JointPosParamError as exc:
+            return _reject("TASK_INVALID", exc.message, "observation_contracts"), None
+        if not _same_joint_pos_semantics(dict(artifact.observation_contract or {}), student_payload):
+            return (
+                _reject(
+                    "WARM_START_TEACHER_INCOMPATIBLE",
+                    "teacher joint_pos semantics do not match the student observation contract",
                     target,
                 ),
                 None,

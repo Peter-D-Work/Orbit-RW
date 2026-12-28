@@ -13,11 +13,9 @@ from orbit_engine_mjlab.distillation_config import (
     validate_distillation_config,
 )
 from orbit_engine_mjlab.smoke_spec import SpecRejected, load_smoke_spec
-from orbit_engine_mjlab import warm_start as warm_start_module
 from orbit_engine_mjlab.warm_start import (
     check_teacher_input_transforms,
     plan_teacher_fold,
-    warm_start_normalization_eps,
 )
 
 # HD1910 shapes: 6 shared fields = 51 dims, teacher adds aux_cmd_a (4) + aux_cmd_b (6) = 61.
@@ -263,43 +261,33 @@ def test_plan_is_identical_whichever_contract_is_the_mapping_source() -> None:
 
 @pytest.mark.parametrize(
     "eps, expected",
-    [(None, 0.0), ("absent", 0.0), (0, 0.0), (1e-3, 1e-3)],
+    [(None, 0.0), ("absent", 0.0), (0, 0.0), (1e-3, 1e-3), (0.01, 0.01)],
 )
-def test_eps_hook_defaults_to_legacy_and_requires_honoring_loader(
-    monkeypatch: pytest.MonkeyPatch, eps: Any, expected: float
-) -> None:
-    normalization = {"mode": "independent", "mean": [0.0], "std": [1.0]}
-    if eps != "absent":
-        normalization["eps"] = eps
-    assert warm_start_normalization_eps(normalization) == expected
+def test_eps_follows_the_teacher_loader(eps: Any, expected: float) -> None:
     case = make_case()
     teacher_normalization = dict(case["teacher_normalization"])
     if eps != "absent":
         teacher_normalization["eps"] = eps
-    if expected != 0.0:
-        # Base loader ignores eps: folding it would be inconsistent.
-        with pytest.raises(SpecRejected) as info:
-            plan_teacher_fold(**plan_kwargs(case, teacher_normalization=teacher_normalization))
-        assert info.value.code == "WARM_START_NORMALIZATION_UNSUPPORTED"
-        assert info.value.target == "warm_start_teacher.normalization.eps"
-        monkeypatch.setattr(warm_start_module, "TEACHER_LOADER_HONORS_EPS", True)
     plan = plan_teacher_fold(**plan_kwargs(case, teacher_normalization=teacher_normalization))
     assert plan["eps"] == expected
     assert plan["denominator"] == [float(std) + expected for std in teacher_normalization["std"]]
 
 
-def test_nonzero_eps_rejected_on_base_loader_even_with_mode_none() -> None:
+def test_eps_with_mode_none_is_unused_like_the_loader() -> None:
     case = make_case(teacher_normalization={"mode": "none", "mean": [], "std": [], "count": 0, "eps": 0.01})
-    with pytest.raises(SpecRejected) as info:
-        plan_teacher_fold(**plan_kwargs(case))
-    assert info.value.code == "WARM_START_NORMALIZATION_UNSUPPORTED"
-    assert info.value.target == "warm_start_teacher.normalization.eps"
+    plan = plan_teacher_fold(**plan_kwargs(case))
+    assert plan["eps"] == 0.0
+    assert plan["denominator"] == [1.0] * 61
 
 
 @pytest.mark.parametrize("bad_eps", [-0.1, float("nan"), float("inf"), True, "0.1"])
 def test_invalid_eps_rejected(bad_eps: Any) -> None:
     with pytest.raises(SpecRejected) as info:
-        warm_start_normalization_eps({"mode": "independent", "mean": [0.0], "std": [1.0], "eps": bad_eps})
+        plan_teacher_fold(
+            **plan_kwargs(
+                make_case(), teacher_normalization={"mode": "independent", "mean": [0.0], "std": [1.0], "eps": bad_eps}
+            )
+        )
     assert info.value.code == "WARM_START_NORMALIZATION_UNSUPPORTED"
     assert info.value.target == "warm_start_teacher.normalization.eps"
 

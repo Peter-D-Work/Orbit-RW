@@ -18,7 +18,6 @@ from test_teacher_fold_cpu import (  # noqa: E402
     plan_kwargs,
 )
 
-from orbit_engine_mjlab import warm_start as warm_start_module  # noqa: E402
 from orbit_engine_mjlab.smoke_spec import SpecRejected  # noqa: E402
 from orbit_engine_mjlab.warm_start import (  # noqa: E402
     fold_actor_state,
@@ -123,9 +122,7 @@ def test_fold_reproduces_teacher_with_zero_aux_on_hd1910_shapes() -> None:
     assert max_diff < 1e-5
 
 
-def test_fold_matches_teacher_with_eps_reordered_fields_none_norm_and_equal_dims(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_fold_matches_teacher_with_eps_reordered_fields_none_norm_and_equal_dims() -> None:
     torch.manual_seed(1)
     student_order = [
         SHARED_FIELDS[4],
@@ -147,7 +144,6 @@ def test_fold_matches_teacher_with_eps_reordered_fields_none_norm_and_equal_dims
     ]
     normalization = dict(make_case()["teacher_normalization"])
     normalization["eps"] = 1e-3
-    monkeypatch.setattr(warm_start_module, "TEACHER_LOADER_HONORS_EPS", True)
     case = make_case(
         student_fields=student_order,
         teacher_fields=teacher_order,
@@ -196,7 +192,7 @@ def test_fold_rejects_non_finite_folded_tensors() -> None:
         assert "non-finite" in info.value.message
 
 
-def test_fold_rejects_nonzero_eps_through_fold_teacher_warm_start(tmp_path: Path) -> None:
+def test_fold_eps_through_fold_teacher_warm_start(tmp_path: Path) -> None:
     pytest.importorskip("mjlab")
     case = make_case()
     path, _ = _write_teacher_fold_checkpoint(tmp_path)
@@ -208,7 +204,7 @@ def test_fold_rejects_nonzero_eps_through_fold_teacher_warm_start(tmp_path: Path
         "file_hash": before,
         "checkpoint_path": str(path),
         "observation_contract": case["teacher_contract"],
-        "normalization": {**case["teacher_normalization"], "eps": 1e-3},
+        "normalization": {**case["teacher_normalization"], "eps": -1.0},
     }
     with pytest.raises(SpecRejected) as info:
         fold_teacher_warm_start(runner, env, spec, output_dir=tmp_path / "out", context=_context(case))
@@ -216,6 +212,11 @@ def test_fold_rejects_nonzero_eps_through_fold_teacher_warm_start(tmp_path: Path
     assert info.value.target == "warm_start_teacher.normalization.eps"
     assert _sha(path) == before
     assert runner.current_learning_iteration == 7
+
+    spec["normalization"] = {**case["teacher_normalization"], "eps": 0.01}
+    report = fold_teacher_warm_start(runner, env, spec, output_dir=tmp_path / "out", context=_context(case))
+    assert report["fold_rule"]["eps"] == 0.01
+    assert _sha(path) == before
 
 
 def test_fold_rejects_incompatible_actor_architectures() -> None:
