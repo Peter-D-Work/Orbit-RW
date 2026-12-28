@@ -37,7 +37,7 @@ from orbit_engine_mjlab.deployment_adapter import (
 from orbit_engine_mjlab.observation_contracts import student_input_contract
 from orbit_engine_mjlab.smoke_spec import SmokeSpec, SpecRejected, ensure_within_root, load_smoke_spec
 from orbit_engine_mjlab.translate_checks import (
-    JOINT_POS_HOME_DECIMALS,
+    canonical_home_value,
     semantics_has_relative,
 )
 
@@ -118,7 +118,11 @@ def _file_entry(path: Path) -> dict[str, Any]:
     return {"sha256": _sha256_file(path), "size_bytes": path.stat().st_size, "name": path.name}
 
 
-def _task_contract(task_revision: dict[str, Any]) -> dict[str, Any]:
+def _task_contract(
+    task_revision: dict[str, Any],
+    *,
+    available_joint_names: list[str] | None = None,
+) -> dict[str, Any]:
     if "balance_config" in task_revision or "BALANCE_TASK_ID" in task_revision:
         raise SpecRejected(
             "BINDING_INCOMPLETE",
@@ -147,13 +151,25 @@ def _task_contract(task_revision: dict[str, Any]) -> dict[str, Any]:
     }
     for section in sections:
         contract[section] = task_revision.get(section) or []
-    student = student_input_contract(task_revision)
+    student = student_input_contract(
+        task_revision,
+        available_joint_names=available_joint_names,
+    )
     contract["observation_contracts"] = task_revision.get("observation_contracts") or []
     contract["observation_mappings"] = task_revision.get("observation_mappings") or []
     contract["action_contracts"] = task_revision.get("action_contracts") or []
     contract["observation_input"] = student
     contract["observations"] = list(student.get("fields") or contract["observations"])
     return contract
+
+
+def _env_available_joint_names(env: Any) -> list[str] | None:
+    try:
+        asset = env.scene["robot"]
+        names = list(asset.joint_names)
+    except (AttributeError, KeyError, TypeError):
+        return None
+    return [str(name) for name in names] or None
 
 
 def _resolved_joint_pos_semantics(env: Any, contract: dict[str, Any]) -> dict[str, Any]:
@@ -195,7 +211,7 @@ def _resolved_joint_pos_semantics(env: Any, contract: dict[str, Any]) -> dict[st
                 joint_names = [all_names[item] for item in id_list]
                 home_tensor = asset.data.default_joint_pos[0, id_list]
             home = [
-                round(float(value), JOINT_POS_HOME_DECIMALS)
+                canonical_home_value(value)
                 for value in home_tensor.detach().cpu().tolist()
             ]
         except (AttributeError, KeyError, TypeError, IndexError) as exc:
@@ -593,8 +609,15 @@ def run_export(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -> di
         observation_dim = _resolve_obs_dim(obs, onnx_input_shape=onnx_input_shape)
         action_dim = int(env.num_actions) if hasattr(env, "num_actions") else 0
 
-        observation_contract = student_input_contract(smoke.task_revision)
-        task_contract = _task_contract(smoke.task_revision)
+        available_joint_names = _env_available_joint_names(raw_env)
+        observation_contract = student_input_contract(
+            smoke.task_revision,
+            available_joint_names=available_joint_names,
+        )
+        task_contract = _task_contract(
+            smoke.task_revision,
+            available_joint_names=available_joint_names,
+        )
         resolved_semantics = _resolved_joint_pos_semantics(raw_env, observation_contract)
         if semantics_has_relative(resolved_semantics):
             observation_contract["joint_pos_semantics"] = resolved_semantics

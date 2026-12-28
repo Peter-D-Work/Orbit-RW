@@ -76,6 +76,16 @@ def _task() -> dict:
                 "component_type": "joint_pos",
                 "params": {"joint_names": ["elbow", "shoulder"], "relative_to": "default"},
             },
+            {
+                "name": "q_abs_rev",
+                "component_type": "joint_pos",
+                "params": {"joint_names": ["elbow", "shoulder"]},
+            },
+            {
+                "name": "q_vel",
+                "component_type": "joint_vel",
+                "params": {"joint_names": ["elbow", "shoulder"]},
+            },
         ],
         "actions": [
             {
@@ -147,26 +157,37 @@ def test_relative_joint_pos_matches_q_minus_home(tmp_path: Path) -> None:
         q = asset.data.joint_pos[:, :2]
         torch.testing.assert_close(obs[:, 0:2], q)
         torch.testing.assert_close(obs[:, 2:4], q - default_q)
-        # Params order ["elbow", "shoulder"] must be preserved by the engine.
+        # Relative mode preserves params order ["elbow", "shoulder"].
         torch.testing.assert_close(obs[:, 4:6], (q - default_q)[:, [1, 0]])
+        # Legacy absolute order stays model order and matches joint_vel order.
+        torch.testing.assert_close(obs[:, 6:8], obs[:, 0:2])
+        vel_term = env.observation_manager.get_term_cfg("actor", "q_vel")
+        vel_ids = vel_term.params["asset_cfg"].joint_ids
+        torch.testing.assert_close(obs[:, 8:10], asset.data.joint_vel[:, vel_ids])
+        assert list(env.observation_manager.get_term_cfg("actor", "q_abs_rev").params["asset_cfg"].joint_names) == [
+            "shoulder",
+            "elbow",
+        ]
         from orbit_engine_mjlab.export_policy import _resolved_joint_pos_semantics
         from orbit_engine_mjlab.observation_contracts import student_input_contract
 
-        semantics = _resolved_joint_pos_semantics(env, student_input_contract(_task()))
-        assert semantics == {
-            "q_abs": {"mode": "absolute"},
-            "q_rel": {
-                "mode": "relative",
-                "relative_to": "default",
-                "joint_names": ["shoulder", "elbow"],
-                "home": [0.2, -0.3],
-            },
-            "q_rev": {
-                "mode": "relative",
-                "relative_to": "default",
-                "joint_names": ["elbow", "shoulder"],
-                "home": [-0.3, 0.2],
-            },
+        semantics = _resolved_joint_pos_semantics(
+            env,
+            student_input_contract(_task(), available_joint_names=list(asset.joint_names)),
+        )
+        assert semantics["q_abs"] == {"mode": "absolute"}
+        assert semantics["q_abs_rev"] == {"mode": "absolute"}
+        assert semantics["q_rel"] == {
+            "mode": "relative",
+            "relative_to": "default",
+            "joint_names": ["shoulder", "elbow"],
+            "home": [0.2, -0.3],
+        }
+        assert semantics["q_rev"] == {
+            "mode": "relative",
+            "relative_to": "default",
+            "joint_names": ["elbow", "shoulder"],
+            "home": [-0.3, 0.2],
         }
     finally:
         env.close()

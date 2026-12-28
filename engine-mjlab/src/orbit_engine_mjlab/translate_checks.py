@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import re
+import struct
 from pathlib import Path
 from typing import Any
 
@@ -1992,17 +1993,21 @@ def validate_joint_pos_home(
                 f"scene.robot_init.joint_positions key {raw_name!r} is not a valid pattern: {exc}",
                 "scene.robot_init.joint_positions",
             ) from exc
-        if available_joint_names is not None and not any(
-            pattern.match(name) for name in available_joint_names
-        ):
-            raise SpecRejected(
-                "BINDING_INCOMPLETE",
-                (
-                    f"scene.robot_init.joint_positions key {raw_name!r} matches no joint "
-                    f"of the bound model ({sorted(available_joint_names)})"
-                ),
-                "scene.robot_init.joint_positions",
-            )
+        if available_joint_names is not None:
+            has_regex_meta = bool(re.search(r"[.^$*+?{}\[\]\\|()]", raw_name))
+            if has_regex_meta:
+                matched = any(pattern.match(name) for name in available_joint_names)
+            else:
+                matched = any(pattern.fullmatch(name) for name in available_joint_names)
+            if not matched:
+                raise SpecRejected(
+                    "BINDING_INCOMPLETE",
+                    (
+                        f"scene.robot_init.joint_positions key {raw_name!r} matches no joint "
+                        f"of the bound model ({sorted(available_joint_names)})"
+                    ),
+                    "scene.robot_init.joint_positions",
+                )
         value = _finite_float(
             raw_value,
             field_name=f"scene.robot_init.joint_positions.{raw_name}",
@@ -2012,21 +2017,31 @@ def validate_joint_pos_home(
     return home
 
 
+def canonical_home_value(value: Any) -> float:
+    """Canonicalize a HOME scalar like the float32 runtime tensor, then round.
+
+    Both the backend JSON builder and the engine export builder use this exact
+    function so pi/2 and similar values compare byte-for-byte.
+    """
+    as_f32 = struct.unpack("<f", struct.pack("<f", float(value)))[0]
+    return round(float(as_f32), JOINT_POS_HOME_DECIMALS)
+
+
 def resolve_joint_pos_home(
     joint_names: list[str],
     joint_positions: dict[str, float],
 ) -> list[float]:
     """Resolve HOME values with mjlab ``resolve_expr`` semantics (match, default 0.0).
 
-    Values are rounded to the shared contract precision
-    ``JOINT_POS_HOME_DECIMALS``.
+    Values are canonicalized to float32 and rounded to the shared contract
+    precision ``JOINT_POS_HOME_DECIMALS``.
     """
     patterns = [(re.compile(pattern), float(value)) for pattern, value in joint_positions.items()]
     resolved: list[float] = []
     for name in joint_names:
         for pattern, value in patterns:
             if pattern.match(name):
-                resolved.append(round(value, JOINT_POS_HOME_DECIMALS))
+                resolved.append(canonical_home_value(value))
                 break
         else:
             resolved.append(0.0)
@@ -2165,15 +2180,24 @@ def _selected_joint_names(
         patterns = list(default_joint_names or [])
     if patterns == ["*"]:
         patterns = list(default_joint_names or [])
+        if not patterns:
+            raise SpecRejected(
+                "BINDING_INCOMPLETE",
+                "relative joint_pos with joint_names=['*'] requires a resolvable default joint list",
+                "joint_names",
+            )
+        return patterns
     if available_joint_names is not None:
         return resolve_joint_patterns(patterns, available_joint_names, preserve_order=True)
-    if default_joint_names and any(
-        re.search(r"[.^$*+?{}\[\]\\|()]", pattern) for pattern in patterns
-    ):
-        try:
-            return resolve_joint_patterns(patterns, list(default_joint_names), preserve_order=True)
-        except SpecRejected:
-            return patterns
+    if any(re.search(r"[.^$*+?{}\[\]\\|()]", pattern) for pattern in patterns):
+        raise SpecRejected(
+            "BINDING_INCOMPLETE",
+            (
+                "relative joint_pos with regex joint_names requires the model joint list "
+                "or explicit joint names"
+            ),
+            "joint_names",
+        )
     return patterns
 
 

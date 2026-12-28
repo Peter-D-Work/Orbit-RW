@@ -1259,7 +1259,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                     params={
                         "asset_cfg": _robot_asset_cfg(
                             joint_names=joint_names,
-                            preserve_order=True,
+                            preserve_order=relative_to == "default",
                         )
                     },
                     scale=scale,

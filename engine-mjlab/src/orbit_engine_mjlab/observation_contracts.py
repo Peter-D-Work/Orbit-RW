@@ -63,12 +63,15 @@ def _default_joint_names(task_revision: dict[str, Any]) -> list[str]:
 def _attach_joint_pos_semantics(
     payload: dict[str, Any],
     task_revision: dict[str, Any],
+    *,
+    available_joint_names: list[str] | None = None,
 ) -> dict[str, Any]:
     fields = [item for item in (payload.get("fields") or []) if isinstance(item, dict)]
     semantics = joint_pos_semantics(
         fields,
         robot_init_joint_positions=_scene_robot_init_joint_positions(task_revision),
         default_joint_names=_default_joint_names(task_revision),
+        available_joint_names=available_joint_names,
     )
     if semantics_has_relative(semantics):
         payload["joint_pos_semantics"] = semantics
@@ -373,7 +376,11 @@ def validate_observation_bundle(task_revision: dict[str, Any]) -> list[dict[str,
     return contracts
 
 
-def student_input_contract(task_revision: dict[str, Any]) -> dict[str, Any]:
+def student_input_contract(
+    task_revision: dict[str, Any],
+    *,
+    available_joint_names: list[str] | None = None,
+) -> dict[str, Any]:
     contracts = validate_observation_bundle(task_revision)
     student = next(item for item in contracts if item.get("role") == "student")
     teacher_only = {
@@ -390,7 +397,11 @@ def student_input_contract(task_revision: dict[str, Any]) -> dict[str, Any]:
     ]
     payload = dict(student)
     payload["fields"] = fields
-    return _attach_joint_pos_semantics(payload, task_revision)
+    return _attach_joint_pos_semantics(
+        payload,
+        task_revision,
+        available_joint_names=available_joint_names,
+    )
 
 
 def contract_field_names(contract: dict[str, Any]) -> frozenset[str]:
@@ -414,14 +425,27 @@ def observation_contract_field_index(task_revision: dict[str, Any]) -> dict[str,
     return index
 
 
-def policy_input_contract(task_revision: dict[str, Any], *, policy_id: str) -> dict[str, Any]:
+def policy_input_contract(
+    task_revision: dict[str, Any],
+    *,
+    policy_id: str,
+    available_joint_names: list[str] | None = None,
+) -> dict[str, Any]:
     contracts = validate_observation_bundle(task_revision)
     for contract in contracts:
         if str(contract.get("contract_id") or "") == policy_id or str(contract.get("role") or "") == policy_id:
-            return _attach_joint_pos_semantics(dict(contract), task_revision)
+            return _attach_joint_pos_semantics(
+                dict(contract),
+                task_revision,
+                available_joint_names=available_joint_names,
+            )
     for contract in contracts:
         if str(contract.get("policy_id") or "") == policy_id:
-            return _attach_joint_pos_semantics(dict(contract), task_revision)
+            return _attach_joint_pos_semantics(
+                dict(contract),
+                task_revision,
+                available_joint_names=available_joint_names,
+            )
     raise SpecRejected(
         "OBS_MAPPING_INCOMPATIBLE",
         f"observation contract not found for policy {policy_id!r}",

@@ -292,3 +292,48 @@ def test_contract_builder_uses_action_contract_joint_fallback_for_wildcard() -> 
             "home": [0.2],
         }
     }
+
+
+def test_home_rounding_matches_backend_float32_canonical_values() -> None:
+    import math
+
+    from orbit_engine_mjlab.translate_checks import canonical_home_value
+
+    assert canonical_home_value(math.pi / 2) == 1.5707964
+    assert canonical_home_value(0.34906585) == 0.3490658
+    assert resolve_joint_pos_home(
+        ["hip", "knee"], {"hip": math.pi / 2, "knee": 0.34906585}
+    ) == [1.5707964, 0.3490658]
+
+
+def test_relative_regex_outside_controlled_joints_resolves_with_model_list() -> None:
+    from orbit_engine_mjlab.translate_checks import (
+        joint_pos_semantics,
+        validate_joint_pos_params,
+    )
+
+    field = {
+        "name": "q",
+        "component_type": "joint_pos",
+        "params": {"joint_names": ["hip.*"], "relative_to": "default"},
+    }
+    with pytest.raises(SpecRejected, match="explicit joint names"):
+        joint_pos_semantics(
+            [field],
+            robot_init_joint_positions={"hip_yaw": 0.2, "hip": 0.1},
+            default_joint_names=["hip", "knee"],
+        )
+    semantics = joint_pos_semantics(
+        [field],
+        robot_init_joint_positions={"hip_yaw": 0.2, "hip": 0.1},
+        default_joint_names=["hip", "knee"],
+        available_joint_names=["hip", "hip_yaw", "knee"],
+    )
+    assert semantics == {
+        "q": {
+            "mode": "relative",
+            "relative_to": "default",
+            "joint_names": ["hip", "hip_yaw"],
+            "home": [0.1, 0.2],
+        }
+    }
