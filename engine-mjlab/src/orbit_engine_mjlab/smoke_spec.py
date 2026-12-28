@@ -53,6 +53,19 @@ BUILTIN_COMPONENT_TYPES: frozenset[str] = frozenset(
         "upward_velocity",
         "state_condition_penalty",
         "recovery_success_bonus",
+        "upright_gaussian",
+        "posture_by_speed",
+        "body_ang_vel_xy_l2",
+        "angular_momentum_l2",
+        "joint_pos_limits",
+        "feet_air_time",
+        "feet_clearance",
+        "feet_swing_height",
+        "feet_slip",
+        "self_collision",
+        "command_joint_pos_tracking",
+        "command_joint_bias",
+        "nan_state",
     }
 )
 
