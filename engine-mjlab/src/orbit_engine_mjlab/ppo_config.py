@@ -596,7 +596,7 @@ def resolved_network_dims(params: PpoRunnerParams) -> tuple[list[int], list[int]
 def build_engine_defaults(params: PpoRunnerParams) -> dict[str, Any]:
     """Return non-user-configurable PPO runner constants explicitly tagged as engine defaults."""
     actor_dims, critic_dims, activation, obs_normalization = resolved_network_dims(params)
-    return {
+    defaults: dict[str, Any] = {
         "source": "engine_default",
         "user_configurable": False,
         "gamma": params.gamma,
@@ -614,13 +614,16 @@ def build_engine_defaults(params: PpoRunnerParams) -> dict[str, Any]:
         "schedule": params.schedule,
         "desired_kl": params.desired_kl,
         "max_grad_norm": params.max_grad_norm,
-        "init_std": params.init_std,
         "distribution_cfg": dict(params.distribution_cfg),
         "experiment_name": params.experiment_name,
         "run_name": params.run_name,
         "logger": params.logger,
         "upload_model": params.upload_model,
     }
+    # Keep existing manifests byte-compatible when init_std is not configured.
+    if "init_std" in params.explicit_hyperparameters:
+        defaults["init_std"] = params.init_std
+    return defaults
 
 
 def build_run_manifest(params: PpoRunnerParams) -> dict[str, Any]:

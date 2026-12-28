@@ -413,6 +413,7 @@ def test_ppo_runner_hyperparameters_default_when_unset_and_reach_runner_params(t
         "num_steps_per_env": DEFAULT_NUM_STEPS_PER_ENV,
         "clip_param": DEFAULT_CLIP_PARAM,
     }
+    assert "init_std" not in omitted_manifest["engine_defaults"]
 
     overrides = {
         "num_learning_epochs": 6,

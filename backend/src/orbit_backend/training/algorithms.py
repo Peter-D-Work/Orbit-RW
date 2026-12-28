@@ -125,20 +125,22 @@ def inference_algorithm_profile(
 ) -> dict[str, Any] | None:
     """Return an inference-shaped copy of a frozen run algorithm snapshot.
 
-    Distillation training-only keys stay out of evaluation/export specs, in
-    the same way the engine rewrites them with student_ppo_algorithm. The
-    stored run snapshot is never mutated.
+    Training-only keys stay out of evaluation/export specs, meta, forensics
+    and snapshot checks: distillation snapshots become PPO-shaped with
+    distillation-only keys removed, while PPO snapshots drop the ORW-85
+    training-only runner keys. The stored run snapshot is never mutated.
     """
     if not isinstance(algorithm_payload, dict):
         return algorithm_payload
     if algorithm_payload.get("algorithm") != DISTILLATION_ALGORITHM_KIND:
-        return copy.deepcopy(algorithm_payload)
+        return strip_ppo_training_hyperparameters(copy.deepcopy(algorithm_payload))
     hparams = algorithm_payload.get("hyperparameters")
     source = hparams if isinstance(hparams, dict) else {}
     cleaned = {
         key: copy.deepcopy(value)
         for key, value in source.items()
         if key not in DISTILLATION_TRAINING_ONLY_KEYS
+        and key not in PPO_TRAINING_ONLY_HYPERPARAMETER_KEYS
     }
     return {
         "id": algorithm_payload.get("id") or "distillation_default",
