@@ -11,6 +11,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from orbit_backend.tasks.gait_params import GAIT_DEFAULTS
+
 TaskSection = Literal[
     "commands",
     "observations",
@@ -464,6 +466,135 @@ def _build_registry() -> dict[str, BuiltinComponent]:
                 "mode": _p("string", default="once", description="'once' per episode or 'continuous'"),
             },
             ref_params={"body_name": "body"},
+        ),
+        BuiltinComponent(
+            component_type="upright_gaussian",
+            section="rewards",
+            description="exp(-sin^2(tilt) / std^2) of a body.",
+            params_schema={
+                "body_name": _p("string", description="Target body (defaults to role_binding.base_body)"),
+                "std": _p("float", required=True),
+            },
+            ref_params={"body_name": "body"},
+        ),
+        BuiltinComponent(
+            component_type="posture_by_speed",
+            section="rewards",
+            description="exp(-mean((q - q_default)^2 / std^2)) with the std table picked by commanded speed.",
+            params_schema={
+                "joint_names": _p("string_list", required=True),
+                "command_name": _p("string", description="Velocity command (default: the first uniform_velocity command)"),
+                "std_standing": _p("json", required=True, description="Object of joint name regex to std (rad); each joint matches exactly one"),
+                "std_walking": _p("json", required=True, description="Object of joint name regex to std (rad); each joint matches exactly one"),
+                "std_running": _p("json", required=True, description="Object of joint name regex to std (rad); each joint matches exactly one"),
+                "walking_threshold": _p("float", default=GAIT_DEFAULTS["posture_by_speed"]["walking_threshold"]),
+                "running_threshold": _p("float", default=GAIT_DEFAULTS["posture_by_speed"]["running_threshold"]),
+            },
+            ref_params={"joint_names": "joint"},
+        ),
+        BuiltinComponent(
+            component_type="body_ang_vel_xy_l2",
+            section="rewards",
+            description="Squared world-frame roll and pitch rate of a body. Penalty: use a negative weight.",
+            params_schema={
+                "body_name": _p("string", description="Target body (defaults to role_binding.base_body)"),
+            },
+            ref_params={"body_name": "body"},
+        ),
+        BuiltinComponent(
+            component_type="angular_momentum_l2",
+            section="rewards",
+            description="Squared subtree angular momentum from scene.sensors.angular_momentum. Penalty: use a negative weight.",
+            params_schema={},
+        ),
+        BuiltinComponent(
+            component_type="joint_pos_limits",
+            section="rewards",
+            description="Sum of joint position excess over the soft limits (scene.soft_joint_pos_limit_factor). Penalty: use a negative weight.",
+            params_schema={
+                "joint_names": _p("string_list", allow_star=True, description="Unset or ['*'] means every joint"),
+            },
+            ref_params={"joint_names": "joint"},
+        ),
+        BuiltinComponent(
+            component_type="feet_air_time",
+            section="rewards",
+            description="Number of feet whose air time is inside (threshold_min, threshold_max). Needs scene.sensors.feet_contact.",
+            params_schema={
+                "threshold_min": _p("float", default=GAIT_DEFAULTS["feet_air_time"]["threshold_min"], unit="s"),
+                "threshold_max": _p("float", default=GAIT_DEFAULTS["feet_air_time"]["threshold_max"], unit="s"),
+                "command_name": _p("string", description="Velocity command (default: the first uniform_velocity command)"),
+                "command_threshold": _p("float", default=GAIT_DEFAULTS["feet_air_time"]["command_threshold"], description="Active when |lin_xy| + |yaw rate| of the command exceeds this"),
+            },
+        ),
+        BuiltinComponent(
+            component_type="feet_clearance",
+            section="rewards",
+            description="Sum of |foot height - target| times foot xy speed. Needs scene.sensors.foot_height. Penalty: use a negative weight.",
+            params_schema={
+                "target_height": _p("float", required=True, unit="m"),
+                "command_name": _p("string", description="Velocity command (default: the first uniform_velocity command)"),
+                "command_threshold": _p("float", default=GAIT_DEFAULTS["feet_clearance"]["command_threshold"], description="Active when |lin_xy| + |yaw rate| of the command exceeds this"),
+            },
+        ),
+        BuiltinComponent(
+            component_type="feet_swing_height",
+            section="rewards",
+            description="At touchdown, (swing peak height / target - 1)^2. Needs scene.sensors.feet_contact and foot_height. Penalty: use a negative weight.",
+            params_schema={
+                "target_height": _p("float", required=True, unit="m"),
+                "command_name": _p("string", description="Velocity command (default: the first uniform_velocity command)"),
+                "command_threshold": _p("float", default=GAIT_DEFAULTS["feet_swing_height"]["command_threshold"], description="Active when |lin_xy| + |yaw rate| of the command exceeds this"),
+            },
+        ),
+        BuiltinComponent(
+            component_type="feet_slip",
+            section="rewards",
+            description="Squared xy speed of feet in contact. Needs scene.sensors.feet_contact. Penalty: use a negative weight.",
+            params_schema={
+                "foot_site_names": _p("string_list", required=True, description="One site per feet_contact geom, same order"),
+                "command_name": _p("string", description="Velocity command (default: the first uniform_velocity command)"),
+                "command_threshold": _p("float", default=GAIT_DEFAULTS["feet_slip"]["command_threshold"], description="Active when |lin_xy| + |yaw rate| of the command exceeds this"),
+            },
+            ref_params={"foot_site_names": "site"},
+        ),
+        BuiltinComponent(
+            component_type="self_collision",
+            section="rewards",
+            description="Contact match count of scene.sensors.self_collision. Penalty: use a negative weight.",
+            params_schema={},
+        ),
+        BuiltinComponent(
+            component_type="command_joint_pos_tracking",
+            section="rewards",
+            description="Mean over joints of exp(-((q - q_default - command) / std)^2).",
+            params_schema={
+                "joint_names": _p("string_list", required=True, description="Joints in command element order"),
+                "command_name": _p("string", required=True, description="uniform_vector command of joint offsets from the default pose"),
+                "std": _p("float", required=True, unit="rad"),
+            },
+            ref_params={"joint_names": "joint"},
+        ),
+        BuiltinComponent(
+            component_type="command_joint_bias",
+            section="rewards",
+            description="Mean |exponential average of (q - q_default - command)|. Setting gate_height_low gates it to upright states. Penalty: use a negative weight.",
+            params_schema={
+                "joint_names": _p("string_list", required=True, description="Joints in command element order"),
+                "command_name": _p("string", required=True, description="uniform_vector command of joint offsets from the default pose"),
+                "tau_s": _p("float", default=GAIT_DEFAULTS["command_joint_bias"]["tau_s"], unit="s"),
+                "gate_height_low": _p("float", unit="m"),
+                "gate_height_high": _p("float", default=GAIT_DEFAULTS["command_joint_bias"]["gate_height_high"], unit="m"),
+                "gate_tilt_full_deg": _p("float", default=GAIT_DEFAULTS["command_joint_bias"]["gate_tilt_full_deg"], unit="deg"),
+                "gate_tilt_zero_deg": _p("float", default=GAIT_DEFAULTS["command_joint_bias"]["gate_tilt_zero_deg"], unit="deg"),
+            },
+            ref_params={"joint_names": "joint"},
+        ),
+        BuiltinComponent(
+            component_type="nan_state",
+            section="terminations",
+            description="Terminate on non-finite joint state, root state or feet_contact force.",
+            params_schema={},
         ),
         BuiltinComponent(
             component_type="bad_orientation",

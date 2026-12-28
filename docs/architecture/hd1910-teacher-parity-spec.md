@@ -80,7 +80,7 @@ Sensors the translator must create (names are internal):
 | Sensor | Definition | Used by |
 | --- | --- | --- |
 | feet contact | FEET geoms (left first) against terrain body; fields `found`,`force`; `reduce=netforce`, 1 slot, `track_air_time=true` | gait rewards, critic, NaN check |
-| self collision | BASE subtree against BASE subtree; `found`; `reduce=none`, 1 slot | `self_collisions` |
+| self collision | BASE subtree against BASE subtree; `found`; `reduce=none`, 1 slot (ORBIT uses `maxforce`: found-only `none` reads 0 on its MuJoCo 4.1, POS stage, though not on Replica's 3.10) | `self_collisions` |
 | foot height | mjlab `TerrainHeightSensorCfg`: one frame per foot site, ring radius 0.04 with 2 samples plus center, direction -z, `ray_alignment=yaw`, `max_distance` 1.0, geom group 0, `reduction=min` | velocity clearance, swing height, critic |
 | angular momentum | MuJoCo `subtreeangmom` on BASE (duck MJCF declares `root_angmom`); add it if the model lacks one | `angular_momentum` |
 | gyro | MuJoCo `gyro` at the IMU site (duck: `imu_ang_vel`) | critic `base_ang_vel` |
@@ -253,7 +253,7 @@ apply to model defaults and do not accumulate.
 | `randomize_joint_friction` | reset: **one** factor `U(0.9,1.1)` per env multiplying the BAM friction budget (not the viscous term) | both | `actuator_dynamics_randomize.friction_scale_range` samples per joint and also scales viscous. `joint_friction_randomize` writes `dof_frictionloss`, which `bam_m6` overwrites every step | none | add `friction_shared: true`, `scale_viscous: false` |
 | IMU misalignment | startup, 6 deg | both | missing | none | section 2 |
 | supply voltage, sag gain, delay | section 1 | both | partial | none | section 1 |
-| `reset_action_history` | reset: clears reward history buffers | both | stateful rewards already reset | | each stateful component implements `reset(env_ids)` |
+| `reset_action_history` | reset: clears reward history buffers | both | stateful rewards already reset | | each stateful component implements `reset(env_ids)`, except `feet_swing_height`, which keeps mjlab's carry-over |
 
 ### 5.1 Ground-state spawn (standup)
 
@@ -438,7 +438,8 @@ Terms with initial weight 0 that a curriculum turns on (`head_pose_bias`, `arriv
 
 - Whole-robot voltage sag and startup-sampled voltage need a change in the actuator pipeline.
 - IMU misalignment must be one quaternion shared across two observation terms.
-- Stateful rewards (`feet_swing_height`, bias EMA, previous torque and `v_z`) need correct partial reset.
+- Stateful rewards (bias EMA, previous torque and `v_z`) need correct partial reset. `feet_swing_height`
+  follows mjlab 1.3.0 and keeps its peak across resets, as the teacher was trained.
 - Foot height sensor, collision configuration and solver settings are scene-schema work.
 - Actuator fidelity: ORW-65 found remaining step-response differences between BAM and
   `parametric_servo`. Parity of the task terms does not prove the trained policy transfers.

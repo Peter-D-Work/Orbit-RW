@@ -1,0 +1,33 @@
+Third-party notice: microduck-replica training code (Apache License 2.0)
+
+This notice and the accompanying LICENSE cover the ported code listed below only.
+They do not license the rest of ORBIT.
+
+Source
+  Project:  microduck-replica, directory software/training, commit 456964aeb986
+            (a third-party replication study, not affiliated with or endorsed by
+            Pollen Robotics)
+  File:     software/training/src/mjlab_microduck/tasks/mdp.py
+
+Upstream authors, as listed in microduck-replica NOTICE.md and
+software/training/UPSTREAM.md
+  Pollen Robotics, pollen-robotics/microduck_rl (training code, Apache-2.0),
+  baseline d424a0c899f6b33cbd3daeb279913134349c0b63
+  The microduck-replica project, HD1910 task additions (Apache-2.0), imported
+  from fanhao375/microduck_rl at d9e1926c5220a0eb79fa5aab9df7b336f8e9a226
+
+ORBIT file containing ported code
+  engine-mjlab/src/orbit_engine_mjlab/gait_terms.py
+
+    command_joint_pos_tracking   from head_pose_tracking
+    command_joint_bias           from head_pose_bias_penalty
+    robot_state_is_nan           from robot_state_is_nan
+
+Changes made for ORBIT
+  Joint names and command names are task parameters instead of fixed neck joints.
+  Passive backlash joints are not read, and the optional fine_std term is omitted.
+  The error average is held per term instance and can be reset per environment.
+  Root height is measured from the scene environment origins.
+  Contact sensor names are passed by the task configuration.
+
+No Microduck 3D models or meshes are included.
