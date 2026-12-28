@@ -33,6 +33,7 @@ from orbit_backend.tasks.scene import (
     TaskScene,
     check_scene_collision_geoms,
 )
+from orbit_backend.tasks.gait_params import GAIT_PARAMS, check_gait_component
 from orbit_backend.tasks.recovery_params import (
     RECOVERY_COMPONENT_TYPES,
     check_recovery_component,
@@ -214,6 +215,15 @@ def validate_task_against_model(
                 _validate_actuator_dynamics_randomize(
                     task,
                     params,
+                    target=target,
+                    diagnostics=diagnostics,
+                )
+
+            if resolved.component_type in GAIT_PARAMS:
+                _validate_gait_component(
+                    task,
+                    resolved.component_type,
+                    dict(component.params),
                     target=target,
                     diagnostics=diagnostics,
                 )
@@ -925,6 +935,32 @@ def _validate_recovery_component(
                         target=f"{target}.params.modes",
                     )
                 )
+
+
+def _validate_gait_component(
+    task: TaskRevision,
+    component_type: str,
+    params: dict[str, Any],
+    *,
+    target: str,
+    diagnostics: list[ValidationItem],
+) -> None:
+    """ORW-81 gait rules (tasks/gait_params.py); entity names are checked through ref_params."""
+    scene = task.scene if isinstance(task.scene, dict) else task.scene.model_dump()
+    problem = check_gait_component(
+        component_type,
+        params,
+        sensors=scene.get("sensors"),
+        commands=[item.model_dump() for item in task.commands],
+    )
+    if problem is None:
+        return
+    where, message = problem
+    if not where.startswith("scene."):
+        where = f"{target}.params.{where}" if where else f"{target}.params"
+    diagnostics.append(
+        ValidationItem(level="ERROR", code="invalid_gait_component", message=message, target=where)
+    )
 
 
 def _joint_items(catalog: _ModelCatalog) -> list[dict[str, Any]]:

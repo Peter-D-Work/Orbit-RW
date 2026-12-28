@@ -70,6 +70,11 @@ from mjlab.utils.mujoco import detect_command_field
 from mjlab.utils.spec_config import CollisionCfg
 from mjlab.viewer import ViewerConfig
 
+from orbit_engine_mjlab import gait_terms
+from orbit_engine_mjlab.gait_params import (
+    GAIT_REWARD_PARAMS,
+    check_gait_component,
+)
 from orbit_engine_mjlab.mdp_terms import (
     event_param_curriculum,
     height_progress,
@@ -791,6 +796,140 @@ def _first_velocity_command_name(commands: dict[str, Any]) -> str | None:
         if isinstance(cfg, UniformVelocityCommandCfg):
             return name
     return None
+
+
+def _check_gait_params(
+    ctype: str,
+    params: dict[str, Any],
+    *,
+    name: str,
+    scene: dict[str, Any],
+    command_items: list[dict[str, Any]],
+) -> None:
+    problem = check_gait_component(ctype, params, sensors=scene.get("sensors"), commands=command_items)
+    if problem is None:
+        return
+    target, message = problem
+    if not target.startswith("scene."):
+        target = f"rewards.{name}.{target}" if target else f"rewards.{name}"
+    raise SpecRejected("UNSUPPORTED_BY_ENGINE", message, target)
+
+
+def _gait_reward_term(
+    ctype: str,
+    params: dict[str, Any],
+    *,
+    weight: float,
+    scene: dict[str, Any],
+    command_items: list[dict[str, Any]],
+    catalog: Any,
+    base_body: str,
+) -> RewardTermCfg:
+    """Build one ORW-81 gait reward from params already accepted by ``_check_gait_params``."""
+    values = {key: value for key, value in params.items() if value is not None}
+    sensors = scene.get("sensors") or {}
+
+    def joints(names: list[str]) -> SceneEntityCfg:
+        _validate_names_present(names, allowed=catalog.joints, kind="joint")
+        return _robot_asset_cfg(
+            joint_names=[_body_name_pattern(n) for n in names], preserve_order=True
+        )
+
+    def sites(names: list[str]) -> SceneEntityCfg:
+        _validate_names_present(names, allowed=catalog.sites, kind="site")
+        return SceneEntityCfg(
+            _ROBOT_ENTITY,
+            site_names=tuple(_body_name_pattern(n) for n in names),
+            preserve_order=True,
+        )
+
+    def body() -> SceneEntityCfg:
+        target = resolve_target_body(
+            values, base_body=base_body, bodies=catalog.bodies, component_type=ctype
+        )
+        return _robot_asset_cfg(body_name=target)
+
+    def twist() -> str:
+        if "command_name" in values:
+            return values["command_name"]
+        return next(
+            str(item.get("name") or item["component_type"])
+            for item in command_items
+            if item.get("component_type") == "uniform_velocity"
+        )
+
+    def gated_by_command() -> dict[str, Any]:
+        return {"command_name": twist(), "command_threshold": values.get("command_threshold", 0.01)}
+
+    func: Any
+    kwargs: dict[str, Any]
+    if ctype == "upright_gaussian":
+        func, kwargs = gait_terms.upright, {"std": values["std"], "asset_cfg": body()}
+    elif ctype == "posture_by_speed":
+        _validate_names_present(values["joint_names"], allowed=catalog.joints, kind="joint")
+        func, kwargs = gait_terms.variable_posture, {
+            # Model order (no preserve_order): mjlab matches the std tables in model order.
+            "asset_cfg": _robot_asset_cfg(
+                joint_names=[_body_name_pattern(n) for n in values["joint_names"]]
+            ),
+            "command_name": twist(),
+            "std_standing": values["std_standing"],
+            "std_walking": values["std_walking"],
+            "std_running": values["std_running"],
+            "walking_threshold": values.get("walking_threshold", 0.5),
+            "running_threshold": values.get("running_threshold", 1.5),
+        }
+    elif ctype == "body_ang_vel_xy_l2":
+        func, kwargs = gait_terms.body_angular_velocity_penalty, {"asset_cfg": body()}
+    elif ctype == "angular_momentum_l2":
+        func, kwargs = gait_terms.angular_momentum_penalty, {"sensor_name": ANGULAR_MOMENTUM_SENSOR}
+    elif ctype == "joint_pos_limits":
+        names = values.get("joint_names")
+        asset_cfg = _robot_asset_cfg() if names in (None, ["*"]) else joints(names)
+        func, kwargs = gait_terms.joint_pos_limits, {"asset_cfg": asset_cfg}
+    elif ctype == "feet_air_time":
+        func, kwargs = gait_terms.feet_air_time, {
+            "sensor_name": FEET_CONTACT_SENSOR,
+            "threshold_min": values.get("threshold_min", 0.05),
+            "threshold_max": values.get("threshold_max", 0.5),
+            "command_name": twist(),
+            "command_threshold": values.get("command_threshold", 0.5),
+        }
+    elif ctype == "feet_clearance":
+        func, kwargs = gait_terms.feet_clearance, {
+            "height_sensor_name": FOOT_HEIGHT_SENSOR,
+            "target_height": values["target_height"],
+            "asset_cfg": sites(list(sensors["foot_height"]["site_names"])),
+            **gated_by_command(),
+        }
+    elif ctype == "feet_swing_height":
+        func, kwargs = gait_terms.feet_swing_height_resettable, {
+            "sensor_name": FEET_CONTACT_SENSOR,
+            "height_sensor_name": FOOT_HEIGHT_SENSOR,
+            "target_height": values["target_height"],
+            **gated_by_command(),
+        }
+    elif ctype == "feet_slip":
+        func, kwargs = gait_terms.feet_slip, {
+            "sensor_name": FEET_CONTACT_SENSOR,
+            "asset_cfg": sites(values["foot_site_names"]),
+            **gated_by_command(),
+        }
+    elif ctype == "self_collision":
+        func, kwargs = gait_terms.self_collision_cost, {"sensor_name": SELF_COLLISION_SENSOR}
+    elif ctype == "command_joint_pos_tracking":
+        func, kwargs = gait_terms.command_joint_pos_tracking, {
+            "command_name": values["command_name"],
+            "std": values["std"],
+            "asset_cfg": joints(values["joint_names"]),
+        }
+    else:
+        assert ctype == "command_joint_bias", ctype
+        func = gait_terms.command_joint_bias
+        kwargs = {key: value for key, value in values.items() if key != "joint_names"}
+        kwargs["joint_order"] = tuple(values["joint_names"])
+        kwargs["asset_cfg"] = joints(values["joint_names"])
+    return RewardTermCfg(func=func, weight=weight, params=kwargs)
 
 
 def _robot_entity_cfg(
@@ -1606,6 +1745,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
         raise SpecRejected("UNKNOWN_COMPONENT", "actions must not be empty", "actions")
 
     # Rewards
+    command_items = _component_items(task, "commands")
     rewards: dict[str, RewardTermCfg] = {}
     for item in _component_items(task, "rewards"):
         ctype = str(item["component_type"])
@@ -1785,6 +1925,17 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                 base_body=base_body,
                 bodies=catalog.bodies,
             )
+        elif ctype in GAIT_REWARD_PARAMS:
+            _check_gait_params(ctype, params, name=name, scene=scene, command_items=command_items)
+            rewards[name] = _gait_reward_term(
+                ctype,
+                params,
+                weight=weight,
+                scene=scene,
+                command_items=command_items,
+                catalog=catalog,
+                base_body=base_body,
+            )
         else:
             raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported reward: {ctype}", ctype)
 
@@ -1849,6 +2000,13 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
             terminations[name] = TerminationTermCfg(
                 func=illegal_contact,
                 params={"sensor_name": sensor_name, "force_threshold": 1.0},
+            )
+        elif ctype == "nan_state":
+            _check_gait_params(ctype, params, name=name, scene=scene, command_items=command_items)
+            has_feet = bool((scene.get("sensors") or {}).get("feet_contact"))
+            terminations[name] = TerminationTermCfg(
+                func=gait_terms.robot_state_is_nan,
+                params={"sensor_names": (FEET_CONTACT_SENSOR,) if has_feet else ()},
             )
         else:
             raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported termination: {ctype}", ctype)
