@@ -147,13 +147,13 @@ def test_invalid_profiles_are_rejected_and_dry_run_does_not_persist(client) -> N
         json={
             "id": "ppo_bad_orw68",
             "algorithm": "rsl_rl_ppo",
-            "hyperparameters": {"gamma": 0.99},
+            "hyperparameters": {"num_mini_batches": 4},
         },
     )
     assert bad.status_code == 400, bad.text
     error = bad.json()["error"]
     assert error["code"] == "ALGORITHM_PROFILE_INVALID"
-    assert "algorithm.hyperparameters.gamma" in error["message"]
+    assert "algorithm.hyperparameters.num_mini_batches" in error["message"]
 
     bad_id = client.post(
         "/api/v1/algorithm-profiles",

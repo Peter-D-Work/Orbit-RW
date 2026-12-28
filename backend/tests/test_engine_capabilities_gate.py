@@ -1115,7 +1115,7 @@ def test_unified_preflight_gate_blocks_start_run_across_gui_cli_mcp(
                 AlgorithmProfile(
                     id=f"ppo_bad_{actor}",
                     algorithm="rsl_rl_ppo",
-                    hyperparameters={"learning_rate": 3e-4, "gamma": 0.99},
+                    hyperparameters={"learning_rate": 3e-4, "num_mini_batches": 4},
                 )
             )
             algo_id = bad_algo.id

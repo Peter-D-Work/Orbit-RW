@@ -22,6 +22,7 @@ class PpoAdapter:
                 "num_steps_per_env": profile.num_steps_per_env,
                 "clip_param": profile.clip_param,
                 **profile.network,
+                **profile.ppo,
             },
         }
 

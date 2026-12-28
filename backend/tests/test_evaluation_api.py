@@ -36,7 +36,12 @@ CUSTOM_PROFILE = {
 }
 
 
-def _seed_checkpoint(client, workspace: Path) -> dict[str, str]:  # type: ignore[no-untyped-def]
+def _seed_checkpoint(
+    client,
+    workspace: Path,
+    *,
+    algorithm: dict | None = None,
+) -> dict[str, str]:  # type: ignore[no-untyped-def]
     project = client.post("/api/v1/projects", json={"name": "eval-proj"}).json()
     project_id = project["id"]
     factory = client.app.state.session_factory
@@ -115,7 +120,7 @@ def _seed_checkpoint(client, workspace: Path) -> dict[str, str]:  # type: ignore
                 experiment_spec_id=spec.id,
                 kind="smoke",
                 status="completed",
-                spec_snapshot={"project_id": project_id, "algorithm": CUSTOM_PROFILE},
+                spec_snapshot={"project_id": project_id, "algorithm": algorithm or CUSTOM_PROFILE},
                 dependency_versions={},
                 created_by="gui",
             )
@@ -134,6 +139,60 @@ def _seed_checkpoint(client, workspace: Path) -> dict[str, str]:  # type: ignore
             "checkpoint_id": ckpt.id,
             "task_revision_id": trev.id,
             "model_revision_id": mrev.id,
+        }
+
+
+def test_eval_and_export_specs_strip_training_only_ppo_hyperparameters(client):  # type: ignore[no-untyped-def]
+    from orbit_backend.training.algorithms import PPO_TRAINING_ONLY_HYPERPARAMETER_KEYS
+
+    training_keys = {key: 1 for key in PPO_TRAINING_ONLY_HYPERPARAMETER_KEYS}
+    training_keys.update(gamma=0.95, schedule="fixed", init_std=0.5, use_clipped_value_loss=False)
+    full_profile = {
+        "id": "ppo_tuned",
+        "algorithm": "rsl_rl_ppo",
+        "hyperparameters": {
+            "learning_rate": 3e-4,
+            "actor_hidden_dims": [128, 64],
+            "activation": "relu",
+            **training_keys,
+        },
+    }
+    ids = _seed_checkpoint(client, client.app.state.settings.workspace, algorithm=full_profile)
+    captured: list[dict] = []
+    from orbit_backend.evaluation import service as service_mod
+
+    def _argv(self, *, module: str, spec_path: Path, output_dir: Path) -> list[str]:  # noqa: ANN001
+        captured.append(json.loads(spec_path.read_text(encoding="utf-8")))
+        return [sys.executable, "-c", "raise SystemExit(1)"]
+
+    original = service_mod.EvaluationService._build_engine_argv
+    service_mod.EvaluationService._build_engine_argv = _argv  # type: ignore[method-assign]
+    try:
+        eval_resp = client.post(
+            f"/api/v1/checkpoints/{ids['checkpoint_id']}/evaluations",
+            json={"num_episodes": 1, "seed": 3, "max_steps": 8, "prefer_gpu": False},
+        )
+        assert eval_resp.status_code == 201, eval_resp.text
+        _wait_status(lambda: client.get(f"/api/v1/evaluations/{eval_resp.json()['id']}").json(), want="failed")
+        export_resp = client.post(
+            f"/api/v1/checkpoints/{ids['checkpoint_id']}/exports",
+            json={"prefer_gpu": False},
+        )
+        assert export_resp.status_code == 201, export_resp.text
+        _wait_status(lambda: client.get(f"/api/v1/exports/{export_resp.json()['id']}").json(), want="failed")
+    finally:
+        service_mod.EvaluationService._build_engine_argv = original  # type: ignore[method-assign]
+
+    assert len(captured) == 2
+    for spec in captured:
+        assert spec["algorithm"] == {
+            "id": "ppo_tuned",
+            "algorithm": "rsl_rl_ppo",
+            "hyperparameters": {
+                "learning_rate": 3e-4,
+                "actor_hidden_dims": [128, 64],
+                "activation": "relu",
+            },
         }
 
 
