@@ -58,6 +58,7 @@ def test_load_default_capabilities_matches_translator() -> None:
             "scene.randomization.friction_range",
             "scene.randomization.robot_xy_range",
             "scene.randomization.gravity_z_range",
+            "scene.randomization.domain_randomization",
             "scene.actuator_models",
             "scene.actuator_models.backlash",
             "scene.terrain",

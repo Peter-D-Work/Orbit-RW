@@ -268,6 +268,12 @@ and `voltage_floor` (run values `[7.4, 8.0]`, `[0.0, 0.2]`, `7.0`; unset keeps t
 and encoder bias reaches the actor observation through `joint_pos.biased`. `base_com` and
 `expand_bam_friction_fields` have no component (section 8). The IMU misalignment belongs to ORW-80.
 
+Evaluation (protocol and checkpoint) and export switch this randomization off: the five DR events
+are removed, and `reset_root_state.pose_range`, `supply_voltage_range` and `voltage_sag_gain_range`
+collapse to their midpoints. A scene with `randomization.domain_randomization: true` keeps it, for
+robustness scenes. Pushes, `reset_joints` / `reset_pose_mixture` sampling and `task.randomization`
+run in evaluation as before.
+
 ### 5.1 Ground-state spawn (standup)
 
 Mode drawn per env per reset from the weights (section 6 schedules them). `yaw ~ U(-pi, pi)`.

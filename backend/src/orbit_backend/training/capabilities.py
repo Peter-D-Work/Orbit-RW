@@ -906,6 +906,14 @@ def check_task_capabilities(
                             target=f"scene.randomization.{key}",
                         )
                     continue
+                if key == "domain_randomization":
+                    if val is not None and not isinstance(val, bool):
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message="scene.randomization.domain_randomization must be a boolean",
+                            target="scene.randomization.domain_randomization",
+                        )
+                    continue
                 if val is not None:
                     if not isinstance(val, (list, tuple)) or len(val) != 2:
                         return CapabilityRejection(

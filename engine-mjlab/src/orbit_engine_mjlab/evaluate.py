@@ -13,11 +13,13 @@ import os
 import sys
 import time
 import traceback
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from orbit_engine_mjlab.dr_params import nominal_evaluation_task
 from orbit_engine_mjlab.eval_metrics import (
     aggregate_cells,
     compute_cell_metrics,
@@ -482,8 +484,6 @@ def _run_protocol_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_di
             cell_raw["seed"] = seed
             cell_raw["record_video"] = False
             cell_raw["task_revision"] = _overlay_scene(base_task, scene)
-            from dataclasses import replace
-
             cell_smoke = replace(smoke, task_revision=cell_raw["task_revision"], seed=seed)
             # Derive the work directory from the hashed cell key so an untrusted
             # scene_id can never escape output_dir.
@@ -595,7 +595,7 @@ def _run_single_evaluation(
     checkpoint = ensure_within_root(checkpoint, smoke.output_dir, field_name="checkpoint_path")
     policy_id, contract, group_name = _resolve_eval_contract(smoke, raw)
 
-    env_cfg = build_env_cfg(smoke)
+    env_cfg = build_env_cfg(replace(smoke, task_revision=nominal_evaluation_task(smoke.task_revision)))
     env_cfg.seed = seed
     env_cfg.scene.num_envs = 1
     env_cfg.viewer.width = 640

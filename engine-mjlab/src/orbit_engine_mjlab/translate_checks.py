@@ -24,6 +24,8 @@ SUPPORTED_SCENE_RANDOMIZATION_FIELDS: tuple[str, ...] = (
     "gravity_z_range",
     "robot_xy_range",
 )
+# Not a range: keeps ORW-83 domain randomization on during evaluation and export.
+SCENE_EVALUATION_DR_FLAG = "domain_randomization"
 
 
 @dataclass(frozen=True)
@@ -117,8 +119,17 @@ def parse_scene_randomization(scene: dict[str, Any]) -> SceneRandomizationRanges
             "scene.randomization",
         )
 
+    flag = randomization.get(SCENE_EVALUATION_DR_FLAG)
+    if flag is not None and not isinstance(flag, bool):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"scene.randomization.{SCENE_EVALUATION_DR_FLAG} must be a boolean",
+            f"scene.randomization.{SCENE_EVALUATION_DR_FLAG}",
+        )
     unknown_keys = sorted(
-        key for key in randomization if key not in SUPPORTED_SCENE_RANDOMIZATION_FIELDS
+        key
+        for key in randomization
+        if key not in SUPPORTED_SCENE_RANDOMIZATION_FIELDS and key != SCENE_EVALUATION_DR_FLAG
     )
     for key in unknown_keys:
         if _is_non_empty_range(randomization[key]):
@@ -2015,6 +2026,14 @@ def parse_scene_actuator_models(
                 matched_for_model.append(jname)
             exprs.append(expr)
 
+        problem = check_supply_fields(entry, model_count=len(raw_models))
+        if problem is not None:
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"{prefix}: {problem[1]}",
+                f"{prefix}.{problem[0]}",
+            )
+
         raw_cal = entry.get("calibration")
         cal: dict[str, Any] = {}
         if raw_cal is not None:
@@ -2405,15 +2424,6 @@ def parse_scene_actuator_models(
                 voltage_floor=None if entry.get("voltage_floor") is None else float(entry["voltage_floor"]),
             )
         )
-
-    for index, entry in enumerate(raw_models):
-        problem = check_supply_fields(entry, model_count=len(raw_models))
-        if problem is not None:
-            raise SpecRejected(
-                "UNSUPPORTED_BY_ENGINE",
-                f"scene.actuator_models[{index}]: {problem[1]}",
-                f"scene.actuator_models[{index}].{problem[0]}",
-            )
 
     uncovered = [j for j in controlled_joints if j not in covered_by]
     if uncovered:

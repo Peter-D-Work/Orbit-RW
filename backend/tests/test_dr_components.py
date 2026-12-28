@@ -74,6 +74,21 @@ def test_scene_rejects_bus_sum_over_several_models() -> None:
         TaskScene.model_validate({"actuator_models": models})
 
 
+def test_scene_flag_is_omitted_when_unset() -> None:
+    assert "domain_randomization" not in TaskScene().model_dump(mode="json")["randomization"]
+    scene = TaskScene.model_validate({"randomization": {"domain_randomization": True}})
+    assert scene.model_dump(mode="json")["randomization"]["domain_randomization"] is True
+
+
+def test_nominal_evaluation_drops_dr_conflicts() -> None:
+    task = {
+        "events": [{"name": "f", "component_type": "geom_friction_randomize", "params": {}}],
+        "scene": {"randomization": {"friction_range": [0.5, 0.5]}},
+    }
+    nominal = dr_params.nominal_evaluation_task(task)
+    assert dr_params.check_dr_conflicts(nominal["events"], [], nominal["scene"]) is None
+
+
 def test_conflicting_settings() -> None:
     check = dr_params.check_dr_conflicts
     friction = [{"component_type": "geom_friction_randomize", "params": {}}]

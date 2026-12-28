@@ -10,6 +10,7 @@ Must stay free of ``torch`` / ``mjlab`` / ``warp`` / ``mujoco`` imports.
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 from .gait_params import _MAX, _MIN_POSITIVE, _number
@@ -184,8 +185,17 @@ def check_dr_conflicts(events: Any, randomization: Any, scene: Any) -> tuple[str
     scene = scene if isinstance(scene, dict) else {}
     scene_rand = scene.get("randomization") or {}
     models = [item for item in scene.get("actuator_models") or [] if isinstance(item, dict)]
+    seen: dict[str, bool] = {}  # event name -> some event of that name is a DR event
     for item in events or []:
         ctype = item.get("component_type")
+        name = str(item.get("name") or ctype)
+        is_dr = ctype in DR_EVENT_PARAMS
+        if name in seen and (is_dr or seen[name]):
+            return (
+                f"events.{name}",
+                f"duplicate event name {name!r}: one domain randomization event would overwrite the other",
+            )
+        seen[name] = seen.get(name, False) or is_dr
         if ctype == "geom_friction_randomize" and scene_rand.get("friction_range") is not None:
             return (
                 "scene.randomization.friction_range",
@@ -220,6 +230,48 @@ def check_dr_conflicts(events: Any, randomization: Any, scene: Any) -> tuple[str
     return None
 
 
+def _midpoint(pair: Any) -> list[float]:
+    value = (pair[0] + pair[1]) / 2.0
+    return [value, value]
+
+
+def nominal_evaluation_task(task: dict[str, Any]) -> dict[str, Any]:
+    """The task as evaluation and export run it: ORW-83 domain randomization switched off.
+
+    The DR events are removed (model values, no encoder bias), and ``reset_root_state.pose_range``,
+    ``supply_voltage_range`` and ``voltage_sag_gain_range`` collapse to their midpoints, which
+    keeps the nominal spawn height and supply model. ``scene.randomization.domain_randomization:
+    true`` keeps the task unchanged. Everything else (pushes, reset jitter, ``task.randomization``)
+    is untouched, and malformed values are left for the validators to reject.
+    """
+    scene = task.get("scene")
+    randomization = scene.get("randomization") if isinstance(scene, dict) else None
+    if isinstance(randomization, dict) and randomization.get("domain_randomization") is True:
+        return task
+    nominal = copy.deepcopy(task)
+    events = nominal.get("events")
+    if isinstance(events, list):
+        kept = []
+        for item in events:
+            ctype = item.get("component_type") if isinstance(item, dict) else None
+            if ctype in DR_EVENT_PARAMS:
+                continue
+            params = item.get("params") if ctype == "reset_root_state" else None
+            if isinstance(params, dict) and params.get("pose_range") is not None:
+                if check_pose_range(params["pose_range"]) is None:
+                    params["pose_range"] = {axis: _midpoint(pair) for axis, pair in params["pose_range"].items()}
+            kept.append(item)
+        nominal["events"] = kept
+    scene = nominal.get("scene")
+    models = scene.get("actuator_models") if isinstance(scene, dict) else None
+    for entry in models if isinstance(models, list) else []:
+        for key, low in (("supply_voltage_range", _MIN_POSITIVE), ("voltage_sag_gain_range", 0.0)):
+            value = entry.get(key) if isinstance(entry, dict) else None
+            if value is not None and _range_problem(value, key, low, _MAX) is None:
+                entry[key] = _midpoint(value)
+    return nominal
+
+
 __all__ = [
     "DR_DEFAULTS",
     "DR_EVENT_PARAMS",
@@ -232,4 +284,5 @@ __all__ = [
     "check_friction_flags",
     "check_pose_range",
     "check_supply_fields",
+    "nominal_evaluation_task",
 ]
