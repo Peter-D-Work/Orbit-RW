@@ -58,7 +58,11 @@
       "scene.randomization.gravity_z_range",
       "scene.actuator_models",
       "scene.actuator_models.backlash",
-      "scene.terrain"
+      "scene.terrain",
+      "scene.sensors",
+      "scene.collisions",
+      "scene.solver",
+      "scene.soft_joint_pos_limit_factor"
     ],
     "max_box_obstacles": 8,
     "unsupported": [

@@ -399,10 +399,261 @@ def resolve_decimation(task_revision: dict[str, Any], *, timestep: float) -> int
     return decimation
 
 
+# Scene foundations (PET-197). Mirrors the pydantic models in backend tasks/scene.py; both are
+# checked against backend/tests/fixtures/scene_foundation_cases.json.
+def _scene_reject(target: str, message: str) -> SpecRejected:
+    return SpecRejected("UNSUPPORTED_BY_ENGINE", f"{target} {message}", target)
+
+
+def _fields(raw: Any, rules: dict[str, Any], target: str, *, required: tuple[str, ...] = ()) -> dict[str, Any]:
+    """Validate an object against ``{key: rule(value, target)}``; returns only the given keys."""
+    if not isinstance(raw, dict):
+        raise _scene_reject(target, "must be an object")
+    for key in raw:
+        if key not in rules:
+            raise _scene_reject(f"{target}.{key}", "is not a supported field")
+    for key in required:
+        if key not in raw:
+            raise _scene_reject(f"{target}.{key}", "is required")
+    return {key: rules[key](value, f"{target}.{key}") for key, value in raw.items()}
+
+
+def _optional(rule: Any) -> Any:
+    return lambda value, target: None if value is None else rule(value, target)
+
+
+def _int_in(lo: int, hi: int) -> Any:
+    def rule(value: Any, target: str) -> int:
+        if type(value) is not int or not lo <= value <= hi:
+            raise _scene_reject(target, f"must be an integer in [{lo}, {hi}]")
+        return value
+
+    return rule
+
+
+def _float_in(lo: float, hi: float, *, exclusive_lo: bool = False) -> Any:
+    def rule(value: Any, target: str) -> float:
+        number = _finite_float(value, field_name=target, target=target)
+        if not (lo < number if exclusive_lo else lo <= number) or number > hi:
+            raise _scene_reject(target, f"is out of range {'(' if exclusive_lo else '['}{lo}, {hi}]")
+        return number
+
+    return rule
+
+
+def _one_of(*choices: Any) -> Any:
+    def rule(value: Any, target: str) -> Any:
+        if type(value) is not type(choices[0]) or value not in choices:
+            raise _scene_reject(target, f"must be one of {list(choices)}")
+        return value
+
+    return rule
+
+
+def _name(value: Any, target: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise _scene_reject(target, "must be a non-empty string")
+    return value
+
+
+def _names(max_items: int, *, regex: bool = False) -> Any:
+    def rule(value: Any, target: str) -> tuple[str, ...]:
+        if not isinstance(value, list) or not 1 <= len(value) <= max_items:
+            raise _scene_reject(target, f"must be a list of 1 to {max_items} names")
+        names = tuple(_name(item, target) for item in value)
+        if len(set(names)) != len(names):
+            raise _scene_reject(target, "names must be unique")
+        if regex:
+            for item in names:
+                try:
+                    re.compile(item)
+                except re.error as exc:
+                    raise _scene_reject(target, f"has an invalid regex {item!r}: {exc}") from exc
+        return names
+
+    return rule
+
+
+def _friction(value: Any, target: str) -> tuple[float, ...]:
+    if not isinstance(value, list) or not 1 <= len(value) <= 3:
+        raise _scene_reject(target, "must be a list of 1 to 3 numbers")
+    return tuple(_float_in(0.0, 100.0)(item, target) for item in value)
+
+
+def _object(rules: dict[str, Any], *, required: tuple[str, ...] = (), defaults: dict[str, Any] | None = None) -> Any:
+    def rule(value: Any, target: str) -> dict[str, Any]:
+        return {**(defaults or {}), **_fields(value, rules, target, required=required)}
+
+    return rule
+
+
+_SENSOR_RULES = {
+    "feet_contact": _optional(_object({"geom_names": _names(8)}, required=("geom_names",))),
+    "self_collision": _optional(_object({"body_name": _name}, required=("body_name",))),
+    "foot_height": _optional(
+        _object(
+            {
+                "site_names": _names(8),
+                "ring_radius": _float_in(0.0, 1.0, exclusive_lo=True),
+                "ring_samples": _int_in(1, 32),
+                "max_distance": _float_in(0.0, 10.0, exclusive_lo=True),
+            },
+            required=("site_names",),
+            defaults={"ring_radius": 0.04, "ring_samples": 2, "max_distance": 1.0},
+        )
+    ),
+    "angular_momentum": _optional(_object({"body_name": _name}, required=("body_name",))),
+}
+_OVERRIDE_RULES = {
+    "geom_names": _names(64, regex=True),
+    "contype": _optional(_int_in(0, 2**30)),
+    "conaffinity": _optional(_int_in(0, 2**30)),
+    "condim": _optional(_one_of(1, 3, 4, 6)),
+    "priority": _optional(_int_in(0, 1000)),
+    "friction": _optional(_friction),
+}
+
+
+def _overrides(value: Any, target: str) -> tuple[dict[str, Any], ...]:
+    if not isinstance(value, list) or len(value) > 16:
+        raise _scene_reject(target, "must be a list of at most 16 objects")
+    rule = _object(_OVERRIDE_RULES, required=("geom_names",))
+    parsed = tuple(rule(item, f"{target}.{idx}") for idx, item in enumerate(value))
+    patterns = [p for item in parsed for p in item["geom_names"]]
+    if len(set(patterns)) != len(patterns):
+        raise _scene_reject(target, "a geom_names pattern may appear in only one override")
+    return parsed
+
+
+_FOUNDATION_RULES = {
+    "sensors": _object(_SENSOR_RULES),
+    "collisions": _object(
+        {
+            **_OVERRIDE_RULES,
+            "contype": _int_in(0, 2**30),
+            "conaffinity": _int_in(0, 2**30),
+            "condim": _one_of(1, 3, 4, 6),
+            "priority": _int_in(0, 1000),
+            "disable_other_geoms": _one_of(True, False),
+            "overrides": _overrides,
+        },
+        required=("geom_names",),
+        defaults={
+            "contype": 1,
+            "conaffinity": 1,
+            "condim": 3,
+            "priority": 0,
+            "friction": None,
+            "disable_other_geoms": True,
+            "overrides": (),
+        },
+    ),
+    "solver": _object(
+        {
+            "iterations": _optional(_int_in(1, 1000)),
+            "ls_iterations": _optional(_int_in(1, 1000)),
+            "ccd_iterations": _optional(_int_in(1, 1000)),
+            "impratio": _optional(_float_in(0.0, 1000.0, exclusive_lo=True)),
+            "integrator": _optional(_one_of("euler", "implicitfast")),
+            "cone": _optional(_one_of("pyramidal", "elliptic")),
+            "solver": _optional(_one_of("newton", "cg")),
+            "nconmax": _optional(_int_in(1, 4096)),
+            "njmax": _optional(_int_in(1, 16384)),
+            "contact_sensor_maxmatch": _optional(_int_in(1, 4096)),
+        }
+    ),
+    "soft_joint_pos_limit_factor": _float_in(0.0, 1.0, exclusive_lo=True),
+}
+
+
+def parse_scene_foundations(scene: dict[str, Any]) -> dict[str, Any]:
+    """Validated ``sensors`` / ``collisions`` / ``solver`` / soft limit factor; unset keys are absent."""
+    out = {
+        key: rule(scene[key], f"scene.{key}")
+        for key, rule in _FOUNDATION_RULES.items()
+        if scene.get(key) is not None
+    }
+    # What the scene alone decides; model-dependent rules are in check_collision_geoms.
+    col = out.get("collisions")
+    if col is None:
+        return out
+    if col["disable_other_geoms"] and not (
+        col["contype"] or col["conaffinity"] or any(o.get("contype") or o.get("conaffinity") for o in col["overrides"])
+    ):
+        raise _scene_reject("scene.collisions", "disables every robot geom")
+    for name in _feet_geoms(out):
+        if _matches(col["geom_names"], name):
+            if not _touches_terrain(col, name):
+                raise _scene_reject("scene.collisions", f"leaves feet_contact geom {name!r} without terrain contact")
+        elif col["disable_other_geoms"]:
+            raise _scene_reject("scene.collisions", f"disables feet_contact geom {name!r}")
+    return out
+
+
+def _feet_geoms(foundations: dict[str, Any]) -> tuple[str, ...]:
+    feet = (foundations.get("sensors") or {}).get("feet_contact")
+    return feet["geom_names"] if feet else ()
+
+
+def _matches(patterns: tuple[str, ...], name: str) -> bool:
+    return any(re.match(pattern, name) for pattern in patterns)
+
+
+def _touches_terrain(col: dict[str, Any], name: str) -> bool:
+    """Effective contype/conaffinity bit 1 (the terrain's) for a geom in the base set."""
+
+    def value(key: str) -> int:
+        for item in col["overrides"]:
+            if item.get(key) is not None and _matches(item["geom_names"], name):
+                return item[key]
+        return col[key]
+
+    return bool((value("contype") | value("conaffinity")) & 1)
+
+
+def check_collision_geoms(foundations: dict[str, Any], geoms: dict[str, tuple[int, int]]) -> None:
+    """Reject collision setups that would silently lose contacts on this model.
+
+    ``geoms`` maps each named MJCF geom to its (contype, conaffinity). The backend applies the
+    same rules (tasks/scene.check_scene_collision_geoms) with a collides / does-not flag.
+    """
+    col = foundations.get("collisions")
+    base: list[str] = []
+    if col is not None:
+        base = [name for name in geoms if _matches(col["geom_names"], name)]
+        for pattern in col["geom_names"]:
+            if not any(re.match(pattern, name) for name in geoms):
+                raise _scene_reject("scene.collisions.geom_names", f"pattern {pattern!r} matches no geom")
+        if not any(any(geoms[name]) for name in base):
+            raise _scene_reject("scene.collisions.geom_names", "patterns match only non-collision geoms")
+        for idx, item in enumerate(col["overrides"]):
+            for pattern in item["geom_names"]:
+                if not any(re.match(pattern, name) for name in base):
+                    raise _scene_reject(
+                        f"scene.collisions.overrides.{idx}.geom_names",
+                        f"pattern {pattern!r} matches no geom selected by collisions.geom_names",
+                    )
+        if col["disable_other_geoms"] and not any(_touches_terrain(col, name) for name in base):
+            raise _scene_reject("scene.collisions", "no robot geom can touch the terrain")
+    for name in _feet_geoms(foundations):
+        if name not in geoms:
+            collides = False
+        elif col is not None and name in base:
+            collides = _touches_terrain(col, name)
+        else:
+            contype, conaffinity = geoms[name]
+            collides = bool((contype | conaffinity) & 1) and not (col is not None and col["disable_other_geoms"])
+        if not collides:
+            raise _scene_reject(
+                "scene.sensors.feet_contact.geom_names", f"geom {name!r} is missing or does not collide"
+            )
+
+
 def reject_unsupported_scene_fields(scene: dict[str, Any]) -> None:
     """Validate scene numerics/randomization ranges, reject scene.target, and constrain ground.friction."""
     parse_scene_randomization(scene)
     parse_scene_terrain(scene)
+    parse_scene_foundations(scene)
 
     if scene.get("target") is not None:
         raise SpecRejected(

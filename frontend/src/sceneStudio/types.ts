@@ -32,6 +32,10 @@ export type TaskScene = {
   };
   actuator_models?: Array<Record<string, unknown>> | null;
   terrain?: Record<string, unknown> | null;
+  sensors?: Record<string, unknown> | null;
+  collisions?: Record<string, unknown> | null;
+  solver?: Record<string, unknown> | null;
+  soft_joint_pos_limit_factor?: number | null;
 };
 
 export type TaskRevision = {
