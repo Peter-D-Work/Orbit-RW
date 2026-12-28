@@ -23,11 +23,29 @@ ORBIT file containing ported code
     command_joint_bias           from head_pose_bias_penalty
     robot_state_is_nan           from robot_state_is_nan
 
+  engine-mjlab/src/orbit_engine_mjlab/pose_terms.py
+
+    joint_target_gaussian        from pose_target_match
+    joint_target_l1              from pose_l1_penalty
+    base_height_gaussian         from height_target_gaussian
+    base_height_l1               from height_l1_penalty
+    base_vertical_accel_l1       from trunk_vertical_accel_penalty
+    upright_cos                  from body_upright_linear
+    upright_cos_gaussian         from upright_gaussian_at_height
+    standing_composite           from standing_composite_score
+    body_pose_command_tracking   from body_pose_tracking_locomotion
+    joint_torque_rate_l2         from joint_torque_rate_l2 and reset_action_history
+    body_ang_vel_xy_l2_gated     from body_ang_vel_at_height
+
 Changes made for ORBIT
   Joint names and command names are task parameters instead of fixed neck joints.
   Passive backlash joints are not read, and the optional fine_std term is omitted.
   The error average is held per term instance and can be reset per environment.
   Root height is measured from the scene environment origins.
   Contact sensor names are passed by the task configuration.
+  In pose_terms.py, penalties return positive costs (the sign moved to the weight),
+  joint indices became joint names, the target body is a parameter, the previous
+  velocity and force are held per term instance, the x, y and yaw axes of the body
+  pose term are omitted, and optional gates the teacher run did not use are omitted.
 
 No Microduck 3D models or meshes are included.
