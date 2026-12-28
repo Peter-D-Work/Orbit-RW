@@ -18,6 +18,7 @@ from test_teacher_fold_cpu import (  # noqa: E402
     plan_kwargs,
 )
 
+from orbit_engine_mjlab import warm_start as warm_start_module  # noqa: E402
 from orbit_engine_mjlab.smoke_spec import SpecRejected  # noqa: E402
 from orbit_engine_mjlab.warm_start import (  # noqa: E402
     fold_actor_state,
@@ -122,7 +123,9 @@ def test_fold_reproduces_teacher_with_zero_aux_on_hd1910_shapes() -> None:
     assert max_diff < 1e-5
 
 
-def test_fold_matches_teacher_with_eps_reordered_fields_none_norm_and_equal_dims() -> None:
+def test_fold_matches_teacher_with_eps_reordered_fields_none_norm_and_equal_dims(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     torch.manual_seed(1)
     student_order = [
         SHARED_FIELDS[4],
@@ -144,6 +147,7 @@ def test_fold_matches_teacher_with_eps_reordered_fields_none_norm_and_equal_dims
     ]
     normalization = dict(make_case()["teacher_normalization"])
     normalization["eps"] = 1e-3
+    monkeypatch.setattr(warm_start_module, "TEACHER_LOADER_HONORS_EPS", True)
     case = make_case(
         student_fields=student_order,
         teacher_fields=teacher_order,
@@ -178,6 +182,40 @@ def test_fold_matches_teacher_with_eps_reordered_fields_none_norm_and_equal_dims
     equal_folded, _, _ = fold_actor_state(equal_teacher_state, _actor_state(51), equal_plan)
     equal_diff, _ = _reference_outputs(equal_case, equal_plan, equal_teacher_state, equal_folded)
     assert equal_diff < 1e-5
+
+
+def test_fold_rejects_non_finite_folded_tensors() -> None:
+    case = make_case()
+    plan = plan_teacher_fold(**plan_kwargs(case))
+    for bad_value in (float("nan"), float("inf")):
+        teacher_state = _actor_state(61)
+        teacher_state["mlp.0.weight"][0, 0] = bad_value
+        with pytest.raises(SpecRejected) as info:
+            fold_actor_state(teacher_state, _actor_state(51), plan)
+        assert info.value.code == "WARM_START_TEACHER_INCOMPATIBLE"
+        assert "non-finite" in info.value.message
+
+
+def test_fold_rejects_nonzero_eps_through_fold_teacher_warm_start(tmp_path: Path) -> None:
+    pytest.importorskip("mjlab")
+    case = make_case()
+    path, _ = _write_teacher_fold_checkpoint(tmp_path)
+    before = _sha(path)
+    runner, env = _runner(tmp_path)
+    spec = {
+        "policy_artifact_id": "par_frozen",
+        "version": 1,
+        "file_hash": before,
+        "checkpoint_path": str(path),
+        "observation_contract": case["teacher_contract"],
+        "normalization": {**case["teacher_normalization"], "eps": 1e-3},
+    }
+    with pytest.raises(SpecRejected) as info:
+        fold_teacher_warm_start(runner, env, spec, output_dir=tmp_path / "out", context=_context(case))
+    assert info.value.code == "WARM_START_NORMALIZATION_UNSUPPORTED"
+    assert info.value.target == "warm_start_teacher.normalization.eps"
+    assert _sha(path) == before
+    assert runner.current_learning_iteration == 7
 
 
 def test_fold_rejects_incompatible_actor_architectures() -> None:
@@ -275,6 +313,7 @@ def _context(case: dict) -> dict:
 
 
 def test_fold_teacher_warm_start_records_lineage_and_leaves_teacher_read_only(tmp_path: Path) -> None:
+    pytest.importorskip("mjlab")
     case = make_case()
     path, payload = _write_teacher_fold_checkpoint(tmp_path)
     before = _sha(path)
@@ -312,6 +351,12 @@ def test_fold_teacher_warm_start_records_lineage_and_leaves_teacher_read_only(tm
     assert report["fold_rule"]["denominator"] == "std+eps"
     assert report["fold_rule"]["first_layer_weight_key"] == "mlp.0.weight"
     assert report["fold_rule"]["later_layers"] == "copied_directly"
+    assert report["warm_start_teacher_selected"] is False
+    assert "warm_start_expert_id" not in report
+    assert report["warnings"] and "not among the selected teachers" in report["warnings"][0]
+    assert report["active_teacher_input_transforms"] == []
+    assert report["fold_rule"]["teacher_input_transforms_status"] == "none"
+    assert "exactness_scope" in report["fold_rule"]
     assert runner.current_learning_iteration == 0
     assert env.common_step_counter == 0
     assert _sha(path) == before
@@ -331,6 +376,7 @@ def test_fold_teacher_warm_start_records_lineage_and_leaves_teacher_read_only(tm
 
 
 def test_fold_metadata_can_come_from_teachers_list_and_critic_is_optional(tmp_path: Path) -> None:
+    pytest.importorskip("mjlab")
     case = make_case()
     path, payload = _write_teacher_fold_checkpoint(tmp_path)
     payload["critic_state_dict"] = _actor_state(51, hidden=(16, 8), action_dim=1)
@@ -359,7 +405,60 @@ def test_fold_metadata_can_come_from_teachers_list_and_critic_is_optional(tmp_pa
     assert _sha(path) == before
 
 
+def test_fold_records_warm_start_expert_and_rejects_effective_transforms(tmp_path: Path) -> None:
+    pytest.importorskip("mjlab")
+    case = make_case()
+    path, _ = _write_teacher_fold_checkpoint(tmp_path)
+    before = _sha(path)
+    spec = {
+        "policy_artifact_id": "par_frozen",
+        "version": 1,
+        "file_hash": before,
+        "checkpoint_path": str(path),
+        "observation_contract": case["teacher_contract"],
+        "normalization": case["teacher_normalization"],
+    }
+    aux_zero = {
+        "expert_id": "walk_teacher",
+        "when": {"type": "threshold", "field": "joint_pos", "reduce": "x", "op": "gt", "value": 0.0},
+        "fields": ["aux_cmd_b"],
+        "op": "zero",
+        "stage": "pre_norm",
+    }
+    other_expert = {
+        "expert_id": "recovery_teacher",
+        "fields": ["joint_pos"],
+        "op": "zero",
+        "stage": "post_norm",
+    }
+    runner, env = _runner(tmp_path)
+    context = _context(case)
+    context["teachers"] = [{"policy_artifact_id": "par_frozen", "expert_id": "walk_teacher"}]
+    context["expert_rule_config"] = {"teacher_input_transforms": [aux_zero, other_expert]}
+    report = fold_teacher_warm_start(runner, env, spec, output_dir=tmp_path / "out", context=context)
+    assert report["warm_start_teacher_selected"] is True
+    assert report["warm_start_expert_id"] == "walk_teacher"
+    assert report["warnings"] == []
+    assert report["active_teacher_input_transforms"] == [aux_zero]
+    assert report["fold_rule"]["teacher_input_transforms_status"] == (
+        "equivalent_noop_pre_norm_zero_on_dropped_aux"
+    )
+    assert report["fold_rule"]["active_teacher_input_transforms"] == [aux_zero]
+    assert _sha(path) == before
+
+    bad = {**aux_zero, "fields": ["joint_pos"]}
+    runner, env = _runner(tmp_path)
+    context["expert_rule_config"] = {"teacher_input_transforms": [bad]}
+    with pytest.raises(SpecRejected) as info:
+        fold_teacher_warm_start(runner, env, spec, output_dir=tmp_path / "out", context=context)
+    assert info.value.code == "WARM_START_TRANSFORMS_UNSUPPORTED"
+    assert info.value.target == "expert_rule_config.teacher_input_transforms[0]"
+    assert runner.current_learning_iteration == 7
+    assert _sha(path) == before
+
+
 def test_fold_teacher_warm_start_rejections(tmp_path: Path) -> None:
+    pytest.importorskip("mjlab")
     case = make_case()
     path, _ = _write_teacher_fold_checkpoint(tmp_path)
     before = _sha(path)
@@ -456,6 +555,41 @@ def test_fold_teacher_warm_start_rejections(tmp_path: Path) -> None:
             context={**_context(case), "resolved": {"hyperparameters": {"obs_normalization": True}}},
         )
     assert info.value.code == "WARM_START_NORMALIZATION_UNSUPPORTED"
+
+    bad_params_case = deepcopy(case)
+    for field in bad_params_case["teacher_contract"]["fields"]:
+        if field["name"] == "joint_pos":
+            field["params"]["joint_names"] = list(reversed(field["params"]["joint_names"]))
+    with pytest.raises(SpecRejected) as info:
+        fold_teacher_warm_start(
+            runner,
+            env,
+            spec(observation_contract=bad_params_case["teacher_contract"]),
+            output_dir=tmp_path / "out",
+            context=_context(bad_params_case),
+        )
+    assert info.value.code == "WARM_START_TEACHER_INCOMPATIBLE"
+    assert "incompatible params" in info.value.message
+
+    nan_path = tmp_path / "out" / "warm_start_teacher" / "nan.pt"
+    nan_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    payload["actor_state_dict"]["mlp.0.weight"][0, 0] = float("nan")
+    torch.save(payload, nan_path)
+    nan_before = _sha(nan_path)
+    actor_before = {key: value.clone() for key, value in runner.alg.actor.state_dict().items()}
+    with pytest.raises(SpecRejected) as info:
+        fold_teacher_warm_start(
+            runner,
+            env,
+            spec(checkpoint_path=str(nan_path), file_hash=nan_before),
+            output_dir=tmp_path / "out",
+            context=_context(case),
+        )
+    assert info.value.code == "WARM_START_TEACHER_INCOMPATIBLE"
+    assert "non-finite" in info.value.message
+    assert all(torch.equal(actor_before[key], runner.alg.actor.state_dict()[key]) for key in actor_before)
+    assert _sha(nan_path) == nan_before
 
     assert _sha(path) == before
     assert runner.current_learning_iteration == 7

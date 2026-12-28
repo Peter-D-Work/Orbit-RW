@@ -16,27 +16,38 @@ contract has normalization mode ``none``)::
            + sum_dropped W[:, c] * (0 - mean[c]) / d[c]
 
 ``src`` maps each student observation column to its teacher column using the
-ObservationMapping field alignment and each side's field layout. Teacher-only
-columns are folded into the bias at the constant zero value of their
-``uniform_vector`` command and dropped. Every later layer, bias and the
+ObservationMapping field alignment and each side's field layout. Mapped field
+pairs must share component_type, canonicalized params and joint_pos semantics.
+Teacher-only columns are folded into the bias at the constant zero value of
+their ``uniform_vector`` command and dropped. Every later layer, bias and the
 distribution parameters are copied directly when architectures match.
+
+Caveat: the folded student reproduces only the warm-start teacher's raw
+forward function, so it is exact only for states routed to that teacher expert;
+other experts' targets are not represented by the initialization. Transforms
+under ``teacher_input_transforms`` that target the warm-start expert are
+rejected unless they are a provably exact ``pre_norm`` ``zero`` on dropped
+constant-zero aux fields (already zero, so zeroing changes nothing).
 
 Structured rejection codes (no silent fallback):
 
-* ``WARM_START_TEACHER_INCOMPATIBLE`` - missing or incomplete mapping, missing
-  or disagreeing layouts/dimensions, incompatible architecture or state dict.
+* ``WARM_START_TEACHER_INCOMPATIBLE`` - missing or incomplete mapping, field
+  semantics/params mismatch, missing or disagreeing layouts/dimensions,
+  incompatible architecture, non-finite folded weights, or state dict mismatch.
 * ``WARM_START_AUX_NOT_CONSTANT`` - a teacher-only field is not a constant-zero
   ``uniform_vector`` command, so its contribution cannot be folded.
 * ``WARM_START_NORMALIZATION_UNSUPPORTED`` - student normalization is active,
   the teacher checkpoint carries an embedded ``obs_normalizer`` while the
-  artifact normalization mode is ``none``, or normalization ``eps`` is invalid.
+  artifact normalization mode is ``none``, normalization ``eps`` is invalid or
+  not honored by the current teacher loader, or stats dimensions disagree.
+* ``WARM_START_TRANSFORMS_UNSUPPORTED`` - a teacher_input_transform targets the
+  warm-start expert and is not an exact no-op on dropped aux fields.
 
 Module import never touches torch, mjlab, warp, or rsl_rl.
 """
 
 from __future__ import annotations
 
-import hashlib
 import math
 from pathlib import Path
 from typing import Any
@@ -46,6 +57,10 @@ from orbit_engine_mjlab.smoke_spec import SpecRejected, ensure_within_root
 from orbit_engine_mjlab.translate_checks import parse_uniform_vector_params
 
 WARM_START_FOLD_MODE = "teacher_fold"
+# ORW-71 hook: on this base the teacher loader applies (x - mean) / std and
+# ignores ``normalization.eps``. Flip to True and delegate to the shared
+# ``resolve_teacher_normalization`` when ORW-71's std+eps loader is merged.
+TEACHER_LOADER_HONORS_EPS = False
 
 
 def _field_names(contract: dict[str, Any]) -> list[str]:
@@ -54,6 +69,152 @@ def _field_names(contract: dict[str, Any]) -> list[str]:
         for field in (contract.get("fields") or [])
         if isinstance(field, dict)
     ]
+
+
+def _canonical_params(value: Any) -> Any:
+    """Canonical form for field params comparison (drop None, unify numeric types)."""
+    if isinstance(value, dict):
+        result: dict[str, Any] = {}
+        for key in sorted(value, key=str):
+            item = value[key]
+            if item is None:
+                continue
+            result[str(key)] = _canonical_params(item)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [_canonical_params(item) for item in value]
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, (int, float)):
+        try:
+            numeric = float(value)
+        except OverflowError:
+            return value
+        if math.isfinite(numeric) and numeric.is_integer():
+            return int(numeric)
+        return value
+    return value
+
+
+def _field_declarations(contract: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {
+        str(field.get("name") or ""): field
+        for field in (contract.get("fields") or [])
+        if isinstance(field, dict)
+    }
+
+
+def _joint_pos_semantics_for(contract: dict[str, Any], field_name: str) -> Any:
+    field = _field_declarations(contract).get(field_name)
+    if field is None or str(field.get("component_type") or "") != "joint_pos":
+        return None
+    stored = contract.get("joint_pos_semantics")
+    if isinstance(stored, dict) and field_name in stored:
+        return _canonical_params(stored[field_name])
+    params = field.get("params") or {}
+    raw_relative = params.get("relative_to") if isinstance(params, dict) else None
+    if raw_relative is None:
+        return {"mode": "absolute"}
+    return {"mode": "relative", "relative_to": str(raw_relative)}
+
+
+def _check_mapped_field_semantics(
+    *,
+    student_contract: dict[str, Any],
+    teacher_contract: dict[str, Any],
+    student_field: str,
+    teacher_field: str,
+    target: str,
+) -> None:
+    student_decl = _field_declarations(student_contract).get(student_field)
+    teacher_decl = _field_declarations(teacher_contract).get(teacher_field)
+    if student_decl is None or teacher_decl is None:
+        raise SpecRejected(
+            "WARM_START_TEACHER_INCOMPATIBLE",
+            f"field declaration missing for mapped pair teacher {teacher_field!r} -> student {student_field!r}",
+            target,
+        )
+    student_type = str(student_decl.get("component_type") or "")
+    teacher_type = str(teacher_decl.get("component_type") or "")
+    if student_type != teacher_type:
+        raise SpecRejected(
+            "WARM_START_TEACHER_INCOMPATIBLE",
+            (
+                f"mapped fields have different component_type: teacher {teacher_field!r} is "
+                f"{teacher_type!r} vs student {student_field!r} is {student_type!r}"
+            ),
+            target,
+        )
+    student_params = _canonical_params(student_decl.get("params") or {})
+    teacher_params = _canonical_params(teacher_decl.get("params") or {})
+    if student_params != teacher_params:
+        raise SpecRejected(
+            "WARM_START_TEACHER_INCOMPATIBLE",
+            (
+                f"mapped fields have incompatible params: teacher {teacher_field!r} "
+                f"{teacher_params!r} vs student {student_field!r} {student_params!r}"
+            ),
+            target,
+        )
+    if student_type == "joint_pos":
+        student_semantics = _joint_pos_semantics_for(student_contract, student_field)
+        teacher_semantics = _joint_pos_semantics_for(teacher_contract, teacher_field)
+        if student_semantics != teacher_semantics:
+            raise SpecRejected(
+                "WARM_START_TEACHER_INCOMPATIBLE",
+                (
+                    f"mapped joint_pos fields have incompatible semantics: teacher {teacher_field!r} "
+                    f"{teacher_semantics!r} vs student {student_field!r} {student_semantics!r}"
+                ),
+                target,
+            )
+
+
+def check_teacher_input_transforms(
+    expert_rule_config: dict[str, Any] | None,
+    *,
+    expert_ids: set[str],
+    dropped_field_names: set[str],
+) -> tuple[list[dict[str, Any]], str]:
+    """Reject transforms on the warm-start expert unless they are an exact no-op.
+
+    A ``pre_norm`` ``zero`` on dropped constant-zero aux fields is exact: those
+    raw inputs are already zero, so zeroing them changes nothing regardless of
+    any ``when`` condition. Returns (active_transforms, status).
+    """
+    if not isinstance(expert_rule_config, dict):
+        return [], "none"
+    transforms = expert_rule_config.get("teacher_input_transforms") or []
+    if not isinstance(transforms, list):
+        return [], "none"
+    active: list[dict[str, Any]] = []
+    for index, entry in enumerate(transforms):
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("expert_id") or "") not in expert_ids:
+            continue
+        active.append(dict(entry))
+        fields = entry.get("fields") or []
+        if (
+            str(entry.get("op") or "") == "zero"
+            and str(entry.get("stage") or "") == "pre_norm"
+            and isinstance(fields, list)
+            and bool(fields)
+            and all(isinstance(name, str) and name in dropped_field_names for name in fields)
+        ):
+            continue
+        raise SpecRejected(
+            "WARM_START_TRANSFORMS_UNSUPPORTED",
+            (
+                f"teacher_input_transforms[{index}] targets warm-start expert "
+                f"{entry.get('expert_id')!r} and cannot be folded into warm start weights; "
+                "only a pre_norm zero on dropped constant-zero aux fields is exact"
+            ),
+            f"expert_rule_config.teacher_input_transforms[{index}]",
+        )
+    if not active:
+        return [], "none"
+    return active, "equivalent_noop_pre_norm_zero_on_dropped_aux"
 
 
 def warm_start_normalization_eps(normalization: dict[str, Any] | None) -> float:
@@ -375,6 +536,13 @@ def plan_teacher_fold(
                 ),
                 entry_target,
             )
+        _check_mapped_field_semantics(
+            student_contract=student_contract,
+            teacher_contract=teacher_contract,
+            student_field=student_field,
+            teacher_field=teacher_field,
+            target=entry_target,
+        )
         teacher_to_student[teacher_field] = student_field
         student_to_teacher[student_field] = teacher_field
 
@@ -434,6 +602,15 @@ def plan_teacher_fold(
             "WARM_START_TEACHER_INCOMPATIBLE",
             "warm start teacher metadata is missing normalization",
             "warm_start_teacher.normalization",
+        )
+    if eps != 0.0 and not TEACHER_LOADER_HONORS_EPS:
+        raise SpecRejected(
+            "WARM_START_NORMALIZATION_UNSUPPORTED",
+            (
+                f"teacher normalization eps={eps} is not honored by the base teacher loader "
+                "(legacy /std); warm start cannot fold it consistently"
+            ),
+            "warm_start_teacher.normalization.eps",
         )
     stats = _resolve_teacher_normalization_stats(teacher_normalization)
     if stats is None:
@@ -630,43 +807,14 @@ def fold_actor_state(
             value = folded_bias.to(dtype=student_tensor.dtype, device=student_tensor.device)
         else:
             value = teacher_state[key].detach().to(dtype=student_tensor.dtype, device=student_tensor.device).clone()
+        if value.is_floating_point() and not bool(torch.isfinite(value).all().item()):
+            raise SpecRejected(
+                "WARM_START_TEACHER_INCOMPATIBLE",
+                f"folded teacher actor tensor {key!r} contains non-finite values",
+                "warm_start_teacher",
+            )
         folded[key] = value
     return folded, weight_key, bias_key
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _load_checkpoint_payload(path: Path) -> dict[str, Any]:
-    import torch
-
-    payload = torch.load(path, map_location="cpu", weights_only=False)
-    if not isinstance(payload, dict):
-        raise ValueError("checkpoint payload must be a mapping")
-    return payload
-
-
-def _reset_warm_start_progress(runner: Any, env: Any) -> None:
-    runner.current_learning_iteration = 0
-    unwrapped = getattr(env, "unwrapped", env)
-    if hasattr(unwrapped, "common_step_counter"):
-        unwrapped.common_step_counter = 0
-
-
-def _state_mismatch(source: dict[str, Any], target: dict[str, Any]) -> str | None:
-    missing = sorted(set(target) - set(source))
-    unexpected = sorted(set(source) - set(target))
-    if missing or unexpected:
-        return f"missing keys {missing}, unexpected keys {unexpected}"
-    for key, tensor in target.items():
-        if tuple(source[key].shape) != tuple(tensor.shape):
-            return f"shape mismatch at {key}: teacher {tuple(source[key].shape)} vs student {tuple(tensor.shape)}"
-    return None
 
 
 def _resolve_teacher_metadata(spec: dict[str, Any], teachers: list[Any]) -> dict[str, Any]:
@@ -710,6 +858,14 @@ def fold_teacher_warm_start(
     context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Fold a frozen teacher actor into the student actor (ORW-67)."""
+    # Lazy imports keep this module importable without torch/mjlab.
+    from orbit_engine_mjlab.distillation import _state_mismatch
+    from orbit_engine_mjlab.ppo import (
+        _load_checkpoint_payload,
+        _reset_warm_start_progress,
+        _sha256_file,
+    )
+
     context = dict(context or {})
     path = ensure_within_root(
         Path(str(spec.get("checkpoint_path") or "")),
@@ -764,7 +920,10 @@ def fold_teacher_warm_start(
     artifact_id = str(artifact_contract.get("contract_id") or "")
     if artifact_id:
         for contract in contracts:
-            if str(contract.get("contract_id") or "") == artifact_id:
+            if (
+                str(contract.get("role") or "") == "teacher"
+                and str(contract.get("contract_id") or "") == artifact_id
+            ):
                 teacher_contract = contract
                 break
     if teacher_contract is None:
@@ -865,6 +1024,32 @@ def fold_teacher_warm_start(
         student_obs_normalization=student_obs_normalization,
     )
 
+    selected_teachers = [
+        dict(item) for item in (context.get("teachers") or []) if isinstance(item, dict)
+    ]
+    artifact_id = str(spec.get("policy_artifact_id") or "")
+    warm_start_expert_id: str | None = None
+    for item in selected_teachers:
+        if artifact_id and str(item.get("policy_artifact_id") or "") == artifact_id:
+            candidate_expert = str(item.get("expert_id") or "")
+            if candidate_expert:
+                warm_start_expert_id = candidate_expert
+            break
+    candidate_expert_ids = {
+        value
+        for value in (
+            warm_start_expert_id,
+            str(teacher_contract.get("policy_id") or ""),
+            str(meta.get("expert_id") or ""),
+        )
+        if value
+    }
+    active_transforms, transform_status = check_teacher_input_transforms(
+        context.get("expert_rule_config"),
+        expert_ids=candidate_expert_ids,
+        dropped_field_names={str(item["field"]) for item in plan["dropped_fields"]},
+    )
+
     fold_state = {
         key: value
         for key, value in actor_state.items()
@@ -896,7 +1081,13 @@ def fold_teacher_warm_start(
     if hash_after != hash_before:
         raise RuntimeError("warm start teacher weights changed during teacher fold")
 
-    return {
+    warnings: list[str] = []
+    if warm_start_expert_id is None:
+        warnings.append(
+            "warm start teacher artifact is not among the selected teachers; the fold is exact "
+            "only for states routed to the warm-start teacher expert"
+        )
+    report: dict[str, Any] = {
         "mode": WARM_START_FOLD_MODE,
         "policy_artifact_id": spec.get("policy_artifact_id"),
         "version": spec.get("version"),
@@ -905,6 +1096,7 @@ def fold_teacher_warm_start(
         "file_hash_before": hash_before,
         "actor_loaded": True,
         "critic_loaded": critic_loaded,
+        "warm_start_teacher_selected": warm_start_expert_id is not None,
         "teacher_observation_contract_id": plan["teacher_contract_id"],
         "student_observation_contract_id": plan["student_contract_id"],
         "observation_mapping_id": plan["mapping_id"],
@@ -915,6 +1107,8 @@ def fold_teacher_warm_start(
         "copied_teacher_columns": plan["copied_teacher_columns"],
         "dropped_teacher_columns": plan["dropped_teacher_columns"],
         "dropped_fields": plan["dropped_fields"],
+        "active_teacher_input_transforms": active_transforms,
+        "warnings": warnings,
         "teacher_internal_normalizer_dropped": bool(
             has_internal_normalizer and plan["normalization_mode"] == "independent"
         ),
@@ -933,5 +1127,14 @@ def fold_teacher_warm_start(
             ),
             "aux_constant_value": 0.0,
             "later_layers": "copied_directly",
+            "teacher_input_transforms_status": transform_status,
+            "active_teacher_input_transforms": active_transforms,
+            "exactness_scope": (
+                "exact for states routed to the warm-start teacher expert only; "
+                "other experts' targets are not represented"
+            ),
         },
     }
+    if warm_start_expert_id is not None:
+        report["warm_start_expert_id"] = warm_start_expert_id
+    return report

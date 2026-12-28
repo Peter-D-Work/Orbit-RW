@@ -13,7 +13,9 @@ from orbit_engine_mjlab.distillation_config import (
     validate_distillation_config,
 )
 from orbit_engine_mjlab.smoke_spec import SpecRejected, load_smoke_spec
+from orbit_engine_mjlab import warm_start as warm_start_module
 from orbit_engine_mjlab.warm_start import (
+    check_teacher_input_transforms,
     plan_teacher_fold,
     warm_start_normalization_eps,
 )
@@ -263,7 +265,9 @@ def test_plan_is_identical_whichever_contract_is_the_mapping_source() -> None:
     "eps, expected",
     [(None, 0.0), ("absent", 0.0), (0, 0.0), (1e-3, 1e-3)],
 )
-def test_eps_hook_defaults_to_legacy_and_none_earns_support(eps: Any, expected: float) -> None:
+def test_eps_hook_defaults_to_legacy_and_requires_honoring_loader(
+    monkeypatch: pytest.MonkeyPatch, eps: Any, expected: float
+) -> None:
     normalization = {"mode": "independent", "mean": [0.0], "std": [1.0]}
     if eps != "absent":
         normalization["eps"] = eps
@@ -272,9 +276,24 @@ def test_eps_hook_defaults_to_legacy_and_none_earns_support(eps: Any, expected: 
     teacher_normalization = dict(case["teacher_normalization"])
     if eps != "absent":
         teacher_normalization["eps"] = eps
+    if expected != 0.0:
+        # Base loader ignores eps: folding it would be inconsistent.
+        with pytest.raises(SpecRejected) as info:
+            plan_teacher_fold(**plan_kwargs(case, teacher_normalization=teacher_normalization))
+        assert info.value.code == "WARM_START_NORMALIZATION_UNSUPPORTED"
+        assert info.value.target == "warm_start_teacher.normalization.eps"
+        monkeypatch.setattr(warm_start_module, "TEACHER_LOADER_HONORS_EPS", True)
     plan = plan_teacher_fold(**plan_kwargs(case, teacher_normalization=teacher_normalization))
     assert plan["eps"] == expected
     assert plan["denominator"] == [float(std) + expected for std in teacher_normalization["std"]]
+
+
+def test_nonzero_eps_rejected_on_base_loader_even_with_mode_none() -> None:
+    case = make_case(teacher_normalization={"mode": "none", "mean": [], "std": [], "count": 0, "eps": 0.01})
+    with pytest.raises(SpecRejected) as info:
+        plan_teacher_fold(**plan_kwargs(case))
+    assert info.value.code == "WARM_START_NORMALIZATION_UNSUPPORTED"
+    assert info.value.target == "warm_start_teacher.normalization.eps"
 
 
 @pytest.mark.parametrize("bad_eps", [-0.1, float("nan"), float("inf"), True, "0.1"])
@@ -355,6 +374,140 @@ def test_rejects_field_width_mismatch_and_bad_mapping_shape() -> None:
     with pytest.raises(SpecRejected) as info:
         plan_teacher_fold(**plan_kwargs(make_case(observation_mapping=wrong_contracts)))
     assert info.value.code == "WARM_START_TEACHER_INCOMPATIBLE"
+
+
+def test_rejects_mismatched_field_component_type_and_params() -> None:
+    case = make_case()
+    wrong_type = deepcopy(case)
+    for field in wrong_type["teacher_contract"]["fields"]:
+        if field["name"] == "joint_pos":
+            field["component_type"] = "joint_vel"
+    with pytest.raises(SpecRejected) as info:
+        plan_teacher_fold(**plan_kwargs(wrong_type))
+    assert info.value.code == "WARM_START_TEACHER_INCOMPATIBLE"
+    assert "component_type" in info.value.message
+
+    # Different joint order changes physical meaning even with equal width.
+    swapped = deepcopy(case)
+    for field in swapped["teacher_contract"]["fields"]:
+        if field["name"] == "joint_pos":
+            field["params"]["joint_names"] = list(reversed(field["params"]["joint_names"]))
+    with pytest.raises(SpecRejected) as info:
+        plan_teacher_fold(**plan_kwargs(swapped))
+    assert info.value.code == "WARM_START_TEACHER_INCOMPATIBLE"
+    assert "incompatible params" in info.value.message
+
+    # Different body_name or scale on a single-body sensor changes meaning.
+    for key, value in (("body_name", "other_body"), ("scale", 2.0)):
+        changed = deepcopy(case)
+        for field in changed["teacher_contract"]["fields"]:
+            if field["name"] == "base_ang_vel":
+                field["params"][key] = value
+        with pytest.raises(SpecRejected) as info:
+            plan_teacher_fold(**plan_kwargs(changed))
+        assert info.value.code == "WARM_START_TEACHER_INCOMPATIBLE"
+        assert "incompatible params" in info.value.message
+
+    # Canonicalization: int vs float and dropped None params are equal.
+    equivalent = deepcopy(case)
+    for side in ("student_contract", "teacher_contract"):
+        for field in equivalent[side]["fields"]:
+            if field["name"] == "joint_pos":
+                field["params"]["scale"] = 1 if side == "teacher_contract" else 1.0
+                if side == "teacher_contract":
+                    field["params"]["unused"] = None
+    plan_teacher_fold(**plan_kwargs(equivalent))
+
+
+def test_rejects_mismatched_joint_pos_semantics() -> None:
+    case = make_case(student_fields=SHARED_FIELDS, teacher_fields=SHARED_FIELDS + AUX_FIELDS)
+    relative_entry = {
+        "mode": "relative",
+        "relative_to": "default",
+        "joint_names": [f"joint_{i}" for i in range(14)],
+        "home": {f"joint_{i}": 0.0 for i in range(14)},
+    }
+    both = deepcopy(case)
+    for side in ("student_contract", "teacher_contract"):
+        for field in both[side]["fields"]:
+            if field["name"] == "joint_pos":
+                field["params"]["relative_to"] = "default"
+    both["student_contract"]["joint_pos_semantics"] = {"joint_pos": deepcopy(relative_entry)}
+    both["teacher_contract"]["joint_pos_semantics"] = {"joint_pos": deepcopy(relative_entry)}
+    plan_teacher_fold(**plan_kwargs(both))
+
+    mismatched = deepcopy(both)
+    mismatched["teacher_contract"]["joint_pos_semantics"]["joint_pos"]["home"]["joint_0"] = 0.5
+    with pytest.raises(SpecRejected) as info:
+        plan_teacher_fold(**plan_kwargs(mismatched))
+    assert info.value.code == "WARM_START_TEACHER_INCOMPATIBLE"
+    assert "semantics" in info.value.message
+
+    absolute_vs_relative = deepcopy(both)
+    absolute_vs_relative["teacher_contract"].pop("joint_pos_semantics")
+    with pytest.raises(SpecRejected) as info:
+        plan_teacher_fold(**plan_kwargs(absolute_vs_relative))
+    assert info.value.code == "WARM_START_TEACHER_INCOMPATIBLE"
+    assert "semantics" in info.value.message
+
+
+def test_teacher_input_transforms_on_warm_start_expert() -> None:
+    dropped = {"aux_cmd_a", "aux_cmd_b"}
+    aux_zero = {
+        "expert_id": "walk_teacher",
+        "when": {"type": "threshold", "field": "q", "op": "gt", "value": 0.5},
+        "fields": ["aux_cmd_a"],
+        "op": "zero",
+        "stage": "pre_norm",
+    }
+    active, status = check_teacher_input_transforms(
+        {"teacher_input_transforms": [aux_zero]},
+        expert_ids={"walk_teacher"},
+        dropped_field_names=dropped,
+    )
+    assert active == [aux_zero]
+    assert status == "equivalent_noop_pre_norm_zero_on_dropped_aux"
+    assert check_teacher_input_transforms(
+        {"teacher_input_transforms": [aux_zero]},
+        expert_ids={"recovery_teacher"},
+        dropped_field_names=dropped,
+    ) == ([], "none")
+    assert check_teacher_input_transforms(None, expert_ids={"walk_teacher"}, dropped_field_names=dropped) == (
+        [],
+        "none",
+    )
+
+    for bad in (
+        {**aux_zero, "fields": ["joint_pos"]},
+        {**aux_zero, "fields": ["aux_cmd_a", "joint_pos"]},
+        {**aux_zero, "stage": "post_norm"},
+        {**aux_zero, "op": "constant", "value": 0.0},
+        {**aux_zero, "fields": []},
+    ):
+        with pytest.raises(SpecRejected) as info:
+            check_teacher_input_transforms(
+                {"teacher_input_transforms": [bad]},
+                expert_ids={"walk_teacher"},
+                dropped_field_names=dropped,
+            )
+        assert info.value.code == "WARM_START_TRANSFORMS_UNSUPPORTED"
+        assert info.value.target == "expert_rule_config.teacher_input_transforms[0]"
+
+
+def test_rejects_teacher_smaller_than_student() -> None:
+    case = make_case()
+    shrunk = deepcopy(case)
+    # Drop fields from the teacher side so its layout is smaller than the student's.
+    shrunk["teacher_layout"] = list(case["teacher_layout"])[:5]
+    dropped_names = {name for name, _ in case["teacher_layout"][5:]}
+    shrunk["teacher_contract"]["fields"] = [
+        field for field in shrunk["teacher_contract"]["fields"] if field["name"] not in dropped_names
+    ]
+    # Keep mapping targeting student fields only; teacher layout is smaller than student.
+    with pytest.raises(SpecRejected) as info:
+        plan_teacher_fold(**plan_kwargs(shrunk))
+    assert info.value.code == "WARM_START_TEACHER_INCOMPATIBLE"
+    assert "smaller than student" in info.value.message
 
 
 def test_rejects_non_constant_zero_aux_fields() -> None:

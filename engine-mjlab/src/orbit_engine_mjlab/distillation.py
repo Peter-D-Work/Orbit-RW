@@ -811,6 +811,7 @@ def run_distillation(
                     "teacher_student_mappings": teacher_student_mappings or [],
                     "teachers": teachers or [],
                     "resolved": resolved,
+                    "expert_rule_config": expert_rule_config,
                 },
             )
         except Exception:
