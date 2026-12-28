@@ -156,7 +156,7 @@ def test_check_algorithm_profile_accepts_default_and_partial_and_rejects_unknown
         is None
     )
 
-    for bad_key in ("gamma", "lam", "entropy_coef", "hidden_dims", "lr"):
+    for bad_key in ("num_mini_batches", "hidden_dims", "lr", "warm_start"):
         rej = check_algorithm_profile(
             {
                 "id": "ppo_bad",
@@ -189,7 +189,7 @@ def test_unknown_profile_key_rejected_before_engine_launch(client, monkeypatch, 
             "learning_rate": 3e-4,
             "num_steps_per_env": 24,
             "clip_param": 0.2,
-            "gamma": 0.95,
+            "num_mini_batches": 4,
         },
     )
     ids = _seed_experiment(client, algorithm_profile=bad_profile)
@@ -221,14 +221,14 @@ def test_unknown_profile_key_rejected_before_engine_launch(client, monkeypatch, 
     run = resp.json()
     assert run["status"] == "failed"
     assert run["spec_snapshot"]["error"]["code"] == "UNSUPPORTED_BY_ENGINE"
-    assert run["spec_snapshot"]["error"]["target"] == "algorithm.hyperparameters.gamma"
+    assert run["spec_snapshot"]["error"]["target"] == "algorithm.hyperparameters.num_mini_batches"
     assert started == [], "engine subprocess must never start when profile has unknown keys"
 
     result_path = Path(run["spec_snapshot"]["output_dir"]) / "result.json"
     assert result_path.is_file()
     disk = json.loads(result_path.read_text(encoding="utf-8"))
     assert disk["error"]["code"] == "UNSUPPORTED_BY_ENGINE"
-    assert disk["error"]["target"] == "algorithm.hyperparameters.gamma"
+    assert disk["error"]["target"] == "algorithm.hyperparameters.num_mini_batches"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="process control tests need Linux")
@@ -242,6 +242,16 @@ def test_smoke_and_train_write_algorithm_profile_and_save_interval_into_smoke_sp
             "learning_rate": 1.5e-4,
             "num_steps_per_env": 32,
             "clip_param": 0.15,
+            "num_learning_epochs": 4,
+            "entropy_coef": 0.02,
+            "gamma": 0.97,
+            "lam": 0.9,
+            "value_loss_coef": 0.5,
+            "use_clipped_value_loss": False,
+            "max_grad_norm": 0.5,
+            "desired_kl": 0.02,
+            "schedule": "fixed",
+            "init_std": 0.25,
         },
     )
     ids = _seed_experiment(
@@ -317,6 +327,16 @@ out.mkdir(parents=True, exist_ok=True)
                 "learning_rate": 1.5e-4,
                 "num_steps_per_env": 32,
                 "clip_param": 0.15,
+                "num_learning_epochs": 4,
+                "entropy_coef": 0.02,
+                "gamma": 0.97,
+                "lam": 0.9,
+                "value_loss_coef": 0.5,
+                "use_clipped_value_loss": False,
+                "max_grad_norm": 0.5,
+                "desired_kl": 0.02,
+                "schedule": "fixed",
+                "init_std": 0.25,
             },
         }
 
@@ -355,7 +375,7 @@ def test_approve_run_rejects_unknown_algorithm_key_and_writes_spec_on_valid_prof
         mutated["algorithm"] = {
             "id": "ppo_default",
             "algorithm": "rsl_rl_ppo",
-            "hyperparameters": {"learning_rate": 3e-4, "entropy_coef": 0.05},
+            "hyperparameters": {"learning_rate": 3e-4, "num_mini_batches": 4},
         }
         Repository(session, ExperimentRun).update(pending_run["id"], spec_snapshot=mutated)
 
@@ -375,7 +395,7 @@ def test_approve_run_rejects_unknown_algorithm_key_and_writes_spec_on_valid_prof
     body = approved.json()
     assert body["status"] == "failed"
     assert body["spec_snapshot"]["error"]["code"] == "UNSUPPORTED_BY_ENGINE"
-    assert body["spec_snapshot"]["error"]["target"] == "algorithm.hyperparameters.entropy_coef"
+    assert body["spec_snapshot"]["error"]["target"] == "algorithm.hyperparameters.num_mini_batches"
     assert started == []
 
     # Now create another pending run with valid profile and verify approve_run writes algorithm + save_interval.

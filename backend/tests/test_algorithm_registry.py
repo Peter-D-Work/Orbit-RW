@@ -31,6 +31,20 @@ def test_registry_lists_ppo_and_distillation() -> None:
     assert ppo["implemented"] is True
     assert distill["implemented"] is True
     assert "learning_rate" in ppo["hyperparameter_keys"]
+    for key in (
+        "num_learning_epochs",
+        "entropy_coef",
+        "gamma",
+        "lam",
+        "value_loss_coef",
+        "use_clipped_value_loss",
+        "max_grad_norm",
+        "desired_kl",
+        "schedule",
+        "init_std",
+    ):
+        assert key in ppo["hyperparameter_keys"]
+        assert key not in distill["hyperparameter_keys"]
     assert "distill_coef" in distill["hyperparameter_keys"]
     assert "teacher" in distill["observation_roles"]
 
