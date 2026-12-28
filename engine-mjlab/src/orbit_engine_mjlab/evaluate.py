@@ -57,6 +57,11 @@ def _load_eval_as_smoke(spec_path: Path) -> tuple[SmokeSpec, dict[str, Any]]:
         raise SpecRejected("PATH_ESCAPE", "spec root must be a JSON object", "spec")
     # Reuse smoke loader by injecting required training fields.
     adapted = dict(raw)
+    raw_algorithm = raw.get("algorithm")
+    if isinstance(raw_algorithm, dict):
+        from orbit_engine_mjlab.distillation_config import inference_algorithm_profile
+
+        adapted["algorithm"] = inference_algorithm_profile(raw_algorithm)
     adapted.setdefault("num_envs", 1)
     adapted.setdefault("max_iterations", 1)
     adapted["num_envs"] = 1

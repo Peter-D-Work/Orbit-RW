@@ -29,6 +29,7 @@ from orbit_backend.evaluation.errors import (
 )
 from orbit_backend.tasks.joint_pos import JointPosSemanticsMissing, contract_joint_pos_semantics
 from orbit_backend.tasks.observations import observation_group_name, policy_input_contract
+from orbit_backend.training.algorithms import inference_algorithm_profile
 from orbit_backend.training.service import task_revision_snapshot
 
 CONTRACT_KEYS = (
@@ -180,7 +181,12 @@ def resolve_checkpoint_target(session: Session, checkpoint_id: str) -> dict[str,
     task = Repository(session, TaskRevision).get(spec.task_revision_id)
     if task is None:
         raise EvaluationConfigError("task revision missing")
-    algorithm = run.spec_snapshot.get("algorithm")
+    raw_algorithm = run.spec_snapshot.get("algorithm")
+    algorithm = (
+        inference_algorithm_profile(raw_algorithm)
+        if isinstance(raw_algorithm, dict)
+        else None
+    )
     try:
         contract = policy_input_contract(task, policy_id="student")
     except ValueError as exc:
@@ -229,9 +235,12 @@ def resolve_policy_artifact_target(session: Session, artifact_id: str) -> dict[s
         spec = bundle["spec"]
         run = bundle["run"]
         task_revision_id = spec.task_revision_id
-        algorithm = run.spec_snapshot.get("algorithm")
-        if not isinstance(algorithm, dict) or not algorithm:
-            algorithm = None
+        raw_algorithm = run.spec_snapshot.get("algorithm")
+        algorithm = (
+            inference_algorithm_profile(raw_algorithm)
+            if isinstance(raw_algorithm, dict) and raw_algorithm
+            else None
+        )
         task = Repository(session, TaskRevision).get(spec.task_revision_id)
         if task is not None:
             task_snapshot = task_revision_snapshot(task)
@@ -309,7 +318,7 @@ def check_protocol_snapshots(
                 "Observation Contract mismatch: policy artifact normalization does not match the protocol task contract"
             )
 
-    algorithm = target.get("algorithm")
+    algorithm = inference_algorithm_profile(target.get("algorithm"))
     if not isinstance(algorithm, dict) or not algorithm:
         raise EvaluationSnapshotMismatch(
             "Algorithm Snapshot mismatch: frozen algorithm snapshot is missing"
