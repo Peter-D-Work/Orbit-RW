@@ -24,6 +24,7 @@ from pydantic import (
 )
 
 from orbit_backend.domain import DomainModel
+from orbit_backend.tasks.dr_params import SUPPLY_FIELDS, check_supply_fields
 
 MAX_BOX_OBSTACLES = 8
 MAX_ACTUATOR_DELAY_STEPS = 16
@@ -414,6 +415,9 @@ _OPTIONAL_ACTUATOR_MODEL_FIELDS: tuple[str, ...] = (
     "load_friction_external_quad",
     "delay_physics_steps",
     "delay_physics_steps_range",
+    "supply_voltage_range",
+    "voltage_sag_gain_range",
+    "voltage_floor",
 )
 
 
@@ -432,6 +436,10 @@ class SceneActuatorModel(DomainModel):
     - ``nominal_voltage``, ``operating_voltage``: V (> 0)
     - ``voltage_sag_resistance``: Ohm (>= 0)
     - ``torque_constant``: N*m/A (> 0)
+    - ``supply_voltage_range``: [low, high] V sampled per env once at startup
+    - ``voltage_sag_gain_range``: [low, high] V/(N*m) sampled per env once at startup; the supply
+      sags by gain times the summed absolute motor torque of all joints of this model
+    - ``voltage_floor``: V (> 0), lower bound of the sagged voltage
     - ``delay_steps``, ``delay_steps_range``: control steps (integer in [0, 16])
     - ``delay_physics_steps``, ``delay_physics_steps_range``: physics substeps
       (integer in [0, 64]); sub-control-step delay that resamples every physics step.
@@ -495,6 +503,9 @@ class SceneActuatorModel(DomainModel):
     load_friction_external_quad: float | None = None
     delay_physics_steps: int | None = None
     delay_physics_steps_range: list[int] | None = None
+    supply_voltage_range: list[float] | None = None
+    voltage_sag_gain_range: list[float] | None = None
+    voltage_floor: float | None = None
 
     @field_validator("friction_shape", mode="before")
     @classmethod
@@ -770,6 +781,13 @@ class SceneActuatorModel(DomainModel):
                     f"delay_physics_steps ({self.delay_physics_steps}) must fall within "
                     f"delay_physics_steps_range [{lo}, {hi}]"
                 )
+
+        problem = check_supply_fields(
+            {key: getattr(self, key) for key in (*SUPPLY_FIELDS, "kind", "voltage_sag_resistance", "calibration")},
+            model_count=1,  # the scene-wide model count is checked by TaskScene
+        )
+        if problem is not None:
+            raise ValueError(problem[1])
 
         cal = self.calibration or {}
 
@@ -1302,6 +1320,10 @@ class TaskScene(DomainModel):
         names = [item.name for item in value]
         if len(names) != len(set(names)):
             raise ValueError("actuator_models names must be unique")
+        for item in value:
+            problem = check_supply_fields(item.model_dump(), model_count=len(value))
+            if problem is not None:
+                raise ValueError(problem[1])
         return value
 
     @model_serializer(mode="wrap")

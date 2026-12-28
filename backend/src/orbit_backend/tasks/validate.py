@@ -34,6 +34,13 @@ from orbit_backend.tasks.scene import (
     check_scene_collision_geoms,
 )
 from orbit_backend.tasks.gait_params import GAIT_PARAMS, check_gait_component
+from orbit_backend.tasks.dr_params import (
+    DR_EVENT_PARAMS,
+    check_dr_component,
+    check_dr_conflicts,
+    check_friction_flags,
+    check_pose_range,
+)
 from orbit_backend.tasks.pose_params import POSE_REWARD_PARAMS, check_pose_component
 from orbit_backend.tasks.recovery_params import (
     RECOVERY_COMPONENT_TYPES,
@@ -143,6 +150,17 @@ def validate_task_against_model(
     _validate_scene_actuator_models(task, catalog=catalog, diagnostics=diagnostics)
     _validate_scene_collision_geoms(task, model_structure, diagnostics=diagnostics)
     _validate_recovery_event_graph(task, diagnostics=diagnostics)
+    conflict = check_dr_conflicts(
+        _event_items(task),
+        [item.model_dump() for item in task.randomization],
+        task.scene if isinstance(task.scene, dict) else task.scene.model_dump(),
+    )
+    if conflict is not None:
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR", code="invalid_randomization", message=conflict[1], target=conflict[0]
+            )
+        )
 
     from orbit_backend.tasks.observations import student_observation_fields
 
@@ -223,6 +241,17 @@ def validate_task_against_model(
             if resolved.component_type in GAIT_PARAMS or resolved.component_type in POSE_REWARD_PARAMS:
                 _validate_gait_component(
                     task,
+                    resolved.component_type,
+                    dict(component.params),
+                    target=target,
+                    diagnostics=diagnostics,
+                )
+
+            if resolved.component_type in DR_EVENT_PARAMS or resolved.component_type in {
+                "reset_root_state",
+                "actuator_dynamics_randomize",
+            }:
+                _validate_dr_component(
                     resolved.component_type,
                     dict(component.params),
                     target=target,
@@ -962,6 +991,33 @@ def _validate_gait_component(
         where = f"{target}.params.{where}" if where else f"{target}.params"
     diagnostics.append(
         ValidationItem(level="ERROR", code="invalid_gait_component", message=message, target=where)
+    )
+
+
+def _validate_dr_component(
+    component_type: str,
+    params: dict[str, Any],
+    *,
+    target: str,
+    diagnostics: list[ValidationItem],
+) -> None:
+    """ORW-83 rules (tasks/dr_params.py); entity names are checked through ref_params."""
+    if component_type == "reset_root_state":
+        problem = check_pose_range(params.get("pose_range"))
+    elif component_type == "actuator_dynamics_randomize":
+        problem = check_friction_flags(params)
+    else:
+        problem = check_dr_component(component_type, params)
+    if problem is None:
+        return
+    where, message = problem
+    diagnostics.append(
+        ValidationItem(
+            level="ERROR",
+            code="invalid_randomization",
+            message=message,
+            target=f"{target}.params.{where}" if where else f"{target}.params",
+        )
     )
 
 

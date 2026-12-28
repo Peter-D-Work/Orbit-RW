@@ -142,7 +142,7 @@ def test_registry_declares_all_components_with_stable_sections() -> None:
         component = get_component(ctype)
         assert component is not None, ctype
         assert component.section == _SECTION[ctype]
-    assert len(BUILTIN_COMPONENTS) == 63
+    assert len(BUILTIN_COMPONENTS) == 68
     for reward in ("orientation_progress", "height_progress", "upward_velocity", "state_condition_penalty"):
         assert get_component(reward).ref_params == {"body_name": "body"}  # type: ignore[union-attr]
     assert get_component("recovery_success_bonus").params_schema["mode"].default == "once"  # type: ignore[union-attr]

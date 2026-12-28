@@ -78,6 +78,7 @@ MODE_KEYS: frozenset[str] = frozenset(
         "root_ang_vel_range",
         "joint_position_offset",
         "joint_position_noise",
+        "joint_position_noise_std",
     }
 )
 CURRICULUM_PARAMETERS: dict[str, str] = {
@@ -375,12 +376,27 @@ def _check_mode(mode: Any, index: int) -> list[ParamIssue]:
                 f"{base}.joint_position_noise",
             )
         )
+    if mode.get("joint_position_noise_std") is not None and not _num_in(
+        mode["joint_position_noise_std"], 0.0, MAX_ABS_JOINT_OFFSET
+    ):
+        out.append(
+            _issue(
+                "param_out_of_range",
+                f"joint_position_noise_std must be a finite number within [0, {MAX_ABS_JOINT_OFFSET}]",
+                f"{base}.joint_position_noise_std",
+            )
+        )
     return out
 
 
 def check_reset_pose_mixture(params: dict[str, Any]) -> list[ParamIssue]:
-    out = _check_unknown_params(params, ("body_name", "modes"))
+    out = _check_unknown_params(params, ("body_name", "modes", "clamp_joint_positions"))
     out += _check_body_name(params)
+    clamp = params.get("clamp_joint_positions")
+    if clamp is not None and not isinstance(clamp, bool):
+        out.append(
+            _issue("param_type_mismatch", "clamp_joint_positions must be a boolean", "clamp_joint_positions")
+        )
     modes = params.get("modes")
     if modes is None:
         out.append(_issue("missing_param", "reset_pose_mixture requires modes", "modes"))

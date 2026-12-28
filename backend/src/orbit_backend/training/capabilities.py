@@ -17,6 +17,14 @@ from pydantic import ValidationError
 from orbit_backend.envdiag.service import resolve_engine_root
 from orbit_backend.tasks.finite import describe_problem, first_non_finite, safe_float
 from orbit_backend.tasks.gait_params import GAIT_PARAMS, check_gait_component
+from orbit_backend.tasks.dr_params import (
+    DR_EVENT_PARAMS,
+    check_dr_component,
+    check_dr_conflicts,
+    check_friction_flags,
+    check_pose_range,
+    check_supply_fields,
+)
 from orbit_backend.tasks.pose_params import POSE_REWARD_PARAMS, check_pose_component
 from orbit_backend.tasks.recovery_params import (
     RECOVERY_COMPONENT_TYPES,
@@ -415,6 +423,13 @@ def _check_joint_pos_params(
     task_snapshot: dict[str, Any],
     model_structure: dict[str, Any] | None = None,
 ) -> CapabilityRejection | None:
+    biased = params.get("biased") if isinstance(params, dict) else None
+    if biased is not None and not isinstance(biased, bool):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message="joint_pos.biased must be a boolean",
+            target="joint_pos.biased",
+        )
     try:
         relative_to = parse_joint_pos_relative_to(params, field_prefix="joint_pos")
         if relative_to == "default":
@@ -549,6 +564,10 @@ def check_task_capabilities(
                     return rej
             if ctype in GAIT_PARAMS or ctype in POSE_REWARD_PARAMS:
                 rej = _check_gait_item(ctype, params, task_snapshot=task_snapshot)
+                if rej is not None:
+                    return rej
+            if ctype in DR_EVENT_PARAMS or ctype == "reset_root_state":
+                rej = _check_dr_item(ctype, params)
                 if rej is not None:
                     return rej
             if ctype in RECOVERY_COMPONENT_TYPES:
@@ -776,6 +795,16 @@ def check_task_capabilities(
                     message=f"{ctype}: " + describe_problem(non_finite[0], non_finite[1]),
                     target=f"{ctype}.{non_finite[0]}",
                 )
+
+    conflict = check_dr_conflicts(
+        _snapshot_events(task_snapshot),
+        [item for item in task_snapshot.get("randomization") or [] if isinstance(item, dict)],
+        task_snapshot.get("scene"),
+    )
+    if conflict is not None:
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE", message=conflict[1], target=conflict[0]
+        )
 
     rej = _check_recovery_event_graph(task_snapshot)
     if rej is not None:
@@ -1111,6 +1140,23 @@ def _check_gait_item(
     )
 
 
+def _check_dr_item(ctype: str, params: Any) -> CapabilityRejection | None:
+    """ORW-83 rules, shared with the engine through ``tasks.dr_params``."""
+    params = {} if params is None else params
+    if ctype == "reset_root_state":
+        problem = check_pose_range(params.get("pose_range")) if isinstance(params, dict) else None
+    else:
+        problem = check_dr_component(ctype, params)
+    if problem is None:
+        return None
+    where, message = problem
+    return CapabilityRejection(
+        code="UNSUPPORTED_BY_ENGINE",
+        message=f"{ctype}: {message}",
+        target=f"{ctype}.{where}" if where else ctype,
+    )
+
+
 def _check_recovery_item(
     ctype: str,
     params: Any,
@@ -1242,6 +1288,15 @@ def _check_scene_actuator_models(
             )
         seen_names.add(model.name)
         parsed_models.append(model)
+
+    for idx, model in enumerate(parsed_models):
+        problem = check_supply_fields(model.model_dump(), model_count=len(parsed_models))
+        if problem is not None:
+            return CapabilityRejection(
+                code="UNSUPPORTED_BY_ENGINE",
+                message=f"scene.actuator_models[{idx}]: {problem[1]}",
+                target=f"scene.actuator_models[{idx}].{problem[0]}",
+            )
 
     controlled_joints: list[str] = []
     if isinstance(role_binding, dict):
@@ -1446,6 +1501,14 @@ def _check_actuator_dynamics_randomize_params(
                     ),
                     target="actuator_dynamics_randomize.half_gap_range",
                 )
+
+    problem = check_friction_flags(params)
+    if problem is not None:
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message=f"actuator_dynamics_randomize: {problem[1]}",
+            target=f"actuator_dynamics_randomize.{problem[0]}",
+        )
 
     dr_keys = (
         "kp_scale_range",

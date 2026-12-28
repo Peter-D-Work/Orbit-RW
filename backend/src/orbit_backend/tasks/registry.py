@@ -178,6 +178,11 @@ def _build_registry() -> dict[str, BuiltinComponent]:
                         "unset returns absolute q"
                     ),
                 ),
+                "biased": _p(
+                    "bool",
+                    default=False,
+                    description="Add the per-joint encoder bias set by encoder_bias_randomize",
+                ),
             },
             ref_params={"joint_names": "joint"},
             dim_mode="refs",
@@ -751,6 +756,13 @@ def _build_registry() -> dict[str, BuiltinComponent]:
             description="Reset root body pose/velocity (coarse; detailed scene pose lives on TaskRevision.scene).",
             params_schema={
                 "body_name": _p("string", required=True),
+                "pose_range": _p(
+                    "json",
+                    description=(
+                        "{x,y,z,roll,pitch,yaw: [low, high]} uniform offsets added to the default "
+                        "root pose; x/y cannot be combined with scene.randomization.robot_xy_range"
+                    ),
+                ),
             },
             ref_params={"body_name": "body"},
         ),
@@ -771,11 +783,82 @@ def _build_registry() -> dict[str, BuiltinComponent]:
                         "List of 1..16 modes {name, weight, root_position{x,y,z}, root_orientation_rpy"
                         "{roll,pitch,yaw} | root_orientation_quat{w,x,y,z}, root_position_noise, "
                         "root_orientation_noise, root_lin_vel_range, root_ang_vel_range, "
-                        "joint_position_offset{joint: rad}, joint_position_noise}"
+                        "joint_position_offset{joint: rad}, joint_position_noise, "
+                        "joint_position_noise_std (Gaussian)}"
                     ),
+                ),
+                "clamp_joint_positions": _p(
+                    "bool", default=True, description="Clamp reset joint positions to the soft limits"
                 ),
             },
             ref_params={"body_name": "body"},
+        ),
+        BuiltinComponent(
+            component_type="geom_friction_randomize",
+            section="events",
+            description=(
+                "Randomize the sliding friction of selected geoms, per env."
+            ),
+            params_schema={
+                "geom_names": _p("string_list", required=True),
+                "range": _p("float_list", default=[0.7, 1.3]),
+                "operation": _p("string", default="abs", description="'abs', 'scale' or 'add'"),
+                "shared": _p("bool", default=True, description="One sample for all selected geoms"),
+                "mode": _p("string", default="startup", description="'startup' or 'reset'"),
+            },
+            ref_params={"geom_names": "geom"},
+        ),
+        BuiltinComponent(
+            component_type="encoder_bias_randomize",
+            section="events",
+            description=(
+                "Per-joint encoder offset; shifts position targets and biased joint_pos observations."
+            ),
+            params_schema={
+                "joint_names": _p("string_list", description="Defaults to all joints"),
+                "range": _p("float_list", default=[-0.015, 0.015], unit="rad"),
+                "mode": _p("string", default="startup", description="'startup' or 'reset'"),
+            },
+            ref_params={"joint_names": "joint"},
+        ),
+        BuiltinComponent(
+            component_type="body_com_randomize",
+            section="events",
+            description=(
+                "Offset each selected body CoM, independently per body and axis, from the model value."
+            ),
+            params_schema={
+                "body_names": _p("string_list", required=True),
+                "range": _p("float_list", default=[-0.003, 0.003], unit="m"),
+                "mode": _p("string", default="reset", description="'startup' or 'reset'"),
+            },
+            ref_params={"body_names": "body"},
+        ),
+        BuiltinComponent(
+            component_type="joint_armature_randomize",
+            section="events",
+            description=(
+                "Scale the model armature of each selected joint."
+            ),
+            params_schema={
+                "joint_names": _p("string_list", description="Defaults to all joints"),
+                "scale_range": _p("float_list", default=[0.9, 1.1]),
+                "mode": _p("string", default="reset", description="'startup' or 'reset'"),
+            },
+            ref_params={"joint_names": "joint"},
+        ),
+        BuiltinComponent(
+            component_type="body_mass_inertia_randomize",
+            section="events",
+            description=(
+                "Scale mass and inertia of selected bodies together (physically consistent)."
+            ),
+            params_schema={
+                "body_names": _p("string_list", required=True),
+                "scale_range": _p("float_list", default=[0.95, 1.05]),
+                "mode": _p("string", default="startup", description="'startup' or 'reset'"),
+            },
+            ref_params={"body_names": "body"},
         ),
         BuiltinComponent(
             component_type="push_root_velocity",
@@ -864,6 +947,12 @@ def _build_registry() -> dict[str, BuiltinComponent]:
                 "friction_scale_range": _p(
                     "float_list",
                     description="[low, high] friction scale multiplier with 0 <= low <= high",
+                ),
+                "friction_shared": _p(
+                    "bool", default=False, description="One friction factor per env, not one per joint"
+                ),
+                "scale_viscous": _p(
+                    "bool", default=True, description="Also scale the viscous friction term"
                 ),
                 "delay_steps_range": _p(
                     "json",

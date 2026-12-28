@@ -23,7 +23,7 @@ def _extract_translator_supported_components(translate_path: Path) -> set[str]:
     tree = ast.parse(translate_path.read_text(encoding="utf-8"))
     found: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name in {"build_env_cfg", "_gait_reward_term", "_pose_reward_term"}:
+        if isinstance(node, ast.FunctionDef) and node.name in {"build_env_cfg", "_gait_reward_term", "_pose_reward_term", "_dr_event_term"}:
             for inner in ast.walk(node):
                 if (
                     isinstance(inner, ast.Compare)
@@ -43,7 +43,7 @@ def test_load_default_capabilities_matches_translator() -> None:
     assert DEFAULT_CAPABILITIES_PATH.is_file()
     caps = load_engine_capabilities()
     assert caps.components == BUILTIN_COMPONENT_TYPES
-    assert len(caps.components) == 63
+    assert len(caps.components) == 68
     assert caps.plugins is False
     assert caps.max_box_obstacles == 8
     assert caps.decimation == 4

@@ -76,6 +76,7 @@ MODE_KEYS: frozenset[str] = frozenset(
         "root_ang_vel_range",
         "joint_position_offset",
         "joint_position_noise",
+        "joint_position_noise_std",
     }
 )
 CURRICULUM_PARAMETERS: dict[str, str] = {
@@ -373,12 +374,27 @@ def _check_mode(mode: Any, index: int) -> list[ParamIssue]:
                 f"{base}.joint_position_noise",
             )
         )
+    if mode.get("joint_position_noise_std") is not None and not _num_in(
+        mode["joint_position_noise_std"], 0.0, MAX_ABS_JOINT_OFFSET
+    ):
+        out.append(
+            _issue(
+                "param_out_of_range",
+                f"joint_position_noise_std must be a finite number within [0, {MAX_ABS_JOINT_OFFSET}]",
+                f"{base}.joint_position_noise_std",
+            )
+        )
     return out
 
 
 def check_reset_pose_mixture(params: dict[str, Any]) -> list[ParamIssue]:
-    out = _check_unknown_params(params, ("body_name", "modes"))
+    out = _check_unknown_params(params, ("body_name", "modes", "clamp_joint_positions"))
     out += _check_body_name(params)
+    clamp = params.get("clamp_joint_positions")
+    if clamp is not None and not isinstance(clamp, bool):
+        out.append(
+            _issue("param_type_mismatch", "clamp_joint_positions must be a boolean", "clamp_joint_positions")
+        )
     modes = params.get("modes")
     if modes is None:
         out.append(_issue("missing_param", "reset_pose_mixture requires modes", "modes"))
@@ -994,12 +1010,14 @@ class PoseModeSpec:
     ang_vel_range: tuple[tuple[float, float], tuple[float, float], tuple[float, float]]
     joint_offsets: tuple[tuple[str, float], ...]
     joint_noise: float
+    joint_noise_std: float = 0.0
 
 
 @dataclass(frozen=True)
 class ResetPoseMixtureSpec:
     body_name: str | None
     modes: tuple[PoseModeSpec, ...]
+    clamp_joint_positions: bool = True
 
 
 @dataclass(frozen=True)
@@ -1105,9 +1123,14 @@ def parse_reset_pose_mixture(params: dict[str, Any], *, field_name: str) -> Rese
                     (name, float(value)) for name, value in (mode.get("joint_position_offset") or {}).items()
                 ),
                 joint_noise=float(mode.get("joint_position_noise") or 0.0),
+                joint_noise_std=float(mode.get("joint_position_noise_std") or 0.0),
             )
         )
-    return ResetPoseMixtureSpec(body_name=params.get("body_name"), modes=tuple(modes))
+    return ResetPoseMixtureSpec(
+        body_name=params.get("body_name"),
+        modes=tuple(modes),
+        clamp_joint_positions=params.get("clamp_joint_positions") is not False,
+    )
 
 
 def parse_push_root_velocity(params: dict[str, Any], *, field_name: str) -> PushRootVelocitySpec:

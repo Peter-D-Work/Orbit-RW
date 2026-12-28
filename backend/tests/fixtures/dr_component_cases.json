@@ -1,0 +1,51 @@
+{
+  "events": [
+    {"id": "friction_minimal", "type": "geom_friction_randomize", "params": {"geom_names": ["g"]}, "ok": true},
+    {"id": "friction_run", "type": "geom_friction_randomize", "params": {"geom_names": ["a", "b"], "range": [0.7, 1.3], "operation": "abs", "shared": true, "mode": "startup"}, "ok": true},
+    {"id": "friction_no_geoms", "type": "geom_friction_randomize", "params": {}, "ok": false},
+    {"id": "friction_negative_abs", "type": "geom_friction_randomize", "params": {"geom_names": ["g"], "range": [-0.1, 1.0]}, "ok": false},
+    {"id": "friction_add_negative", "type": "geom_friction_randomize", "params": {"geom_names": ["g"], "range": [-0.1, 0.1], "operation": "add"}, "ok": true},
+    {"id": "friction_scale_without_range", "type": "geom_friction_randomize", "params": {"geom_names": ["g"], "operation": "scale"}, "ok": false},
+    {"id": "friction_bad_operation", "type": "geom_friction_randomize", "params": {"geom_names": ["g"], "operation": "mul"}, "ok": false},
+    {"id": "friction_shared_not_bool", "type": "geom_friction_randomize", "params": {"geom_names": ["g"], "shared": 1}, "ok": false},
+    {"id": "bias_defaults", "type": "encoder_bias_randomize", "params": {}, "ok": true},
+    {"id": "bias_star", "type": "encoder_bias_randomize", "params": {"joint_names": ["*"]}, "ok": false},
+    {"id": "bias_reversed", "type": "encoder_bias_randomize", "params": {"range": [0.1, -0.1]}, "ok": false},
+    {"id": "bias_too_large", "type": "encoder_bias_randomize", "params": {"range": [-2.0, 2.0]}, "ok": false},
+    {"id": "bias_interval_mode", "type": "encoder_bias_randomize", "params": {"mode": "interval"}, "ok": false},
+    {"id": "com_minimal", "type": "body_com_randomize", "params": {"body_names": ["base"]}, "ok": true},
+    {"id": "com_empty_bodies", "type": "body_com_randomize", "params": {"body_names": []}, "ok": false},
+    {"id": "com_duplicate_bodies", "type": "body_com_randomize", "params": {"body_names": ["base", "base"]}, "ok": false},
+    {"id": "com_nan", "type": "body_com_randomize", "params": {"body_names": ["base"], "range": [0.0, "x"]}, "ok": false},
+    {"id": "armature_defaults", "type": "joint_armature_randomize", "params": {}, "ok": true},
+    {"id": "armature_negative", "type": "joint_armature_randomize", "params": {"scale_range": [-1.0, 1.0]}, "ok": false},
+    {"id": "armature_unknown", "type": "joint_armature_randomize", "params": {"range": [0.9, 1.1]}, "ok": false},
+    {"id": "mass_minimal", "type": "body_mass_inertia_randomize", "params": {"body_names": ["base"]}, "ok": true},
+    {"id": "mass_zero_scale", "type": "body_mass_inertia_randomize", "params": {"body_names": ["base"], "scale_range": [0.0, 1.0]}, "ok": false},
+    {"id": "mass_no_bodies", "type": "body_mass_inertia_randomize", "params": {}, "ok": false}
+  ],
+  "pose_range": [
+    {"id": "unset", "value": null, "ok": true},
+    {"id": "run_velocity", "value": {"x": [-0.5, 0.5], "y": [-0.5, 0.5], "z": [0.12, 0.13], "yaw": [-3.14, 3.14]}, "ok": true},
+    {"id": "bad_axis", "value": {"w": [0, 1]}, "ok": false},
+    {"id": "reversed", "value": {"x": [1, 0]}, "ok": false},
+    {"id": "not_object", "value": [0, 1], "ok": false}
+  ],
+  "friction_flags": [
+    {"id": "unset", "params": {}, "ok": true},
+    {"id": "run", "params": {"friction_scale_range": [0.9, 1.1], "friction_shared": true, "scale_viscous": false}, "ok": true},
+    {"id": "without_range", "params": {"friction_shared": true}, "ok": false},
+    {"id": "not_bool", "params": {"friction_scale_range": [0.9, 1.1], "scale_viscous": "no"}, "ok": false}
+  ],
+  "supply": [
+    {"id": "unset", "fields": {}, "count": 2, "ok": true},
+    {"id": "run", "fields": {"supply_voltage_range": [7.4, 8.0], "voltage_sag_gain_range": [0.0, 0.2], "voltage_floor": 7.0}, "count": 1, "ok": true},
+    {"id": "voltage_only_two_models", "fields": {"supply_voltage_range": [7.4, 8.0]}, "count": 2, "ok": true},
+    {"id": "sag_two_models", "fields": {"voltage_sag_gain_range": [0.0, 0.2]}, "count": 2, "ok": false},
+    {"id": "sag_with_resistance", "fields": {"voltage_sag_gain_range": [0.0, 0.2], "voltage_sag_resistance": 0.1}, "count": 1, "ok": false},
+    {"id": "floor_without_gain", "fields": {"voltage_floor": 7.0}, "count": 1, "ok": false},
+    {"id": "zero_voltage", "fields": {"supply_voltage_range": [0.0, 8.0]}, "count": 1, "ok": false},
+    {"id": "negative_gain", "fields": {"voltage_sag_gain_range": [-0.1, 0.2]}, "count": 1, "ok": false},
+    {"id": "wrong_kind", "fields": {"supply_voltage_range": [7.4, 8.0], "kind": "ideal_pd"}, "count": 1, "ok": false}
+  ]
+}
