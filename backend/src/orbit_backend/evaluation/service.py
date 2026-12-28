@@ -54,6 +54,7 @@ from orbit_backend.mjcf.errors import InvalidMjcfPackage
 from orbit_backend.mjcf.overrides import OverrideError
 from orbit_backend.mjcf.service import ModelImportService
 from orbit_backend.storage.artifacts import ArtifactStore
+from orbit_backend.training.algorithms import strip_ppo_training_hyperparameters
 from orbit_backend.training.capabilities import check_algorithm_profile
 from orbit_backend.training.service import task_revision_snapshot
 
@@ -227,7 +228,7 @@ class EvaluationService:
             ),
             "task_revision": ctx["task_revision"],
             "policy_id": "student",
-            "algorithm": ctx["algorithm"],
+            "algorithm": strip_ppo_training_hyperparameters(ctx["algorithm"]),
             "checkpoint_path": str(ckpt_local),
             "output_dir": str(output_dir),
             "num_episodes": num_episodes,
@@ -354,7 +355,7 @@ class EvaluationService:
             "policy_id": target["policy_id"],
             "observation_contract": checked["observation_contract"],
             "observation_group": checked["observation_group"],
-            "algorithm": checked["algorithm"],
+            "algorithm": strip_ppo_training_hyperparameters(checked["algorithm"]),
             "checkpoint_path": str(weight_local),
             "output_dir": str(output_dir),
             "num_episodes": protocol.num_episodes,
@@ -563,7 +564,7 @@ class EvaluationService:
             ),
             "task_revision": ctx["task_revision"],
             "policy_id": "student",
-            "algorithm": ctx["algorithm"],
+            "algorithm": strip_ppo_training_hyperparameters(ctx["algorithm"]),
             "checkpoint_path": str(ckpt_local),
             "checkpoint_id": checkpoint_id,
             "checkpoint_sha256": ctx["checkpoint_sha256"],

@@ -25,6 +25,32 @@ PPO_HYPERPARAMETER_KEYS: frozenset[str] = frozenset(
         "critic_hidden_dims",
         "activation",
         "obs_normalization",
+        # ORW-85: RSL-RL PPO algorithm hyperparameters (optional; unset keeps engine defaults).
+        "num_learning_epochs",
+        "entropy_coef",
+        "gamma",
+        "lam",
+        "value_loss_coef",
+        "use_clipped_value_loss",
+        "max_grad_norm",
+        "desired_kl",
+        "schedule",
+        "init_std",
+    }
+)
+# Training-only PPO hyperparameters stripped from inference (eval/export) specs.
+PPO_TRAINING_ONLY_HYPERPARAMETER_KEYS: frozenset[str] = frozenset(
+    {
+        "num_learning_epochs",
+        "entropy_coef",
+        "gamma",
+        "lam",
+        "value_loss_coef",
+        "use_clipped_value_loss",
+        "max_grad_norm",
+        "desired_kl",
+        "schedule",
+        "init_std",
     }
 )
 # Distillation loss coefficients live on AlgorithmProfile.hyperparameters.
@@ -97,6 +123,32 @@ def algorithm_profile_content_sha256(algorithm: str, hyperparameters: dict[str, 
         ensure_ascii=True,
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def strip_ppo_training_hyperparameters(algorithm: Any) -> Any:
+    """Return an inference (eval/export) copy of an AlgorithmProfile snapshot.
+
+    Training-only PPO hyperparameters are removed so they do not leak into
+    eval/export specs; distillation and unknown-key payloads pass through
+    unchanged so validation still rejects unsupported keys.
+    """
+    if not isinstance(algorithm, dict):
+        return algorithm
+    kind = algorithm.get("algorithm")
+    if kind not in (None, PPO_ALGORITHM_KIND):
+        return algorithm
+    hyperparameters = algorithm.get("hyperparameters")
+    if not isinstance(hyperparameters, dict):
+        return algorithm
+    if not any(key in hyperparameters for key in PPO_TRAINING_ONLY_HYPERPARAMETER_KEYS):
+        return algorithm
+    stripped = dict(algorithm)
+    stripped["hyperparameters"] = {
+        key: value
+        for key, value in hyperparameters.items()
+        if key not in PPO_TRAINING_ONLY_HYPERPARAMETER_KEYS
+    }
+    return stripped
 
 
 def list_registered_algorithms() -> list[dict[str, Any]]:

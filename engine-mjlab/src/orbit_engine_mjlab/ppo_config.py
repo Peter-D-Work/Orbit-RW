@@ -58,10 +58,27 @@ ENGINE_DEFAULT_USE_CLIPPED_VALUE_LOSS = True
 ENGINE_DEFAULT_SCHEDULE = "adaptive"
 ENGINE_DEFAULT_DESIRED_KL = 0.01
 ENGINE_DEFAULT_MAX_GRAD_NORM = 1.0
+ENGINE_DEFAULT_INIT_STD = 1.0
 ENGINE_DEFAULT_EXPERIMENT_NAME = "orbit_ppo"
 ENGINE_DEFAULT_RUN_NAME = "ppo"
 ENGINE_DEFAULT_LOGGER = "tensorboard"
 ENGINE_DEFAULT_UPLOAD_MODEL = False
+_PPO_SCHEDULES: frozenset[str] = frozenset({"adaptive", "fixed"})
+# ORW-85: training-only PPO hyperparameters stripped from inference (eval/export) specs.
+PPO_TRAINING_ONLY_HYPERPARAMETER_KEYS: frozenset[str] = frozenset(
+    {
+        "num_learning_epochs",
+        "entropy_coef",
+        "gamma",
+        "lam",
+        "value_loss_coef",
+        "use_clipped_value_loss",
+        "max_grad_norm",
+        "desired_kl",
+        "schedule",
+        "init_std",
+    }
+)
 
 
 def _default_distribution_cfg() -> dict[str, Any]:
@@ -84,6 +101,8 @@ class ValidatedAlgorithmProfile:
     num_steps_per_env: int
     clip_param: float
     network: dict[str, Any] = field(default_factory=dict)
+    # ORW-85: only explicitly configured PPO runner hyperparameters.
+    ppo: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -106,6 +125,7 @@ class PpoRunnerParams:
     activation: str = ENGINE_DEFAULT_ACTIVATION
     obs_normalization: bool = ENGINE_DEFAULT_OBS_NORMALIZATION
     distribution_cfg: dict[str, Any] = field(default_factory=_default_distribution_cfg)
+    # ORW-85: effective values (profile overrides or engine defaults).
     gamma: float = ENGINE_DEFAULT_GAMMA
     lam: float = ENGINE_DEFAULT_LAM
     entropy_coef: float = ENGINE_DEFAULT_ENTROPY_COEF
@@ -116,11 +136,14 @@ class PpoRunnerParams:
     schedule: str = ENGINE_DEFAULT_SCHEDULE
     desired_kl: float = ENGINE_DEFAULT_DESIRED_KL
     max_grad_norm: float = ENGINE_DEFAULT_MAX_GRAD_NORM
+    init_std: float = ENGINE_DEFAULT_INIT_STD
     experiment_name: str = ENGINE_DEFAULT_EXPERIMENT_NAME
     run_name: str = ENGINE_DEFAULT_RUN_NAME
     logger: str = ENGINE_DEFAULT_LOGGER
     upload_model: bool = ENGINE_DEFAULT_UPLOAD_MODEL
     obs_groups: dict[str, tuple[str, ...]] = field(default_factory=_default_obs_groups)
+    # Explicit profile keys only, so unset fields keep existing manifests/hashes.
+    explicit_hyperparameters: dict[str, Any] = field(default_factory=dict)
 
 
 def _require_positive_finite_float(value: Any, *, field_name: str, target: str) -> float:
@@ -151,6 +174,55 @@ def _require_positive_int(value: Any, *, field_name: str, target: str) -> int:
             target,
         )
     return int(value)
+
+
+def _require_non_negative_finite_float(value: Any, *, field_name: str, target: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"algorithm hyperparameter '{field_name}' must be a finite non-negative number",
+            target,
+        )
+    try:
+        numeric = float(value)
+    except OverflowError:
+        numeric = math.inf
+    if not math.isfinite(numeric) or numeric < 0.0:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"algorithm hyperparameter '{field_name}' must be a finite non-negative number",
+            target,
+        )
+    return numeric
+
+
+def _require_bounded_finite_float(
+    value: Any,
+    *,
+    field_name: str,
+    target: str,
+    low: float,
+    high: float,
+    low_open: bool,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"algorithm hyperparameter '{field_name}' must be a finite number",
+            target,
+        )
+    try:
+        numeric = float(value)
+    except OverflowError:
+        numeric = math.inf if value > 0 else -math.inf
+    bound = f"> {low}" if low_open else f">= {low}"
+    if not math.isfinite(numeric) or numeric > high or numeric < low or (low_open and numeric <= low):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"algorithm hyperparameter '{field_name}' must be a finite number {bound} and <= {high}",
+            target,
+        )
+    return numeric
 
 
 def validate_algorithm_profile(
@@ -298,6 +370,83 @@ def validate_algorithm_profile(
                 target=f"algorithm.hyperparameters.{key}",
             )
 
+    # ORW-85: optional RSL-RL PPO algorithm hyperparameters. Must mirror
+    # backend orbit_backend.training.capabilities.check_algorithm_profile;
+    # backend/tests/fixtures/algorithm_profile_cases.json pins both validators.
+    ppo: dict[str, Any] = {}
+    if "num_learning_epochs" in hparams:
+        ppo["num_learning_epochs"] = _require_positive_int(
+            hparams["num_learning_epochs"],
+            field_name="algorithm hyperparameter 'num_learning_epochs'",
+            target="algorithm.hyperparameters.num_learning_epochs",
+        )
+    if "entropy_coef" in hparams:
+        ppo["entropy_coef"] = _require_non_negative_finite_float(
+            hparams["entropy_coef"],
+            field_name="entropy_coef",
+            target="algorithm.hyperparameters.entropy_coef",
+        )
+    if "gamma" in hparams:
+        ppo["gamma"] = _require_bounded_finite_float(
+            hparams["gamma"],
+            field_name="gamma",
+            target="algorithm.hyperparameters.gamma",
+            low=0.0,
+            high=1.0,
+            low_open=True,
+        )
+    if "lam" in hparams:
+        ppo["lam"] = _require_bounded_finite_float(
+            hparams["lam"],
+            field_name="lam",
+            target="algorithm.hyperparameters.lam",
+            low=0.0,
+            high=1.0,
+            low_open=False,
+        )
+    if "value_loss_coef" in hparams:
+        ppo["value_loss_coef"] = _require_non_negative_finite_float(
+            hparams["value_loss_coef"],
+            field_name="value_loss_coef",
+            target="algorithm.hyperparameters.value_loss_coef",
+        )
+    if "use_clipped_value_loss" in hparams:
+        value = hparams["use_clipped_value_loss"]
+        if not isinstance(value, bool):
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                "algorithm hyperparameter 'use_clipped_value_loss' must be a boolean",
+                "algorithm.hyperparameters.use_clipped_value_loss",
+            )
+        ppo["use_clipped_value_loss"] = value
+    if "max_grad_norm" in hparams:
+        ppo["max_grad_norm"] = _require_positive_finite_float(
+            hparams["max_grad_norm"],
+            field_name="max_grad_norm",
+            target="algorithm.hyperparameters.max_grad_norm",
+        )
+    if "desired_kl" in hparams:
+        ppo["desired_kl"] = _require_positive_finite_float(
+            hparams["desired_kl"],
+            field_name="desired_kl",
+            target="algorithm.hyperparameters.desired_kl",
+        )
+    if "schedule" in hparams:
+        value = hparams["schedule"]
+        if not isinstance(value, str) or value not in _PPO_SCHEDULES:
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                "algorithm hyperparameter 'schedule' must be one of adaptive, fixed",
+                "algorithm.hyperparameters.schedule",
+            )
+        ppo["schedule"] = value
+    if "init_std" in hparams:
+        ppo["init_std"] = _require_positive_finite_float(
+            hparams["init_std"],
+            field_name="init_std",
+            target="algorithm.hyperparameters.init_std",
+        )
+
     return ValidatedAlgorithmProfile(
         profile_id=profile_id,
         algorithm=algo_kind,
@@ -307,6 +456,7 @@ def validate_algorithm_profile(
         network={k: hparams[k] for k in (
             "actor_hidden_dims", "critic_hidden_dims", "activation", "obs_normalization"
         ) if k in hparams},
+        ppo=ppo,
     )
 
 
@@ -380,6 +530,10 @@ def resolve_ppo_runner_params(
         save_interval,
         max_iterations=max_iterations,
     )
+    overrides = dict(profile.ppo)
+    init_std = float(overrides.get("init_std", ENGINE_DEFAULT_INIT_STD))
+    distribution_cfg = _default_distribution_cfg()
+    distribution_cfg["init_std"] = init_std
     return PpoRunnerParams(
         profile_id=profile.profile_id,
         algorithm=profile.algorithm,
@@ -390,7 +544,44 @@ def resolve_ppo_runner_params(
         num_steps_per_env=profile.num_steps_per_env,
         clip_param=profile.clip_param,
         network=profile.network,
+        distribution_cfg=distribution_cfg,
+        gamma=float(overrides.get("gamma", ENGINE_DEFAULT_GAMMA)),
+        lam=float(overrides.get("lam", ENGINE_DEFAULT_LAM)),
+        entropy_coef=float(overrides.get("entropy_coef", ENGINE_DEFAULT_ENTROPY_COEF)),
+        num_learning_epochs=int(
+            overrides.get("num_learning_epochs", ENGINE_DEFAULT_NUM_LEARNING_EPOCHS)
+        ),
+        value_loss_coef=float(overrides.get("value_loss_coef", ENGINE_DEFAULT_VALUE_LOSS_COEF)),
+        use_clipped_value_loss=bool(
+            overrides.get("use_clipped_value_loss", ENGINE_DEFAULT_USE_CLIPPED_VALUE_LOSS)
+        ),
+        schedule=str(overrides.get("schedule", ENGINE_DEFAULT_SCHEDULE)),
+        desired_kl=float(overrides.get("desired_kl", ENGINE_DEFAULT_DESIRED_KL)),
+        max_grad_norm=float(overrides.get("max_grad_norm", ENGINE_DEFAULT_MAX_GRAD_NORM)),
+        init_std=init_std,
+        explicit_hyperparameters=overrides,
     )
+
+
+def strip_ppo_training_hyperparameters(algorithm: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Return an inference (eval/export) copy without training-only PPO overrides."""
+    if not isinstance(algorithm, dict):
+        return algorithm
+    kind = algorithm.get("algorithm")
+    if kind not in (None, "rsl_rl_ppo"):
+        return algorithm
+    hyperparameters = algorithm.get("hyperparameters")
+    if not isinstance(hyperparameters, dict):
+        return algorithm
+    if not any(key in hyperparameters for key in PPO_TRAINING_ONLY_HYPERPARAMETER_KEYS):
+        return algorithm
+    stripped = dict(algorithm)
+    stripped["hyperparameters"] = {
+        key: value
+        for key, value in hyperparameters.items()
+        if key not in PPO_TRAINING_ONLY_HYPERPARAMETER_KEYS
+    }
+    return stripped
 
 
 def resolved_network_dims(params: PpoRunnerParams) -> tuple[list[int], list[int], str, bool]:
@@ -423,6 +614,7 @@ def build_engine_defaults(params: PpoRunnerParams) -> dict[str, Any]:
         "schedule": params.schedule,
         "desired_kl": params.desired_kl,
         "max_grad_norm": params.max_grad_norm,
+        "init_std": params.init_std,
         "distribution_cfg": dict(params.distribution_cfg),
         "experiment_name": params.experiment_name,
         "run_name": params.run_name,
@@ -445,6 +637,7 @@ def build_run_manifest(params: PpoRunnerParams) -> dict[str, Any]:
                 "num_steps_per_env": params.num_steps_per_env,
                 "clip_param": params.clip_param,
                 **params.network,
+                **params.explicit_hyperparameters,
             },
         },
         "experiment": {

@@ -23,12 +23,15 @@ from orbit_engine_mjlab.ppo_config import (
     ENGINE_DEFAULT_ENTROPY_COEF,
     ENGINE_DEFAULT_GAMMA,
     ENGINE_DEFAULT_HIDDEN_DIMS,
+    ENGINE_DEFAULT_INIT_STD,
     ENGINE_DEFAULT_LAM,
     ENGINE_DEFAULT_NUM_LEARNING_EPOCHS,
     ENGINE_DEFAULT_NUM_MINI_BATCHES,
+    PPO_TRAINING_ONLY_HYPERPARAMETER_KEYS,
     build_engine_defaults,
     build_run_manifest,
     resolve_ppo_runner_params,
+    strip_ppo_training_hyperparameters,
     validate_algorithm_profile,
     write_run_manifest,
 )
@@ -194,7 +197,7 @@ def test_custom_profile_values_and_omitted_backward_compatible_defaults() -> Non
 
 @pytest.mark.parametrize(
     "unknown_key",
-    ["gamma", "lam", "entropy_coef", "hidden_dims", "num_learning_epochs", "num_mini_batches", "unknown_param"],
+    ["hidden_dims", "num_mini_batches", "unknown_param", "warm_start"],
 )
 def test_unknown_hyperparameter_key_rejected_with_unsupported_by_engine(unknown_key: str) -> None:
     with pytest.raises(SpecRejected) as excinfo:
@@ -277,7 +280,7 @@ def test_load_smoke_spec_validates_algorithm_and_save_interval(tmp_path: Path) -
         algorithm={
             "id": "ppo_bad",
             "algorithm": "rsl_rl_ppo",
-            "hyperparameters": {"learning_rate": 3e-4, "gamma": 0.98},
+            "hyperparameters": {"learning_rate": 3e-4, "gamma": 1.5},
         },
         save_interval=50,
     )
@@ -393,3 +396,119 @@ def test_invalid_network_settings_are_rejected(key, value):
             "id": "ppo_custom", "algorithm": "rsl_rl_ppo", "hyperparameters": {key: value},
         })
     assert exc.value.target == f"algorithm.hyperparameters.{key}"
+
+
+def test_ppo_runner_hyperparameters_default_when_unset_and_reach_runner_params(tmp_path: Path) -> None:
+    omitted = resolve_ppo_runner_params(max_iterations=5, seed=0)
+    assert omitted.gamma == pytest.approx(ENGINE_DEFAULT_GAMMA)
+    assert omitted.lam == pytest.approx(ENGINE_DEFAULT_LAM)
+    assert omitted.entropy_coef == pytest.approx(ENGINE_DEFAULT_ENTROPY_COEF)
+    assert omitted.num_learning_epochs == ENGINE_DEFAULT_NUM_LEARNING_EPOCHS
+    assert omitted.init_std == pytest.approx(ENGINE_DEFAULT_INIT_STD)
+    assert omitted.distribution_cfg["init_std"] == pytest.approx(ENGINE_DEFAULT_INIT_STD)
+    assert omitted.explicit_hyperparameters == {}
+    omitted_manifest = build_run_manifest(omitted)
+    assert omitted_manifest["algorithm_profile"]["hyperparameters"] == {
+        "learning_rate": DEFAULT_LEARNING_RATE,
+        "num_steps_per_env": DEFAULT_NUM_STEPS_PER_ENV,
+        "clip_param": DEFAULT_CLIP_PARAM,
+    }
+
+    overrides = {
+        "num_learning_epochs": 6,
+        "entropy_coef": 0.03,
+        "gamma": 0.97,
+        "lam": 0.9,
+        "value_loss_coef": 0.5,
+        "use_clipped_value_loss": False,
+        "max_grad_norm": 0.5,
+        "desired_kl": 0.02,
+        "schedule": "fixed",
+        "init_std": 0.25,
+    }
+    params = resolve_ppo_runner_params(
+        max_iterations=5,
+        seed=0,
+        algorithm={
+            "id": "ppo_tuned",
+            "algorithm": "rsl_rl_ppo",
+            "hyperparameters": overrides,
+        },
+    )
+    assert params.gamma == pytest.approx(0.97)
+    assert params.lam == pytest.approx(0.9)
+    assert params.entropy_coef == pytest.approx(0.03)
+    assert params.num_learning_epochs == 6
+    assert params.value_loss_coef == pytest.approx(0.5)
+    assert params.use_clipped_value_loss is False
+    assert params.max_grad_norm == pytest.approx(0.5)
+    assert params.desired_kl == pytest.approx(0.02)
+    assert params.schedule == "fixed"
+    assert params.init_std == pytest.approx(0.25)
+    assert params.distribution_cfg["init_std"] == pytest.approx(0.25)
+    assert params.explicit_hyperparameters == overrides
+
+    manifest = build_run_manifest(params)
+    for key, value in overrides.items():
+        assert manifest["algorithm_profile"]["hyperparameters"][key] == value
+        assert manifest["engine_defaults"][key] == value
+    manifest_path, _ = write_run_manifest(tmp_path, params)
+    disk = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert disk["algorithm_profile"]["hyperparameters"]["init_std"] == pytest.approx(0.25)
+
+
+def test_load_smoke_spec_preserves_ppo_runner_hyperparameters(tmp_path: Path) -> None:
+    overrides = {
+        "num_learning_epochs": 3,
+        "gamma": 0.95,
+        "entropy_coef": 0.02,
+        "schedule": "fixed",
+        "init_std": 0.75,
+    }
+    spec_path, _ = _write_arm_spec(
+        tmp_path,
+        algorithm={
+            "id": "ppo_tuned",
+            "algorithm": "rsl_rl_ppo",
+            "hyperparameters": {"learning_rate": 3e-4, **overrides},
+        },
+    )
+    loaded = load_smoke_spec(spec_path)
+    for key, value in overrides.items():
+        assert loaded.algorithm["hyperparameters"][key] == value
+
+
+def test_strip_ppo_training_hyperparameters_for_inference_specs() -> None:
+    profile = {
+        "id": "ppo_tuned",
+        "algorithm": "rsl_rl_ppo",
+        "hyperparameters": {
+            "learning_rate": 3e-4,
+            "actor_hidden_dims": [64, 64],
+            "gamma": 0.95,
+            **{key: 1 for key in PPO_TRAINING_ONLY_HYPERPARAMETER_KEYS if key != "gamma"},
+            "schedule": "fixed",
+            "init_std": 0.5,
+        },
+    }
+    stripped = strip_ppo_training_hyperparameters(profile)
+    assert stripped is not None
+    assert stripped["hyperparameters"] == {
+        "learning_rate": 3e-4,
+        "actor_hidden_dims": [64, 64],
+    }
+    # Original profile is not mutated.
+    assert "gamma" in profile["hyperparameters"]
+    unchanged = {
+        "id": "ppo_net",
+        "algorithm": "rsl_rl_ppo",
+        "hyperparameters": {"actor_hidden_dims": [64, 64]},
+    }
+    assert strip_ppo_training_hyperparameters(unchanged) is unchanged
+    distill = {
+        "id": "distill",
+        "algorithm": "distillation",
+        "hyperparameters": {"distill_coef": 1.0, "bc_coef": 1.0},
+    }
+    assert strip_ppo_training_hyperparameters(distill) is distill
+    assert strip_ppo_training_hyperparameters(None) is None
