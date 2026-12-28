@@ -166,6 +166,15 @@ def _build_registry() -> dict[str, BuiltinComponent]:
                     description="Joint names, or ['*'] for all non-free joints",
                 ),
                 "scale": _p("float", default=1.0),
+                "relative_to": _p(
+                    "string",
+                    default=None,
+                    description=(
+                        "Optional observation semantics: 'default' returns q - HOME "
+                        "(scene.robot_init.joint_positions) and requires explicit joint_names; "
+                        "unset returns absolute q"
+                    ),
+                ),
             },
             ref_params={"joint_names": "joint"},
             dim_mode="refs",

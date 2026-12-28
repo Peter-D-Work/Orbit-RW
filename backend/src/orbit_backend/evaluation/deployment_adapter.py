@@ -9,6 +9,10 @@ commands are rejected. Named subprocess adapters are configured server-side in
 ``<workspace_root>/deployment_adapters.json`` (or the file named by the
 ``ORBIT_DEPLOYMENT_ADAPTER_ALLOWLIST`` environment variable); that file is the
 trust boundary for external processes and must not be writable through the API.
+
+The adapter context/manifest payload is additive (for example
+``joint_pos_semantics``): adapters must ignore unknown keys rather than reject
+the payload.
 """
 
 from __future__ import annotations

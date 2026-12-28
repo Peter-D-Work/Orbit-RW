@@ -20,6 +20,7 @@ from orbit_backend.domain import (
     TaskRevision,
 )
 from orbit_backend.tasks.action_clip import ActionClipError, parse_action_clip
+from orbit_backend.tasks.joint_pos import with_task_semantics
 from orbit_backend.tasks.registry import get_component
 
 
@@ -188,7 +189,7 @@ def policy_input_contract(
             if isinstance(field, dict)
         } - {item["name"] for item in selected_fields}
         selected_fields = [item for item in selected_fields if item["name"] not in teacher_only]
-    return {
+    result = {
         "contract_id": selected.get("contract_id"),
         "role": selected.get("role"),
         "policy_id": selected.get("policy_id"),
@@ -200,6 +201,8 @@ def policy_input_contract(
         "normalization": dict(selected.get("normalization") or {}),
         "declared_dimension": selected.get("declared_dimension"),
     }
+    scene = task.scene if isinstance(task, TaskRevision) else task.get("scene")
+    return with_task_semantics(result, scene)
 
 
 def observation_group_name(contract: ObservationContract | dict[str, Any]) -> str:

@@ -27,6 +27,7 @@ from orbit_backend.evaluation.errors import (
     EvaluationSnapshotMismatch,
     PolicyArtifactNotFound,
 )
+from orbit_backend.tasks.joint_pos import JointPosSemanticsMissing, contract_joint_pos_semantics
 from orbit_backend.tasks.observations import observation_group_name, policy_input_contract
 from orbit_backend.training.service import task_revision_snapshot
 
@@ -59,12 +60,16 @@ def _canonical_normalization(value: Any) -> dict[str, Any]:
         return {"_raw": value}
     if not data:
         return {"mode": "none", "mean": [], "std": [], "count": 0}
-    return {
+    canonical = {
         "mode": data.get("mode", "none"),
         "mean": data.get("mean", []),
         "std": data.get("std", []),
         "count": data.get("count", 0),
     }
+    raw_eps = data.get("eps")
+    if isinstance(raw_eps, (int, float)) and not isinstance(raw_eps, bool) and float(raw_eps) != 0.0:
+        canonical["eps"] = float(raw_eps)
+    return canonical
 
 
 def _normalization(contract: dict[str, Any]) -> dict[str, Any]:
@@ -121,6 +126,13 @@ def contracts_match(left: dict[str, Any], right: dict[str, Any]) -> bool:
     if left.get("declared_dimension") != right.get("declared_dimension"):
         return False
     if _field_names(left) != _field_names(right):
+        return False
+    try:
+        left_semantics = contract_joint_pos_semantics(left)
+        right_semantics = contract_joint_pos_semantics(right)
+    except JointPosSemanticsMissing:
+        return False
+    if left_semantics != right_semantics:
         return False
     return _normalization(left) == _normalization(right)
 

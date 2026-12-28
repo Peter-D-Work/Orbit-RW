@@ -19,6 +19,13 @@ import numpy as np
 from orbit_backend.domain import TaskComponentRef, TaskRevision
 from orbit_backend.ids import new_id
 from orbit_backend.tasks.binding import TaskRoleBinding, is_binding_empty
+from orbit_backend.tasks.joint_pos import (
+    JointPosParamError,
+    parse_joint_pos_relative_to,
+    resolve_joint_pos_home,
+    validate_relative_home,
+    validate_relative_joint_names,
+)
 from orbit_backend.tasks.observations import student_observation_fields
 from orbit_backend.tasks.registry import get_component
 from orbit_backend.tasks.scene import TaskScene
@@ -181,7 +188,20 @@ class TaskDebugSession:
             data.qpos[4] = float(init.orientation.x)
             data.qpos[5] = float(init.orientation.y)
             data.qpos[6] = float(init.orientation.z)
-        for joint_name, position in init.joint_positions.items():
+        positions = dict(init.joint_positions)
+        # Relative observations read q - HOME, so HOME resolves like mjlab does.
+        # Other tasks keep applying exact joint-name keys only.
+        if any(
+            item.component_type == "joint_pos" and item.params.get("relative_to") is not None
+            for item in student_observation_fields(self.task)
+        ):
+            names = self._all_movable_joints()
+            try:
+                home = resolve_joint_pos_home(names, positions, round_home=False)
+            except JointPosParamError as exc:
+                raise TaskDebugRejected(exc.message) from exc
+            positions = dict(zip(names, home, strict=True))
+        for joint_name, position in positions.items():
             joint_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, joint_name)
             if joint_id < 0:
                 continue
@@ -358,11 +378,27 @@ class TaskDebugSession:
             body = str(component.params.get("body_name") or self.binding.base_body or "")
             return self._projected_gravity(body)
         if ctype == "joint_pos":
-            names = self._resolve_name_list(
-                component.params.get("joint_names"),
-                fallback=list(self.binding.controlled_joints),
-                kind="joint",
-            )
+            raw_names = component.params.get("joint_names")
+            fallback = list(self.binding.controlled_joints)
+            try:
+                if parse_joint_pos_relative_to(component.params) == "default":
+                    names = validate_relative_joint_names(
+                        component.params,
+                        field_prefix=f"joint_pos.{component.name}",
+                        available_joint_names=self._all_movable_joints(),
+                    )
+                    home_pose = validate_relative_home(
+                        self.scene.robot_init.joint_positions,
+                        available_joint_names=self._all_movable_joints(),
+                    )
+                    home = resolve_joint_pos_home(names, home_pose)
+                    return [
+                        scale * (self._joint_pos(name) - offset)
+                        for name, offset in zip(names, home, strict=True)
+                    ]
+            except JointPosParamError as exc:
+                raise TaskDebugRejected(exc.message) from exc
+            names = self._resolve_name_list(raw_names, fallback=fallback, kind="joint")
             return [scale * self._joint_pos(name) for name in names]
         if ctype == "joint_vel":
             names = self._resolve_name_list(
@@ -616,6 +652,16 @@ class TaskDebugSession:
         if isinstance(raw, str) and raw:
             return [raw]
         return list(fallback)
+
+    def _all_movable_joints(self) -> list[str]:
+        names: list[str] = []
+        for index in range(self.model.njnt):
+            if int(self.model.jnt_type[index]) == int(mujoco.mjtJoint.mjJNT_FREE):
+                continue
+            name = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_JOINT, index)
+            if name:
+                names.append(name)
+        return names
 
     def _all_hinge_joints(self) -> list[str]:
         names: list[str] = []

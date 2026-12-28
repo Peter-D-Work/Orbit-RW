@@ -17,6 +17,14 @@ from orbit_backend.domain import TaskComponentRef, TaskRevision
 from orbit_backend.mjcf.structure import Diagnostic
 from orbit_backend.tasks.action_clip import ActionClipError, parse_action_clip, resolve_action_clip
 from orbit_backend.tasks.finite import safe_float
+from orbit_backend.tasks.joint_pos import (
+    JointPosParamError,
+    parse_joint_pos_relative_to,
+    scene_robot_init_joint_positions,
+    validate_relative_home,
+    validate_relative_joint_names,
+    with_task_semantics,
+)
 from orbit_backend.tasks.plugins import PluginLoadError, load_plugin_ref
 from orbit_backend.tasks.scene import (
     MAX_ACTUATOR_BACKLASH_RAD,
@@ -179,6 +187,10 @@ def validate_task_against_model(
                 target=target,
                 diagnostics=diagnostics,
             )
+            if resolved.component_type == "joint_pos":
+                _validate_joint_pos_relative(
+                    component.params, task=task, catalog=catalog, target=target, diagnostics=diagnostics
+                )
 
             if resolved.component_type in _CLIP_COMPONENTS and params.get("clip") is not None:
                 _validate_action_clip(
@@ -295,6 +307,16 @@ def validate_task_against_model(
             )
         )
 
+    # Student fields are checked twice (observations and contracts); report relative errors once.
+    seen_relative: set[tuple[str, str]] = set()
+    unique: list[ValidationItem] = []
+    for item in diagnostics:
+        if item.code in _RELATIVE_JOINT_POS_CODES:
+            if (item.code, item.message) in seen_relative:
+                continue
+            seen_relative.add((item.code, item.message))
+        unique.append(item)
+    diagnostics = unique
     errors = [item for item in diagnostics if item.level == "ERROR"]
     status: Literal["valid", "invalid"] = "invalid" if errors else "valid"
     return TaskValidationResult(
@@ -462,6 +484,11 @@ class _ModelCatalog:
         ]
         self.joints_known = isinstance(structure.get("joints"), list)
         self.free_joint_count = sum(1 for item in self.joint_items if item.get("type") == "free")
+        self.movable_joint_names = [
+            str(item.get("name") or "")
+            for item in self.joint_items
+            if item.get("name") and item.get("type") != "free"
+        ]
         self.hinge_joints = {
             str(item.get("name") or "")
             for item in structure.get("joints") or []
@@ -679,6 +706,52 @@ def _validate_task_timing(
                     target="control_dt",
                 )
             )
+
+
+_RELATIVE_JOINT_POS_CODES = frozenset(
+    {
+        "invalid_relative_to",
+        "invalid_home_joint_positions",
+        "relative_joint_pos_home_missing",
+        "relative_joint_pos_home_unmatched",
+    }
+)
+
+
+def _validate_joint_pos_relative(
+    params: dict[str, Any],
+    *,
+    task: TaskRevision,
+    catalog: _ModelCatalog,
+    target: str,
+    diagnostics: list[ValidationItem],
+) -> None:
+    """Validate ``joint_pos.params.relative_to``, its joint names and HOME pose.
+
+    ``params`` must be the authored params, before ref defaults are expanded.
+    """
+    try:
+        relative_to = parse_joint_pos_relative_to(params, field_prefix=f"{target}.params")
+        if relative_to == "default":
+            validate_relative_joint_names(params, field_prefix=f"{target}.params")
+            validate_relative_home(
+                scene_robot_init_joint_positions(task.scene),
+                field_prefix=f"{target}.params",
+                available_joint_names=catalog.movable_joint_names,
+            )
+    except JointPosParamError as exc:
+        target_suffix = {
+            "relative_joint_pos_home_unmatched": "scene.robot_init.joint_positions",
+            "joint_pos_explicit_names_required": "joint_names",
+        }.get(exc.code, "relative_to")
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code=exc.code,
+                message=exc.message,
+                target=f"{target}.params.{target_suffix}",
+            )
+        )
 
 
 def _validate_params(
@@ -1183,7 +1256,7 @@ def _validate_actuator_dynamics_randomize(
     delay_range = params.get("delay_steps_range")
     if delay_range is not None:
         if (
-            not isinstance(delay_range, list)
+            not isinstance(delay_range, (list, tuple))
             or len(delay_range) != 2
             or any(isinstance(v, bool) or not isinstance(v, int) for v in delay_range)
         ):
@@ -1209,6 +1282,40 @@ def _validate_actuator_dynamics_randomize(
                         target=f"{target}.params.delay_steps_range",
                     )
                 )
+
+    if delay_range is not None and isinstance(delay_range, (list, tuple)) and len(delay_range) == 2:
+        model_name = params.get("actuator_model_name")
+        for model_item in raw_models or []:
+            item_name = (
+                str(model_item.get("name"))
+                if isinstance(model_item, dict)
+                else getattr(model_item, "name", None)
+            )
+            if isinstance(model_name, str) and model_name and item_name != model_name:
+                continue
+            item_delay_physics = (
+                model_item.get("delay_physics_steps")
+                if isinstance(model_item, dict)
+                else getattr(model_item, "delay_physics_steps", None)
+            )
+            item_delay_physics_range = (
+                model_item.get("delay_physics_steps_range")
+                if isinstance(model_item, dict)
+                else getattr(model_item, "delay_physics_steps_range", None)
+            )
+            if item_delay_physics is not None or item_delay_physics_range is not None:
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code="invalid_range",
+                        message=(
+                            "delay_steps_range (control steps) cannot be combined with "
+                            f"physics-step delay on actuator model {item_name!r}"
+                        ),
+                        target=f"{target}.params.delay_steps_range",
+                    )
+                )
+                break
 
     half_gap_range = params.get("half_gap_range")
     if half_gap_range is not None:
@@ -1871,6 +1978,10 @@ def _validate_heterogeneous_observations(
                 target=target,
                 diagnostics=diagnostics,
             )
+            if resolved.component_type == "joint_pos":
+                _validate_joint_pos_relative(
+                    component.params, task=task, catalog=catalog, target=target, diagnostics=diagnostics
+                )
             field_dim = _compute_dim(
                 resolved,
                 params,
@@ -1961,7 +2072,13 @@ def _validate_heterogeneous_observations(
 
     if task.action_contracts:
         validate_action_contracts(list(task.action_contracts), diagnostics=diagnostics)
-    return contract_summaries(contracts, dimensions)
+    summaries = contract_summaries(contracts, dimensions)
+    for index, summary in enumerate(summaries):
+        try:
+            summaries[index] = with_task_semantics(summary, task.scene)
+        except JointPosParamError:
+            continue  # already reported as a diagnostic above
+    return summaries
 
 
 def validate_expert_rule_config(

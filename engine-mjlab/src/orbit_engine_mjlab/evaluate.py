@@ -28,6 +28,7 @@ from orbit_engine_mjlab.observation_contracts import (
     policy_input_contract,
 )
 from orbit_engine_mjlab.smoke_spec import SmokeSpec, SpecRejected, ensure_within_root, load_smoke_spec
+from orbit_engine_mjlab.translate_checks import joint_pos_semantics
 
 EXIT_OK = 0
 EXIT_INTERNAL = 1
@@ -85,8 +86,48 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
 
 
+def _joint_pos_fields(task_revision: dict[str, Any]) -> list[dict[str, Any]]:
+    fields = [item for item in (task_revision.get("observations") or []) if isinstance(item, dict)]
+    for contract in task_revision.get("observation_contracts") or []:
+        if isinstance(contract, dict):
+            fields.extend(
+                item for item in (contract.get("fields") or []) if isinstance(item, dict)
+            )
+    return fields
+
+
+def _scene_home_positions(scene: Any) -> dict[str, Any]:
+    if not isinstance(scene, dict):
+        return {}
+    robot_init = scene.get("robot_init") or {}
+    if not isinstance(robot_init, dict):
+        return {}
+    positions = robot_init.get("joint_positions") or {}
+    return positions if isinstance(positions, dict) else {}
+
+
 def _overlay_scene(task_revision: dict[str, Any], scene: dict[str, Any]) -> dict[str, Any]:
     copied = json.loads(json.dumps(task_revision))
+    base_home = _scene_home_positions(task_revision.get("scene"))
+    # One field at a time: contracts may reuse a field name with other joints.
+    changed = sorted(
+        {
+            str(field.get("name") or "joint_pos")
+            for field in _joint_pos_fields(task_revision)
+            if (field.get("params") or {}).get("relative_to") is not None
+            and joint_pos_semantics([field], robot_init_joint_positions=_scene_home_positions(scene))
+            != joint_pos_semantics([field], robot_init_joint_positions=base_home)
+        }
+    )
+    if changed:
+        raise SpecRejected(
+            "OBS_MAPPING_INCOMPATIBLE",
+            (
+                "protocol scene changes the HOME pose used by relative joint_pos "
+                f"observation field(s) {', '.join(changed)}"
+            ),
+            "scene.robot_init.joint_positions",
+        )
     copied["scene"] = dict(scene)
     return copied
 
@@ -300,7 +341,7 @@ def _build_frozen_policy_artifact_policy(
         )
     normalization = _policy_artifact_normalization(contract, raw)
     manual_stats = resolve_teacher_normalization(normalization)
-    if manual_stats is not None and len(manual_stats[0]) != int(obs_dim):
+    if manual_stats is not None and len(manual_stats.mean) != int(obs_dim):
         raise SpecRejected(
             "OBS_MAPPING_INCOMPATIBLE",
             "teacher normalization dimension does not match teacher observation",

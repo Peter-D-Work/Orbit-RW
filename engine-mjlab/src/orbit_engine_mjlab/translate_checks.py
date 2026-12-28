@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import re
+import struct
 from pathlib import Path
 from typing import Any
 
@@ -972,6 +973,21 @@ def check_constant_reward_gpu_params(params: dict[str, Any]) -> float:
 
 MAX_ACTUATOR_DELAY_STEPS = 16
 MAX_ACTUATOR_BACKLASH_RAD = 0.5
+# Sub-control-step delay is expressed in physics steps (decimation substeps). The cap matches
+# MAX_ACTUATOR_DELAY_STEPS control steps x decimation 4 so total latency stays bounded.
+MAX_ACTUATOR_DELAY_PHYSICS_STEPS = 64
+# Upper bounds for the optional actuator friction / joint-override parameters. They sit far
+# below float32 limits even after squaring torques or multiplying by velocities, so accepted
+# configs cannot overflow GPU float32 math.
+MAX_ACTUATOR_JOINT_DAMPING = 1000.0
+MAX_ACTUATOR_JOINT_FRICTIONLOSS = 1000.0
+MAX_ACTUATOR_FRICTION_NM = 1000.0
+# Lower bound keeps the divisor safely normal in float32 (1e-50 underflows to 0 -> 0/0 NaN).
+MIN_ACTUATOR_STRIBECK_VELOCITY = 1e-3
+MAX_ACTUATOR_STRIBECK_VELOCITY = 1000.0
+MAX_ACTUATOR_STRIBECK_ALPHA = 16.0
+MAX_ACTUATOR_LOAD_FRICTION_GAIN = 1000.0
+MAX_ACTUATOR_LOAD_FRICTION_QUAD = 1000.0
 ACTUATOR_MODEL_KINDS: frozenset[str] = frozenset(
     {"xml", "ideal_pd", "dc_motor", "parametric_servo"}
 )
@@ -996,11 +1012,25 @@ _ALLOWED_ACTUATOR_MODEL_KEYS: frozenset[str] = frozenset(
         "kp_scale",
         "kd_scale",
         "friction_scale",
+        "friction_shape",
         "torque_speed_curve",
         "calibration",
         "delay_steps",
         "delay_steps_range",
+        "delay_physics_steps",
+        "delay_physics_steps_range",
         "backlash",
+        "joint_damping",
+        "joint_frictionloss",
+        "friction_stribeck",
+        "friction_stribeck_velocity",
+        "friction_stribeck_alpha",
+        "load_friction_motor",
+        "load_friction_external",
+        "load_friction_motor_stribeck",
+        "load_friction_external_stribeck",
+        "load_friction_motor_quad",
+        "load_friction_external_quad",
     }
 )
 _ALLOWED_BACKLASH_KEYS: frozenset[str] = frozenset(
@@ -1080,6 +1110,20 @@ class ActuatorModelSpec:
     delay_steps: int = 0
     delay_steps_range: tuple[int, int] | None = None
     backlash: ActuatorBacklashSpec | None = None
+    friction_shape: str | None = None
+    joint_damping: float | None = None
+    joint_frictionloss: float | None = None
+    friction_stribeck: float | None = None
+    friction_stribeck_velocity: float | None = None
+    friction_stribeck_alpha: float | None = None
+    load_friction_motor: float | None = None
+    load_friction_external: float | None = None
+    load_friction_motor_stribeck: float | None = None
+    load_friction_external_stribeck: float | None = None
+    load_friction_motor_quad: float | None = None
+    load_friction_external_quad: float | None = None
+    delay_physics_steps: int | None = None
+    delay_physics_steps_range: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -1100,6 +1144,78 @@ def _parse_non_negative_float(value: Any, *, field_name: str) -> float:
     if num < 0.0:
         raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"{field_name} must be >= 0.0 (got {num})", field_name)
     return num
+
+
+def _parse_optional_bounded_float(
+    value: Any,
+    *,
+    field_name: str,
+    max_value: float,
+    min_value: float = 0.0,
+    strictly_positive: bool = False,
+) -> float | None:
+    if value is None:
+        return None
+    num = _finite_float(value, field_name=field_name, target=field_name)
+    if strictly_positive and num <= 0.0:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} must be > 0.0 (got {num})",
+            field_name,
+        )
+    if num < min_value:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} must be >= {min_value} (got {num})",
+            field_name,
+        )
+    if num > max_value:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} must be <= {max_value} (got {num})",
+            field_name,
+        )
+    return num
+
+
+def _parse_optional_delay_physics_steps(value: Any, *, field_name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} must be an integer in [0, {MAX_ACTUATOR_DELAY_PHYSICS_STEPS}]",
+            field_name,
+        )
+    if not (0 <= value <= MAX_ACTUATOR_DELAY_PHYSICS_STEPS):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} must be in [0, {MAX_ACTUATOR_DELAY_PHYSICS_STEPS}] (got {value})",
+            field_name,
+        )
+    return int(value)
+
+
+def _parse_delay_physics_int_pair(value: Any, *, field_name: str) -> tuple[int, int]:
+    if (
+        not isinstance(value, (list, tuple))
+        or len(value) != 2
+        or any(isinstance(v, bool) or not isinstance(v, int) for v in value)
+    ):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} must be a [min_lag, max_lag] integer pair",
+            field_name,
+        )
+    lo, hi = int(value[0]), int(value[1])
+    if lo < 0 or hi > MAX_ACTUATOR_DELAY_PHYSICS_STEPS or lo > hi:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} must satisfy 0 <= min_lag <= max_lag <= "
+            f"{MAX_ACTUATOR_DELAY_PHYSICS_STEPS} (got [{lo}, {hi}])",
+            field_name,
+        )
+    return (lo, hi)
 
 
 def _parse_delay_int_pair(value: Any, *, field_name: str) -> tuple[int, int]:
@@ -1749,6 +1865,79 @@ def parse_scene_actuator_models(
             else None
         )
 
+        # Optional joint-property overrides and M6 friction shape (top-level only; they are
+        # not calibration-table keys). All unset = legacy behavior.
+        raw_friction_shape = entry.get("friction_shape")
+        if raw_friction_shape is None or raw_friction_shape == "tanh":
+            # Explicit legacy "tanh" is normalized to None (same as unset, omitted from
+            # backend serialization) so it does not change content_sha256.
+            friction_shape = None
+        elif isinstance(raw_friction_shape, str) and raw_friction_shape == "bam_m6":
+            friction_shape = "bam_m6"
+        else:
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"{prefix}.friction_shape must be 'tanh' or 'bam_m6' (got {raw_friction_shape!r})",
+                f"{prefix}.friction_shape",
+            )
+        joint_damping = _parse_optional_bounded_float(
+            entry.get("joint_damping"),
+            field_name=f"{prefix}.joint_damping",
+            max_value=MAX_ACTUATOR_JOINT_DAMPING,
+        )
+        joint_frictionloss = _parse_optional_bounded_float(
+            entry.get("joint_frictionloss"),
+            field_name=f"{prefix}.joint_frictionloss",
+            max_value=MAX_ACTUATOR_JOINT_FRICTIONLOSS,
+        )
+        friction_stribeck = _parse_optional_bounded_float(
+            entry.get("friction_stribeck"),
+            field_name=f"{prefix}.friction_stribeck",
+            max_value=MAX_ACTUATOR_FRICTION_NM,
+        )
+        friction_stribeck_velocity = _parse_optional_bounded_float(
+            entry.get("friction_stribeck_velocity"),
+            field_name=f"{prefix}.friction_stribeck_velocity",
+            max_value=MAX_ACTUATOR_STRIBECK_VELOCITY,
+            min_value=MIN_ACTUATOR_STRIBECK_VELOCITY,
+        )
+        friction_stribeck_alpha = _parse_optional_bounded_float(
+            entry.get("friction_stribeck_alpha"),
+            field_name=f"{prefix}.friction_stribeck_alpha",
+            max_value=MAX_ACTUATOR_STRIBECK_ALPHA,
+            strictly_positive=True,
+        )
+        load_friction_motor = _parse_optional_bounded_float(
+            entry.get("load_friction_motor"),
+            field_name=f"{prefix}.load_friction_motor",
+            max_value=MAX_ACTUATOR_LOAD_FRICTION_GAIN,
+        )
+        load_friction_external = _parse_optional_bounded_float(
+            entry.get("load_friction_external"),
+            field_name=f"{prefix}.load_friction_external",
+            max_value=MAX_ACTUATOR_LOAD_FRICTION_GAIN,
+        )
+        load_friction_motor_stribeck = _parse_optional_bounded_float(
+            entry.get("load_friction_motor_stribeck"),
+            field_name=f"{prefix}.load_friction_motor_stribeck",
+            max_value=MAX_ACTUATOR_LOAD_FRICTION_GAIN,
+        )
+        load_friction_external_stribeck = _parse_optional_bounded_float(
+            entry.get("load_friction_external_stribeck"),
+            field_name=f"{prefix}.load_friction_external_stribeck",
+            max_value=MAX_ACTUATOR_LOAD_FRICTION_GAIN,
+        )
+        load_friction_motor_quad = _parse_optional_bounded_float(
+            entry.get("load_friction_motor_quad"),
+            field_name=f"{prefix}.load_friction_motor_quad",
+            max_value=MAX_ACTUATOR_LOAD_FRICTION_QUAD,
+        )
+        load_friction_external_quad = _parse_optional_bounded_float(
+            entry.get("load_friction_external_quad"),
+            field_name=f"{prefix}.load_friction_external_quad",
+            max_value=MAX_ACTUATOR_LOAD_FRICTION_QUAD,
+        )
+
         raw_delay = entry.get("delay_steps", 0)
         if isinstance(raw_delay, bool) or not isinstance(raw_delay, int) or not (0 <= raw_delay <= MAX_ACTUATOR_DELAY_STEPS):
             raise SpecRejected(
@@ -1770,6 +1959,120 @@ def parse_scene_actuator_models(
                     f"{prefix}.delay_steps ({delay_steps}) must be inside delay_steps_range {list(delay_steps_range)}",
                     f"{prefix}.delay_steps",
                 )
+        delay_physics_steps = _parse_optional_delay_physics_steps(
+            entry.get("delay_physics_steps"),
+            field_name=f"{prefix}.delay_physics_steps",
+        )
+        raw_delay_physics_range = entry.get("delay_physics_steps_range")
+        delay_physics_steps_range = (
+            _parse_delay_physics_int_pair(
+                raw_delay_physics_range,
+                field_name=f"{prefix}.delay_physics_steps_range",
+            )
+            if raw_delay_physics_range is not None
+            else None
+        )
+        physics_delay_set = (
+            delay_physics_steps is not None or delay_physics_steps_range is not None
+        )
+        if physics_delay_set and (delay_steps > 0 or delay_steps_range is not None):
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                (
+                    f"{prefix}.delay_physics_steps / delay_physics_steps_range (physics steps) "
+                    "cannot be combined with delay_steps / delay_steps_range (control steps)"
+                ),
+                f"{prefix}.delay_physics_steps",
+            )
+        if (
+            delay_physics_steps_range is not None
+            and delay_physics_steps is not None
+            and delay_physics_steps > 0
+            and not (
+                delay_physics_steps_range[0]
+                <= delay_physics_steps
+                <= delay_physics_steps_range[1]
+            )
+        ):
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                (
+                    f"{prefix}.delay_physics_steps ({delay_physics_steps}) must be inside "
+                    f"delay_physics_steps_range {list(delay_physics_steps_range)}"
+                ),
+                f"{prefix}.delay_physics_steps",
+            )
+
+        extended_friction_values = (
+            friction_stribeck,
+            friction_stribeck_velocity,
+            friction_stribeck_alpha,
+            load_friction_motor,
+            load_friction_external,
+            load_friction_motor_stribeck,
+            load_friction_external_stribeck,
+            load_friction_motor_quad,
+            load_friction_external_quad,
+        )
+        joint_and_friction_values = (
+            joint_damping,
+            joint_frictionloss,
+            friction_shape,
+            *extended_friction_values,
+        )
+        if any(value is not None for value in joint_and_friction_values) and kind != "parametric_servo":
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                (
+                    "joint damping/frictionloss overrides, friction_shape and Stribeck/load-dependent "
+                    f"friction are only supported for actuator kind 'parametric_servo' (got {kind!r})"
+                ),
+                f"{prefix}.kind",
+            )
+        if (friction_stribeck_velocity is None) != (friction_stribeck_alpha is None):
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                (
+                    f"{prefix}.friction_stribeck_velocity and {prefix}.friction_stribeck_alpha "
+                    "must be set as a pair"
+                ),
+                f"{prefix}.friction_stribeck_velocity",
+            )
+        if friction_shape == "bam_m6":
+            if joint_damping != 0.0 or joint_frictionloss != 0.0:
+                raise SpecRejected(
+                    "UNSUPPORTED_BY_ENGINE",
+                    (
+                        f"{prefix}.friction_shape='bam_m6' requires {prefix}.joint_damping=0.0 and "
+                        f"{prefix}.joint_frictionloss=0.0 (unset or non-zero MJCF values would "
+                        "double-count friction/damping)"
+                    ),
+                    f"{prefix}.joint_frictionloss",
+                )
+        elif any(value is not None for value in extended_friction_values):
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"{prefix}.extended friction parameters require friction_shape='bam_m6'",
+                f"{prefix}.friction_shape",
+            )
+        stribeck_dependent = (
+            friction_stribeck,
+            load_friction_motor_stribeck,
+            load_friction_external_stribeck,
+            load_friction_motor_quad,
+            load_friction_external_quad,
+        )
+        if any(value is not None for value in stribeck_dependent) and (
+            friction_stribeck_velocity is None or friction_stribeck_alpha is None
+        ):
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                (
+                    f"{prefix}.friction_stribeck_velocity and {prefix}.friction_stribeck_alpha "
+                    "are required when any Stribeck-dependent friction parameter is set"
+                ),
+                f"{prefix}.friction_stribeck_velocity",
+            )
 
         backlash = _parse_backlash(
             entry.get("backlash"),
@@ -1817,10 +2120,24 @@ def parse_scene_actuator_models(
                 kp_scale=kp_scale,
                 kd_scale=kd_scale,
                 friction_scale=friction_scale,
+                friction_shape=friction_shape,
                 torque_speed_curve=curve,
                 delay_steps=delay_steps,
                 delay_steps_range=delay_steps_range,
                 backlash=backlash,
+                joint_damping=joint_damping,
+                joint_frictionloss=joint_frictionloss,
+                friction_stribeck=friction_stribeck,
+                friction_stribeck_velocity=friction_stribeck_velocity,
+                friction_stribeck_alpha=friction_stribeck_alpha,
+                load_friction_motor=load_friction_motor,
+                load_friction_external=load_friction_external,
+                load_friction_motor_stribeck=load_friction_motor_stribeck,
+                load_friction_external_stribeck=load_friction_external_stribeck,
+                load_friction_motor_quad=load_friction_motor_quad,
+                load_friction_external_quad=load_friction_external_quad,
+                delay_physics_steps=delay_physics_steps,
+                delay_physics_steps_range=delay_physics_steps_range,
             )
         )
 
@@ -1927,4 +2244,223 @@ def parse_actuator_dynamics_randomize(
         friction_scale_range=friction_range,
         delay_steps_range=delay_range,
         half_gap_range=half_gap_range,
+    )
+
+
+RELATIVE_TO_DEFAULT = "default"
+# Shared with backend tasks/joint_pos.py: float32 default_joint_pos values are
+# rounded to this many decimals before being written to contracts/manifests.
+JOINT_POS_HOME_DECIMALS = 7
+_REGEX_META = re.compile(r"[.^$*+?{}\[\]\\|()]")
+
+
+def parse_joint_pos_relative_to(
+    params: Any,
+    *,
+    field_prefix: str = "joint_pos",
+) -> str | None:
+    """Return ``"default"`` for relative joint_pos observations, ``None`` if unset."""
+    if not isinstance(params, dict):
+        return None
+    raw = params.get("relative_to")
+    if raw is None:
+        return None
+    if raw != RELATIVE_TO_DEFAULT or not isinstance(raw, str):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_prefix}.relative_to must be 'default' (got {raw!r})",
+            f"{field_prefix}.relative_to",
+        )
+    return raw
+
+
+def validate_joint_pos_home(
+    robot_init_joint_positions: Any,
+    *,
+    field_prefix: str = "joint_pos",
+    available_joint_names: list[str] | None = None,
+) -> dict[str, float]:
+    """Validate the explicit HOME pose required by ``relative_to='default'``.
+
+    When ``available_joint_names`` is known, every HOME pattern must match at
+    least one model joint so a typo cannot silently resolve to 0.0.
+    """
+    if not isinstance(robot_init_joint_positions, dict) or not robot_init_joint_positions:
+        raise SpecRejected(
+            "BINDING_INCOMPLETE",
+            (
+                f"{field_prefix}.relative_to='default' requires a non-empty "
+                "scene.robot_init.joint_positions HOME pose"
+            ),
+            f"{field_prefix}.relative_to",
+        )
+    home: dict[str, float] = {}
+    for raw_name, raw_value in robot_init_joint_positions.items():
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                "scene.robot_init.joint_positions keys must be non-empty joint names",
+                "scene.robot_init.joint_positions",
+            )
+        try:
+            pattern = re.compile(raw_name)
+        except re.error as exc:
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"scene.robot_init.joint_positions key {raw_name!r} is not a valid pattern: {exc}",
+                "scene.robot_init.joint_positions",
+            ) from exc
+        if available_joint_names is not None:
+            has_regex_meta = bool(_REGEX_META.search(raw_name))
+            if has_regex_meta:
+                matched = any(pattern.match(name) for name in available_joint_names)
+            else:
+                matched = any(pattern.fullmatch(name) for name in available_joint_names)
+            if not matched:
+                raise SpecRejected(
+                    "BINDING_INCOMPLETE",
+                    (
+                        f"scene.robot_init.joint_positions key {raw_name!r} matches no joint "
+                        f"of the bound model ({sorted(available_joint_names)})"
+                    ),
+                    "scene.robot_init.joint_positions",
+                )
+        value = _finite_float(
+            raw_value,
+            field_name=f"scene.robot_init.joint_positions.{raw_name}",
+            target=f"scene.robot_init.joint_positions.{raw_name}",
+        )
+        home[raw_name] = value
+    return home
+
+
+def canonical_home_value(value: Any) -> float:
+    """Canonicalize a HOME scalar like the float32 runtime tensor, then round.
+
+    Both the backend JSON builder and the engine export builder use this exact
+    function so pi/2 and similar values compare byte-for-byte.
+    """
+    as_f32 = struct.unpack("<f", struct.pack("<f", float(value)))[0]
+    return round(float(as_f32), JOINT_POS_HOME_DECIMALS)
+
+
+def resolve_joint_pos_home(
+    joint_names: list[str],
+    joint_positions: dict[str, float],
+) -> list[float]:
+    """Resolve HOME values with mjlab ``resolve_expr`` semantics (match, default 0.0).
+
+    Values are canonicalized to float32 and rounded to the shared contract
+    precision ``JOINT_POS_HOME_DECIMALS``.
+    """
+    patterns = [(re.compile(pattern), float(value)) for pattern, value in joint_positions.items()]
+    resolved: list[float] = []
+    for name in joint_names:
+        for pattern, value in patterns:
+            if pattern.match(name):
+                resolved.append(canonical_home_value(value))
+                break
+        else:
+            resolved.append(0.0)
+    return resolved
+
+
+def validate_relative_joint_names(
+    params: dict[str, Any],
+    *,
+    field_prefix: str = "joint_pos",
+    available_joint_names: list[str] | None = None,
+) -> list[str]:
+    """Return the explicit literal ``joint_names`` that relative mode requires."""
+    names = params.get("joint_names")
+    if (
+        not isinstance(names, list)
+        or not names
+        or not all(isinstance(item, str) and item and not _REGEX_META.search(item) for item in names)
+        or len(set(names)) != len(names)
+    ):
+        raise SpecRejected(
+            "BINDING_INCOMPLETE",
+            (
+                f"{field_prefix}.relative_to='default' requires joint_names to list explicit, "
+                f"unique joint names; regex, '*' and omitted joint_names are not supported "
+                f"(got {names!r})"
+            ),
+            f"{field_prefix}.joint_names",
+        )
+    if available_joint_names is not None:
+        unknown = [name for name in names if name not in available_joint_names]
+        if unknown:
+            raise SpecRejected(
+                "BINDING_INCOMPLETE",
+                f"{field_prefix}.joint_names {unknown} do not exist on the bound model",
+                f"{field_prefix}.joint_names",
+            )
+    return list(names)
+
+
+def validate_joint_pos_params(
+    params: Any,
+    *,
+    robot_init_joint_positions: Any,
+    field_prefix: str = "joint_pos",
+    available_joint_names: list[str] | None = None,
+) -> str | None:
+    """Validate ``joint_pos.params`` semantics; returns relative target or ``None``."""
+    relative_to = parse_joint_pos_relative_to(params, field_prefix=field_prefix)
+    if relative_to == RELATIVE_TO_DEFAULT:
+        validate_relative_joint_names(
+            params, field_prefix=field_prefix, available_joint_names=available_joint_names
+        )
+        validate_joint_pos_home(
+            robot_init_joint_positions,
+            field_prefix=field_prefix,
+            available_joint_names=available_joint_names,
+        )
+    return relative_to
+
+
+def relative_joint_pos_values(asset_data: Any, joint_ids: Any) -> Any:
+    """``q - default_joint_pos`` for selected joints (works on torch tensors or numpy)."""
+    return asset_data.joint_pos[:, joint_ids] - asset_data.default_joint_pos[:, joint_ids]
+
+
+def joint_pos_semantics(
+    fields: list[Any],
+    *,
+    robot_init_joint_positions: Any = None,
+) -> dict[str, dict[str, Any]]:
+    """Build the manifest/contract ``joint_pos_semantics`` mapping per field."""
+    joint_positions = robot_init_joint_positions if isinstance(robot_init_joint_positions, dict) else {}
+    result: dict[str, dict[str, Any]] = {}
+    for field in fields:
+        if not isinstance(field, dict):
+            continue
+        if str(field.get("component_type") or "") != "joint_pos":
+            continue
+        name = str(field.get("name") or field.get("component_type") or "")
+        if not name:
+            continue
+        params = dict(field.get("params") or {})
+        relative_to = parse_joint_pos_relative_to(params, field_prefix=f"joint_pos.{name}")
+        if relative_to is None:
+            result[name] = {"mode": "absolute"}
+            continue
+        home_map = validate_joint_pos_home(joint_positions, field_prefix=f"joint_pos.{name}")
+        names = validate_relative_joint_names(params, field_prefix=f"joint_pos.{name}")
+        result[name] = {
+            "mode": "relative",
+            "relative_to": RELATIVE_TO_DEFAULT,
+            "joint_names": names,
+            "home": resolve_joint_pos_home(names, home_map),
+        }
+    return result
+
+
+def semantics_has_relative(semantics: dict[str, Any] | None) -> bool:
+    if not isinstance(semantics, dict):
+        return False
+    return any(
+        isinstance(entry, dict) and entry.get("mode") == "relative"
+        for entry in semantics.values()
     )

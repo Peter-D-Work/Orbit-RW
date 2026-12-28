@@ -123,6 +123,7 @@ from orbit_engine_mjlab.translate_checks import (
     parse_scene_randomization,
     parse_uniform_vector_params,
     parse_vec3,
+    relative_joint_pos_values,
     reject_unsupported_scene_fields,
     resolve_action_clip,
     resolve_decimation,
@@ -130,6 +131,7 @@ from orbit_engine_mjlab.translate_checks import (
     resolve_reset_root_body,
     resolve_target_body,
     resolve_vector_command_name,
+    validate_joint_pos_params,
 )
 
 _SUPPORTED_TYPES: frozenset[str] = load_engine_capabilities().components
@@ -317,6 +319,15 @@ def joint_pos(
     return asset.data.joint_pos[:, asset_cfg.joint_ids]
 
 
+def joint_pos_rel(
+    env: Any,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg(_ROBOT_ENTITY),
+) -> torch.Tensor:
+    """Joint positions relative to the default (HOME) pose for selected joints."""
+    asset: Entity = env.scene[asset_cfg.name]
+    return relative_joint_pos_values(asset.data, asset_cfg.joint_ids)
+
+
 def joint_vel(
     env: Any,
     asset_cfg: SceneEntityCfg = SceneEntityCfg(_ROBOT_ENTITY),
@@ -417,6 +428,20 @@ def actuator_gain_randomize(
     env.sim.model.actuator_biasprm[env_grid, act_grid, 2] = (
         default_biasprm[ctrl_ids, 2].unsqueeze(0) * samples
     )
+
+
+@requires_model_fields("dof_frictionloss", "dof_damping")
+def actuator_bam_m6_friction_fields(
+    env: Any,
+    env_ids: torch.Tensor | slice | None,
+) -> None:
+    """Startup no-op: require per-world dof_frictionloss/dof_damping for M6 friction.
+
+    ``parametric_servo`` with ``friction_shape='bam_m6'`` writes the per-env friction
+    budget into those model fields every physics step; mjlab expands them in
+    ``load_managers`` when an event term declares ``requires_model_fields``.
+    """
+    del env, env_ids
 
 
 @requires_model_fields("geom_friction")
@@ -660,6 +685,7 @@ def _robot_asset_cfg(
     *,
     body_name: str | None = None,
     joint_names: list[str] | None = None,
+    preserve_order: bool = False,
 ) -> SceneEntityCfg:
     if body_name is not None and joint_names is not None:
         return SceneEntityCfg(
@@ -670,7 +696,9 @@ def _robot_asset_cfg(
     if body_name is not None:
         return SceneEntityCfg(_ROBOT_ENTITY, body_names=(_body_name_pattern(body_name),))
     if joint_names is not None:
-        return SceneEntityCfg(_ROBOT_ENTITY, joint_names=tuple(joint_names))
+        return SceneEntityCfg(
+            _ROBOT_ENTITY, joint_names=tuple(joint_names), preserve_order=preserve_order
+        )
     return SceneEntityCfg(_ROBOT_ENTITY)
 
 
@@ -1222,9 +1250,25 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
             )
             if ctype == "joint_pos":
                 joint_names = _string_list(params.get("joint_names"), default=controlled_joints)
+                robot_init = scene.get("robot_init") or {}
+                home_positions = (
+                    robot_init.get("joint_positions") if isinstance(robot_init, dict) else {}
+                )
+                available_joint_names = sorted(catalog.joints - catalog.non_scalar_joints)
+                relative_to = validate_joint_pos_params(
+                    params,
+                    robot_init_joint_positions=home_positions,
+                    field_prefix=f"observations.{group_name}.{name}",
+                    available_joint_names=available_joint_names,
+                )
                 obs_terms[name] = ObservationTermCfg(
-                    func=joint_pos,
-                    params={"asset_cfg": _robot_asset_cfg(joint_names=joint_names)},
+                    func=joint_pos_rel if relative_to == "default" else joint_pos,
+                    params={
+                        "asset_cfg": _robot_asset_cfg(
+                            joint_names=joint_names,
+                            preserve_order=relative_to == "default",
+                        )
+                    },
                     scale=scale,
                 )
             elif ctype == "joint_vel":
@@ -1900,6 +1944,19 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                             f"randomization.{name}.half_gap_range",
                         )
             if dr_spec.delay_steps_range is not None:
+                for model in actuator_models or ():
+                    if dr_spec.actuator_model_name not in (None, model.name):
+                        continue
+                    if (
+                        model.delay_physics_steps is not None
+                        or model.delay_physics_steps_range is not None
+                    ):
+                        raise SpecRejected(
+                            "UNSUPPORTED_BY_ENGINE",
+                            f"randomization.{name}.delay_steps_range (control steps) cannot be "
+                            f"combined with physics-step delay on actuator model {model.name!r}",
+                            f"randomization.{name}.delay_steps_range",
+                        )
                 if dr_spec.actuator_model_name is not None:
                     prev = extra_max_delay_by_model.get(dr_spec.actuator_model_name, 0)
                     extra_max_delay_by_model[dr_spec.actuator_model_name] = max(
@@ -1971,6 +2028,14 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
             func=scene_gravity_z_randomize,
             mode="reset",
             params={"gravity_z_range": scene_rand.gravity_z_range},
+        )
+    if actuator_models is not None and any(
+        model.friction_shape == "bam_m6" for model in actuator_models
+    ):
+        events[_unique_key(events, "actuator_bam_m6_friction_fields")] = EventTermCfg(
+            func=actuator_bam_m6_friction_fields,
+            mode="startup",
+            params={},
         )
 
     # Curriculum
