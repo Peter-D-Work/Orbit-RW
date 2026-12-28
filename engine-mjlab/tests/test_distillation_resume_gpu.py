@@ -85,3 +85,41 @@ def test_resume_restores_state_and_continues_counters_and_schedules(tmp_path: Pa
     with pytest.raises(SpecRejected) as info:
         _run(tmp_path / "legacy_run", DECOUPLED, iterations=4)
     assert info.value.code == "INVALID_CHECKPOINT"
+
+
+def test_episode_metrics_are_carried_until_every_env_is_past_a_full_episode(tmp_path: Path, monkeypatch) -> None:
+    pytest.importorskip("mjlab")
+    import orbit_engine_mjlab.distillation as module
+
+    iterations = 14
+    _, _, full_out = _run(tmp_path / "full", None, iterations=iterations)
+    checkpoint = full_out / "rsl_rl" / "model_9.pt"
+    state = torch.load(checkpoint, map_location="cpu", weights_only=False)["infos"][module.RESUME_STATE_KEY]
+    assert state["length_buffer"], "fixture must finish episodes before the checkpoint"
+    restored = sum(state["length_buffer"]) / len(state["length_buffer"])
+    real = module.run_distillation
+    lengths = []
+
+    def resumed(**kwargs):
+        kwargs.update(load_mode="resume", resume_checkpoint=checkpoint)
+        wrapper = module.RslRlVecEnvWrapper
+
+        def recording(env, **options):
+            wrapped = wrapper(env, **options)
+            lengths.append(int(wrapped.max_episode_length))
+            return wrapped
+
+        monkeypatch.setattr(module, "RslRlVecEnvWrapper", recording)
+        return real(**kwargs)
+
+    monkeypatch.setattr(module, "run_distillation", resumed)
+    _, rows, _ = _run(tmp_path / "resumed", None, iterations=iterations + 10)
+    steps = 8  # num_steps_per_env of the fixture profile
+    assert len(rows) * steps > lengths[0], "resume must outlast one full episode"
+    for index, row in enumerate(rows):
+        if (index + 1) * steps <= lengths[0]:
+            assert row["episode_metrics_carried_over"] is True
+            assert row["episode_length"] == pytest.approx(restored)
+        elif index * steps >= lengths[0]:
+            assert "episode_metrics_carried_over" not in row
+    assert "episode_metrics_carried_over" not in rows[-1]

@@ -197,7 +197,13 @@ def _resume_difference(prior: dict[str, Any], frozen: dict[str, Any], algo_snap:
 
     if mappings(prior.get("teacher_student_mappings")) != mappings(frozen["teacher_student_mappings"]):
         return "teacher_student_mappings"
-    for key in ("observation_mappings", "expert_rule_config", "student_observation_contract"):
+    def unordered(rows: Any) -> list[str]:
+        # Built in the order teachers were listed, which carries no meaning.
+        return sorted(json.dumps(row, sort_keys=True) for row in rows or [])
+
+    if unordered(prior.get("observation_mappings")) != unordered(frozen["observation_mappings"]):
+        return "observation_mappings"
+    for key in ("expert_rule_config", "student_observation_contract"):
         if prior.get(key) != frozen[key]:
             return key
     if (prior.get("algorithm") or {}).get("hyperparameters") != algo_snap.get("hyperparameters"):

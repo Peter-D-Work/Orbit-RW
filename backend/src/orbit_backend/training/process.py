@@ -20,6 +20,7 @@ class ManagedProcess:
     env: dict[str, str] | None = None
     stdout_path: Path | None = None
     stderr_path: Path | None = None
+    pass_fds: tuple[int, ...] = ()
     _proc: subprocess.Popen[bytes] | None = field(default=None, init=False, repr=False)
     _stdout_handle: IO[bytes] | None = field(default=None, init=False, repr=False)
     _stderr_handle: IO[bytes] | None = field(default=None, init=False, repr=False)
@@ -63,6 +64,7 @@ class ManagedProcess:
             stderr=stderr,
             shell=False,
             start_new_session=True,
+            pass_fds=self.pass_fds,
         )
         return self._proc.pid
 

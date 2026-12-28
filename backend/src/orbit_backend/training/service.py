@@ -76,6 +76,7 @@ from orbit_backend.training.errors import (
     TrainingConfigError,
 )
 from orbit_backend.training.orchestrator import PAUSE_VRAM_WARNING_KEY, TrainingOrchestrator
+from orbit_backend.training.ownership import engine_alive_message
 from orbit_backend.training.teachers import TeacherStore
 
 SMOKE_NUM_ENVS = 64
@@ -253,6 +254,11 @@ class ExperimentService:
             raise InvalidRunTransition("checkpoint source run missing")
         original = self.get_experiment(source.experiment_spec_id)
         prior = source.spec_snapshot
+        alive = engine_alive_message(
+            self._run_output_dir(original.project_id, original.id, source.id)
+        )
+        if alive is not None and snapshot.get("load_mode") == "resume":
+            raise InvalidRunTransition(f"cannot resume run {source.id}: {alive}")
         for key in ("project_id", "model_revision_id", "task_revision_id"):
             expected = getattr(spec, key)
             if getattr(original, key) != expected or prior.get(key) != expected or snapshot.get(key) != expected:
@@ -792,6 +798,11 @@ class ExperimentService:
         argv_override: list[str] | None = None,
     ) -> ExperimentRun:
         run = self.get_run(run_id)
+        spec = self.get_experiment(run.experiment_spec_id)
+        alive = engine_alive_message(self._run_output_dir(spec.project_id, spec.id, run.id))
+        # A paused run this backend supervises resumes in place; anything else alive is off limits.
+        if alive is not None and not (run.status == "paused" and self._orchestrator.get_live_state(run_id)):
+            raise InvalidRunTransition(f"cannot resume run {run_id}: {alive}")
         if run.status == "paused":
             if checkpoint_id is not None:
                 raise InvalidRunTransition("paused runs resume in place")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -17,9 +18,20 @@ from orbit_backend.db.engine import session_scope
 from orbit_backend.db.repository import Repository
 from orbit_backend.domain import Artifact, Checkpoint, ExperimentRun, utcnow
 from orbit_backend.storage.artifacts import ArtifactStore
-from orbit_backend.training.checkpoints import metrics_row_finite, verify_checkpoint
+from orbit_backend.training.checkpoints import (
+    metrics_row_finite,
+    published_checkpoint_ok,
+    verify_checkpoint,
+)
 from orbit_backend.training.errors import GpuLocked, InvalidRunTransition, RunNotFound
 from orbit_backend.training.gpu_lock import GpuLock
+from orbit_backend.training.ownership import (
+    ENGINE_LOCK,
+    SUPERVISOR_LOCK,
+    acquire,
+    engine_alive_message,
+    is_held,
+)
 from orbit_backend.training.process import ManagedProcess
 from orbit_backend.training.resources import sample_resources
 
@@ -74,59 +86,115 @@ class TrainingOrchestrator:
         self._states: dict[str, LiveRunState] = {}
         self._watchers: dict[str, threading.Thread] = {}
         self._stop_flags: dict[str, threading.Event] = {}
+        self._supervisor_locks: dict[str, int] = {}
+        # Runs whose engine or supervising backend outlived this backend's startup.
+        self._foreign: dict[str, Path] = {}
 
     @property
     def gpu_lock(self) -> GpuLock:
         return self._gpu_lock
 
     def mark_interrupted_on_startup(self) -> int:
-        """Mark unfinished runs interrupted. Never kill by historical PID."""
-        unfinished: list[ExperimentRun] = []
-        count = 0
+        """Mark unfinished runs interrupted. Never kill by historical PID.
+
+        A run whose engine or supervising backend is still alive is left alone,
+        holds the GPU lock, and is reconciled once both are gone.
+        """
         with session_scope(self._session_factory) as session:
-            runs = Repository(session, ExperimentRun).find(limit=10_000)
-            for run in runs:
-                if run.status in INTERRUPTIBLE_STATUSES:
-                    Repository(session, ExperimentRun).update(
-                        run.id,
-                        status="interrupted",
-                        updated_at=utcnow(),
-                    )
-                    unfinished.append(run)
-                    count += 1
-        for run in unfinished:
-            try:
-                self._recover_checkpoints(run)
-            except Exception:
-                logger.exception("checkpoint recovery failed for run %s", run.id)
+            runs = [
+                run for run in Repository(session, ExperimentRun).find(limit=10_000)
+                if run.status in INTERRUPTIBLE_STATUSES
+            ]
         self._gpu_lock.force_clear()
+        count = 0
+        for run in runs:
+            root = self._own_output_dir(run)
+            if not self._is_owned(root):
+                self._interrupt(run.id, "interrupted")
+                count += 1
+                continue
+            with self._lock:
+                self._foreign[run.id] = root
+            self._gpu_lock.try_acquire(run.id, kind=run.kind)
+            message = f"run {run.id} was left {run.status}: " + (
+                engine_alive_message(root) or "another backend is still supervising it."
+            )
+            logger.warning(message)
+            if not is_held(root / SUPERVISOR_LOCK):
+                self._set_db_status(run.id, run.status, extra={"orphan": message})
+            threading.Thread(
+                target=self._watch_foreign, args=(run.id, run.kind, root),
+                name=f"orbit-orphan-{run.id}", daemon=True,
+            ).start()
         return count
+
+    def _own_output_dir(self, run: ExperimentRun) -> Path:
+        project_id = str((run.spec_snapshot or {}).get("project_id") or "unknown")
+        return (
+            self._artifact_store.root / project_id / "experiments" / run.experiment_spec_id
+            / "runs" / run.id
+        )
+
+    @staticmethod
+    def _is_owned(root: Path) -> bool:
+        return is_held(root / SUPERVISOR_LOCK) or is_held(root / ENGINE_LOCK)
+
+    def _watch_foreign(self, run_id: str, kind: str, root: Path) -> None:
+        try:
+            while self._is_owned(root):
+                self._gpu_lock.try_acquire(run_id, kind=kind)
+                time.sleep(0.2)
+            result = _read_result_json(root / "result.json")
+            done = bool(result) and result.get("status") == "completed"
+            self._interrupt(run_id, "completed" if done else "interrupted")
+        except Exception:
+            logger.exception("could not reconcile run %s", run_id)
+        finally:
+            with self._lock:
+                self._foreign.pop(run_id, None)
+            self._gpu_lock.release(run_id)
+
+    def _interrupt(self, run_id: str, status: str) -> None:
+        """Close out a dead unfinished run and register what it saved."""
+        with session_scope(self._session_factory) as session:
+            run = Repository(session, ExperimentRun).get(run_id)
+            # A supervising backend may already have recorded the real outcome.
+            if run is None or run.status not in INTERRUPTIBLE_STATUSES:
+                return
+            Repository(session, ExperimentRun).update(run_id, status=status, updated_at=utcnow())
+        try:
+            self._recover_checkpoints(run)
+        except Exception:
+            logger.exception("checkpoint recovery failed for run %s", run_id)
 
     def _recover_checkpoints(self, run: ExperimentRun) -> None:
         """Register periodic checkpoints saved after the watcher stopped looking.
 
-        Only saves the engine published with a finite-check marker are accepted.
+        Only the run's own directory is read, without following symlinks, and only
+        saves whose finite-check marker matches a readable checkpoint are accepted.
         """
-        output = str((run.spec_snapshot or {}).get("output_dir") or "")
-        if not output:
+        root = self._own_output_dir(run)
+        saves = root / "rsl_rl"
+        # A copied or edited snapshot may record someone else's directory.
+        if str((run.spec_snapshot or {}).get("output_dir") or "") != str(root):
             return
-        root = Path(output)
-        # A copied workspace still records the original's paths; never write there.
-        if not root.resolve().is_relative_to(self._artifact_store.root.resolve()):
+        if saves.resolve() != saves or not saves.is_dir():
             return
         with session_scope(self._session_factory) as session:
             known = {row.iteration for row in Repository(session, Checkpoint).find(run_id=run.id, limit=10_000)}
+        metrics_path = root / "metrics.jsonl"
         state = LiveRunState(
             run_id=run.id,
             status="interrupted",
             output_dir=root,
-            metrics=_read_metrics_tail(root / "metrics.jsonl", limit=2000),
+            metrics=[] if metrics_path.is_symlink() else _read_metrics_tail(metrics_path, limit=2000),
             registered_checkpoint_iterations=known,
         )
-        for path in (root / "rsl_rl").glob("model_*.pt"):
-            if path.stem[6:].isdigit() and path.with_suffix(".finite.json").is_file():
+        for path in saves.glob("model_*.pt"):
+            if path.stem[6:].isdigit() and published_checkpoint_ok(path):
                 self._maybe_register_checkpoint(run.id, path, state)
-        self._enrich_distillation_lineage(run.id, state)
+        if not (root / "distillation_lineage.json").is_symlink():
+            self._enrich_distillation_lineage(run.id, state)
 
     def get_live_state(self, run_id: str) -> LiveRunState | None:
         with self._lock:
@@ -165,18 +233,34 @@ class TrainingOrchestrator:
                 raise GpuLocked(f"GPU locked by run {held_by}")
 
             log_path = output_dir / "train.log"
+            supervisor_fd = acquire(output_dir / SUPERVISOR_LOCK)
+            engine_fd = acquire(output_dir / ENGINE_LOCK)
+            if supervisor_fd is None or engine_fd is None:
+                for fd in (supervisor_fd, engine_fd):
+                    if fd is not None:
+                        os.close(fd)
+                self._gpu_lock.release(run_id)
+                raise InvalidRunTransition(f"run already has a live process: {run_id}")
             proc = ManagedProcess(
                 argv=argv,
                 cwd=cwd,
                 env=env,
                 stdout_path=log_path,
                 stderr_path=log_path,
+                pass_fds=(engine_fd,),
             )
             try:
                 pid = proc.start()
+                os.ftruncate(engine_fd, 0)
+                os.pwrite(engine_fd, str(pid).encode(), 0)
             except Exception:
+                os.close(supervisor_fd)
                 self._gpu_lock.release(run_id)
                 raise
+            finally:
+                # The engine keeps its inherited copy; the lock lives as long as it does.
+                os.close(engine_fd)
+            self._supervisor_locks[run_id] = supervisor_fd
 
             state = LiveRunState(
                 run_id=run_id,
@@ -265,6 +349,10 @@ class TrainingOrchestrator:
         proc = self._processes.get(run_id)
         state = self._states.get(run_id)
         if proc is None or state is None:
+            foreign = self._foreign.get(run_id)
+            if foreign is not None:
+                reason = engine_alive_message(foreign) or "another backend is supervising it."
+                raise InvalidRunTransition(f"this backend does not control run {run_id}: {reason}")
             raise RunNotFound(f"no active process for run {run_id}")
         return proc, state
 
@@ -275,6 +363,9 @@ class TrainingOrchestrator:
         self._processes.pop(run_id, None)
         self._watchers.pop(run_id, None)
         self._states.pop(run_id, None)
+        supervisor_fd = self._supervisor_locks.pop(run_id, None)
+        if supervisor_fd is not None:
+            os.close(supervisor_fd)
         self._gpu_lock.release(run_id)
 
     def _set_db_status(
@@ -464,7 +555,8 @@ class TrainingOrchestrator:
                 payload["student_checkpoint_path"] = str(
                     self._artifact_store.resolve(artifact.relative_path)
                 )
-        tmp = path.with_suffix(".json.tmp")
+        # The engine writes this file too and uses ``.json.tmp``; never share it.
+        tmp = path.with_suffix(f".json.backend-{os.getpid()}.tmp")
         tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
         tmp.replace(path)
 

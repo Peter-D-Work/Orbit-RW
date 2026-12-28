@@ -1022,6 +1022,8 @@ def run_distillation(
         manifest["distillation_effective_settings"] = effective_settings
         _atomic_write_json(run_manifest_path, manifest)
     start_iteration = 0
+    # Env steps after Resume during which finished episodes are not recorded.
+    carry_steps = 0
     if resume_payload is not None:
         try:
             state = _restore_distillation_state(runner, resume_checkpoint, resume_payload, balancing)
@@ -1031,6 +1033,11 @@ def run_distillation(
         start_iteration = int(resume_payload["iter"]) + 1
         reward_buffer.extend(state.get("reward_buffer") or [])
         length_buffer.extend(state.get("length_buffer") or [])
+        # Envs restart from reset, so in-flight sums are not restored. Until every env is past one
+        # full episode, finishers are randomly truncated or short-episode heavy: keep the restored
+        # window meanwhile so reward and episode_length stay comparable across the Resume.
+        if reward_buffer:
+            carry_steps = int(env.max_episode_length)
         obs = env.get_observations()
     runner.alg.train_mode()
     vector_rules.enable_cuda_graph(obs)
@@ -1045,6 +1052,7 @@ def run_distillation(
             env.episode_length_buf,
             high=int(env.max_episode_length),
         )
+    env_steps = 0
     try:
         for iteration in range(start_iteration, int(max_iterations)):
             steps = int(agent_cfg.num_steps_per_env)
@@ -1091,13 +1099,15 @@ def run_distillation(
                     dones = dones.to(device)
                     runner.alg.process_env_step(next_obs, rewards, dones, extras)
                     obs = next_obs
+                    env_steps += 1
+                    carried = env_steps <= carry_steps
                     _update_episode_metrics(
                         cur_reward_sum=cur_reward_sum,
                         cur_episode_length=cur_episode_length,
                         rewards=rewards,
                         dones=dones,
-                        reward_buffer=reward_buffer,
-                        length_buffer=length_buffer,
+                        reward_buffer=deque() if carried else reward_buffer,
+                        length_buffer=deque() if carried else length_buffer,
                     )
 
                 runner.alg.compute_returns(obs)
@@ -1136,6 +1146,8 @@ def run_distillation(
                 "bc_loss": loss_dict["bc_loss"],
                 "mask_coverage": last_coverage,
             }
+            if env_steps <= carry_steps:
+                row["episode_metrics_carried_over"] = True
             if balancing is not None:
                 # Additive PET-153 diagnostics. Only present when a balancing or optimizer field is configured.
                 for key in ("per_expert_bc_loss", "per_expert_distill_loss", "ppo_lr", "distill_lr"):
