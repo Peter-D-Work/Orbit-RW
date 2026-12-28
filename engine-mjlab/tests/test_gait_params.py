@@ -41,6 +41,8 @@ REPLICA_DEFAULTS = {
         "gate_tilt_full_deg": 20.0,
         "gate_tilt_zero_deg": 45.0,
     },
+    # arrival_damping in standup_v2.
+    "body_ang_vel_xy_l2": {"gate_height_high": 0.11, "gate_tilt_full_deg": 20.0, "gate_tilt_zero_deg": 45.0},
 }
 
 

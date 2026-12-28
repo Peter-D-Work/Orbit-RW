@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from orbit_backend.envdiag.service import resolve_engine_root
 from orbit_backend.tasks.finite import describe_problem, first_non_finite, safe_float
 from orbit_backend.tasks.gait_params import GAIT_PARAMS, check_gait_component
+from orbit_backend.tasks.pose_params import POSE_REWARD_PARAMS, check_pose_component
 from orbit_backend.tasks.recovery_params import (
     RECOVERY_COMPONENT_TYPES,
     check_free_joint_count,
@@ -546,7 +547,7 @@ def check_task_capabilities(
                 )
                 if rej is not None:
                     return rej
-            if ctype in GAIT_PARAMS:
+            if ctype in GAIT_PARAMS or ctype in POSE_REWARD_PARAMS:
                 rej = _check_gait_item(ctype, params, task_snapshot=task_snapshot)
                 if rej is not None:
                     return rej
@@ -1091,9 +1092,10 @@ def _snapshot_events(task_snapshot: dict[str, Any]) -> list[dict[str, Any]]:
 def _check_gait_item(
     ctype: str, params: Any, *, task_snapshot: dict[str, Any]
 ) -> CapabilityRejection | None:
-    """ORW-81 gait rules, shared with the engine through ``tasks.gait_params``."""
+    """ORW-81/82 rules, shared with the engine through ``tasks.gait_params`` and ``pose_params``."""
     scene = task_snapshot.get("scene")
-    problem = check_gait_component(
+    check = check_pose_component if ctype in POSE_REWARD_PARAMS else check_gait_component
+    problem = check(
         ctype,
         {} if params is None else params,
         sensors=scene.get("sensors") if isinstance(scene, dict) else None,

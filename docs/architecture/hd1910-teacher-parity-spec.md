@@ -219,6 +219,11 @@ Standup-only (all use root height `z` and root quaternion; none has a mjlab equi
 | `body_pose_tracking` | 0, curriculum to +4.0 | `(r_z + r_roll + r_pitch)/3`; `r_z = exp(-((z - (0.115 + cmd_dz))/0.01)^2)`; `r_roll = exp(-((roll - cmd_roll)/5 deg)^2)`; same for pitch. Command indices 2, 3, 4 | missing | `body_pose_command_tracking(body_name, command_name, nominal_height, z_std, angle_std, axis_weights)` |
 | `joint_torque_rate_l2` | 0, curriculum to -0.001 | `sum_j (tau_t - tau_{t-1})^2` from actuator force; previous value reset on episode reset | missing | `joint_torque_rate_l2(joint_names)` |
 
+Implemented names differ in two places. `upright_sharp` is `upright_cos_gaussian`, a separate component
+because `upright_gaussian` uses `sin^2`. `joint_torque_rate_l2` takes no params and sums every
+actuator, as Replica does. `gentle_rise` keeps the previous `v_z` across resets and masks the first
+step.
+
 Replica's `body_pose_tracking_locomotion` also has x, y and yaw axes measured against the feet; their
 weights are 0 here, so the generic component can omit them at first.
 

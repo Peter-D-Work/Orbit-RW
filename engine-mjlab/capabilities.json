@@ -54,7 +54,17 @@
     "self_collision",
     "command_joint_pos_tracking",
     "command_joint_bias",
-    "nan_state"
+    "nan_state",
+    "joint_target_gaussian",
+    "joint_target_l1",
+    "base_height_gaussian",
+    "base_height_l1",
+    "base_vertical_accel_l1",
+    "upright_cos",
+    "upright_cos_gaussian",
+    "standing_composite",
+    "body_pose_command_tracking",
+    "joint_torque_rate_l2"
   ],
   "plugins": false,
   "observation_contracts": true,

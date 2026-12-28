@@ -66,6 +66,16 @@ BUILTIN_COMPONENT_TYPES: frozenset[str] = frozenset(
         "command_joint_pos_tracking",
         "command_joint_bias",
         "nan_state",
+        "joint_target_gaussian",
+        "joint_target_l1",
+        "base_height_gaussian",
+        "base_height_l1",
+        "base_vertical_accel_l1",
+        "upright_cos",
+        "upright_cos_gaussian",
+        "standing_composite",
+        "body_pose_command_tracking",
+        "joint_torque_rate_l2",
     }
 )
 

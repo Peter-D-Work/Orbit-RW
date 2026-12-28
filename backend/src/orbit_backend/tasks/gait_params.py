@@ -28,7 +28,9 @@ GAIT_REWARD_PARAMS: dict[str, frozenset[str]] = {
             "running_threshold",
         }
     ),
-    "body_ang_vel_xy_l2": frozenset({"body_name"}),
+    "body_ang_vel_xy_l2": frozenset(
+        {"body_name", "gate_height_low", "gate_height_high", "gate_tilt_full_deg", "gate_tilt_zero_deg"}
+    ),
     "angular_momentum_l2": frozenset(),
     "joint_pos_limits": frozenset({"joint_names"}),
     "feet_air_time": frozenset({"threshold_min", "threshold_max", "command_name", "command_threshold"}),
@@ -87,6 +89,12 @@ GAIT_DEFAULTS: dict[str, dict[str, float]] = {
         "gate_tilt_full_deg": 20.0,
         "gate_tilt_zero_deg": 45.0,
     },
+    # Ungated unless gate_height_low is set.
+    "body_ang_vel_xy_l2": {
+        "gate_height_high": 0.11,
+        "gate_tilt_full_deg": 20.0,
+        "gate_tilt_zero_deg": 45.0,
+    },
 }
 _MAX = 1.0e6
 _MIN_POSITIVE = 1.0e-6
@@ -112,6 +120,7 @@ _ORDERED: dict[str, tuple[str, str]] = {
     "posture_by_speed": ("walking_threshold", "running_threshold"),
     "feet_air_time": ("threshold_min", "threshold_max"),
     "command_joint_bias": ("gate_tilt_full_deg", "gate_tilt_zero_deg"),
+    "body_ang_vel_xy_l2": ("gate_tilt_full_deg", "gate_tilt_zero_deg"),
 }
 
 
@@ -194,7 +203,7 @@ def check_gait_component(
         low_key, high_key = _ORDERED[ctype]
         if effective[low_key] > effective[high_key]:
             return high_key, f"{high_key} must be >= {low_key}"
-    if ctype == "command_joint_bias" and "gate_height_low" in values:
+    if "gate_height_low" in values:
         if values["gate_height_low"] > effective["gate_height_high"]:
             return "gate_height_high", "gate_height_high must be >= gate_height_low"
 

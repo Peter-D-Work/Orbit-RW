@@ -22,7 +22,7 @@ _STD = {".*": 0.3}
 _PARAMS = {
     "upright_gaussian": {"body_name": "base", "std": 0.2236},
     "posture_by_speed": {"joint_names": _JOINTS, "std_standing": _STD, "std_walking": _STD, "std_running": _STD},
-    "body_ang_vel_xy_l2": {"body_name": "base"},
+    "body_ang_vel_xy_l2": {"body_name": "base", "gate_height_low": 0.09},
     "angular_momentum_l2": {},
     "joint_pos_limits": {},
     "feet_air_time": {"threshold_min": 0.125, "threshold_max": 0.3, "command_threshold": 0.01},
