@@ -37,6 +37,15 @@ ORBIT file containing ported code
     joint_torque_rate_l2         from joint_torque_rate_l2 and reset_action_history
     body_ang_vel_xy_l2_gated     from body_ang_vel_at_height
 
+ORBIT behaviour re-implemented from microduck-replica (ORW-83)
+  engine-mjlab/src/orbit_engine_mjlab/mdp_terms.py
+    reset_pose_mixture joint_position_noise_std, clamp_joint_positions
+                                 from set_random_ground_state
+  engine-mjlab/src/orbit_engine_mjlab/actuators.py
+    actuator_dynamics_randomize friction_shared, scale_viscous
+                                 from randomize_bam_friction and
+                                 actuator/friction_dr_bam.py
+
 Changes made for ORBIT
   Joint names and command names are task parameters instead of fixed neck joints.
   Passive backlash joints are not read, and the optional fine_std term is omitted.
