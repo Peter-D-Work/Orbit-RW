@@ -529,3 +529,45 @@ def test_stop_cleans_up_when_bookkeeping_fails(client, monkeypatch) -> None:  # 
     response = client.post(f"/api/v1/runs/{run['id']}/stop")
     assert response.status_code == 200, response.text
     assert orchestrator.gpu_lock.holder is None and orchestrator._processes == {}
+
+
+def test_stop_signals_the_engine_even_when_the_database_write_fails(client, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    ids = _seed_distillation(client)
+    _idle_engine(monkeypatch)
+    orchestrator = client.app.state.training_orchestrator
+    run = client.post(f"/api/v1/experiments/{ids['experiment_id']}/runs", json=_body(ids)).json()
+    process = orchestrator._processes[run["id"]]
+    real_set = orchestrator._set_db_status
+
+    def flaky(run_id, status, **kwargs):  # type: ignore[no-untyped-def]
+        if status == "stopping":
+            raise OSError(5, "database unavailable")
+        real_set(run_id, status, **kwargs)
+
+    monkeypatch.setattr(orchestrator, "_set_db_status", flaky)
+    response = client.post(f"/api/v1/runs/{run['id']}/stop")
+    assert response.status_code == 200, response.text
+    assert process.returncode is not None
+    assert _status(client, run["id"]) == "stopped"
+    assert orchestrator.gpu_lock.holder is None
+
+
+def test_stop_keeps_the_run_and_lock_until_the_engine_is_dead(client, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    ids = _seed_distillation(client)
+    _idle_engine(monkeypatch)
+    orchestrator = client.app.state.training_orchestrator
+    run = client.post(f"/api/v1/experiments/{ids['experiment_id']}/runs", json=_body(ids)).json()
+    process = orchestrator._processes[run["id"]]
+
+    def refuse(**kwargs):  # type: ignore[no-untyped-def]
+        raise PermissionError("cannot signal")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(process, "stop", refuse)
+        response = client.post(f"/api/v1/runs/{run['id']}/stop")
+    assert response.status_code == 409, response.text
+    assert process.poll() is None
+    assert _status(client, run["id"]) == "running"
+    assert orchestrator.gpu_lock.holder.run_id == run["id"]
+    assert client.post(f"/api/v1/runs/{run['id']}/stop").status_code == 200
+    assert process.returncode is not None and orchestrator.gpu_lock.holder is None

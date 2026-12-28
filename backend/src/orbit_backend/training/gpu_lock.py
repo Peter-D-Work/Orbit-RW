@@ -8,12 +8,17 @@ locked while the engine lives, even if the backend that started it has died.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from orbit_backend.training.ownership import acquire, is_held
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -30,6 +35,8 @@ class GpuLock:
         self._fd: int | None = None
         self._lock = threading.Lock()
         self._holder: GpuHolder | None = None
+        # Called when another process holds the lock, to clear orphans before one retry.
+        self.on_busy: Callable[[], None] | None = None
 
     @property
     def holder(self) -> GpuHolder | None:
@@ -52,6 +59,17 @@ class GpuLock:
             return (self._fd,)
 
     def try_acquire(self, run_id: str, *, kind: str) -> bool:
+        if self._try_acquire(run_id, kind=kind):
+            return True
+        if self.on_busy is None or self._holder is not None:
+            return False
+        try:
+            self.on_busy()
+        except Exception:
+            logger.exception("could not clear orphaned GPU jobs")
+        return self._try_acquire(run_id, kind=kind)
+
+    def _try_acquire(self, run_id: str, *, kind: str) -> bool:
         with self._lock:
             if self._holder is not None:
                 return self._holder.run_id == run_id

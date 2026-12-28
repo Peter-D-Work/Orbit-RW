@@ -295,14 +295,7 @@ class TrainingOrchestrator:
                 self._states[run_id] = state
                 self._stop_flags[run_id] = stop_flag
                 self._supervisor_locks[run_id] = supervisor_fd
-                watcher = threading.Thread(
-                    target=self._watch_run,
-                    args=(run_id, output_dir, stop_flag),
-                    name=f"orbit-run-{run_id}",
-                    daemon=True,
-                )
-                self._watchers[run_id] = watcher
-                watcher.start()
+                self._start_watcher(run_id, output_dir, stop_flag)
                 self._set_db_status(run_id, "running")
                 state.status = "running"
                 return self.get_live_state(run_id)  # type: ignore[return-value]
@@ -321,6 +314,20 @@ class TrainingOrchestrator:
                 # The engine keeps its inherited copy; the lock lives as long as it does.
                 if engine_fd is not None:
                     os.close(engine_fd)
+
+    def _start_watcher(
+        self, run_id: str, output_dir: Path, stop_flag: threading.Event | None = None
+    ) -> None:
+        stop_flag = stop_flag or threading.Event()
+        self._stop_flags[run_id] = stop_flag
+        watcher = threading.Thread(
+            target=self._watch_run,
+            args=(run_id, output_dir, stop_flag),
+            name=f"orbit-run-{run_id}",
+            daemon=True,
+        )
+        self._watchers[run_id] = watcher
+        watcher.start()
 
     def pause(self, run_id: str) -> LiveRunState:
         with self._lock:
@@ -362,24 +369,24 @@ class TrainingOrchestrator:
             log_tail = list(state.log_tail)
             resources = dict(state.resources)
             last_error = state.last_error
-        code: int | None = None
+        # A database error here must not keep the engine from being signalled.
+        self._best_effort(run_id, lambda: self._set_db_status(run_id, "stopping"))
         try:
-            self._set_db_status(run_id, "stopping")
-            # If paused, SIGCONT first so SIGTERM is delivered.
-            if state.pause_warning:
-                try:
-                    proc.resume()
-                except ProcessLookupError:
-                    pass
-            code = proc.stop(term_timeout_s=self._stop_term_timeout_s)
-            self._best_effort(run_id, lambda: self._scan_checkpoints(run_id, state, final=True))
-            self._best_effort(run_id, lambda: self._enrich_distillation_lineage(run_id, state))
-        finally:
+            code = self._terminate(proc, state)
+        except Exception as exc:
+            # Still alive: keep the locks and go back to supervising it.
             with self._lock:
-                try:
-                    self._set_db_status(run_id, "stopped", extra={"returncode": code})
-                finally:
-                    self._cleanup_run(run_id)
+                state.status = "paused" if state.pause_warning else "running"
+                self._start_watcher(run_id, state.output_dir)
+            self._best_effort(run_id, lambda: self._set_db_status(run_id, state.status))
+            raise InvalidRunTransition(f"could not stop run {run_id}: {exc}") from exc
+        self._best_effort(run_id, lambda: self._scan_checkpoints(run_id, state, final=True))
+        self._best_effort(run_id, lambda: self._enrich_distillation_lineage(run_id, state))
+        with self._lock:
+            try:
+                self._set_db_status(run_id, "stopped", extra={"returncode": code})
+            finally:
+                self._cleanup_run(run_id)
         return LiveRunState(
             run_id=run_id,
             status="stopped",
@@ -390,6 +397,28 @@ class TrainingOrchestrator:
             resources=resources,
             last_error=last_error,
         )
+
+    def _terminate(self, proc: ManagedProcess, state: LiveRunState) -> int:
+        """Stop the whole engine tree and return only once it is confirmed gone."""
+        # If paused, SIGCONT first so SIGTERM is delivered.
+        if state.pause_warning:
+            try:
+                proc.resume()
+            except ProcessLookupError:
+                pass
+        code = proc.stop(term_timeout_s=self._stop_term_timeout_s)
+        assert state.output_dir is not None
+        lock = state.output_dir / ENGINE_LOCK
+        if code is None or is_held(lock):
+            # The leader or a child of it survived; every member inherited the lock.
+            proc.kill()
+            deadline = time.monotonic() + 2.0
+            while is_held(lock) and time.monotonic() < deadline:
+                time.sleep(0.05)
+        code = proc.poll()
+        if code is None or is_held(lock):
+            raise RuntimeError("the engine process is still running")
+        return code
 
     @staticmethod
     def _best_effort(run_id: str, step: Callable[[], None]) -> None:
