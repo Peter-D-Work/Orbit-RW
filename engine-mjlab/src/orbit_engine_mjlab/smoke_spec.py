@@ -559,6 +559,7 @@ def load_smoke_spec(spec_path: str | Path) -> SmokeSpec:
                 "num_steps_per_env": profile.num_steps_per_env,
                 "clip_param": profile.clip_param,
                 **profile.network,
+                **profile.ppo,
             },
         }
     if warm_teacher is not None and algorithm_kind != "distillation":

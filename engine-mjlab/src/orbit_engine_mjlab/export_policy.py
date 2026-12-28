@@ -35,6 +35,7 @@ from orbit_engine_mjlab.deployment_adapter import (
     verify_output_dir_guard,
 )
 from orbit_engine_mjlab.observation_contracts import student_input_contract
+from orbit_engine_mjlab.ppo_config import strip_ppo_training_hyperparameters
 from orbit_engine_mjlab.smoke_spec import SmokeSpec, SpecRejected, ensure_within_root, load_smoke_spec
 from orbit_engine_mjlab.translate_checks import canonical_home_value
 
@@ -260,6 +261,11 @@ def _load_export_as_smoke(spec_path: Path) -> tuple[SmokeSpec, dict[str, Any]]:
     if not isinstance(raw, dict):
         raise SpecRejected("PATH_ESCAPE", "spec root must be a JSON object", "spec")
     adapted = dict(raw)
+    raw_algorithm = raw.get("algorithm")
+    if isinstance(raw_algorithm, dict):
+        from orbit_engine_mjlab.distillation_config import inference_algorithm_profile
+
+        adapted["algorithm"] = inference_algorithm_profile(raw_algorithm)
     adapted["num_envs"] = 1
     adapted.setdefault("max_iterations", 1)
     adapted.setdefault("seed", 0)
@@ -589,7 +595,11 @@ def run_export(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -> di
     raw_env = env
     action_clip = _action_clip_manifest(env.action_manager)
     try:
-        agent_cfg = build_ppo_runner_cfg(max_iterations=1, algorithm=smoke.algorithm, seed=int(raw.get("seed") or 0))
+        agent_cfg = build_ppo_runner_cfg(
+            max_iterations=1,
+            algorithm=strip_ppo_training_hyperparameters(smoke.algorithm),
+            seed=int(raw.get("seed") or 0),
+        )
         env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
         runner = MjlabOnPolicyRunner(env, _agent_cfg_dict(agent_cfg), str(output_dir / "rsl_rl"), device)
         runner.load(str(checkpoint), map_location=device)

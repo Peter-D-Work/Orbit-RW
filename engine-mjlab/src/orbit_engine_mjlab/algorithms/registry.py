@@ -22,6 +22,17 @@ PPO_HYPERPARAMETER_KEYS: frozenset[str] = frozenset(
         "critic_hidden_dims",
         "activation",
         "obs_normalization",
+        # ORW-85: RSL-RL PPO algorithm hyperparameters (optional; unset keeps engine defaults).
+        "num_learning_epochs",
+        "entropy_coef",
+        "gamma",
+        "lam",
+        "value_loss_coef",
+        "use_clipped_value_loss",
+        "max_grad_norm",
+        "desired_kl",
+        "schedule",
+        "init_std",
     }
 )
 DISTILLATION_HYPERPARAMETER_KEYS: frozenset[str] = frozenset(

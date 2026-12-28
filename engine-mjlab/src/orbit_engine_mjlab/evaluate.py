@@ -27,6 +27,7 @@ from orbit_engine_mjlab.observation_contracts import (
     observation_group_name,
     policy_input_contract,
 )
+from orbit_engine_mjlab.ppo_config import strip_ppo_training_hyperparameters
 from orbit_engine_mjlab.smoke_spec import SmokeSpec, SpecRejected, ensure_within_root, load_smoke_spec
 from orbit_engine_mjlab.translate_checks import joint_pos_semantics
 
@@ -56,6 +57,11 @@ def _load_eval_as_smoke(spec_path: Path) -> tuple[SmokeSpec, dict[str, Any]]:
         raise SpecRejected("PATH_ESCAPE", "spec root must be a JSON object", "spec")
     # Reuse smoke loader by injecting required training fields.
     adapted = dict(raw)
+    raw_algorithm = raw.get("algorithm")
+    if isinstance(raw_algorithm, dict):
+        from orbit_engine_mjlab.distillation_config import inference_algorithm_profile
+
+        adapted["algorithm"] = inference_algorithm_profile(raw_algorithm)
     adapted.setdefault("num_envs", 1)
     adapted.setdefault("max_iterations", 1)
     adapted["num_envs"] = 1
@@ -617,7 +623,11 @@ def _run_single_evaluation(
                 video_length=max_steps * num_episodes,
                 disable_logger=True,
             )
-        agent_cfg = build_ppo_runner_cfg(max_iterations=1, algorithm=smoke.algorithm, seed=seed)
+        agent_cfg = build_ppo_runner_cfg(
+            max_iterations=1,
+            algorithm=strip_ppo_training_hyperparameters(smoke.algorithm),
+            seed=seed,
+        )
         env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
         if _is_policy_artifact_target(raw):
             action_dim = int(getattr(env, "num_actions", 0) or 0)

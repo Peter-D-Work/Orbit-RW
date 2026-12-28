@@ -1523,6 +1523,25 @@ def _is_positive_int(value: Any) -> bool:
     return not isinstance(value, bool) and isinstance(value, int) and value >= 1
 
 
+_PPO_SCHEDULES: frozenset[str] = frozenset({"adaptive", "fixed"})
+
+
+def _is_non_negative_finite_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    numeric = safe_float(value)
+    return math.isfinite(numeric) and numeric >= 0.0
+
+
+def _is_finite_bounded_number(value: Any, *, low: float, high: float, low_open: bool) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    numeric = safe_float(value)
+    if not math.isfinite(numeric) or numeric > high or numeric < low:
+        return False
+    return numeric > low if low_open else numeric >= low
+
+
 def check_algorithm_profile(
     algorithm_payload: dict[str, Any] | None,
     *,
@@ -1631,6 +1650,80 @@ def check_algorithm_profile(
             code="UNSUPPORTED_BY_ENGINE",
             message="algorithm hyperparameter 'num_steps_per_env' must be a positive integer",
             target="algorithm.hyperparameters.num_steps_per_env",
+        )
+
+    # ORW-85: optional RSL-RL PPO hyperparameters. Mirrors engine
+    # orbit_engine_mjlab.ppo_config.validate_algorithm_profile; the shared
+    # fixture backend/tests/fixtures/algorithm_profile_cases.json pins both.
+    if "num_learning_epochs" in hparams and not _is_positive_int(hparams["num_learning_epochs"]):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message="algorithm hyperparameter 'num_learning_epochs' must be a positive integer",
+            target="algorithm.hyperparameters.num_learning_epochs",
+        )
+    if "entropy_coef" in hparams and not _is_non_negative_finite_number(hparams["entropy_coef"]):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message="algorithm hyperparameter 'entropy_coef' must be a finite non-negative number",
+            target="algorithm.hyperparameters.entropy_coef",
+        )
+    if "gamma" in hparams and not _is_finite_bounded_number(
+        hparams["gamma"], low=0.0, high=1.0, low_open=True
+    ):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message="algorithm hyperparameter 'gamma' must be a finite number > 0 and <= 1",
+            target="algorithm.hyperparameters.gamma",
+        )
+    if "lam" in hparams and not _is_finite_bounded_number(
+        hparams["lam"], low=0.0, high=1.0, low_open=False
+    ):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message="algorithm hyperparameter 'lam' must be a finite number >= 0 and <= 1",
+            target="algorithm.hyperparameters.lam",
+        )
+    if "value_loss_coef" in hparams and not _is_non_negative_finite_number(
+        hparams["value_loss_coef"]
+    ):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message="algorithm hyperparameter 'value_loss_coef' must be a finite non-negative number",
+            target="algorithm.hyperparameters.value_loss_coef",
+        )
+    if "use_clipped_value_loss" in hparams and not isinstance(
+        hparams["use_clipped_value_loss"], bool
+    ):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message="algorithm hyperparameter 'use_clipped_value_loss' must be a boolean",
+            target="algorithm.hyperparameters.use_clipped_value_loss",
+        )
+    if "max_grad_norm" in hparams and not _is_positive_finite_number(hparams["max_grad_norm"]):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message="algorithm hyperparameter 'max_grad_norm' must be a positive finite number",
+            target="algorithm.hyperparameters.max_grad_norm",
+        )
+    if "desired_kl" in hparams and not _is_positive_finite_number(hparams["desired_kl"]):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message="algorithm hyperparameter 'desired_kl' must be a positive finite number",
+            target="algorithm.hyperparameters.desired_kl",
+        )
+    if "schedule" in hparams and (
+        not isinstance(hparams["schedule"], str) or hparams["schedule"] not in _PPO_SCHEDULES
+    ):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message="algorithm hyperparameter 'schedule' must be one of adaptive, fixed",
+            target="algorithm.hyperparameters.schedule",
+        )
+    if "init_std" in hparams and not _is_positive_finite_number(hparams["init_std"]):
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message="algorithm hyperparameter 'init_std' must be a positive finite number",
+            target="algorithm.hyperparameters.init_std",
         )
 
     if save_interval is not None and not _is_positive_int(save_interval):

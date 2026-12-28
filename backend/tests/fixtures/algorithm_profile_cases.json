@@ -54,10 +54,10 @@
   },
   {
     "id": "ppo_unknown_hyperparameter",
-    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"gamma": 0.99}},
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"num_mini_batches": 4}},
     "valid": false,
     "code": "UNSUPPORTED_BY_ENGINE",
-    "target": "algorithm.hyperparameters.gamma"
+    "target": "algorithm.hyperparameters.num_mini_batches"
   },
   {
     "id": "invalid_profile_id_empty",
@@ -336,5 +336,201 @@
     "valid": false,
     "code": "UNSUPPORTED_BY_ENGINE",
     "target": "algorithm.hyperparameters.warm_start"
+  },
+  {
+    "id": "ppo_runner_hyperparams_valid",
+    "payload": {
+      "id": "ppo_runner_hparams",
+      "algorithm": "rsl_rl_ppo",
+      "hyperparameters": {
+        "num_learning_epochs": 4,
+        "entropy_coef": 0.02,
+        "gamma": 0.97,
+        "lam": 0.9,
+        "value_loss_coef": 0.5,
+        "use_clipped_value_loss": false,
+        "max_grad_norm": 0.5,
+        "desired_kl": 0.02,
+        "schedule": "fixed",
+        "init_std": 0.5
+      }
+    },
+    "valid": true
+  },
+  {
+    "id": "ppo_runner_hyperparams_boundaries_valid",
+    "payload": {
+      "id": "ppo_runner_boundaries",
+      "algorithm": "rsl_rl_ppo",
+      "hyperparameters": {
+        "entropy_coef": 0,
+        "gamma": 1.0,
+        "lam": 0,
+        "value_loss_coef": 0,
+        "schedule": "adaptive"
+      }
+    },
+    "valid": true
+  },
+  {
+    "id": "num_learning_epochs_zero",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"num_learning_epochs": 0}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.num_learning_epochs"
+  },
+  {
+    "id": "num_learning_epochs_negative",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"num_learning_epochs": -2}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.num_learning_epochs"
+  },
+  {
+    "id": "num_learning_epochs_bool",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"num_learning_epochs": true}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.num_learning_epochs"
+  },
+  {
+    "id": "num_learning_epochs_float",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"num_learning_epochs": 2.5}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.num_learning_epochs"
+  },
+  {
+    "id": "entropy_coef_negative",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"entropy_coef": -0.01}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.entropy_coef"
+  },
+  {
+    "id": "entropy_coef_bool",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"entropy_coef": true}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.entropy_coef"
+  },
+  {
+    "id": "entropy_coef_nan",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"entropy_coef": NaN}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.entropy_coef"
+  },
+  {
+    "id": "gamma_zero",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"gamma": 0}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.gamma"
+  },
+  {
+    "id": "gamma_above_one",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"gamma": 1.01}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.gamma"
+  },
+  {
+    "id": "gamma_string",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"gamma": "0.99"}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.gamma"
+  },
+  {
+    "id": "lam_negative",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"lam": -0.1}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.lam"
+  },
+  {
+    "id": "lam_above_one",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"lam": 1.1}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.lam"
+  },
+  {
+    "id": "value_loss_coef_negative",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"value_loss_coef": -1.0}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.value_loss_coef"
+  },
+  {
+    "id": "use_clipped_value_loss_not_bool",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"use_clipped_value_loss": 1}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.use_clipped_value_loss"
+  },
+  {
+    "id": "max_grad_norm_zero",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"max_grad_norm": 0}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.max_grad_norm"
+  },
+  {
+    "id": "max_grad_norm_infinity",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"max_grad_norm": Infinity}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.max_grad_norm"
+  },
+  {
+    "id": "desired_kl_zero",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"desired_kl": 0}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.desired_kl"
+  },
+  {
+    "id": "desired_kl_negative",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"desired_kl": -0.01}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.desired_kl"
+  },
+  {
+    "id": "schedule_unknown",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"schedule": "cosine"}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.schedule"
+  },
+  {
+    "id": "schedule_not_string",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"schedule": 1}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.schedule"
+  },
+  {
+    "id": "init_std_zero",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"init_std": 0}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.init_std"
+  },
+  {
+    "id": "init_std_negative",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"init_std": -1.0}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.init_std"
+  },
+  {
+    "id": "init_std_string",
+    "payload": {"id": "ppo_x", "algorithm": "rsl_rl_ppo", "hyperparameters": {"init_std": "1.0"}},
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.init_std"
   }
 ]
