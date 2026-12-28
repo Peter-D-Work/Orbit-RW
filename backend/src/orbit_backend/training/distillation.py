@@ -41,6 +41,9 @@ from orbit_backend.training.capabilities import (
 
 DISTILLATION_START_KEYS = ("teachers", "expert_rule_config")
 WARM_START_TEACHER_FOLD = "teacher_fold"
+# ORW-71 hook: the base teacher loader applies (x - mean) / std and ignores
+# normalization.eps. Flip to True when ORW-71's std+eps loader is merged.
+WARM_START_TEACHER_LOADER_HONORS_EPS = False
 
 
 def algorithm_kind(algorithm_payload: dict[str, Any] | None) -> str:
@@ -483,6 +486,14 @@ def check_distillation_start(
         "student_observation_contract": policy_input_contract(task, policy_id="student"),
     }
     if warm_start_teacher_artifact_id:
+        warm_start_expert_id: str | None = None
+        for item in teachers:
+            if (
+                isinstance(item, dict)
+                and str(item.get("policy_artifact_id") or "") == str(warm_start_teacher_artifact_id)
+            ):
+                warm_start_expert_id = str(item.get("expert_id") or "") or None
+                break
         rejection, warm_teacher = _check_warm_start_teacher(
             session=session,
             store=store,
@@ -494,6 +505,8 @@ def check_distillation_start(
             algo_snap=algo_snap,
             task=task,
             warm_start_mode=str(warm_start_mode or ""),
+            expert_rule_config=expert_rule_config,
+            warm_start_expert_id=warm_start_expert_id,
         )
         if rejection is not None:
             return rejection, None
@@ -608,12 +621,163 @@ def _check_constant_zero_aux_field(field: Any, task: TaskRevision) -> Capability
     return None
 
 
+def _canonical_params(value: Any) -> Any:
+    """Canonical form for field params comparison (drop None, unify numeric types)."""
+    if isinstance(value, dict):
+        result: dict[str, Any] = {}
+        for key in sorted(value, key=str):
+            item = value[key]
+            if item is None:
+                continue
+            result[str(key)] = _canonical_params(item)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [_canonical_params(item) for item in value]
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, (int, float)):
+        try:
+            numeric = float(value)
+        except OverflowError:
+            return value
+        if math.isfinite(numeric) and numeric.is_integer():
+            return int(numeric)
+        return value
+    return value
+
+
+def _contract_dict(contract: Any) -> dict[str, Any]:
+    if isinstance(contract, dict):
+        return contract
+    dump = getattr(contract, "model_dump", None)
+    if callable(dump):
+        return dict(dump(mode="json"))
+    return {}
+
+
+def _field_declarations(contract: Any) -> dict[str, dict[str, Any]]:
+    payload = _contract_dict(contract)
+    return {
+        str(field.get("name") or ""): field
+        for field in (payload.get("fields") or [])
+        if isinstance(field, dict)
+    }
+
+
+def _joint_pos_semantics_for(contract: Any, field_name: str) -> Any:
+    field = _field_declarations(contract).get(field_name)
+    if field is None or str(field.get("component_type") or "") != "joint_pos":
+        return None
+    payload = _contract_dict(contract)
+    stored = payload.get("joint_pos_semantics")
+    if isinstance(stored, dict) and field_name in stored:
+        return _canonical_params(stored[field_name])
+    params = field.get("params") or {}
+    raw_relative = params.get("relative_to") if isinstance(params, dict) else None
+    if raw_relative is None:
+        return {"mode": "absolute"}
+    return {"mode": "relative", "relative_to": str(raw_relative)}
+
+
+def _check_mapped_field_semantics(
+    *,
+    student_contract: Any,
+    teacher_contract: Any,
+    student_field: str,
+    teacher_field: str,
+    target: str,
+) -> CapabilityRejection | None:
+    student_decl = _field_declarations(student_contract).get(student_field)
+    teacher_decl = _field_declarations(teacher_contract).get(teacher_field)
+    if student_decl is None or teacher_decl is None:
+        return _reject(
+            "WARM_START_TEACHER_INCOMPATIBLE",
+            f"field declaration missing for mapped pair teacher {teacher_field!r} -> student {student_field!r}",
+            target,
+        )
+    student_type = str(student_decl.get("component_type") or "")
+    teacher_type = str(teacher_decl.get("component_type") or "")
+    if student_type != teacher_type:
+        return _reject(
+            "WARM_START_TEACHER_INCOMPATIBLE",
+            (
+                f"mapped fields have different component_type: teacher {teacher_field!r} is "
+                f"{teacher_type!r} vs student {student_field!r} is {student_type!r}"
+            ),
+            target,
+        )
+    student_params = _canonical_params(student_decl.get("params") or {})
+    teacher_params = _canonical_params(teacher_decl.get("params") or {})
+    if student_params != teacher_params:
+        return _reject(
+            "WARM_START_TEACHER_INCOMPATIBLE",
+            (
+                f"mapped fields have incompatible params: teacher {teacher_field!r} "
+                f"{teacher_params!r} vs student {student_field!r} {student_params!r}"
+            ),
+            target,
+        )
+    if student_type == "joint_pos":
+        student_semantics = _joint_pos_semantics_for(student_contract, student_field)
+        teacher_semantics = _joint_pos_semantics_for(teacher_contract, teacher_field)
+        if student_semantics != teacher_semantics:
+            return _reject(
+                "WARM_START_TEACHER_INCOMPATIBLE",
+                (
+                    f"mapped joint_pos fields have incompatible semantics: teacher {teacher_field!r} "
+                    f"{teacher_semantics!r} vs student {student_field!r} {student_semantics!r}"
+                ),
+                target,
+            )
+    return None
+
+
+def _check_warm_start_transforms(
+    expert_rule_config: dict[str, Any] | None,
+    *,
+    expert_ids: set[str],
+    dropped_field_names: set[str],
+) -> CapabilityRejection | None:
+    """Mirror orbit_engine_mjlab.warm_start.check_teacher_input_transforms."""
+    if not isinstance(expert_rule_config, dict):
+        return None
+    transforms = expert_rule_config.get("teacher_input_transforms") or []
+    if not isinstance(transforms, list):
+        return None
+    for index, entry in enumerate(transforms):
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("expert_id") or "") not in expert_ids:
+            continue
+        fields = entry.get("fields") or []
+        if (
+            str(entry.get("op") or "") == "zero"
+            and str(entry.get("stage") or "") == "pre_norm"
+            and isinstance(fields, list)
+            and bool(fields)
+            and all(isinstance(name, str) and name in dropped_field_names for name in fields)
+        ):
+            continue
+        return _reject(
+            "WARM_START_TRANSFORMS_UNSUPPORTED",
+            (
+                f"teacher_input_transforms[{index}] targets warm-start expert "
+                f"{entry.get('expert_id')!r} and cannot be folded into warm start weights; "
+                "only a pre_norm zero on dropped constant-zero aux fields is exact"
+            ),
+            f"expert_rule_config.teacher_input_transforms[{index}]",
+        )
+    return None
+
+
 def _check_warm_start_fold_contracts(
     *,
     task: TaskRevision,
     artifact: PolicyArtifact,
     student: ObservationContract,
     algo_snap: dict[str, Any] | None,
+    expert_rule_config: dict[str, Any] | None = None,
+    warm_start_expert_id: str | None = None,
 ) -> tuple[CapabilityRejection | None, dict[str, Any] | None]:
     """Preflight a teacher_fold warm start from declared contracts and commands."""
     target = "warm_start_teacher_artifact_id"
@@ -642,18 +806,85 @@ def _check_warm_start_fold_contracts(
             ),
             None,
         )
-    eps_rejection, _ = _warm_start_normalization_eps(teacher_normalization)
+    eps_rejection, eps = _warm_start_normalization_eps(teacher_normalization)
     if eps_rejection is not None:
         return eps_rejection, None
+    if eps != 0.0 and not WARM_START_TEACHER_LOADER_HONORS_EPS:
+        return (
+            _reject(
+                "WARM_START_NORMALIZATION_UNSUPPORTED",
+                (
+                    f"teacher normalization eps={eps} is not honored by the base teacher loader "
+                    "(legacy /std); warm start cannot fold it consistently"
+                ),
+                "warm_start_teacher.normalization.eps",
+            ),
+            None,
+        )
+    teacher_mode = str(teacher_normalization.get("mode") or "none")
+    if teacher_mode not in ("none", "independent"):
+        return (
+            _reject(
+                "OBS_MAPPING_INCOMPATIBLE",
+                f"unsupported teacher normalization mode {teacher_mode!r}",
+                "warm_start_teacher.normalization.mode",
+            ),
+            None,
+        )
+    if teacher_mode == "independent":
+        mean = teacher_normalization.get("mean")
+        std = teacher_normalization.get("std")
+        if not isinstance(mean, list) or not isinstance(std, list) or not mean or len(mean) != len(std):
+            return (
+                _reject(
+                    "OBS_MAPPING_INCOMPATIBLE",
+                    "teacher normalization mean and std must be non-empty lists of equal length",
+                    "warm_start_teacher.normalization",
+                ),
+                None,
+            )
+        for label, values in (("mean", mean), ("std", std)):
+            for value_index, value in enumerate(values):
+                valid = not isinstance(value, bool) and isinstance(value, (int, float))
+                if valid:
+                    try:
+                        valid = math.isfinite(float(value))
+                    except OverflowError:
+                        valid = False
+                if not valid:
+                    return (
+                        _reject(
+                            "OBS_MAPPING_INCOMPATIBLE",
+                            f"teacher normalization {label} contains an invalid value",
+                            f"warm_start_teacher.normalization.{label}[{value_index}]",
+                        ),
+                        None,
+                    )
+                if label == "std" and float(value) <= 0.0:
+                    return (
+                        _reject(
+                            "OBS_MAPPING_INCOMPATIBLE",
+                            "teacher normalization std must be positive",
+                            f"warm_start_teacher.normalization.std[{value_index}]",
+                        ),
+                        None,
+                    )
 
     contracts = resolve_observation_contracts(task)
     teacher_contract: ObservationContract | None = None
-    for contract in contracts:
-        if contract.role != "teacher":
-            continue
-        if _payloads_align(teacher_obs, contract.model_dump(mode="json")) is None:
-            teacher_contract = contract
-            break
+    artifact_contract_id = str(teacher_obs.get("contract_id") or "")
+    if artifact_contract_id:
+        for contract in contracts:
+            if contract.role == "teacher" and str(contract.contract_id) == artifact_contract_id:
+                teacher_contract = contract
+                break
+    if teacher_contract is None:
+        artifact_policy_id = str(teacher_obs.get("policy_id") or "")
+        if artifact_policy_id:
+            for contract in contracts:
+                if contract.role == "teacher" and str(contract.policy_id) == artifact_policy_id:
+                    teacher_contract = contract
+                    break
     if teacher_contract is None:
         return (
             _reject(
@@ -663,6 +894,67 @@ def _check_warm_start_fold_contracts(
             ),
             None,
         )
+    task_teacher_payload = teacher_contract.model_dump(mode="json")
+    if _contract_names(teacher_obs) != _contract_names(task_teacher_payload):
+        return (
+            _reject(
+                "WARM_START_TEACHER_INCOMPATIBLE",
+                "warm start teacher observation contract fields do not match the task teacher contract",
+                "warm_start_teacher.observation_contract.fields",
+            ),
+            None,
+        )
+    declared_artifact = teacher_obs.get("declared_dimension")
+    declared_teacher = task_teacher_payload.get("declared_dimension")
+    if (
+        declared_artifact is not None
+        and declared_teacher is not None
+        and int(declared_artifact) != int(declared_teacher)
+    ):
+        return (
+            _reject(
+                "WARM_START_TEACHER_INCOMPATIBLE",
+                (
+                    f"warm start teacher declared dimension {declared_artifact} does not match "
+                    f"task teacher contract dimension {declared_teacher}"
+                ),
+                "warm_start_teacher.observation_contract.declared_dimension",
+            ),
+            None,
+        )
+    teacher_dimension = declared_artifact if declared_artifact is not None else declared_teacher
+    student_dimension = student.declared_dimension
+    if (
+        teacher_dimension is not None
+        and student_dimension is not None
+        and int(teacher_dimension) < int(student_dimension)
+    ):
+        return (
+            _reject(
+                "WARM_START_TEACHER_INCOMPATIBLE",
+                (
+                    f"teacher observation dimension {int(teacher_dimension)} is smaller than "
+                    f"student dimension {int(student_dimension)}"
+                ),
+                "warm_start_teacher",
+            ),
+            None,
+        )
+    if teacher_mode == "independent" and teacher_dimension is not None:
+        mean = teacher_normalization.get("mean") or []
+        std = teacher_normalization.get("std") or []
+        if len(mean) != int(teacher_dimension) or len(std) != int(teacher_dimension):
+            return (
+                _reject(
+                    "WARM_START_NORMALIZATION_UNSUPPORTED",
+                    (
+                        f"teacher normalization dimension ({len(mean)}/{len(std)}) does not match "
+                        f"teacher observation dimension {int(teacher_dimension)}"
+                    ),
+                    "warm_start_teacher.normalization",
+                ),
+                None,
+            )
 
     mapping: ObservationMapping | None = None
     wanted = {student.contract_id, teacher_contract.contract_id}
@@ -751,6 +1043,15 @@ def _check_warm_start_fold_contracts(
                 ),
                 None,
             )
+        semantics_rejection = _check_mapped_field_semantics(
+            student_contract=student,
+            teacher_contract=teacher_contract,
+            student_field=student_field,
+            teacher_field=teacher_field,
+            target=f"{mapping_target}.field_map",
+        )
+        if semantics_rejection is not None:
+            return semantics_rejection, None
         teacher_to_student[teacher_field] = student_field
         student_to_teacher[student_field] = teacher_field
     uncovered = [name for name in student_names if name not in student_to_teacher]
@@ -772,6 +1073,23 @@ def _check_warm_start_fold_contracts(
         rejection = _check_constant_zero_aux_field(field, task)
         if rejection is not None:
             return rejection, None
+    dropped_field_names = {field.name for field in teacher_contract.fields if field.name not in teacher_to_student}
+    candidate_expert_ids = {
+        value
+        for value in (
+            warm_start_expert_id,
+            str(teacher_contract.policy_id or ""),
+            str(teacher_obs.get("policy_id") or ""),
+        )
+        if value
+    }
+    transform_rejection = _check_warm_start_transforms(
+        expert_rule_config,
+        expert_ids=candidate_expert_ids,
+        dropped_field_names=dropped_field_names,
+    )
+    if transform_rejection is not None:
+        return transform_rejection, None
 
     return None, {
         "observation_contract": teacher_obs,
@@ -793,6 +1111,8 @@ def _check_warm_start_teacher(
     algo_snap: dict[str, Any] | None,
     task: TaskRevision | None = None,
     warm_start_mode: str = "",
+    expert_rule_config: dict[str, Any] | None = None,
+    warm_start_expert_id: str | None = None,
 ) -> tuple[CapabilityRejection | None, dict[str, Any] | None]:
     """Gate the explicit frozen-teacher warm start. The teacher file is only read."""
     target = "warm_start_teacher_artifact_id"
@@ -828,6 +1148,8 @@ def _check_warm_start_teacher(
             artifact=artifact,
             student=student,
             algo_snap=algo_snap,
+            expert_rule_config=expert_rule_config,
+            warm_start_expert_id=warm_start_expert_id,
         )
         if fold_rejection is not None:
             return fold_rejection, None
