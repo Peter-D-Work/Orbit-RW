@@ -260,6 +260,11 @@ def _load_export_as_smoke(spec_path: Path) -> tuple[SmokeSpec, dict[str, Any]]:
     if not isinstance(raw, dict):
         raise SpecRejected("PATH_ESCAPE", "spec root must be a JSON object", "spec")
     adapted = dict(raw)
+    raw_algorithm = raw.get("algorithm")
+    if isinstance(raw_algorithm, dict):
+        from orbit_engine_mjlab.distillation_config import inference_algorithm_profile
+
+        adapted["algorithm"] = inference_algorithm_profile(raw_algorithm)
     adapted["num_envs"] = 1
     adapted.setdefault("max_iterations", 1)
     adapted.setdefault("seed", 0)

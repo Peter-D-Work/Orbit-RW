@@ -24,6 +24,7 @@ from orbit_backend.evaluation.manifest import (
     validate_manifest,
 )
 from orbit_backend.storage.artifacts import ArtifactStore
+from orbit_backend.training.algorithms import inference_algorithm_profile
 from orbit_backend.training.process import ManagedProcess
 
 JobKind = Literal["evaluation", "export"]
@@ -316,7 +317,7 @@ class EvaluationOrchestrator:
                 "model_revision_id": meta.get("model_revision_id"),
                 "task_revision_id": meta.get("task_revision_id"),
                 "observation_contract": meta.get("observation_contract"),
-                "algorithm_snapshot": meta.get("algorithm"),
+                "algorithm_snapshot": inference_algorithm_profile(meta.get("algorithm")),
                 "seeds": meta.get("seeds"),
                 "scenes": meta.get("scenes"),
                 "max_steps": meta.get("max_steps"),

@@ -663,6 +663,14 @@ def test_distilled_checkpoint_uses_existing_evaluation_and_export_entries(client
             "bc_coef": 0.5,
         },
     }
+    inference_algorithm = {
+        "id": "distillation_default",
+        "algorithm": "rsl_rl_ppo",
+        "hyperparameters": {
+            "learning_rate": 3e-4,
+            "actor_hidden_dims": [32, 32],
+        },
+    }
     with session_scope(factory) as session:
         checkpoint = Repository(session, Checkpoint).get(checkpoint_id)
         assert checkpoint is not None
@@ -688,7 +696,7 @@ def test_distilled_checkpoint_uses_existing_evaluation_and_export_entries(client
     assert evaluated.status_code == 201, evaluated.text
     assert jobs[-1]["kind"] == "evaluation"
     eval_spec = json.loads((Path(jobs[-1]["output_dir"]) / "eval_spec.json").read_text(encoding="utf-8"))
-    assert eval_spec["algorithm"] == distilled_algorithm
+    assert eval_spec["algorithm"] == inference_algorithm
     assert eval_spec["policy_id"] == "student"
     assert "protocol" not in eval_spec
 
@@ -699,7 +707,7 @@ def test_distilled_checkpoint_uses_existing_evaluation_and_export_entries(client
     assert exported.status_code == 201, exported.text
     export_job = next(item for item in reversed(jobs) if item["kind"] == "export")
     export_spec = json.loads((Path(export_job["output_dir"]) / "export_spec.json").read_text(encoding="utf-8"))
-    assert export_spec["algorithm"] == distilled_algorithm
+    assert export_spec["algorithm"] == inference_algorithm
     assert export_spec["policy_id"] == "student"
 
     protocol = client.post(
@@ -714,7 +722,7 @@ def test_distilled_checkpoint_uses_existing_evaluation_and_export_entries(client
     assert protocol_eval.status_code == 201, protocol_eval.text
     protocol_job = jobs[-1]
     protocol_spec = json.loads((Path(protocol_job["output_dir"]) / "eval_spec.json").read_text(encoding="utf-8"))
-    assert protocol_spec["algorithm"] == distilled_algorithm
+    assert protocol_spec["algorithm"] == inference_algorithm
     assert protocol_spec["policy_id"] == "student"
     assert protocol_spec["observation_group"] == "actor"
     assert protocol_spec["protocol"]["id"] == protocol.json()["id"]

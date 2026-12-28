@@ -54,6 +54,7 @@ from orbit_backend.mjcf.errors import InvalidMjcfPackage
 from orbit_backend.mjcf.overrides import OverrideError
 from orbit_backend.mjcf.service import ModelImportService
 from orbit_backend.storage.artifacts import ArtifactStore
+from orbit_backend.training.algorithms import inference_algorithm_profile
 from orbit_backend.training.capabilities import check_algorithm_profile
 from orbit_backend.training.service import task_revision_snapshot
 
@@ -191,7 +192,8 @@ class EvaluationService:
             raise EvaluationConfigError("max_steps must be in 1..10000")
 
         ctx = self._checkpoint_context(checkpoint_id)
-        self._require_snapshot_algorithm(ctx.get("algorithm"))
+        algorithm = inference_algorithm_profile(ctx.get("algorithm"))
+        self._require_snapshot_algorithm(algorithm)
         evaluation = Evaluation(
             checkpoint_id=checkpoint_id,
             num_episodes=num_episodes,
@@ -227,7 +229,7 @@ class EvaluationService:
             ),
             "task_revision": ctx["task_revision"],
             "policy_id": "student",
-            "algorithm": ctx["algorithm"],
+            "algorithm": algorithm,
             "checkpoint_path": str(ckpt_local),
             "output_dir": str(output_dir),
             "num_episodes": num_episodes,
@@ -298,7 +300,8 @@ class EvaluationService:
             policy_artifact_id=policy_artifact_id,
         )
         checked = check_protocol_snapshots(self._session, protocol=protocol, target=target)
-        self._require_snapshot_algorithm(checked["algorithm"])
+        algorithm = inference_algorithm_profile(checked.get("algorithm"))
+        self._require_snapshot_algorithm(algorithm)
 
         ctx = self._target_runtime_context(protocol, target)
         weight_path = ctx["weight_path"]
@@ -354,7 +357,7 @@ class EvaluationService:
             "policy_id": target["policy_id"],
             "observation_contract": checked["observation_contract"],
             "observation_group": checked["observation_group"],
-            "algorithm": checked["algorithm"],
+            "algorithm": algorithm,
             "checkpoint_path": str(weight_local),
             "output_dir": str(output_dir),
             "num_episodes": protocol.num_episodes,
@@ -429,7 +432,7 @@ class EvaluationService:
                     "model_revision_id": protocol.model_revision_id,
                     "task_revision_id": protocol.task_revision_id,
                     "observation_contract": checked["observation_contract"],
-                    "algorithm": checked["algorithm"],
+                    "algorithm": algorithm,
                     "seeds": protocol.seeds,
                     "scenes": [item.model_dump(mode="json") for item in protocol.scenes],
                     "max_steps": protocol.max_steps,
@@ -541,7 +544,8 @@ class EvaluationService:
             workspace_root=self._settings.workspace,
         )
         ctx = self._checkpoint_context(checkpoint_id)
-        self._require_snapshot_algorithm(ctx.get("algorithm"))
+        algorithm = inference_algorithm_profile(ctx.get("algorithm"))
+        self._require_snapshot_algorithm(algorithm)
         export_id = new_id("xprt")
         created_at = _utcnow_iso()
 
@@ -563,7 +567,7 @@ class EvaluationService:
             ),
             "task_revision": ctx["task_revision"],
             "policy_id": "student",
-            "algorithm": ctx["algorithm"],
+            "algorithm": algorithm,
             "checkpoint_path": str(ckpt_local),
             "checkpoint_id": checkpoint_id,
             "checkpoint_sha256": ctx["checkpoint_sha256"],

@@ -7,6 +7,7 @@ math stays inside the engine adapter.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from dataclasses import dataclass
@@ -45,6 +46,11 @@ DISTILLATION_HYPERPARAMETER_KEYS: frozenset[str] = frozenset(
         "distill_optimizer",
         "warm_start",
     }
+)
+# Training-only keys never belong in evaluation, export, playback or
+# forensics algorithm snapshots (mirrors student_ppo_algorithm in the engine).
+DISTILLATION_TRAINING_ONLY_KEYS: frozenset[str] = (
+    DISTILLATION_HYPERPARAMETER_KEYS - PPO_HYPERPARAMETER_KEYS
 )
 
 
@@ -86,6 +92,33 @@ def get_algorithm_kind(kind: str | None) -> AlgorithmKind | None:
     if not isinstance(kind, str):
         return None
     return REGISTERED_ALGORITHMS.get(kind)
+
+
+def inference_algorithm_profile(
+    algorithm_payload: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Return an inference-shaped copy of a frozen run algorithm snapshot.
+
+    Distillation training-only keys stay out of evaluation/export specs, in
+    the same way the engine rewrites them with student_ppo_algorithm. The
+    stored run snapshot is never mutated.
+    """
+    if not isinstance(algorithm_payload, dict):
+        return algorithm_payload
+    if algorithm_payload.get("algorithm") != DISTILLATION_ALGORITHM_KIND:
+        return copy.deepcopy(algorithm_payload)
+    hparams = algorithm_payload.get("hyperparameters")
+    source = hparams if isinstance(hparams, dict) else {}
+    cleaned = {
+        key: copy.deepcopy(value)
+        for key, value in source.items()
+        if key not in DISTILLATION_TRAINING_ONLY_KEYS
+    }
+    return {
+        "id": algorithm_payload.get("id") or "distillation_default",
+        "algorithm": PPO_ALGORITHM_KIND,
+        "hyperparameters": cleaned,
+    }
 
 
 def algorithm_profile_content_sha256(algorithm: str, hyperparameters: dict[str, Any]) -> str:
