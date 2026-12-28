@@ -37,6 +37,7 @@ from orbit_backend.tasks.scene import (
     MAX_ACTUATOR_DELAY_STEPS,
     SceneActuatorModel,
     SceneTerrain,
+    TaskScene,
     default_task_scene,
 )
 from orbit_backend.training.algorithms import (
@@ -963,6 +964,19 @@ def check_task_capabilities(
             if rej is not None:
                 return rej
 
+        for key in _SCENE_FOUNDATION_KEYS:
+            if scene.get(key) is None:
+                continue
+            if key not in caps.scene_supported and f"scene.{key}" not in caps.scene_supported:
+                return CapabilityRejection(
+                    code="UNSUPPORTED_BY_ENGINE",
+                    message=f"mjlab engine does not execute scene.{key}",
+                    target=f"scene.{key}",
+                )
+            rej = _check_scene_foundation(key, scene[key])
+            if rej is not None:
+                return rej
+
         reset = scene.get("reset")
         if isinstance(reset, dict) and reset.get("fall_height") is not None:
             if not _is_finite_number(reset["fall_height"]):
@@ -1146,6 +1160,23 @@ def _check_scene_terrain(raw_terrain: Any) -> CapabilityRejection | None:
             code="UNSUPPORTED_BY_ENGINE",
             message=f"scene.terrain is invalid: {first.get('msg', exc)}",
             target=f"scene.terrain.{loc}" if loc else "scene.terrain",
+        )
+    return None
+
+
+_SCENE_FOUNDATION_KEYS = ("sensors", "collisions", "solver", "soft_joint_pos_limit_factor")
+
+
+def _check_scene_foundation(key: str, raw: Any) -> CapabilityRejection | None:
+    try:
+        TaskScene.model_validate({key: raw})
+    except ValidationError as exc:
+        first = exc.errors()[0] if exc.errors() else {}
+        loc = ".".join(str(part) for part in first.get("loc", ()))
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE",
+            message=f"scene.{key} is invalid: {first.get('msg', exc)}",
+            target=f"scene.{loc}" if loc else f"scene.{key}",
         )
     return None
 

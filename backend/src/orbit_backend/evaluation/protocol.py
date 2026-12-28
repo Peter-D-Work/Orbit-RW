@@ -28,7 +28,12 @@ from orbit_backend.tasks.joint_pos import (
     validate_relative_home,
 )
 from orbit_backend.tasks.observations import resolve_observation_contracts
-from orbit_backend.tasks.scene import TaskScene, default_task_scene, scene_to_hash_dict
+from orbit_backend.tasks.scene import (
+    OPTIONAL_SCENE_SECTIONS,
+    TaskScene,
+    default_task_scene,
+    scene_to_hash_dict,
+)
 from orbit_backend.training.capabilities import check_task_capabilities
 from orbit_backend.training.service import task_revision_snapshot
 
@@ -88,7 +93,7 @@ def _contract_field_names(task: TaskRevision, contract_id: str) -> set[str]:
     )
 
 
-OPTIONAL_TASK_SCENE_SECTIONS = ("actuator_models", "terrain")
+OPTIONAL_TASK_SCENE_SECTIONS = OPTIONAL_SCENE_SECTIONS
 
 
 def _deep_merge_scene(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
