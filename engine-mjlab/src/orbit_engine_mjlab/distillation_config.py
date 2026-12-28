@@ -68,6 +68,10 @@ min(ratio, n_max / n). The cap keeps a single rare sample from dominating the gr
 """
 DEFAULT_DISTILL_WEIGHT = 1.0
 """Per-expert ``bc_weight`` / ``distill_weight`` when an expert or a weight key is not listed."""
+# ORW-67: opt-in frozen-teacher warm start modes. Absent means the legacy
+# frozen_teacher copy path; only "teacher_fold" is accepted.
+WARM_START_KEY = "warm_start"
+WARM_START_MODES = ("teacher_fold",)
 # Finite upper bounds keep accepted configs numerically safe in float32 training.
 MAX_EXPERT_WEIGHT = 1.0e6
 MAX_OVERSAMPLE_RATIO_BOUND = 1.0e6
@@ -447,6 +451,16 @@ def validate_distillation_config(algorithm_payload: dict[str, Any] | None) -> di
             "algorithm.hyperparameters.distill_coef",
         )
     balancing = validate_balancing_hyperparameters(hparams)
+    warm_start: dict[str, Any] = {}
+    if WARM_START_KEY in hparams:
+        mode = hparams[WARM_START_KEY]
+        if not isinstance(mode, str) or mode not in WARM_START_MODES:
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"algorithm hyperparameter '{WARM_START_KEY}' must be one of {', '.join(WARM_START_MODES)}",
+                f"algorithm.hyperparameters.{WARM_START_KEY}",
+            )
+        warm_start[WARM_START_KEY] = mode
     resolved = {
         "id": algorithm_payload.get("id") or "distillation_default",
         "algorithm": DISTILLATION_ALGORITHM_KIND,
@@ -455,6 +469,7 @@ def validate_distillation_config(algorithm_payload: dict[str, Any] | None) -> di
             "distill_coef": distill_coef,
             "bc_coef": bc_coef,
             **balancing,
+            **warm_start,
         },
     }
     return resolved
@@ -652,6 +667,7 @@ def student_ppo_algorithm(algorithm_payload: dict[str, Any] | None) -> dict[str,
     hparams = dict(resolved["hyperparameters"])
     hparams.pop("distill_coef", None)
     hparams.pop("bc_coef", None)
+    hparams.pop(WARM_START_KEY, None)
     for key in BALANCING_HYPERPARAMETER_KEYS:
         hparams.pop(key, None)
     return {

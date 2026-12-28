@@ -565,6 +565,15 @@ def load_smoke_spec(spec_path: str | Path) -> SmokeSpec:
             "warm_start_teacher is only supported by distillation runs",
             "warm_start_teacher",
         )
+    if (
+        dict(resolved_algorithm.get("hyperparameters") or {}).get("warm_start") == "teacher_fold"
+        and warm_teacher is None
+    ):
+        raise SpecRejected(
+            "WARM_START_TEACHER_INCOMPATIBLE",
+            "algorithm warm_start 'teacher_fold' requires warm_start_teacher",
+            "warm_start_teacher",
+        )
     save_interval = validate_save_interval(
         raw.get("save_interval"),
         max_iterations=max_iterations,

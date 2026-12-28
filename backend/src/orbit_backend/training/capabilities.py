@@ -1616,6 +1616,17 @@ def check_algorithm_profile(
         balancing_rejection = check_distillation_balancing(hparams)
         if balancing_rejection is not None:
             return balancing_rejection
+        if "warm_start" in hparams:
+            value = hparams["warm_start"]
+            if not isinstance(value, str) or value not in _WARM_START_MODES:
+                return CapabilityRejection(
+                    code="UNSUPPORTED_BY_ENGINE",
+                    message=(
+                        "algorithm hyperparameter 'warm_start' must be one of "
+                        + ", ".join(_WARM_START_MODES)
+                    ),
+                    target="algorithm.hyperparameters.warm_start",
+                )
 
     if not registered.implemented:
         return CapabilityRejection(
@@ -1651,6 +1662,8 @@ MAX_DISTILL_LEARNING_RATE = 1.0
 MAX_DISTILL_WEIGHT_DECAY = 1.0
 MAX_DISTILL_GRAD_NORM = 1.0e6
 MAX_DISTILL_UPDATES_PER_ITERATION = 10_000
+# ORW-67: opt-in frozen-teacher warm start modes; absent = legacy copy.
+_WARM_START_MODES = ("teacher_fold",)
 
 
 def _balancing_reject(message: str, target: str) -> CapabilityRejection:

@@ -38,6 +38,7 @@ DISTILLATION_HYPERPARAMETER_KEYS: frozenset[str] = frozenset(
         "expert_weights",
         "sample_balancing",
         "distill_optimizer",
+        "warm_start",
     }
 )
 

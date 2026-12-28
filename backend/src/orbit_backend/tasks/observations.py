@@ -20,7 +20,7 @@ from orbit_backend.domain import (
     TaskRevision,
 )
 from orbit_backend.tasks.action_clip import ActionClipError, parse_action_clip
-from orbit_backend.tasks.joint_pos import with_task_semantics
+from orbit_backend.tasks.joint_pos import JointPosParamError, with_task_semantics
 from orbit_backend.tasks.registry import get_component
 
 
@@ -113,6 +113,22 @@ def resolve_observation_contracts(task: TaskRevision) -> list[ObservationContrac
     if not task.observations:
         return []
     return migrate_legacy_observation_contracts(task.observations)
+
+
+def resolved_contract_payloads(task: TaskRevision) -> list[dict[str, Any]]:
+    """Resolved contracts for API responses; relative joint_pos ones carry their semantics.
+
+    Absolute contracts are returned unchanged, so legacy responses gain no keys.
+    """
+    payloads: list[dict[str, Any]] = []
+    for contract in resolve_observation_contracts(task):
+        payload = contract.model_dump(mode="json")
+        try:
+            derived = with_task_semantics(payload, task.scene)
+        except JointPosParamError:
+            derived = payload  # task validation reports the invalid params / HOME
+        payloads.append(derived if "joint_pos_semantics" in derived else payload)
+    return payloads
 
 
 def student_observation_fields(task: TaskRevision) -> list[TaskComponentRef]:

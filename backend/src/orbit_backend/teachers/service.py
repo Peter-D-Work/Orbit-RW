@@ -39,6 +39,7 @@ from orbit_backend.teachers.validate import (
     parse_network_architecture,
     parse_normalization,
     parse_observation_contract,
+    require_joint_pos_semantics,
     require_matching_actions,
 )
 from orbit_backend.training.errors import CheckpointNotFound
@@ -85,6 +86,7 @@ class TeacherRegistryService:
     ) -> dict[str, Any]:
         self._require_project(project_id)
         observation = parse_observation_contract(payload.get("observation_contract"))
+        require_joint_pos_semantics(observation)
         action = parse_action_contract(payload.get("action_contract"))
         normalization = parse_normalization(
             payload.get("normalization"),

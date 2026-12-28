@@ -599,13 +599,27 @@ def _warm_start_from_frozen_teacher(
     spec: dict[str, Any],
     *,
     output_dir: Path,
+    warm_start_mode: str | None = None,
+    warm_start_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Copy a frozen teacher's actor (and critic when it fits) into the fresh student.
 
     The teacher file is only read. The optimizer is not loaded, and iteration and
     environment step counters are reset. The student keeps STUDENT_ROLE because
-    the teacher payload itself is never re-saved.
+    the teacher payload itself is never re-saved. ORW-67: ``warm_start_mode ==
+    "teacher_fold"`` delegates to :mod:`orbit_engine_mjlab.warm_start` to fold a
+    teacher with mismatched observation dimensions into the student actor.
     """
+    if warm_start_mode == "teacher_fold":
+        from orbit_engine_mjlab.warm_start import fold_teacher_warm_start
+
+        return fold_teacher_warm_start(
+            runner,
+            env,
+            spec,
+            output_dir=output_dir,
+            context=warm_start_context,
+        )
     path = ensure_within_root(
         Path(str(spec.get("checkpoint_path") or "")), output_dir, field_name="warm_start_teacher.checkpoint_path"
     )
@@ -697,6 +711,13 @@ def run_distillation(
     resolved = validate_distillation_config(algorithm)
     distill_coef = float(resolved["hyperparameters"]["distill_coef"])
     bc_coef = float(resolved["hyperparameters"]["bc_coef"])
+    warm_start_mode = resolved["hyperparameters"].get("warm_start")
+    if warm_start_mode == "teacher_fold" and warm_start_teacher is None:
+        raise SpecRejected(
+            "WARM_START_TEACHER_INCOMPATIBLE",
+            "algorithm warm_start 'teacher_fold' requires warm_start_teacher",
+            "algorithm.hyperparameters.warm_start",
+        )
     if not isinstance(teachers, list) or len(teachers) < 2:
         raise SpecRejected("DISTILLATION_TEACHERS_REQUIRED", "distillation requires at least two frozen teachers", "teachers")
     if not isinstance(expert_rule_config, dict):
@@ -725,6 +746,8 @@ def run_distillation(
     for key in BALANCING_HYPERPARAMETER_KEYS:
         if key in resolved["hyperparameters"]:
             manifest["algorithm_profile"]["hyperparameters"][key] = resolved["hyperparameters"][key]
+    if "warm_start" in resolved["hyperparameters"]:
+        manifest["algorithm_profile"]["hyperparameters"]["warm_start"] = resolved["hyperparameters"]["warm_start"]
     _atomic_write_json(run_manifest_path, manifest)
 
     teacher_hashes_before: dict[str, str] = {}
@@ -775,7 +798,23 @@ def run_distillation(
     if warm_start_teacher is not None:
         try:
             warm_start_report = _warm_start_from_frozen_teacher(
-                runner, env, warm_start_teacher, output_dir=output_dir
+                runner,
+                env,
+                warm_start_teacher,
+                output_dir=output_dir,
+                warm_start_mode=warm_start_mode,
+                warm_start_context={
+                    "task_revision": task_revision,
+                    "contracts": contracts,
+                    "field_layouts": field_layouts,
+                    "observation_mappings": observation_mappings
+                    if observation_mappings
+                    else (task_revision.get("observation_mappings") or []),
+                    "teacher_student_mappings": teacher_student_mappings or [],
+                    "teachers": teachers or [],
+                    "resolved": resolved,
+                    "expert_rule_config": expert_rule_config,
+                },
             )
         except Exception:
             env.close()

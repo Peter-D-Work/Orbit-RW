@@ -282,5 +282,59 @@
     "valid": false,
     "code": "UNSUPPORTED_BY_ENGINE",
     "target": "algorithm.hyperparameters.sample_balancing.max_oversample_ratio"
+  },
+  {
+    "id": "distillation_warm_start_teacher_fold_valid",
+    "payload": {
+      "id": "distill_warm",
+      "algorithm": "distillation",
+      "hyperparameters": {
+        "distill_coef": 1.0,
+        "bc_coef": 1.0,
+        "warm_start": "teacher_fold"
+      }
+    },
+    "valid": true
+  },
+  {
+    "id": "distillation_warm_start_unknown_mode",
+    "payload": {
+      "id": "distill_x",
+      "algorithm": "distillation",
+      "hyperparameters": {
+        "distill_coef": 1.0,
+        "bc_coef": 1.0,
+        "warm_start": "copy"
+      }
+    },
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.warm_start"
+  },
+  {
+    "id": "distillation_warm_start_not_string",
+    "payload": {
+      "id": "distill_x",
+      "algorithm": "distillation",
+      "hyperparameters": {
+        "distill_coef": 1.0,
+        "bc_coef": 1.0,
+        "warm_start": 1
+      }
+    },
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.warm_start"
+  },
+  {
+    "id": "ppo_warm_start_key_rejected",
+    "payload": {
+      "id": "ppo_x",
+      "algorithm": "rsl_rl_ppo",
+      "hyperparameters": {"learning_rate": 1e-4, "warm_start": "teacher_fold"}
+    },
+    "valid": false,
+    "code": "UNSUPPORTED_BY_ENGINE",
+    "target": "algorithm.hyperparameters.warm_start"
   }
 ]
