@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import threading
 import time
 from dataclasses import dataclass, field
@@ -21,6 +22,8 @@ from orbit_backend.training.errors import GpuLocked, InvalidRunTransition, RunNo
 from orbit_backend.training.gpu_lock import GpuLock
 from orbit_backend.training.process import ManagedProcess
 from orbit_backend.training.resources import sample_resources
+
+logger = logging.getLogger(__name__)
 
 ACTIVE_STATUSES = frozenset({"starting", "running", "paused", "stopping"})
 INTERRUPTIBLE_STATUSES = frozenset({"starting", "running", "paused", "stopping"})
@@ -78,6 +81,7 @@ class TrainingOrchestrator:
 
     def mark_interrupted_on_startup(self) -> int:
         """Mark unfinished runs interrupted. Never kill by historical PID."""
+        unfinished: list[ExperimentRun] = []
         count = 0
         with session_scope(self._session_factory) as session:
             runs = Repository(session, ExperimentRun).find(limit=10_000)
@@ -88,9 +92,41 @@ class TrainingOrchestrator:
                         status="interrupted",
                         updated_at=utcnow(),
                     )
+                    unfinished.append(run)
                     count += 1
+        for run in unfinished:
+            try:
+                self._recover_checkpoints(run)
+            except Exception:
+                logger.exception("checkpoint recovery failed for run %s", run.id)
         self._gpu_lock.force_clear()
         return count
+
+    def _recover_checkpoints(self, run: ExperimentRun) -> None:
+        """Register periodic checkpoints saved after the watcher stopped looking.
+
+        Only saves the engine published with a finite-check marker are accepted.
+        """
+        output = str((run.spec_snapshot or {}).get("output_dir") or "")
+        if not output:
+            return
+        root = Path(output)
+        # A copied workspace still records the original's paths; never write there.
+        if not root.resolve().is_relative_to(self._artifact_store.root.resolve()):
+            return
+        with session_scope(self._session_factory) as session:
+            known = {row.iteration for row in Repository(session, Checkpoint).find(run_id=run.id, limit=10_000)}
+        state = LiveRunState(
+            run_id=run.id,
+            status="interrupted",
+            output_dir=root,
+            metrics=_read_metrics_tail(root / "metrics.jsonl", limit=2000),
+            registered_checkpoint_iterations=known,
+        )
+        for path in (root / "rsl_rl").glob("model_*.pt"):
+            if path.stem[6:].isdigit() and path.with_suffix(".finite.json").is_file():
+                self._maybe_register_checkpoint(run.id, path, state)
+        self._enrich_distillation_lineage(run.id, state)
 
     def get_live_state(self, run_id: str) -> LiveRunState | None:
         with self._lock:

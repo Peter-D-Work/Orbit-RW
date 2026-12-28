@@ -26,12 +26,6 @@ class DistillationAdapter:
 
     def train(self, **kwargs: Any) -> dict[str, Any]:
         self.validate_config(kwargs.get("algorithm"))
-        if kwargs.get("resume_checkpoint") is not None or kwargs.get("load_mode") == "resume":
-            raise SpecRejected(
-                "INVALID_CHECKPOINT",
-                "distillation runs reject resume; student initialization uses warm start",
-                "resume_checkpoint",
-            )
         spec = kwargs.get("spec")
         raw = getattr(spec, "raw", {}) if spec is not None else {}
         teachers = kwargs.get("teachers") or raw.get("teachers")
@@ -61,6 +55,7 @@ class DistillationAdapter:
             load_mode=kwargs.get("load_mode"),
             warm_start_checkpoint=kwargs.get("warm_start_checkpoint"),
             resume_checkpoint=kwargs.get("resume_checkpoint"),
+            resume_lineage=raw.get("resume_lineage"),
             teachers=teachers,
             expert_rule_config=expert_rule_config,
             task_revision=kwargs.get("task_revision")

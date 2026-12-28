@@ -62,6 +62,7 @@ from orbit_backend.training.distillation import (
     algorithm_kind,
     check_distillation_start,
     copy_teacher_weights,
+    distillation_resume_source,
 )
 from orbit_backend.training.errors import (
     ApprovalForbidden,
@@ -345,6 +346,19 @@ class ExperimentService:
         if warm_start_teacher_artifact_id and resume_checkpoint_id:
             raise TrainingConfigError("resume and frozen teacher warm start cannot be requested together")
         spec = self.get_experiment(experiment_id)
+        if resume_checkpoint_id:
+            # Distillation Resume inherits frozen teachers and rules from the source run.
+            source = distillation_resume_source(self._session, resume_checkpoint_id)
+            if source is not None and self.get_experiment(source.experiment_spec_id).project_id == spec.project_id:
+                prior = source.spec_snapshot
+                parent_run_id = parent_run_id or source.id
+                if teachers is None:
+                    teachers = [
+                        {"expert_id": item["expert_id"], "policy_artifact_id": item["policy_artifact_id"]}
+                        for item in prior.get("teachers") or []
+                    ]
+                if expert_rule_config is None:
+                    expert_rule_config = prior.get("expert_rule_config")
         num_envs = SMOKE_NUM_ENVS if kind == "smoke" else spec.num_envs
         max_iterations = SMOKE_MAX_ITERATIONS if kind == "smoke" else spec.max_iterations
 
@@ -410,6 +424,19 @@ class ExperimentService:
             warm_start_checkpoint_id=warm_start_checkpoint_id,
             warm_start_teacher_artifact_id=warm_start_teacher_artifact_id,
         )
+        if (
+            rejection is None
+            and resume_checkpoint_id
+            and algorithm_kind(algo_snap) == DISTILLATION_ALGORITHM_KIND
+        ):
+            checkpoint = Repository(self._session, Checkpoint).get(resume_checkpoint_id)
+            digest = Repository(self._session, Artifact).get(checkpoint.artifact_id)
+            snapshot["resume_lineage"] = {
+                "parent_run_id": checkpoint.run_id,
+                "checkpoint_id": checkpoint.id,
+                "checkpoint_sha256": digest.sha256 if digest is not None else None,
+                "checkpoint_iteration": checkpoint.iteration,
+            }
         if rejection is not None:
             return self._create_rejected_run(
                 spec=spec,
@@ -1073,6 +1100,7 @@ class ExperimentService:
             warm_start_checkpoint_id=warm_start_checkpoint_id,
             action_dim=(dimensions or {}).get("action_dim") if dimensions is not None else None,
             warm_start_teacher_artifact_id=warm_start_teacher_artifact_id,
+            max_iterations=(dimensions or {}).get("max_iterations"),
         )
         if frozen is not None and dimensions is not None:
             dimensions.update(frozen)
@@ -1126,6 +1154,8 @@ class ExperimentService:
             smoke_spec["observation_mappings"] = snapshot.get("observation_mappings")
             smoke_spec["student_observation_contract"] = snapshot.get("student_observation_contract")
             smoke_spec["distillation_lineage_path"] = str(lineage_path)
+            if snapshot.get("resume_lineage"):
+                smoke_spec["resume_lineage"] = snapshot["resume_lineage"]
             warm_teacher = snapshot.get("warm_start_teacher")
             if isinstance(warm_teacher, dict):
                 try:

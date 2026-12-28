@@ -184,7 +184,7 @@ def test_decoupled_updates_per_iteration_and_constant_schedule(tmp_path: Path) -
         assert [row["distill_lr"] for row in rows] == [5e-4, 5e-4]
 
 
-def test_decoupled_checkpoint_has_the_same_layout_and_is_finite_and_resume_stays_rejected(tmp_path: Path) -> None:
+def test_decoupled_checkpoint_has_the_same_layout_and_is_finite(tmp_path: Path) -> None:
     legacy, _, _ = _run(tmp_path / "legacy", None, iterations=2)
     decoupled, rows, _ = _run(
         tmp_path / "dec", {"distill_optimizer": {"mode": "decoupled", "learning_rate": 1e-3, "weight_decay": 0.01,
@@ -194,16 +194,6 @@ def test_decoupled_checkpoint_has_the_same_layout_and_is_finite_and_resume_stays
     assert set(_state(legacy)) == set(_state(decoupled))
     for value in _state(decoupled)["actor_state_dict"].values():
         assert torch.isfinite(value).all()
-    from orbit_engine_mjlab.distillation import run_distillation
-    from orbit_engine_mjlab.smoke_spec import SpecRejected
-
-    with pytest.raises(SpecRejected) as info:
-        run_distillation(
-            env_cfg=None, max_iterations=1, seed=0, output_dir=tmp_path / "r", algorithm=None, save_interval=1,
-            device="cuda:0", load_mode="resume", warm_start_checkpoint=None, resume_checkpoint=None, teachers=[],
-            expert_rule_config={}, task_revision={},
-        )
-    assert info.value.code == "INVALID_CHECKPOINT"
 
 
 def test_frozen_teacher_warm_start_works_with_decoupled_and_balanced_modes(tmp_path: Path) -> None:

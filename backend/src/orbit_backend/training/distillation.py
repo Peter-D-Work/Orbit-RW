@@ -7,6 +7,7 @@ Training Service calls this module; loss math stays in the engine adapter.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,8 @@ from sqlalchemy.orm import Session
 from orbit_backend.db.repository import Repository
 from orbit_backend.domain import (
     ActionContract,
+    Checkpoint,
+    ExperimentRun,
     ExperimentSpec,
     ObservationContract,
     ObservationMapping,
@@ -149,6 +152,59 @@ def _payloads_align(left: dict[str, Any], right: dict[str, Any]) -> str | None:
     return None
 
 
+def distillation_resume_source(session: Session, checkpoint_id: str) -> ExperimentRun | None:
+    """The distillation run that wrote ``checkpoint_id``, or None."""
+    checkpoint = Repository(session, Checkpoint).get(checkpoint_id)
+    if checkpoint is None:
+        return None
+    run = Repository(session, ExperimentRun).get(checkpoint.run_id)
+    if run is None or algorithm_kind(run.spec_snapshot.get("algorithm")) != DISTILLATION_ALGORITHM_KIND:
+        return None
+    return run
+
+
+_RESUME_TEACHER_KEYS = (
+    "file_hash",
+    "normalization",
+    "observation_contract",
+    "action_contract",
+    "network_architecture",
+)
+_RESUME_MAPPING_KEYS = (
+    "student_observation_contract",
+    "teacher_observation_contract",
+    "student_action_contract",
+    "teacher_action_contract",
+)
+
+
+def _resume_difference(prior: dict[str, Any], frozen: dict[str, Any], algo_snap: dict[str, Any]) -> str | None:
+    """Name the first training input that differs from the source run."""
+    before = {item["expert_id"]: item for item in prior.get("teachers") or []}
+    after = {item["expert_id"]: item for item in frozen["teachers"]}
+    if set(before) != set(after):
+        return "teachers"
+    for expert_id, teacher in after.items():
+        for key in _RESUME_TEACHER_KEYS:
+            if before[expert_id].get(key) != teacher.get(key):
+                return f"teachers.{expert_id}.{key}"
+
+    def mappings(rows: Any) -> list[str]:
+        return sorted(
+            json.dumps({key: row.get(key) for key in _RESUME_MAPPING_KEYS}, sort_keys=True)
+            for row in rows or []
+        )
+
+    if mappings(prior.get("teacher_student_mappings")) != mappings(frozen["teacher_student_mappings"]):
+        return "teacher_student_mappings"
+    for key in ("observation_mappings", "expert_rule_config", "student_observation_contract"):
+        if prior.get(key) != frozen[key]:
+            return key
+    if (prior.get("algorithm") or {}).get("hyperparameters") != algo_snap.get("hyperparameters"):
+        return "algorithm.hyperparameters"
+    return None
+
+
 def check_distillation_start(
     *,
     session: Session,
@@ -162,6 +218,7 @@ def check_distillation_start(
     warm_start_checkpoint_id: str | None,
     action_dim: int | None = None,
     warm_start_teacher_artifact_id: str | None = None,
+    max_iterations: int | None = None,
 ) -> tuple[CapabilityRejection | None, dict[str, Any] | None]:
     """Validate distillation start fields and freeze lineage inputs.
 
@@ -194,15 +251,28 @@ def check_distillation_start(
             )
         return None, None
 
+    resume_source: ExperimentRun | None = None
     if resume_checkpoint_id:
-        return (
-            _reject(
-                "INVALID_CHECKPOINT",
-                "distillation runs reject resume; student initialization uses warm start",
-                "resume_checkpoint_id",
-            ),
-            None,
-        )
+        resume_source = distillation_resume_source(session, resume_checkpoint_id)
+        if resume_source is None:
+            return (
+                _reject(
+                    "INVALID_CHECKPOINT",
+                    "distillation resume requires a checkpoint written by a distillation run",
+                    "resume_checkpoint_id",
+                ),
+                None,
+            )
+        completed = Repository(session, Checkpoint).get(resume_checkpoint_id).iteration + 1
+        if max_iterations is not None and completed >= max_iterations:
+            return (
+                _reject(
+                    "INVALID_CHECKPOINT",
+                    f"checkpoint already completed {completed} of {max_iterations} iterations; nothing to resume",
+                    "resume_checkpoint_id",
+                ),
+                None,
+            )
 
     if warm_start_teacher_artifact_id and warm_start_checkpoint_id:
         return (
@@ -215,7 +285,11 @@ def check_distillation_start(
         )
 
     warm_start_mode = ((algo_snap or {}).get("hyperparameters") or {}).get("warm_start")
-    if warm_start_mode == WARM_START_TEACHER_FOLD and not warm_start_teacher_artifact_id:
+    if (
+        warm_start_mode == WARM_START_TEACHER_FOLD
+        and not warm_start_teacher_artifact_id
+        and not resume_checkpoint_id
+    ):
         return (
             _reject(
                 "WARM_START_TEACHER_INCOMPATIBLE",
@@ -518,6 +592,17 @@ def check_distillation_start(
         "observation_mappings": observation_mappings_out,
         "student_observation_contract": policy_input_contract(task, policy_id="student"),
     }
+    if resume_source is not None:
+        difference = _resume_difference(resume_source.spec_snapshot, frozen, algo_snap or {})
+        if difference is not None:
+            return (
+                _reject(
+                    "INVALID_CHECKPOINT",
+                    f"cannot resume: {difference} differs from source run {resume_source.id}",
+                    difference,
+                ),
+                None,
+            )
     if warm_start_teacher_artifact_id:
         warm_start_expert_id: str | None = None
         for item in teachers:

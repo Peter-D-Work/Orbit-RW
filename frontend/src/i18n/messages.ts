@@ -664,7 +664,7 @@ export const zh = {
   "exceeded": "超出阈值",
   "within threshold": "未超出阈值",
   "Distillation start": "蒸馏启动",
-  "Distillation uses teachers, expert rules, and optional student warm start. Resume is rejected.": "蒸馏使用教师、专家规则和可选的学生 Warm Start。Resume 会被拒绝。",
+  "Distillation uses teachers, expert rules, and optional student warm start. Resume keeps the same teachers and never re-applies the warm start.": "蒸馏使用教师、专家规则和可选的学生 Warm Start。Resume 沿用相同的教师，不会重新应用 Warm Start。",
   "Expert id": "专家 id",
   "Teacher artifact": "教师产物",
   "Select teacher…": "选择教师…",

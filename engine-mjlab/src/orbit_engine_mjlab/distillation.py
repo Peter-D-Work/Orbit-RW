@@ -58,6 +58,8 @@ from orbit_engine_mjlab.ppo import (
     _load_checkpoint_payload,
     _reject_teacher_artifact,
     _reset_warm_start_progress,
+    _restore_learning_rate,
+    _saved_learning_rate,
     _sha256_file,
     build_ppo_runner_cfg,
 )
@@ -677,6 +679,72 @@ def _warm_start_from_frozen_teacher(
     }
 
 
+# Checkpoint ``infos`` key holding what rsl_rl does not save for distillation.
+RESUME_STATE_KEY = "orbit_distill_resume"
+
+
+def _resume_rejection(message: str) -> SpecRejected:
+    return SpecRejected("INVALID_CHECKPOINT", message, "resume_checkpoint")
+
+
+def _load_resume_payload(path: Path, *, max_iterations: int) -> dict[str, Any]:
+    """Read and check a distillation checkpoint before the environment is built."""
+    try:
+        if not _checkpoint_tensors_finite(path):
+            raise ValueError("non-finite weights")
+        payload = _load_checkpoint_payload(path)
+        _reject_teacher_artifact(path, payload)
+    except Exception as exc:
+        raise _resume_rejection(str(exc)) from exc
+    missing = [
+        key
+        for key in ("actor_state_dict", "critic_state_dict", "optimizer_state_dict", "iter")
+        if key not in payload
+    ]
+    if missing:
+        raise _resume_rejection(f"checkpoint lacks training state: {', '.join(missing)}")
+    completed = int(payload["iter"]) + 1
+    if completed >= int(max_iterations):
+        raise _resume_rejection(
+            f"checkpoint already completed {completed} of {int(max_iterations)} iterations; nothing to resume"
+        )
+    return payload
+
+
+def _restore_distillation_state(
+    runner: Any,
+    path: Path,
+    payload: dict[str, Any],
+    balancing: _BalancingRuntime | None,
+) -> dict[str, Any]:
+    """Restore student, critic, optimizers, counters and learning rates for Resume."""
+    infos = payload.get("infos") if isinstance(payload.get("infos"), dict) else {}
+    state = infos.get(RESUME_STATE_KEY) if isinstance(infos.get(RESUME_STATE_KEY), dict) else {}
+    distill_opt = balancing.distill_opt if balancing is not None else None
+    if distill_opt is not None:
+        saved = state.get("distill_optimizer")
+        if not isinstance(saved, dict):
+            raise _resume_rejection(
+                "checkpoint has no decoupled distillation optimizer state (written before resume support)"
+            )
+        schedule = str(distill_opt.settings.get("lr_schedule") or "constant")
+        total = int(state.get("distill_total_steps") or 0)
+        if schedule != "constant" and total != distill_opt.total_steps:
+            raise _resume_rejection(
+                f"{schedule} distill lr schedule spans {total} updates but this run declares "
+                f"{distill_opt.total_steps}; keep max_iterations unchanged"
+            )
+    try:
+        # Full load: actor, critic (with normalizers), PPO Adam, iter and common_step_counter.
+        runner.load(str(path))
+        _restore_learning_rate(runner, _saved_learning_rate(payload, runner))
+        if distill_opt is not None:
+            distill_opt.load_state_dict(state["distill_optimizer"])
+    except Exception as exc:
+        raise _resume_rejection(str(exc)) from exc
+    return state
+
+
 def run_distillation(
     *,
     env_cfg: Any,
@@ -695,6 +763,7 @@ def run_distillation(
     teacher_student_mappings: list[dict[str, Any]] | None = None,
     observation_mappings: list[dict[str, Any]] | None = None,
     warm_start_teacher: dict[str, Any] | None = None,
+    resume_lineage: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if warm_start_teacher is not None and warm_start_checkpoint is not None:
         raise SpecRejected(
@@ -702,17 +771,17 @@ def run_distillation(
             "warm_start_teacher and warm_start_checkpoint cannot both be set",
             "warm_start_teacher",
         )
-    if resume_checkpoint is not None or load_mode == "resume":
-        raise SpecRejected(
-            "INVALID_CHECKPOINT",
-            "distillation runs reject resume; student initialization uses warm start",
-            "resume_checkpoint",
-        )
+    resuming = resume_checkpoint is not None or load_mode == "resume"
+    if resuming:
+        if resume_checkpoint is None:
+            raise _resume_rejection("resume load_mode requires resume_checkpoint")
+        if warm_start_checkpoint is not None or warm_start_teacher is not None:
+            raise _resume_rejection("resume never re-applies a warm start")
     resolved = validate_distillation_config(algorithm)
     distill_coef = float(resolved["hyperparameters"]["distill_coef"])
     bc_coef = float(resolved["hyperparameters"]["bc_coef"])
     warm_start_mode = resolved["hyperparameters"].get("warm_start")
-    if warm_start_mode == "teacher_fold" and warm_start_teacher is None:
+    if warm_start_mode == "teacher_fold" and warm_start_teacher is None and not resuming:
         raise SpecRejected(
             "WARM_START_TEACHER_INCOMPATIBLE",
             "algorithm warm_start 'teacher_fold' requires warm_start_teacher",
@@ -723,6 +792,9 @@ def run_distillation(
     if not isinstance(expert_rule_config, dict):
         raise SpecRejected("EXPERT_RULE_INVALID_CONFIG", "expert_rule_config is required for distillation", "expert_rule_config")
     check_distillation_expert_ids(resolved, [str(item.get("expert_id") or "") for item in teachers])
+    resume_payload = (
+        _load_resume_payload(resume_checkpoint, max_iterations=max_iterations) if resuming else None
+    )
 
     configure_torch_backends()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -792,7 +864,8 @@ def run_distillation(
         raise
 
     resolved_mode = load_mode or (
-        "warm_start" if warm_start_checkpoint is not None or warm_start_teacher is not None else "train"
+        "warm_start" if warm_start_checkpoint is not None or warm_start_teacher is not None
+        else "resume" if resuming else "train"
     )
     warm_start_report: dict[str, Any] | None = None
     if warm_start_teacher is not None:
@@ -895,10 +968,21 @@ def run_distillation(
 
     original_save = runner.save
 
-    def checked_save(path: str, *args: Any, **kwargs: Any) -> None:
+    balancing: _BalancingRuntime | None = None
+    reward_buffer: deque[float] = deque(maxlen=100)
+    length_buffer: deque[float] = deque(maxlen=100)
+
+    def checked_save(path: str) -> None:
         target = Path(path)
         staged = target.with_name("." + target.name)
-        original_save(str(staged), *args, **kwargs)
+        state: dict[str, Any] = {
+            "reward_buffer": list(reward_buffer),
+            "length_buffer": list(length_buffer),
+        }
+        if balancing is not None and balancing.distill_opt is not None:
+            state["distill_optimizer"] = balancing.distill_opt.state_dict()
+            state["distill_total_steps"] = balancing.distill_opt.total_steps
+        original_save(str(staged), infos={RESUME_STATE_KEY: state})
         _annotate_checkpoint(staged, learning_rate=float(runner.alg.learning_rate), role=STUDENT_ROLE)
         if not _checkpoint_tensors_finite(staged):
             raise NonFiniteError("checkpoint contains non-finite tensors")
@@ -937,14 +1021,23 @@ def run_distillation(
         )
         manifest["distillation_effective_settings"] = effective_settings
         _atomic_write_json(run_manifest_path, manifest)
+    start_iteration = 0
+    if resume_payload is not None:
+        try:
+            state = _restore_distillation_state(runner, resume_checkpoint, resume_payload, balancing)
+        except Exception:
+            env.close()
+            raise
+        start_iteration = int(resume_payload["iter"]) + 1
+        reward_buffer.extend(state.get("reward_buffer") or [])
+        length_buffer.extend(state.get("length_buffer") or [])
+        obs = env.get_observations()
     runner.alg.train_mode()
     vector_rules.enable_cuda_graph(obs)
     last_coverage = {str(item["expert_id"]): 0.0 for item in loaded_teachers}
     last_log_at = time.monotonic()
     finite = True
     num_envs = int(env.num_envs)
-    reward_buffer: deque[float] = deque(maxlen=100)
-    length_buffer: deque[float] = deque(maxlen=100)
     cur_reward_sum = torch.zeros(num_envs, dtype=torch.float32, device=device)
     cur_episode_length = torch.zeros(num_envs, dtype=torch.float32, device=device)
     if hasattr(env, "episode_length_buf") and hasattr(env, "max_episode_length"):
@@ -953,7 +1046,7 @@ def run_distillation(
             high=int(env.max_episode_length),
         )
     try:
-        for iteration in range(int(max_iterations)):
+        for iteration in range(start_iteration, int(max_iterations)):
             steps = int(agent_cfg.num_steps_per_env)
             buf_action = torch.zeros(steps, num_envs, action_dim, device=device)
             buf_mean = torch.zeros_like(buf_action)
@@ -1120,13 +1213,15 @@ def run_distillation(
         lineage["effective_settings"] = effective_settings
     if warm_start_report is not None:
         lineage["warm_start"] = warm_start_report
+    if resuming:
+        lineage["resume"] = {**(resume_lineage or {}), "start_iteration": start_iteration}
     _atomic_write_json(output_dir / "distillation_lineage.json", lineage)
 
     result = {
         "checkpoint_path": str(checkpoint_path.resolve()),
         "checkpoint_sha256": checkpoint_sha256,
         "finite": finite,
-        "iterations": int(max_iterations),
+        "iterations": int(max_iterations) - start_iteration,
         "final_iteration": int(runner.current_learning_iteration),
         "load_mode": resolved_mode,
         "metrics_path": str(metrics_path.resolve()),
