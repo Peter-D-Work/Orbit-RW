@@ -239,5 +239,18 @@
       "elbow.*": 0.4
     },
     "valid": false
+  },
+  {
+    "id": "relative_default_home_plain_identifier_prefix_typo",
+    "params": {
+      "joint_names": [
+        "hip"
+      ],
+      "relative_to": "default"
+    },
+    "robot_init_joint_positions": {
+      "hi": 0.2
+    },
+    "valid": false
   }
 ]

@@ -171,7 +171,10 @@ class ObservationNormalization(DomainModel):
             or float(value) < 0.0
         ):
             raise ValueError("normalization eps must be a finite number >= 0")
-        return float(value)
+        numeric = float(value)
+        # Explicit 0.0 is identical to unset legacy behavior (divide by std);
+        # normalize to None so serialization/content hashes stay unchanged.
+        return None if numeric == 0.0 else numeric
 
     @model_serializer(mode="wrap")
     def _omit_unset_eps(self, handler: Any) -> dict[str, Any]:

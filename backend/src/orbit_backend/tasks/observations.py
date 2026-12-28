@@ -140,6 +140,7 @@ def policy_input_contract(
     task: TaskRevision | dict[str, Any],
     *,
     policy_id: str = STUDENT_CONTRACT_ID,
+    available_joint_names: list[str] | None = None,
 ) -> dict[str, Any]:
     """Return the input contract for one policy. Student export never includes teacher fields."""
     if isinstance(task, TaskRevision):
@@ -215,6 +216,7 @@ def policy_input_contract(
         selected_fields,
         scene=scene,
         default_joint_names=default_joint_names,
+        available_joint_names=available_joint_names,
     )
     if semantics_has_relative(semantics):
         result["joint_pos_semantics"] = semantics

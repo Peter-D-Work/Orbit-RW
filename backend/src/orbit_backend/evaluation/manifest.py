@@ -290,43 +290,79 @@ def _validate_joint_pos_semantics(manifest: dict[str, Any], problems: list[str])
     )
     task_fields = task_contract.get("fields") or task_dict.get("observations") or []
     expected: dict[str, Any] = {}
+    task_recorded = task_contract.get("joint_pos_semantics")
+    task_recorded_map = task_recorded if isinstance(task_recorded, dict) else {}
     if isinstance(task_fields, list) and task_fields:
         from orbit_backend.tasks.joint_pos import (
+            JointPosParamError,
             resolve_joint_pos_home,
             scene_robot_init_joint_positions,
             validate_relative_home,
         )
 
         default_names = default_joint_names_from_task(task_dict)
-        try:
-            expected = joint_pos_semantics(
-                task_fields,
-                scene=task_dict.get("scene"),
-                default_joint_names=default_names,
-            )
-            recorded = task_contract.get("joint_pos_semantics")
-            if isinstance(recorded, dict):
-                home_map = validate_relative_home(
-                    scene_robot_init_joint_positions(task_dict.get("scene")),
+        home_map: dict[str, float] | None = None
+        for field in task_fields:
+            if not isinstance(field, dict) or field.get("component_type") != "joint_pos":
+                continue
+            field_name = str(field.get("name") or "")
+            if not field_name:
+                continue
+            params = dict(field.get("params") or {})
+            raw_relative = params.get("relative_to")
+            if raw_relative is None:
+                expected[field_name] = {"mode": "absolute"}
+                continue
+            if raw_relative != "default":
+                problems.append(
+                    f"task_revision joint_pos field {field_name!r} has unsupported relative_to {raw_relative!r}"
                 )
-                for field_name, entry in list(expected.items()):
-                    if not isinstance(entry, dict) or entry.get("mode") != "relative":
-                        continue
-                    recorded_entry = recorded.get(field_name)
-                    if not isinstance(recorded_entry, dict):
-                        continue
-                    names = recorded_entry.get("joint_names")
-                    if isinstance(names, list) and names and all(
-                        isinstance(item, str) and item for item in names
-                    ):
-                        expected[field_name] = {
-                            "mode": "relative",
-                            "relative_to": "default",
-                            "joint_names": list(names),
-                            "home": resolve_joint_pos_home(list(names), home_map),
-                        }
-        except Exception as exc:  # noqa: BLE001 - surface as a manifest problem
-            problems.append(f"joint_pos_semantics cannot be derived from task_revision: {exc}")
+                continue
+            try:
+                derived = joint_pos_semantics(
+                    [field],
+                    scene=task_dict.get("scene"),
+                    default_joint_names=default_names,
+                )
+                expected[field_name] = derived[field_name]
+                continue
+            except JointPosParamError as exc:
+                if exc.code != "joint_pos_explicit_names_required":
+                    problems.append(
+                        f"joint_pos_semantics cannot be derived for field {field_name!r}: {exc.message}"
+                    )
+                    continue
+            recorded_entry = task_recorded_map.get(field_name)
+            names = (
+                recorded_entry.get("joint_names")
+                if isinstance(recorded_entry, dict)
+                else None
+            )
+            if not (
+                isinstance(names, list)
+                and names
+                and all(isinstance(item, str) and item for item in names)
+            ):
+                problems.append(
+                    f"joint_pos_semantics for field {field_name!r} cannot be derived from "
+                    "field params and has no recorded resolved joint_names"
+                )
+                continue
+            try:
+                if home_map is None:
+                    home_map = validate_relative_home(
+                        scene_robot_init_joint_positions(task_dict.get("scene")),
+                    )
+                expected[field_name] = {
+                    "mode": "relative",
+                    "relative_to": "default",
+                    "joint_names": list(names),
+                    "home": resolve_joint_pos_home(list(names), home_map),
+                }
+            except JointPosParamError as exc:
+                problems.append(
+                    f"joint_pos_semantics cannot be derived for field {field_name!r}: {exc.message}"
+                )
     has_relative = semantics_has_relative(expected)
     expected_keys = set(expected) if expected else (
         _joint_pos_field_names(task_fields) if isinstance(task_fields, list) else set()
@@ -337,7 +373,11 @@ def _validate_joint_pos_semantics(manifest: dict[str, Any], problems: list[str])
             problems.append("joint_pos_semantics is missing from manifest")
         if contract_semantics is None:
             problems.append("observation_contract.joint_pos_semantics is missing")
-    elif top is None and contract_semantics is None:
+        if task_recorded is None:
+            problems.append(
+                "task_revision.observation_input.joint_pos_semantics is missing"
+            )
+    elif top is None and contract_semantics is None and task_recorded is None:
         return
 
     if top is not None:
@@ -354,9 +394,20 @@ def _validate_joint_pos_semantics(manifest: dict[str, Any], problems: list[str])
             expected_keys=contract_joint_fields if contract_joint_fields is not None else expected_keys,
             problems=problems,
         )
+    if task_recorded is not None:
+        _validate_joint_pos_semantics_mapping(
+            task_recorded,
+            label="task_revision.observation_input.joint_pos_semantics",
+            expected_keys=expected_keys,
+            problems=problems,
+        )
     if top is not None and contract_semantics is not None and top != contract_semantics:
         problems.append(
             "joint_pos_semantics mismatch between manifest and observation_contract"
+        )
+    if task_recorded is not None and task_recorded != expected:
+        problems.append(
+            "joint_pos_semantics mismatch between task_revision and task fields"
         )
     if has_relative:
         if top is not None and top != expected:
@@ -367,7 +418,6 @@ def _validate_joint_pos_semantics(manifest: dict[str, Any], problems: list[str])
             problems.append(
                 "joint_pos_semantics mismatch between observation_contract and task_revision"
             )
-
 
 _PROTECTED_DEPLOYMENT_FILES = frozenset(
     {

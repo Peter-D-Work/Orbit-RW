@@ -19,9 +19,12 @@ from orbit_backend.tasks.action_clip import ActionClipError, parse_action_clip, 
 from orbit_backend.tasks.finite import safe_float
 from orbit_backend.tasks.joint_pos import (
     JointPosParamError,
+    default_joint_names_from_task,
+    joint_pos_semantics,
     parse_joint_pos_relative_to,
     resolve_joint_patterns,
     scene_robot_init_joint_positions,
+    semantics_has_relative,
     validate_relative_home,
 )
 from orbit_backend.tasks.plugins import PluginLoadError, load_plugin_ref
@@ -306,6 +309,15 @@ def validate_task_against_model(
             )
         )
 
+    deduped: list[ValidationItem] = []
+    seen_diagnostics: set[tuple[str, str, str]] = set()
+    for item in diagnostics:
+        key = (item.level, item.code, item.message)
+        if key in seen_diagnostics:
+            continue
+        seen_diagnostics.add(key)
+        deduped.append(item)
+    diagnostics = deduped
     errors = [item for item in diagnostics if item.level == "ERROR"]
     status: Literal["valid", "invalid"] = "invalid" if errors else "valid"
     return TaskValidationResult(
@@ -1758,12 +1770,13 @@ def _resolve_and_check_refs(
             continue
 
         if component.component_type == "joint_pos" and kind == "joint":
-            if raw != ["*"]:
+            relative = params.get("relative_to") == "default"
+            if names:
                 try:
                     names = resolve_joint_patterns(
                         patterns,
                         catalog.movable_joint_names,
-                        preserve_order=True,
+                        preserve_order=relative,
                     )
                 except JointPosParamError as exc:
                     diagnostics.append(
@@ -1777,17 +1790,6 @@ def _resolve_and_check_refs(
                     resolved[param_name] = names
                     params[param_name] = names
                     continue
-            else:
-                for name in names:
-                    if name not in catalog.joints:
-                        diagnostics.append(
-                            ValidationItem(
-                                level="ERROR",
-                                code="unknown_joint",
-                                message=f"joint {name!r} does not exist on the bound ModelRevision",
-                                target=f"{target}.params.{param_name}",
-                            )
-                        )
         else:
             known = catalog.names_for(kind)
             for name in names:
@@ -1936,6 +1938,7 @@ def _validate_heterogeneous_observations(
 
     dimensions: dict[str, int] = {}
     contract_field_dims: dict[str, dict[str, int]] = {}
+    resolved_joint_pos_params: dict[str, dict[str, dict[str, Any]]] = {}
     for contract in contracts:
         dim = 0
         field_dims: dict[str, int] = {}
@@ -1972,6 +1975,9 @@ def _validate_heterogeneous_observations(
                 _validate_joint_pos_relative(
                     params, task=task, catalog=catalog, target=target, diagnostics=diagnostics
                 )
+                resolved_joint_pos_params.setdefault(contract.contract_id, {})[
+                    component.name
+                ] = dict(params)
             field_dim = _compute_dim(
                 resolved,
                 params,
@@ -2062,7 +2068,34 @@ def _validate_heterogeneous_observations(
 
     if task.action_contracts:
         validate_action_contracts(list(task.action_contracts), diagnostics=diagnostics)
-    return contract_summaries(contracts, dimensions)
+    summaries = contract_summaries(contracts, dimensions)
+    contracts_by_id = {contract.contract_id: contract for contract in contracts}
+    for summary in summaries:
+        contract_id = str(summary.get("contract_id") or "")
+        resolved_fields = resolved_joint_pos_params.get(contract_id, {})
+        for field_payload in summary.get("fields") or []:
+            if not isinstance(field_payload, dict):
+                continue
+            if field_payload.get("component_type") != "joint_pos":
+                continue
+            resolved_params = resolved_fields.get(str(field_payload.get("name") or ""))
+            if resolved_params is not None:
+                field_payload["params"] = dict(resolved_params)
+        contract = contracts_by_id.get(contract_id)
+        if contract is None:
+            continue
+        try:
+            semantics = joint_pos_semantics(
+                list(contract.fields),
+                scene=task.scene,
+                default_joint_names=default_joint_names_from_task(task),
+                available_joint_names=catalog.movable_joint_names,
+            )
+        except JointPosParamError:
+            continue
+        if semantics_has_relative(semantics):
+            summary["joint_pos_semantics"] = semantics
+    return summaries
 
 
 def validate_expert_rule_config(

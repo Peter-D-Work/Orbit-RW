@@ -189,7 +189,14 @@ class TaskDebugSession:
             data.qpos[5] = float(init.orientation.y)
             data.qpos[6] = float(init.orientation.z)
         joint_names = self._all_movable_joints()
-        home_values = resolve_joint_pos_home(joint_names, dict(init.joint_positions))
+        try:
+            home_values = resolve_joint_pos_home(
+                joint_names,
+                dict(init.joint_positions),
+                round_home=False,
+            )
+        except JointPosParamError as exc:
+            raise TaskDebugRejected(exc.message) from exc
         for joint_name, position in zip(joint_names, home_values, strict=True):
             joint_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, joint_name)
             if joint_id < 0:
@@ -367,16 +374,17 @@ class TaskDebugSession:
             body = str(component.params.get("body_name") or self.binding.base_body or "")
             return self._projected_gravity(body)
         if ctype == "joint_pos":
-            names = self._resolve_name_list(
-                component.params.get("joint_names"),
-                fallback=list(self.binding.controlled_joints),
-                kind="joint",
-            )
+            raw_names = component.params.get("joint_names")
+            fallback = list(self.binding.controlled_joints)
             try:
                 relative_to = parse_joint_pos_relative_to(
                     component.params, field_prefix=f"joint_pos.{component.name}"
                 )
                 if relative_to == "default":
+                    names = self._resolve_relative_joint_names(
+                        raw_names,
+                        fallback=fallback,
+                    )
                     home_pose = validate_relative_home(
                         self.scene.robot_init.joint_positions,
                         available_joint_names=self._all_movable_joints(),
@@ -388,6 +396,7 @@ class TaskDebugSession:
                     ]
             except JointPosParamError as exc:
                 raise TaskDebugRejected(exc.message) from exc
+            names = self._resolve_name_list(raw_names, fallback=fallback, kind="joint")
             return [scale * self._joint_pos(name) for name in names]
         if ctype == "joint_vel":
             names = self._resolve_name_list(
@@ -637,29 +646,30 @@ class TaskDebugSession:
                 return list(fallback) if fallback else self._all_sensors()
             return list(fallback)
         if isinstance(raw, list):
-            patterns = [str(item) for item in raw if str(item)]
-            if kind == "joint":
-                try:
-                    return resolve_joint_patterns(
-                        patterns,
-                        self._all_movable_joints(),
-                        preserve_order=True,
-                    )
-                except JointPosParamError as exc:
-                    raise TaskDebugRejected(exc.message) from exc
-            return patterns
+            return [str(item) for item in raw if str(item)]
         if isinstance(raw, str) and raw:
-            if kind == "joint":
-                try:
-                    return resolve_joint_patterns(
-                        [raw],
-                        self._all_movable_joints(),
-                        preserve_order=True,
-                    )
-                except JointPosParamError as exc:
-                    raise TaskDebugRejected(exc.message) from exc
             return [raw]
         return list(fallback)
+
+    def _resolve_relative_joint_names(self, raw: Any, *, fallback: list[str]) -> list[str]:
+        if raw is None:
+            patterns = list(fallback)
+        elif isinstance(raw, list) and raw == ["*"]:
+            patterns = list(fallback) if fallback else self._all_hinge_joints()
+        elif isinstance(raw, list):
+            patterns = [str(item) for item in raw if str(item)]
+        elif isinstance(raw, str) and raw:
+            patterns = [raw]
+        else:
+            patterns = list(fallback)
+        try:
+            return resolve_joint_patterns(
+                patterns,
+                self._all_movable_joints(),
+                preserve_order=True,
+            )
+        except JointPosParamError as exc:
+            raise TaskDebugRejected(exc.message) from exc
 
     def _all_movable_joints(self) -> list[str]:
         names: list[str] = []

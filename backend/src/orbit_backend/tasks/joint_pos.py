@@ -16,6 +16,7 @@ from __future__ import annotations
 import copy
 import math
 import re
+import struct
 from typing import Any
 
 RELATIVE_TO_DEFAULT = "default"
@@ -51,12 +52,12 @@ def parse_joint_pos_relative_to(params: Any, *, field_prefix: str = "joint_pos")
     if not isinstance(raw, str) or not raw:
         raise JointPosParamError(
             "invalid_relative_to",
-            f"{field_prefix}.relative_to must be 'default' (got {raw!r})",
+            f"joint_pos.relative_to must be 'default' (got {raw!r})",
         )
     if raw != RELATIVE_TO_DEFAULT:
         raise JointPosParamError(
             "invalid_relative_to",
-            f"{field_prefix}.relative_to must be 'default' (got {raw!r})",
+            f"joint_pos.relative_to must be 'default' (got {raw!r})",
         )
     return raw
 
@@ -78,7 +79,7 @@ def validate_relative_home(
         raise JointPosParamError(
             "relative_joint_pos_home_missing",
             (
-                f"{field_prefix}.relative_to='default' requires a non-empty "
+                "joint_pos.relative_to='default' requires a non-empty "
                 "scene.robot_init.joint_positions HOME pose"
             ),
         )
@@ -96,16 +97,20 @@ def validate_relative_home(
                 "invalid_home_joint_positions",
                 f"scene.robot_init.joint_positions key {raw_name!r} is not a valid pattern: {exc}",
             ) from exc
-        if available_joint_names is not None and not any(
-            pattern.match(name) for name in available_joint_names
-        ):
-            raise JointPosParamError(
-                "relative_joint_pos_home_unmatched",
-                (
-                    f"scene.robot_init.joint_positions key {raw_name!r} matches no joint "
-                    f"of the bound model ({sorted(available_joint_names)})"
-                ),
-            )
+        if available_joint_names is not None:
+            has_regex_meta = bool(re.search(r"[.^$*+?{}\[\]\\|()]", raw_name))
+            if has_regex_meta:
+                matched = any(pattern.match(name) for name in available_joint_names)
+            else:
+                matched = any(pattern.fullmatch(name) for name in available_joint_names)
+            if not matched:
+                raise JointPosParamError(
+                    "relative_joint_pos_home_unmatched",
+                    (
+                        f"scene.robot_init.joint_positions key {raw_name!r} matches no joint "
+                        f"of the bound model ({sorted(available_joint_names)})"
+                    ),
+                )
         numeric = _finite_number(raw_value)
         if numeric is None:
             raise JointPosParamError(
@@ -116,22 +121,43 @@ def validate_relative_home(
     return home
 
 
+def canonical_home_value(value: Any) -> float:
+    """Canonicalize a HOME scalar like the float32 runtime tensor, then round.
+
+    Both the backend JSON builder and the engine export builder use this exact
+    function so pi/2 and similar values compare byte-for-byte.
+    """
+    as_f32 = struct.unpack("<f", struct.pack("<f", float(value)))[0]
+    return round(float(as_f32), JOINT_POS_HOME_DECIMALS)
+
+
 def resolve_joint_pos_home(
     joint_names: list[str],
     joint_positions: dict[str, float],
+    *,
+    round_home: bool = True,
 ) -> list[float]:
     """Resolve per-joint HOME values exactly as mjlab ``resolve_expr`` does.
 
     Patterns are matched with ``re.match`` in insertion order; joints matched by
-    no pattern use mjlab's default 0.0. Values are rounded to the shared
-    contract precision ``JOINT_POS_HOME_DECIMALS``.
+    no pattern use mjlab's default 0.0. Values are canonicalized to float32 and
+    rounded to the shared contract precision ``JOINT_POS_HOME_DECIMALS`` unless
+    ``round_home=False`` (runtime initial state).
     """
-    patterns = [(re.compile(pattern), float(value)) for pattern, value in joint_positions.items()]
+    patterns = []
+    for pattern_text, value in joint_positions.items():
+        try:
+            patterns.append((re.compile(pattern_text), float(value)))
+        except re.error as exc:
+            raise JointPosParamError(
+                "invalid_home_joint_positions",
+                f"scene.robot_init.joint_positions key {pattern_text!r} is not a valid pattern: {exc}",
+            ) from exc
     resolved: list[float] = []
     for name in joint_names:
         for pattern, value in patterns:
             if pattern.match(name):
-                resolved.append(round(value, JOINT_POS_HOME_DECIMALS))
+                resolved.append(canonical_home_value(value) if round_home else value)
                 break
         else:
             resolved.append(0.0)
@@ -280,15 +306,22 @@ def _selected_joint_names(
         patterns = list(default_joint_names or [])
     if patterns == ["*"]:
         patterns = list(default_joint_names or [])
+        if not patterns:
+            raise JointPosParamError(
+                "joint_pos_explicit_names_required",
+                "relative joint_pos with joint_names=['*'] requires a resolvable default joint list",
+            )
+        return patterns
     if available_joint_names is not None:
         return resolve_joint_patterns(patterns, available_joint_names, preserve_order=True)
-    if default_joint_names and any(
-        re.search(r"[.^$*+?{}\[\]\\|()]", pattern) for pattern in patterns
-    ):
-        try:
-            return resolve_joint_patterns(patterns, list(default_joint_names), preserve_order=True)
-        except JointPosParamError:
-            return patterns
+    if any(re.search(r"[.^$*+?{}\[\]\\|()]", pattern) for pattern in patterns):
+        raise JointPosParamError(
+            "joint_pos_explicit_names_required",
+            (
+                "relative joint_pos with regex joint_names requires the model joint list "
+                "or explicit joint names"
+            ),
+        )
     return patterns
 
 
@@ -346,17 +379,26 @@ def semantics_has_relative(semantics: dict[str, Any] | None) -> bool:
     )
 
 
+class JointPosSemanticsMissing(ValueError):
+    """A relative contract lacks complete joint_pos semantics for comparison."""
+
+
 def contract_joint_pos_semantics(contract: Any) -> dict[str, Any]:
-    """Canonical semantics for contract comparison (artifacts may predate the field)."""
+    """Canonical semantics for contract comparison.
+
+    Absolute fields are represented by ``{"mode": "absolute"}`` on both sides.
+    Relative fields require a complete stored entry (mode, relative_to,
+    joint_names and a full HOME vector); a short derivation without HOME is
+    never accepted as proof that two relative contracts match.
+    """
     if isinstance(contract, dict):
         stored = contract.get("joint_pos_semantics")
         fields = contract.get("fields") or []
     else:
         stored = getattr(contract, "joint_pos_semantics", None)
         fields = getattr(contract, "fields", None) or []
-    if isinstance(stored, dict) and stored:
-        return copy.deepcopy(stored)
-    derived: dict[str, Any] = {}
+    stored_map = stored if isinstance(stored, dict) else {}
+    canonical: dict[str, dict[str, Any]] = {}
     for field in fields:
         if isinstance(field, dict):
             name = str(field.get("name") or field.get("component_type") or "")
@@ -369,9 +411,70 @@ def contract_joint_pos_semantics(contract: Any) -> dict[str, Any]:
         if component_type != "joint_pos" or not name:
             continue
         raw_relative = params.get("relative_to")
+        stored_entry = stored_map.get(name)
         if raw_relative is None:
-            entry: dict[str, Any] = {"mode": "absolute"}
-        else:
-            entry = {"mode": "relative", "relative_to": str(raw_relative)}
-        derived[name] = entry
-    return derived
+            if isinstance(stored_entry, dict):
+                if stored_entry.get("mode") != "absolute":
+                    raise JointPosSemanticsMissing(
+                        f"joint_pos field {name!r} is absolute in field params but stored semantics disagree"
+                    )
+                if set(stored_entry) - {"mode"}:
+                    raise JointPosSemanticsMissing(
+                        f"joint_pos field {name!r} absolute semantics contain unexpected keys"
+                    )
+            canonical[name] = {"mode": "absolute"}
+            continue
+        if raw_relative != RELATIVE_TO_DEFAULT:
+            raise JointPosSemanticsMissing(
+                f"joint_pos field {name!r} has unsupported relative_to {raw_relative!r}"
+            )
+        if not isinstance(stored_entry, dict):
+            raise JointPosSemanticsMissing(
+                f"relative joint_pos field {name!r} is missing full joint_pos_semantics"
+            )
+        if stored_entry.get("mode") != "relative" or stored_entry.get("relative_to") != RELATIVE_TO_DEFAULT:
+            raise JointPosSemanticsMissing(
+                f"relative joint_pos field {name!r} has inconsistent stored semantics"
+            )
+        names = stored_entry.get("joint_names")
+        home = stored_entry.get("home")
+        if (
+            not isinstance(names, list)
+            or not names
+            or not all(isinstance(item, str) and item for item in names)
+        ):
+            raise JointPosSemanticsMissing(
+                f"relative joint_pos field {name!r} is missing resolved joint_names"
+            )
+        if not isinstance(home, list) or len(home) != len(names):
+            raise JointPosSemanticsMissing(
+                f"relative joint_pos field {name!r} is missing a complete HOME vector"
+            )
+        canonical_home: list[float] = []
+        for value in home:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+                raise JointPosSemanticsMissing(
+                    f"relative joint_pos field {name!r} HOME contains an invalid value"
+                )
+            canonical_home.append(canonical_home_value(value))
+        raw_names = params.get("joint_names")
+        if (
+            isinstance(raw_names, list)
+            and raw_names
+            and raw_names != ["*"]
+            and all(isinstance(item, str) and item for item in raw_names)
+            and not any(
+                re.search(r"[.^$*+?{}\[\]\\|()]", item) for item in raw_names
+            )
+            and list(raw_names) != list(names)
+        ):
+            raise JointPosSemanticsMissing(
+                f"relative joint_pos field {name!r} joint_names {names!r} do not match field params {list(raw_names)!r}"
+            )
+        canonical[name] = {
+            "mode": "relative",
+            "relative_to": RELATIVE_TO_DEFAULT,
+            "joint_names": list(names),
+            "home": canonical_home,
+        }
+    return canonical

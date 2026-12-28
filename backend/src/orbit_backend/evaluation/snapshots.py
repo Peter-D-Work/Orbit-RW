@@ -120,7 +120,10 @@ def _frozen_policy_artifact_algorithm(
 
 
 def contracts_match(left: dict[str, Any], right: dict[str, Any]) -> bool:
-    from orbit_backend.tasks.joint_pos import contract_joint_pos_semantics
+    from orbit_backend.tasks.joint_pos import (
+        JointPosSemanticsMissing,
+        contract_joint_pos_semantics,
+    )
 
     if any(left.get(key) != right.get(key) for key in ("contract_id", "role", "policy_id")):
         return False
@@ -128,7 +131,12 @@ def contracts_match(left: dict[str, Any], right: dict[str, Any]) -> bool:
         return False
     if _field_names(left) != _field_names(right):
         return False
-    if contract_joint_pos_semantics(left) != contract_joint_pos_semantics(right):
+    try:
+        left_semantics = contract_joint_pos_semantics(left)
+        right_semantics = contract_joint_pos_semantics(right)
+    except (JointPosSemanticsMissing, ValueError):
+        return False
+    if left_semantics != right_semantics:
         return False
     return _normalization(left) == _normalization(right)
 

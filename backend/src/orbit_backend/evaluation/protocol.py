@@ -213,26 +213,34 @@ def _reject_relative_home_change(
         semantics_has_relative,
     )
 
+    from orbit_backend.tasks.joint_pos import JointPosParamError
+
     task_scene = scene_to_hash_dict(TaskScene.model_validate(task.scene))
     fields: list[Any] = list(task.observations)
     for contract in resolve_observation_contracts(task):
         fields.extend(contract.fields)
     default_names = default_joint_names_from_task(task)
     available = model_structure_movable_joint_names(model_structure)
-    task_semantics = joint_pos_semantics(
-        fields,
-        scene=task_scene,
-        default_joint_names=default_names,
-        available_joint_names=available,
-    )
-    if not semantics_has_relative(task_semantics):
-        return
-    scene_semantics = joint_pos_semantics(
-        fields,
-        scene=scene,
-        default_joint_names=default_names,
-        available_joint_names=available,
-    )
+    try:
+        task_semantics = joint_pos_semantics(
+            fields,
+            scene=task_scene,
+            default_joint_names=default_names,
+            available_joint_names=available,
+        )
+        if not semantics_has_relative(task_semantics):
+            return
+        scene_semantics = joint_pos_semantics(
+            fields,
+            scene=scene,
+            default_joint_names=default_names,
+            available_joint_names=available,
+        )
+    except JointPosParamError as exc:
+        raise EvaluationConfigError(
+            f"scene {scene_id!r} cannot be validated against relative joint_pos "
+            f"observations: {exc.message}"
+        ) from exc
     changed = sorted(
         name
         for name, entry in task_semantics.items()
