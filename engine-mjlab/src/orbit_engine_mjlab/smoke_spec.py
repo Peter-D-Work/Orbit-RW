@@ -179,6 +179,7 @@ class MjcfNameCatalog:
     non_scalar_joints: frozenset[str] = frozenset()
     free_joint_count: int = 0
     free_joint_bodies: tuple[str | None, ...] = ()
+    geoms: frozenset[str] = frozenset()
 
 
 def extract_mjcf_names(compiled_mjcf_path: Path) -> MjcfNameCatalog:
@@ -257,6 +258,7 @@ def extract_mjcf_names(compiled_mjcf_path: Path) -> MjcfNameCatalog:
         free_joint_count=len(free_joint_bodies),
         free_joint_bodies=tuple(free_joint_bodies),
         root_body=root_body,
+        geoms=frozenset(g.get("name") for g in root.iter("geom") if g.get("name")),
     )
 
 

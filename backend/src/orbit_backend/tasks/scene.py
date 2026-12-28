@@ -8,11 +8,15 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     Field,
     SerializerFunctionWrapHandler,
+    StrictBool,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
     ValidationInfo,
     field_validator,
     model_serializer,
@@ -1065,6 +1069,183 @@ class SceneTerrain(DomainModel):
                 )
         return self
 
+# Scene foundations (PET-197). Numbers are strict so this validator and the engine parser
+# (translate_checks.parse_scene_foundations) accept exactly the same payloads.
+def _name_list(value: list[str] | None, *, regex: bool = False) -> list[str] | None:
+    if value is None:
+        return None
+    if any(not item for item in value) or len(set(value)) != len(value):
+        raise ValueError("names must be non-empty and unique")
+    if regex:
+        for item in value:
+            try:
+                re.compile(item)
+            except re.error as exc:
+                raise ValueError(f"invalid regex {item!r}: {exc}") from exc
+    return value
+
+
+class SceneFeetContact(DomainModel):
+    # Exact MJCF geom names; output columns follow this order (left first).
+    geom_names: list[StrictStr] = Field(min_length=1, max_length=8)
+
+    @field_validator("geom_names")
+    @classmethod
+    def _names(cls, value: list[str]) -> list[str]:
+        return _name_list(value)
+
+
+class SceneSelfCollision(DomainModel):
+    body_name: StrictStr = Field(min_length=1)
+
+
+class SceneFootHeight(DomainModel):
+    site_names: list[StrictStr] = Field(min_length=1, max_length=8)
+    ring_radius: StrictFloat = Field(0.04, gt=0, le=1.0)
+    ring_samples: StrictInt = Field(2, ge=1, le=32)
+    max_distance: StrictFloat = Field(1.0, gt=0, le=10.0)
+
+    @field_validator("site_names")
+    @classmethod
+    def _names(cls, value: list[str]) -> list[str]:
+        return _name_list(value)
+
+
+class SceneAngularMomentum(DomainModel):
+    body_name: StrictStr = Field(min_length=1)
+
+
+class SceneSensors(DomainModel):
+    feet_contact: SceneFeetContact | None = None
+    self_collision: SceneSelfCollision | None = None
+    foot_height: SceneFootHeight | None = None
+    angular_momentum: SceneAngularMomentum | None = None
+
+
+_Condim = Literal[1, 3, 4, 6]
+
+
+def _condim_is_int(value: Any) -> Any:
+    if value is not None and type(value) is not int:
+        raise ValueError("condim must be an integer")
+    return value
+
+
+class SceneCollisionOverride(DomainModel):
+    geom_names: list[StrictStr] = Field(min_length=1, max_length=64)
+    contype: StrictInt | None = Field(None, ge=0, le=2**30)
+    conaffinity: StrictInt | None = Field(None, ge=0, le=2**30)
+    condim: _Condim | None = None
+    priority: StrictInt | None = Field(None, ge=0, le=1000)
+    friction: list[Annotated[StrictFloat, Field(ge=0, le=100)]] | None = Field(
+        None, min_length=1, max_length=3
+    )
+
+    @field_validator("geom_names")
+    @classmethod
+    def _names(cls, value: list[str]) -> list[str]:
+        return _name_list(value, regex=True)
+
+    @field_validator("condim", mode="before")
+    @classmethod
+    def _condim(cls, value: Any) -> Any:
+        return _condim_is_int(value)
+
+
+class SceneCollisions(SceneCollisionOverride):
+    """Robot collision geoms (mjlab CollisionCfg). ``overrides``: first match wins."""
+
+    contype: StrictInt = Field(1, ge=0, le=2**30)
+    conaffinity: StrictInt = Field(1, ge=0, le=2**30)
+    condim: _Condim = 3
+    priority: StrictInt = Field(0, ge=0, le=1000)
+    disable_other_geoms: StrictBool = True
+    overrides: list[SceneCollisionOverride] = Field(default_factory=list, max_length=16)
+
+    @model_validator(mode="after")
+    def _distinct_override_patterns(self) -> SceneCollisions:
+        patterns = [p for item in self.overrides for p in item.geom_names]
+        if len(set(patterns)) != len(patterns):
+            raise ValueError("a geom_names pattern may appear in only one override")
+        return self
+
+
+class SceneSolver(DomainModel):
+    iterations: StrictInt | None = Field(None, ge=1, le=1000)
+    ls_iterations: StrictInt | None = Field(None, ge=1, le=1000)
+    ccd_iterations: StrictInt | None = Field(None, ge=1, le=1000)
+    impratio: StrictFloat | None = Field(None, gt=0, le=1000)
+    integrator: Literal["euler", "implicitfast"] | None = None
+    cone: Literal["pyramidal", "elliptic"] | None = None
+    solver: Literal["newton", "cg"] | None = None
+    nconmax: StrictInt | None = Field(None, ge=1, le=4096)
+    njmax: StrictInt | None = Field(None, ge=1, le=16384)
+    contact_sensor_maxmatch: StrictInt | None = Field(None, ge=1, le=4096)
+
+
+OPTIONAL_SCENE_SECTIONS = (
+    "actuator_models",
+    "terrain",
+    "sensors",
+    "collisions",
+    "solver",
+    "soft_joint_pos_limit_factor",
+)
+
+
+def _matches(patterns: list[str], name: str) -> bool:
+    return any(re.match(pattern, name) for pattern in patterns)
+
+
+def _touches_terrain(col: SceneCollisions, name: str) -> bool:
+    """Effective contype/conaffinity bit 1 (the terrain's) for a geom in the base set."""
+
+    def value(key: str) -> int:
+        for item in col.overrides:
+            if getattr(item, key) is not None and _matches(item.geom_names, name):
+                return getattr(item, key)
+        return getattr(col, key)
+
+    return bool((value("contype") | value("conaffinity")) & 1)
+
+
+def check_scene_collision_geoms(scene: TaskScene, geoms: dict[str, bool]) -> tuple[str, str] | None:
+    """``(target, message)`` if the scene's collision setup breaks on a model, else None.
+
+    ``geoms`` maps each named model geom to whether it collides in the MJCF. The engine
+    applies the same rules (translate_checks.check_collision_geoms).
+    """
+    col = scene.collisions
+    feet = scene.sensors.feet_contact if scene.sensors else None
+    base: list[str] = []
+    if col is not None:
+        base = [name for name in geoms if _matches(col.geom_names, name)]
+        for pattern in col.geom_names:
+            if not any(re.match(pattern, name) for name in geoms):
+                return "scene.collisions.geom_names", f"pattern {pattern!r} matches no geom"
+        if not any(geoms[name] for name in base):
+            return "scene.collisions.geom_names", "patterns match only non-collision geoms"
+        for idx, item in enumerate(col.overrides):
+            for pattern in item.geom_names:
+                if not any(re.match(pattern, name) for name in base):
+                    return (
+                        f"scene.collisions.overrides.{idx}.geom_names",
+                        f"pattern {pattern!r} matches no geom selected by collisions.geom_names",
+                    )
+        if col.disable_other_geoms and not any(_touches_terrain(col, name) for name in base):
+            return "scene.collisions", "no robot geom can touch the terrain"
+    for name in feet.geom_names if feet else []:
+        if name not in geoms:
+            collides = False
+        elif col is not None and name in base:
+            collides = _touches_terrain(col, name)
+        else:
+            collides = geoms[name] and not (col is not None and col.disable_other_geoms)
+        if not collides:
+            return "scene.sensors.feet_contact.geom_names", f"geom {name!r} is missing or does not collide"
+    return None
+
+
 class TaskScene(DomainModel):
     ground: SceneGround = Field(default_factory=SceneGround)
     robot_init: SceneRobotInit = Field(default_factory=SceneRobotInit)
@@ -1075,6 +1256,29 @@ class TaskScene(DomainModel):
     randomization: SceneRandomization = Field(default_factory=SceneRandomization)
     actuator_models: list[SceneActuatorModel] | None = None
     terrain: SceneTerrain | None = None
+    sensors: SceneSensors | None = None
+    collisions: SceneCollisions | None = None
+    solver: SceneSolver | None = None
+    soft_joint_pos_limit_factor: StrictFloat | None = Field(None, gt=0, le=1.0)
+
+    @model_validator(mode="after")
+    def _collisions_leave_contacts(self) -> TaskScene:
+        # What the scene alone decides; model-dependent rules are in check_scene_collision_geoms.
+        col = self.collisions
+        if col is None:
+            return self
+        if col.disable_other_geoms and not (
+            col.contype or col.conaffinity or any(o.contype or o.conaffinity for o in col.overrides)
+        ):
+            raise ValueError("collisions disables every robot geom")
+        feet = self.sensors.feet_contact if self.sensors else None
+        for name in feet.geom_names if feet else []:
+            if _matches(col.geom_names, name):
+                if not _touches_terrain(col, name):
+                    raise ValueError(f"collisions leave feet_contact geom {name!r} without terrain contact")
+            elif col.disable_other_geoms:
+                raise ValueError(f"collisions disables feet_contact geom {name!r}")
+        return self
 
     @field_validator("obstacles")
     @classmethod
@@ -1105,10 +1309,10 @@ class TaskScene(DomainModel):
         # Optional sections added after v0.2 are omitted when unset, so legacy scenes
         # serialize (API payloads and content hashes) exactly as before.
         data = handler(self)
-        if isinstance(data, dict) and data.get("actuator_models") is None:
-            data.pop("actuator_models", None)
-        if isinstance(data, dict) and data.get("terrain") is None:
-            data.pop("terrain", None)
+        if isinstance(data, dict):
+            for key in OPTIONAL_SCENE_SECTIONS:
+                if data.get(key) is None:
+                    data.pop(key, None)
         return data
 
 

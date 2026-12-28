@@ -40,7 +40,15 @@ from mjlab.managers.reward_manager import RewardTermCfg
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.managers.termination_manager import TerminationTermCfg
 from mjlab.scene import SceneCfg
-from mjlab.sensor import ContactMatch, ContactSensorCfg
+from mjlab.sensor import (
+    BuiltinSensorCfg,
+    ContactMatch,
+    ContactSensorCfg,
+    ObjRef,
+    RingPatternCfg,
+    SensorCfg,
+    TerrainHeightSensorCfg,
+)
 from mjlab.sim import MujocoCfg, SimulationCfg
 from mjlab.tasks.velocity.mdp import (
     UniformVelocityCommandCfg,
@@ -59,6 +67,7 @@ from mjlab.terrains import (
 )
 from mjlab.utils.lab_api.math import quat_apply_inverse
 from mjlab.utils.mujoco import detect_command_field
+from mjlab.utils.spec_config import CollisionCfg
 from mjlab.viewer import ViewerConfig
 
 from orbit_engine_mjlab.mdp_terms import (
@@ -104,6 +113,7 @@ from orbit_engine_mjlab.smoke_spec import (
 )
 from orbit_engine_mjlab.translate_checks import (
     ActuatorModelSpec,
+    check_collision_geoms,
     check_constant_reward_gpu_params,
     collect_mjcf_assets,
     compute_curriculum_weight,
@@ -115,6 +125,7 @@ from orbit_engine_mjlab.translate_checks import (
     parse_positive_float,
     parse_quat,
     parse_reward_weight_curriculum,
+    parse_scene_foundations,
     parse_scale_range,
     TerrainSpec,
     parse_scene_actuator_models,
@@ -791,6 +802,8 @@ def _robot_entity_cfg(
     global_extra_max_delay: int = 0,
     extra_max_half_gap_by_model: dict[str, float] | None = None,
     global_extra_max_half_gap: float = 0.0,
+    soft_joint_pos_limit_factor: float = 1.0,
+    collisions: tuple[CollisionCfg, ...] = (),
 ) -> EntityCfg:
     mjcf_path = spec.compiled_mjcf_path
     binding = _binding(spec.task_revision)
@@ -866,9 +879,131 @@ def _robot_entity_cfg(
         ),
         articulation=EntityArticulationInfoCfg(
             actuators=actuator_cfgs,
-            soft_joint_pos_limit_factor=1.0,
+            soft_joint_pos_limit_factor=soft_joint_pos_limit_factor,
         ),
-        collisions=(),
+        collisions=collisions,
+    )
+
+
+# Scene sensor names are fixed; reward / critic terms look them up in ``env.scene``.
+FEET_CONTACT_SENSOR = "feet_contact"
+SELF_COLLISION_SENSOR = "self_collision"
+FOOT_HEIGHT_SENSOR = "foot_height"
+# mjlab keys builtin sensors by "<entity>/<name>". Prefixed so it cannot clash with a
+# subtreeangmom sensor the MJCF already declares.
+_ANGULAR_MOMENTUM_NAME = "orbit_angular_momentum"
+ANGULAR_MOMENTUM_SENSOR = f"{_ROBOT_ENTITY}/{_ANGULAR_MOMENTUM_NAME}"
+
+
+def _foundation_sensors(params: dict[str, Any], catalog: Any) -> list[SensorCfg]:
+    def present(names: tuple[str, ...], allowed: Any, kind: str, field: str) -> None:
+        missing = [name for name in names if name not in allowed]
+        if missing:
+            raise SpecRejected(
+                "NAME_MISSING", f"{field}: {kind} not in model: {', '.join(missing)}", field
+            )
+
+    out: list[SensorCfg] = []
+    feet = params.get("feet_contact")
+    if feet:
+        present(feet["geom_names"], catalog.geoms, "geom", "scene.sensors.feet_contact.geom_names")
+        out.append(
+            ContactSensorCfg(
+                name=FEET_CONTACT_SENSOR,
+                # No ``entity``: mjlab would reorder the geoms into model order.
+                primary=ContactMatch(
+                    mode="geom",
+                    pattern=tuple(f"{_ROBOT_ENTITY}/{g}" for g in feet["geom_names"]),
+                ),
+                secondary=ContactMatch(mode="body", pattern="terrain"),
+                fields=("found", "force"),
+                reduce="netforce",
+                num_slots=1,
+                track_air_time=True,
+            )
+        )
+    self_collision = params.get("self_collision")
+    if self_collision:
+        body = self_collision["body_name"]
+        present((body,), catalog.bodies, "body", "scene.sensors.self_collision.body_name")
+        match = ContactMatch(mode="subtree", pattern=body, entity=_ROBOT_ENTITY)
+        out.append(
+            ContactSensorCfg(
+                name=SELF_COLLISION_SENSOR,
+                primary=match,
+                secondary=match,
+                fields=("found",),
+                # Not "none": MuJoCo compiles a found-only, unreduced sensor to the position
+                # stage, which mujoco_warp never evaluates (it reads 0 forever). With one slot,
+                # ``found`` is the match count under either reduction.
+                reduce="maxforce",
+                num_slots=1,
+            )
+        )
+    height = params.get("foot_height")
+    if height:
+        present(height["site_names"], catalog.sites, "site", "scene.sensors.foot_height.site_names")
+        out.append(
+            TerrainHeightSensorCfg(
+                name=FOOT_HEIGHT_SENSOR,
+                frame=tuple(
+                    ObjRef(type="site", name=s, entity=_ROBOT_ENTITY) for s in height["site_names"]
+                ),
+                pattern=RingPatternCfg(
+                    rings=(RingPatternCfg.Ring(height["ring_radius"], height["ring_samples"]),),
+                    include_center=True,
+                    direction=(0.0, 0.0, -1.0),
+                ),
+                ray_alignment="yaw",
+                max_distance=height["max_distance"],
+                include_geom_groups=(0,),
+                reduction="min",
+            )
+        )
+    momentum = params.get("angular_momentum")
+    if momentum:
+        body = momentum["body_name"]
+        present((body,), catalog.bodies, "body", "scene.sensors.angular_momentum.body_name")
+        # Added even when the MJCF declares its own subtreeangmom, so the name is stable.
+        out.append(
+            BuiltinSensorCfg(
+                name=_ANGULAR_MOMENTUM_NAME,
+                sensor_type="subtreeangmom",
+                obj=ObjRef(type="body", name=body, entity=_ROBOT_ENTITY),
+            )
+        )
+    return out
+
+
+def _collision_cfgs(params: dict[str, Any] | None) -> tuple[CollisionCfg, ...]:
+    if params is None:
+        return ()
+    overrides = params["overrides"]
+
+    def value(key: str) -> Any:
+        # mjlab resolves dicts first-match-wins, so overrides go before the catch-all base.
+        by_pattern = {
+            pattern: item[key]
+            for item in overrides
+            if item.get(key) is not None
+            for pattern in item["geom_names"]
+        }
+        if not by_pattern:
+            return params[key]
+        if params[key] is not None:
+            by_pattern.setdefault(".*", params[key])
+        return by_pattern
+
+    return (
+        CollisionCfg(
+            geom_names_expr=params["geom_names"],
+            contype=value("contype"),
+            conaffinity=value("conaffinity"),
+            condim=value("condim"),
+            priority=value("priority"),
+            friction=value("friction"),
+            disable_other_geoms=params["disable_other_geoms"],
+        ),
     )
 
 
@@ -1182,8 +1317,9 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
             return True, _robot_asset_cfg()
         return False, _robot_asset_cfg(body_name=target_body)
 
-    sensors: list[ContactSensorCfg] = []
-    used_sensor_names: set[str] = set()
+    foundations = parse_scene_foundations(scene)
+    sensors: list[SensorCfg] = _foundation_sensors(foundations.get("sensors") or {}, catalog)
+    used_sensor_names: set[str] = {sensor.name for sensor in sensors}
     contact_sensor_by_bodies: dict[tuple[str, ...], str] = {}
 
     # Commands
@@ -2099,8 +2235,20 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
             global_extra_max_delay=global_extra_max_delay,
             extra_max_half_gap_by_model=extra_max_half_gap_by_model,
             global_extra_max_half_gap=global_extra_max_half_gap,
+            soft_joint_pos_limit_factor=foundations.get("soft_joint_pos_limit_factor", 1.0),
+            collisions=_collision_cfgs(foundations.get("collisions")),
         )
     }
+    if "collisions" in foundations or (foundations.get("sensors") or {}).get("feet_contact"):
+        # The MjSpec carries the effective (default-class resolved) contype/conaffinity.
+        check_collision_geoms(
+            foundations,
+            {
+                g.name: (int(g.contype), int(g.conaffinity))
+                for g in entities[_ROBOT_ENTITY].spec_fn().geoms
+                if g.name
+            },
+        )
     obstacles = scene.get("obstacles") or []
     if isinstance(obstacles, list):
         for idx, obstacle in enumerate(obstacles[:8]):
@@ -2125,6 +2273,11 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
 
     base_body = str(binding.get("base_body") or "base")
 
+    solver = {k: v for k, v in (foundations.get("solver") or {}).items() if v is not None}
+    sim_solver = {
+        k: solver.pop(k) for k in ("nconmax", "njmax", "contact_sensor_maxmatch") if k in solver
+    }
+
     return ManagerBasedRlEnvCfg(
         decimation=decimation,
         scene=SceneCfg(
@@ -2144,11 +2297,11 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
         seed=int(spec.seed),
         episode_length_s=episode_length_s,
         sim=SimulationCfg(
-            nconmax=64,
-            njmax=128,
+            **{"nconmax": 64, "njmax": 128, **sim_solver},
             mujoco=_WarpMujocoCfg(
                 timestep=timestep,
                 gravity=gravity,
+                **solver,
             ),
         ),
         viewer=ViewerConfig(

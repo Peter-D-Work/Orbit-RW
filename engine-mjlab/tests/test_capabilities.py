@@ -61,6 +61,10 @@ def test_load_default_capabilities_matches_translator() -> None:
             "scene.actuator_models",
             "scene.actuator_models.backlash",
             "scene.terrain",
+            "scene.sensors",
+            "scene.collisions",
+            "scene.solver",
+            "scene.soft_joint_pos_limit_factor",
         }
     )
 

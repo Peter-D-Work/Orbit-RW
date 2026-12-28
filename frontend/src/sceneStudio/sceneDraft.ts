@@ -321,6 +321,14 @@ function cloneTerrain(terrain: TaskScene["terrain"]): TaskScene["terrain"] {
   return JSON.parse(JSON.stringify(terrain)) as Record<string, unknown>;
 }
 
+// Scene sections the form does not edit; carried over unchanged (absent stays absent).
+function foundationSections(base: TaskScene): Partial<TaskScene> {
+  const { sensors, collisions, solver, soft_joint_pos_limit_factor } = base;
+  return JSON.parse(
+    JSON.stringify({ sensors, collisions, solver, soft_joint_pos_limit_factor }),
+  ) as Partial<TaskScene>;
+}
+
 function parseVec3(draft: Vec3Draft): SceneVec3 {
   return {
     x: parseFiniteNumber(draft.x)!,
@@ -411,6 +419,7 @@ export function sceneFromDraft(base: TaskScene, draft: SceneDraft): TaskScene {
       ? { actuator_models: cloneActuatorModels(base.actuator_models) }
       : {}),
     ...(base.terrain !== undefined ? { terrain: cloneTerrain(base.terrain) } : {}),
+    ...foundationSections(base),
   };
 }
 
@@ -475,5 +484,6 @@ export function previewSceneFromDraft(base: TaskScene, draft: SceneDraft): TaskS
       ? { actuator_models: cloneActuatorModels(base.actuator_models) }
       : {}),
     ...(base.terrain !== undefined ? { terrain: cloneTerrain(base.terrain) } : {}),
+    ...foundationSections(base),
   };
 }
