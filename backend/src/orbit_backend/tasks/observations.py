@@ -20,7 +20,7 @@ from orbit_backend.domain import (
     TaskRevision,
 )
 from orbit_backend.tasks.action_clip import ActionClipError, parse_action_clip
-from orbit_backend.tasks.joint_pos import joint_pos_semantics
+from orbit_backend.tasks.joint_pos import with_task_semantics
 from orbit_backend.tasks.registry import get_component
 
 
@@ -140,7 +140,6 @@ def policy_input_contract(
     task: TaskRevision | dict[str, Any],
     *,
     policy_id: str = STUDENT_CONTRACT_ID,
-    available_joint_names: list[str] | None = None,
 ) -> dict[str, Any]:
     """Return the input contract for one policy. Student export never includes teacher fields."""
     if isinstance(task, TaskRevision):
@@ -202,25 +201,8 @@ def policy_input_contract(
         "normalization": dict(selected.get("normalization") or {}),
         "declared_dimension": selected.get("declared_dimension"),
     }
-    from orbit_backend.tasks.joint_pos import (
-        default_joint_names_from_task,
-        semantics_has_relative,
-    )
-
-    if isinstance(task, TaskRevision):
-        scene = task.scene
-    else:
-        scene = task.get("scene") or {}
-    default_joint_names = default_joint_names_from_task(task)
-    semantics = joint_pos_semantics(
-        selected_fields,
-        scene=scene,
-        default_joint_names=default_joint_names,
-        available_joint_names=available_joint_names,
-    )
-    if semantics_has_relative(semantics):
-        result["joint_pos_semantics"] = semantics
-    return result
+    scene = task.scene if isinstance(task, TaskRevision) else task.get("scene")
+    return with_task_semantics(result, scene)
 
 
 def observation_group_name(contract: ObservationContract | dict[str, Any]) -> str:

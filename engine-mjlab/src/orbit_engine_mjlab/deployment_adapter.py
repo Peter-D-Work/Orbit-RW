@@ -181,14 +181,16 @@ class DeploymentExportContext:
     joint_pos_semantics: dict[str, Any] = field(default_factory=dict)
 
     def to_payload(self) -> dict[str, Any]:
-        return {
+        payload = {
             "output_dir": str(self.output_dir),
             "manifest": self.manifest,
             "onnx_path": str(self.onnx_path),
             "task_revision": self.task_revision,
             "adapter_config": self.adapter_config,
-            "joint_pos_semantics": self.joint_pos_semantics,
         }
+        if self.joint_pos_semantics:
+            payload["joint_pos_semantics"] = self.joint_pos_semantics
+        return payload
 
 
 def _manifest_joint_pos_semantics(manifest: Mapping[str, Any]) -> dict[str, Any]:

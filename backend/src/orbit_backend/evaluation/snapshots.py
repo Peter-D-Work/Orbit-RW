@@ -27,6 +27,7 @@ from orbit_backend.evaluation.errors import (
     EvaluationSnapshotMismatch,
     PolicyArtifactNotFound,
 )
+from orbit_backend.tasks.joint_pos import JointPosSemanticsMissing, contract_joint_pos_semantics
 from orbit_backend.tasks.observations import observation_group_name, policy_input_contract
 from orbit_backend.training.service import task_revision_snapshot
 
@@ -120,11 +121,6 @@ def _frozen_policy_artifact_algorithm(
 
 
 def contracts_match(left: dict[str, Any], right: dict[str, Any]) -> bool:
-    from orbit_backend.tasks.joint_pos import (
-        JointPosSemanticsMissing,
-        contract_joint_pos_semantics,
-    )
-
     if any(left.get(key) != right.get(key) for key in ("contract_id", "role", "policy_id")):
         return False
     if left.get("declared_dimension") != right.get("declared_dimension"):
@@ -134,7 +130,7 @@ def contracts_match(left: dict[str, Any], right: dict[str, Any]) -> bool:
     try:
         left_semantics = contract_joint_pos_semantics(left)
         right_semantics = contract_joint_pos_semantics(right)
-    except (JointPosSemanticsMissing, ValueError):
+    except JointPosSemanticsMissing:
         return False
     if left_semantics != right_semantics:
         return False

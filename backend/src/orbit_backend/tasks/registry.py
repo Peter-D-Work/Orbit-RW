@@ -171,7 +171,8 @@ def _build_registry() -> dict[str, BuiltinComponent]:
                     default=None,
                     description=(
                         "Optional observation semantics: 'default' returns q - HOME "
-                        "(scene.robot_init.joint_positions); unset returns absolute q"
+                        "(scene.robot_init.joint_positions) and requires explicit joint_names; "
+                        "unset returns absolute q"
                     ),
                 ),
             },

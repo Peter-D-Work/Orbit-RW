@@ -30,6 +30,7 @@ from orbit_backend.tasks.joint_pos import (
     parse_joint_pos_relative_to,
     scene_robot_init_joint_positions,
     validate_relative_home,
+    validate_relative_joint_names,
 )
 from orbit_backend.tasks.scene import (
     MAX_ACTUATOR_BACKLASH_RAD,
@@ -414,10 +415,14 @@ def _check_joint_pos_params(
     try:
         relative_to = parse_joint_pos_relative_to(params, field_prefix="joint_pos")
         if relative_to == "default":
+            available = model_structure_movable_joint_names(model_structure)
+            validate_relative_joint_names(
+                params, field_prefix="joint_pos", available_joint_names=available
+            )
             validate_relative_home(
                 scene_robot_init_joint_positions(task_snapshot.get("scene") or {}),
                 field_prefix="joint_pos",
-                available_joint_names=model_structure_movable_joint_names(model_structure),
+                available_joint_names=available,
             )
     except JointPosParamError as exc:
         return CapabilityRejection(

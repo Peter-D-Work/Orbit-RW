@@ -36,10 +36,7 @@ from orbit_engine_mjlab.deployment_adapter import (
 )
 from orbit_engine_mjlab.observation_contracts import student_input_contract
 from orbit_engine_mjlab.smoke_spec import SmokeSpec, SpecRejected, ensure_within_root, load_smoke_spec
-from orbit_engine_mjlab.translate_checks import (
-    canonical_home_value,
-    semantics_has_relative,
-)
+from orbit_engine_mjlab.translate_checks import canonical_home_value
 
 EXIT_OK = 0
 EXIT_INTERNAL = 1
@@ -118,11 +115,7 @@ def _file_entry(path: Path) -> dict[str, Any]:
     return {"sha256": _sha256_file(path), "size_bytes": path.stat().st_size, "name": path.name}
 
 
-def _task_contract(
-    task_revision: dict[str, Any],
-    *,
-    available_joint_names: list[str] | None = None,
-) -> dict[str, Any]:
+def _task_contract(task_revision: dict[str, Any]) -> dict[str, Any]:
     if "balance_config" in task_revision or "BALANCE_TASK_ID" in task_revision:
         raise SpecRejected(
             "BINDING_INCOMPLETE",
@@ -151,10 +144,7 @@ def _task_contract(
     }
     for section in sections:
         contract[section] = task_revision.get(section) or []
-    student = student_input_contract(
-        task_revision,
-        available_joint_names=available_joint_names,
-    )
+    student = student_input_contract(task_revision)
     contract["observation_contracts"] = task_revision.get("observation_contracts") or []
     contract["observation_mappings"] = task_revision.get("observation_mappings") or []
     contract["action_contracts"] = task_revision.get("action_contracts") or []
@@ -163,29 +153,12 @@ def _task_contract(
     return contract
 
 
-def _env_available_joint_names(env: Any) -> list[str] | None:
-    try:
-        asset = env.scene["robot"]
-        names = list(asset.joint_names)
-    except (AttributeError, KeyError, TypeError):
-        return None
-    return [str(name) for name in names] or None
-
-
 def _resolved_joint_pos_semantics(env: Any, contract: dict[str, Any]) -> dict[str, Any]:
     """Record the joint-position semantics and HOME vector actually used by ``env``.
 
     Raises ``SpecRejected`` if a relative term cannot be resolved from the live
     environment so an export can never fall back to parameter-order guesses.
     """
-    try:
-        manager = env.observation_manager
-    except AttributeError as exc:
-        raise SpecRejected(
-            "BINDING_INCOMPLETE",
-            "environment does not expose observation_manager for joint_pos semantics",
-            "observation_contract",
-        ) from exc
     result: dict[str, Any] = {}
     for field in contract.get("fields") or []:
         if not isinstance(field, dict) or str(field.get("component_type") or "") != "joint_pos":
@@ -193,26 +166,20 @@ def _resolved_joint_pos_semantics(env: Any, contract: dict[str, Any]) -> dict[st
         name = str(field.get("name") or "")
         if not name:
             continue
-        params = dict(field.get("params") or {})
-        if params.get("relative_to") is None:
+        if (field.get("params") or {}).get("relative_to") is None:
             result[name] = {"mode": "absolute"}
             continue
         try:
-            term = manager.get_term_cfg("actor", name)
+            term = env.observation_manager.get_term_cfg("actor", name)
             asset_cfg = term.params["asset_cfg"]
             asset = env.scene[asset_cfg.name]
             all_names = list(asset.joint_names)
             ids = asset_cfg.joint_ids
-            if isinstance(ids, slice):
-                joint_names = all_names[ids]
-                home_tensor = asset.data.default_joint_pos[0, ids]
-            else:
-                id_list = [int(item) for item in ids]
-                joint_names = [all_names[item] for item in id_list]
-                home_tensor = asset.data.default_joint_pos[0, id_list]
+            id_list = list(range(len(all_names)))[ids] if isinstance(ids, slice) else [int(i) for i in ids]
+            joint_names = [all_names[item] for item in id_list]
             home = [
                 canonical_home_value(value)
-                for value in home_tensor.detach().cpu().tolist()
+                for value in asset.data.default_joint_pos[0, id_list].detach().cpu().tolist()
             ]
         except (AttributeError, KeyError, TypeError, IndexError) as exc:
             raise SpecRejected(
@@ -227,6 +194,47 @@ def _resolved_joint_pos_semantics(env: Any, contract: dict[str, Any]) -> dict[st
             "home": home,
         }
     return result
+
+
+def _export_manifest(
+    env: Any,
+    *,
+    task_revision: dict[str, Any],
+    raw: dict[str, Any],
+    checkpoint_sha256: str,
+    observation_dim: int,
+    action_dim: int,
+    action_clip: dict[str, Any],
+    files: dict[str, Any],
+    consistency: dict[str, Any],
+) -> dict[str, Any]:
+    """Assemble ``manifest.json``; ``env`` is only read for relative joint_pos terms."""
+    observation_contract = student_input_contract(task_revision)
+    task_contract = _task_contract(task_revision)
+    semantics = None
+    if "joint_pos_semantics" in observation_contract:
+        semantics = _resolved_joint_pos_semantics(env, observation_contract)
+        observation_contract["joint_pos_semantics"] = semantics
+        task_contract["observation_input"]["joint_pos_semantics"] = semantics
+    manifest = {
+        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "created_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "export_id": raw.get("export_id"),
+        "checkpoint_id": raw.get("checkpoint_id"),
+        "checkpoint_sha256": checkpoint_sha256,
+        "model_revision_id": raw.get("model_revision_id"),
+        "task_revision_id": task_revision.get("id"),
+        "task_revision": task_contract,
+        "observation_dim": observation_dim,
+        "observation_contract": observation_contract,
+        "action_dim": action_dim,
+        "action_clip": action_clip,
+        "files": files,
+        "consistency": consistency,
+    }
+    if semantics is not None:
+        manifest["joint_pos_semantics"] = dict(semantics)
+    return manifest
 
 
 def _action_clip_manifest(action_manager: Any) -> dict[str, dict[str, list[float]]]:
@@ -609,41 +617,20 @@ def run_export(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -> di
         observation_dim = _resolve_obs_dim(obs, onnx_input_shape=onnx_input_shape)
         action_dim = int(env.num_actions) if hasattr(env, "num_actions") else 0
 
-        available_joint_names = _env_available_joint_names(raw_env)
-        observation_contract = student_input_contract(
-            smoke.task_revision,
-            available_joint_names=available_joint_names,
-        )
-        task_contract = _task_contract(
-            smoke.task_revision,
-            available_joint_names=available_joint_names,
-        )
-        resolved_semantics = _resolved_joint_pos_semantics(raw_env, observation_contract)
-        if semantics_has_relative(resolved_semantics):
-            observation_contract["joint_pos_semantics"] = resolved_semantics
-            if isinstance(task_contract.get("observation_input"), dict):
-                task_contract["observation_input"]["joint_pos_semantics"] = resolved_semantics
-        manifest = {
-            "schema_version": MANIFEST_SCHEMA_VERSION,
-            "created_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-            "export_id": raw.get("export_id"),
-            "checkpoint_id": raw.get("checkpoint_id"),
-            "checkpoint_sha256": raw.get("checkpoint_sha256") or _sha256_file(checkpoint),
-            "model_revision_id": raw.get("model_revision_id"),
-            "task_revision_id": smoke.task_revision.get("id"),
-            "task_revision": task_contract,
-            "observation_dim": observation_dim,
-            "observation_contract": observation_contract,
-            "action_dim": action_dim,
-            "action_clip": action_clip,
-            "files": {
+        manifest = _export_manifest(
+            raw_env,
+            task_revision=smoke.task_revision,
+            raw=raw,
+            checkpoint_sha256=raw.get("checkpoint_sha256") or _sha256_file(checkpoint),
+            observation_dim=observation_dim,
+            action_dim=action_dim,
+            action_clip=action_clip,
+            files={
                 "policy.onnx": _file_entry(onnx_path),
                 "policy.pt": _file_entry(pt_path),
             },
-            "consistency": consistency,
-        }
-        if semantics_has_relative(resolved_semantics):
-            manifest["joint_pos_semantics"] = dict(resolved_semantics)
+            consistency=consistency,
+        )
         manifest_path = output_dir / "manifest.json"
         _atomic_write_json(manifest_path, manifest)
         deployment_extensions = _apply_deployment_adapter(

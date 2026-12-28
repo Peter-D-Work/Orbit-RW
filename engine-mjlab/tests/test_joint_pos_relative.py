@@ -20,7 +20,6 @@ from orbit_engine_mjlab.observation_contracts import (
 from orbit_engine_mjlab.smoke_spec import SpecRejected
 from orbit_engine_mjlab.translate_checks import (
     relative_joint_pos_values,
-    resolve_joint_patterns,
     resolve_joint_pos_home,
     validate_joint_pos_params,
 )
@@ -66,10 +65,6 @@ def test_engine_validator_matches_shared_expectation(case: dict[str, Any]) -> No
 def test_engine_resolved_home_values(case: dict[str, Any]) -> None:
     params = case["params"]
     names = params["joint_names"]
-    if names == ["*"]:
-        names = list(DEFAULT_JOINT_NAMES)
-    else:
-        names = resolve_joint_patterns(names, DEFAULT_JOINT_NAMES, preserve_order=True)
     home = resolve_joint_pos_home(names, case["robot_init_joint_positions"])
     assert dict(zip(names, home, strict=True)) == case["expected_home"]
 
@@ -105,7 +100,7 @@ def _relative_task() -> dict[str, Any]:
             {
                 "name": "q",
                 "component_type": "joint_pos",
-                "params": {"joint_names": ["*"], "relative_to": "default"},
+                "params": {"joint_names": ["hip", "knee"], "relative_to": "default"},
             }
         ],
     }
@@ -175,42 +170,21 @@ def test_export_task_contract_carries_joint_pos_semantics() -> None:
     assert contract["observations"][0]["params"]["relative_to"] == "default"
 
 
-def test_joint_pos_semantics_expands_regex_and_preserves_order() -> None:
+def test_joint_pos_semantics_preserves_params_order() -> None:
     from orbit_engine_mjlab.translate_checks import joint_pos_semantics
 
-    task = {
-        "scene": {"robot_init": {"joint_positions": {"hip": 0.2}}},
-        "role_binding": {"controlled_joints": ["hip", "knee"]},
-        "observations": [
-            {
-                "name": "out_of_order",
-                "component_type": "joint_pos",
-                "params": {"joint_names": ["knee", "hip"], "relative_to": "default"},
-            },
-            {
-                "name": "regex",
-                "component_type": "joint_pos",
-                "params": {"joint_names": ["k.*"], "relative_to": "default"},
-            },
-        ],
+    field = {
+        "name": "q",
+        "component_type": "joint_pos",
+        "params": {"joint_names": ["knee", "hip"], "relative_to": "default"},
     }
-    semantics = joint_pos_semantics(
-        task["observations"],
-        robot_init_joint_positions={"hip": 0.2},
-        default_joint_names=["hip", "knee"],
-        available_joint_names=["hip", "knee"],
-    )
-    assert semantics["out_of_order"] == {
-        "mode": "relative",
-        "relative_to": "default",
-        "joint_names": ["knee", "hip"],
-        "home": [0.0, 0.2],
-    }
-    assert semantics["regex"] == {
-        "mode": "relative",
-        "relative_to": "default",
-        "joint_names": ["knee"],
-        "home": [0.0],
+    assert joint_pos_semantics([field], robot_init_joint_positions={"hip": 0.2}) == {
+        "q": {
+            "mode": "relative",
+            "relative_to": "default",
+            "joint_names": ["knee", "hip"],
+            "home": [0.0, 0.2],
+        }
     }
 
 
@@ -250,50 +224,6 @@ def test_overlay_scene_rejects_changed_relative_home() -> None:
     assert excinfo.value.code == "OBS_MAPPING_INCOMPATIBLE"
 
 
-def test_contract_builder_uses_action_contract_joint_fallback_for_wildcard() -> None:
-    task = {
-        "scene": {"robot_init": {"joint_positions": {"shoulder": 0.2}}},
-        "role_binding": {
-            "base_body": "base",
-            "controlled_joints": [],
-            "actuators": ["shoulder_motor"],
-        },
-        "actions": [
-            {
-                "name": "a",
-                "component_type": "joint_position",
-                "params": {"actuator_names": ["shoulder_motor"]},
-            }
-        ],
-        "action_contracts": [
-            {
-                "policy_id": "student",
-                "dimension": 1,
-                "semantic": "joint_position",
-                "joint_actuator_mapping": [
-                    {"joint": "shoulder", "actuator": "shoulder_motor"}
-                ],
-            }
-        ],
-        "observations": [
-            {
-                "name": "q",
-                "component_type": "joint_pos",
-                "params": {"joint_names": ["*"], "relative_to": "default"},
-            }
-        ],
-    }
-    student = student_input_contract(task)
-    assert student["joint_pos_semantics"] == {
-        "q": {
-            "mode": "relative",
-            "relative_to": "default",
-            "joint_names": ["shoulder"],
-            "home": [0.2],
-        }
-    }
-
-
 def test_home_rounding_matches_backend_float32_canonical_values() -> None:
     import math
 
@@ -304,36 +234,3 @@ def test_home_rounding_matches_backend_float32_canonical_values() -> None:
     assert resolve_joint_pos_home(
         ["hip", "knee"], {"hip": math.pi / 2, "knee": 0.34906585}
     ) == [1.5707964, 0.3490658]
-
-
-def test_relative_regex_outside_controlled_joints_resolves_with_model_list() -> None:
-    from orbit_engine_mjlab.translate_checks import (
-        joint_pos_semantics,
-        validate_joint_pos_params,
-    )
-
-    field = {
-        "name": "q",
-        "component_type": "joint_pos",
-        "params": {"joint_names": ["hip.*"], "relative_to": "default"},
-    }
-    with pytest.raises(SpecRejected, match="explicit joint names"):
-        joint_pos_semantics(
-            [field],
-            robot_init_joint_positions={"hip_yaw": 0.2, "hip": 0.1},
-            default_joint_names=["hip", "knee"],
-        )
-    semantics = joint_pos_semantics(
-        [field],
-        robot_init_joint_positions={"hip_yaw": 0.2, "hip": 0.1},
-        default_joint_names=["hip", "knee"],
-        available_joint_names=["hip", "hip_yaw", "knee"],
-    )
-    assert semantics == {
-        "q": {
-            "mode": "relative",
-            "relative_to": "default",
-            "joint_names": ["hip", "hip_yaw"],
-            "home": [0.1, 0.2],
-        }
-    }

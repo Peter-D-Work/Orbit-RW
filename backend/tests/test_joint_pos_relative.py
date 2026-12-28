@@ -7,24 +7,43 @@ consumed by ``engine-mjlab/tests/test_joint_pos_relative.py``.
 from __future__ import annotations
 
 import json
+import math
+import os
+import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import mujoco
 import pytest
 
+import test_ppo_profile
+from orbit_backend.db.engine import session_scope
+from orbit_backend.db.repository import Repository
 from orbit_backend.domain import (
+    ActionContract,
+    AlgorithmProfile,
+    ExperimentSpec,
     ObservationContract,
+    ObservationMapping,
     ObservationNormalization,
     TaskComponentRef,
     TaskRevision,
 )
+from orbit_backend.evaluation.errors import EvaluationConfigError, EvaluationSnapshotMismatch
+from orbit_backend.evaluation.manifest import validate_manifest
+from orbit_backend.evaluation.protocol import validate_protocol_payload
+from orbit_backend.evaluation.snapshots import (
+    check_protocol_snapshots,
+    resolve_policy_artifact_target,
+)
 from orbit_backend.ids import new_id
 from orbit_backend.mjcf.structure import extract_structure
 from orbit_backend.tasks.binding import TaskRoleBinding
-from orbit_backend.tasks.debug import TaskDebugSession
+from orbit_backend.tasks.debug import TaskDebugRejected, TaskDebugSession
 from orbit_backend.tasks.hashing import task_content_sha256
-from orbit_backend.tasks.joint_pos import resolve_joint_patterns, resolve_joint_pos_home
+from orbit_backend.tasks.joint_pos import resolve_joint_pos_home
 from orbit_backend.tasks.registry import get_component
 from orbit_backend.tasks.scene import SceneRobotInit, TaskScene
 from orbit_backend.tasks.validate import (
@@ -33,7 +52,10 @@ from orbit_backend.tasks.validate import (
     walking_task_template,
 )
 from orbit_backend.training.capabilities import check_task_capabilities
+from orbit_backend.training.distillation import check_distillation_start
 from orbit_backend.training.service import task_revision_snapshot
+from test_distillation import _action, _contract, _mapping, _rules, _seed_checkpoint
+from test_ppo_profile import _seed_experiment
 
 FIXTURES = Path(__file__).parent / "fixtures"
 CASES: list[dict[str, Any]] = json.loads(
@@ -109,10 +131,6 @@ def test_capability_gate_matches_shared_expectation(case: dict[str, Any]) -> Non
 def test_resolved_home_values(case: dict[str, Any]) -> None:
     params = case["params"]
     names = params["joint_names"]
-    if names == ["*"]:
-        names = list(DEFAULT_JOINT_NAMES)
-    else:
-        names = resolve_joint_patterns(names, DEFAULT_JOINT_NAMES, preserve_order=True)
     home = resolve_joint_pos_home(names, case["robot_init_joint_positions"])
     expected = case["expected_home"]
     assert dict(zip(names, home, strict=True)) == expected
@@ -253,7 +271,7 @@ def test_manifest_records_semantics_and_rejects_mismatch() -> None:
             {
                 "name": "q",
                 "component_type": "joint_pos",
-                "params": {"joint_names": ["*"], "relative_to": "default"},
+                "params": {"joint_names": ["hip", "knee"], "relative_to": "default"},
             }
         ],
         "actions": [{"name": "act", "component_type": "joint_position", "params": {}}],
@@ -401,40 +419,10 @@ def test_debug_observation_supports_regex_home_and_out_of_order_names() -> None:
         return list(session.snapshot()["observation_vector"])
 
     assert _observe(True, ["elbow", "shoulder"]) == pytest.approx([0.0, 0.0])
-    # Absolute legacy order stays the request order; relative resolves model order.
-    assert _observe(False, ["elbow", "shoulder"]) == pytest.approx([-0.3, 0.2])
-    assert _observe(False, ["el.*"]) == pytest.approx([0.0])
-    rel_task = TaskRevision(
-        task_id=new_id("tsk"),
-        revision_number=1,
-        control_dt=0.02,
-        decimation=4,
-        observations=[
-            TaskComponentRef(
-                name="q",
-                component_type="joint_pos",
-                params={"joint_names": ["el.*"], "relative_to": "default"},
-            )
-        ],
-        scene=scene,
-        role_binding=binding,
-        content_sha256=PLACEHOLDER_SHA,
-    )
-    rel_session = TaskDebugSession(
-        model_id="mdl_test",
-        model_revision_id="mrev_test",
-        task_id=rel_task.task_id,
-        task_revision_id=rel_task.id,
-        task=rel_task,
-        scene=scene,
-        binding=binding,
-        model=model,
-    )
-    assert rel_session._resolve_relative_joint_names(["el.*"], fallback=["shoulder", "elbow"]) == ["elbow"]
-    assert rel_session._resolve_relative_joint_names(["elbow", "shoulder"], fallback=["shoulder", "elbow"]) == [
-        "elbow",
-        "shoulder",
-    ]
+    # Absolute tasks keep the legacy initial qpos: only exact HOME keys apply.
+    assert _observe(False, ["elbow", "shoulder"]) == pytest.approx([0.0, 0.0])
+    with pytest.raises(TaskDebugRejected, match="explicit"):
+        _observe(True, ["el.*"])
 
 
 def test_manifest_requires_semantics_keys_for_relative_tasks() -> None:
@@ -474,7 +462,7 @@ def test_manifest_requires_semantics_keys_for_relative_tasks() -> None:
     )
     missing_top = json.loads(json.dumps(manifest))
     del missing_top["joint_pos_semantics"]
-    assert any("missing from manifest" in item for item in validate_manifest(missing_top))
+    assert any("joint_pos_semantics is missing" == item for item in validate_manifest(missing_top))
 
     missing_contract = json.loads(json.dumps(manifest))
     del missing_contract["observation_contract"]["joint_pos_semantics"]
@@ -485,7 +473,7 @@ def test_manifest_requires_semantics_keys_for_relative_tasks() -> None:
 
     extra_field = json.loads(json.dumps(manifest))
     extra_field["joint_pos_semantics"]["q"]["extra"] = 1
-    assert any("must contain exactly" in item for item in validate_manifest(extra_field))
+    assert any("joint_pos_semantics mismatch" in item for item in validate_manifest(extra_field))
 
 
 def test_legacy_absolute_manifest_omits_semantics_and_rejects_stray_fields() -> None:
@@ -530,7 +518,7 @@ def test_legacy_absolute_manifest_omits_semantics_and_rejects_stray_fields() -> 
     stray = json.loads(json.dumps(manifest))
     stray["joint_pos_semantics"] = {"q": {"mode": "absolute", "relative_to": "default"}}
     problems = validate_manifest(stray)
-    assert any("absolute entry must contain only 'mode'" in item for item in problems)
+    assert any("joint_pos_semantics mismatch" in item for item in problems)
 
 
 def test_protocol_scene_cannot_change_relative_home() -> None:
@@ -662,52 +650,6 @@ def test_distillation_payload_alignment_compares_joint_pos_semantics() -> None:
     assert _payloads_align(absolute, relative) == "joint_pos_semantics"
 
 
-def test_contract_builder_uses_action_contract_joint_fallback_for_wildcard() -> None:
-    from orbit_backend.tasks.observations import policy_input_contract
-
-    task = {
-        "scene": {"robot_init": {"joint_positions": {"shoulder": 0.2}}},
-        "role_binding": {
-            "base_body": "base",
-            "controlled_joints": [],
-            "actuators": ["shoulder_motor"],
-        },
-        "actions": [
-            {
-                "name": "a",
-                "component_type": "joint_position",
-                "params": {"actuator_names": ["shoulder_motor"]},
-            }
-        ],
-        "action_contracts": [
-            {
-                "policy_id": "student",
-                "dimension": 1,
-                "semantic": "joint_position",
-                "joint_actuator_mapping": [
-                    {"joint": "shoulder", "actuator": "shoulder_motor"}
-                ],
-            }
-        ],
-        "observations": [
-            {
-                "name": "q",
-                "component_type": "joint_pos",
-                "params": {"joint_names": ["*"], "relative_to": "default"},
-            }
-        ],
-    }
-    payload = policy_input_contract(task, policy_id="student")
-    assert payload["joint_pos_semantics"] == {
-        "q": {
-            "mode": "relative",
-            "relative_to": "default",
-            "joint_names": ["shoulder"],
-            "home": [0.2],
-        }
-    }
-
-
 def test_home_rounding_is_shared_float32_canonical() -> None:
     import math
 
@@ -808,8 +750,7 @@ def test_manifest_requires_task_copy_and_catches_all_copies_mutation() -> None:
     mutated["observation_contract"]["joint_pos_semantics"] = {"q": forged}
     mutated["task_revision"]["observation_input"]["joint_pos_semantics"] = {"q": forged}
     problems = validate_manifest(mutated)
-    assert any("task_revision and task fields" in item for item in problems)
-    assert any("manifest and task_revision" in item for item in problems)
+    assert len([item for item in problems if "joint_pos_semantics mismatch" in item]) == 3
 
 
 def test_contract_semantics_comparison_requires_complete_relative_semantics() -> None:
@@ -848,68 +789,6 @@ def test_contract_semantics_comparison_requires_complete_relative_semantics() ->
     assert contracts_match(full, no_semantics) is False
     assert _payloads_align(no_semantics, no_semantics) == "joint_pos_semantics"
     assert _payloads_align(full, other_home) == "joint_pos_semantics"
-
-
-def test_relative_regex_resolves_against_model_list_outside_controlled_joints() -> None:
-    from orbit_backend.tasks.joint_pos import JointPosParamError
-    from orbit_backend.tasks.observations import policy_input_contract
-
-    structure = {
-        "bodies": [{"name": "world"}, {"name": "base"}],
-        "joints": [
-            {"name": "root", "type": "free"},
-            {"name": "hip", "type": "hinge"},
-            {"name": "hip_yaw", "type": "hinge"},
-            {"name": "knee", "type": "hinge"},
-        ],
-        "actuators": [],
-        "sensors": [],
-        "geoms": [],
-        "sites": [],
-    }
-    task = TaskRevision(
-        task_id=new_id("tsk"),
-        revision_number=1,
-        control_dt=0.02,
-        decimation=4,
-        observations=[
-            TaskComponentRef(
-                name="q",
-                component_type="joint_pos",
-                params={"joint_names": ["hip.*"], "relative_to": "default"},
-            )
-        ],
-        scene=TaskScene(
-            robot_init=SceneRobotInit(joint_positions={"hip_yaw": 0.2, "hip": 0.1})
-        ),
-        role_binding=TaskRoleBinding(
-            base_body="base",
-            controlled_joints=["hip", "knee"],
-        ),
-        content_sha256=PLACEHOLDER_SHA,
-    )
-    result = validate_task_against_model(task, structure)
-    assert result.status == "valid", result.diagnostics
-    student_summary = next(
-        item for item in result.observation_contracts or [] if item["role"] == "student"
-    )
-    assert student_summary["fields"][0]["params"]["joint_names"] == ["hip", "hip_yaw"]
-    assert student_summary["joint_pos_semantics"] == {
-        "q": {
-            "mode": "relative",
-            "relative_to": "default",
-            "joint_names": ["hip", "hip_yaw"],
-            "home": [0.1, 0.2],
-        }
-    }
-    payload = policy_input_contract(
-        task,
-        policy_id="student",
-        available_joint_names=["hip", "hip_yaw", "knee"],
-    )
-    assert payload["joint_pos_semantics"] == student_summary["joint_pos_semantics"]
-    with pytest.raises(JointPosParamError, match="explicit joint names"):
-        policy_input_contract(task, policy_id="student")
 
 
 def test_explicit_eps_zero_is_normalized_to_unset_and_debug_does_not_round() -> None:
@@ -1033,3 +912,313 @@ def test_validation_diagnostics_are_deduplicated() -> None:
     assert len(matches) == 1
     keys = [(item.level, item.code, item.message) for item in result.diagnostics]
     assert len(keys) == len(set(keys))
+
+
+def test_legacy_validation_payload_and_diagnostics_are_unchanged() -> None:
+    def _result(names: list[str]):
+        task = _task_for_case(
+            {"id": "legacy", "params": {"joint_names": names}, "robot_init_joint_positions": {}}
+        )
+        return validate_task_against_model(task, MODEL_STRUCTURE)
+
+    for names in (["knee", "hip"], ["*"]):
+        summary = next(
+            item for item in _result(names).observation_contracts or [] if item["role"] == "student"
+        )
+        assert summary["fields"][0]["params"] == {"joint_names": names}
+        assert "joint_pos_semantics" not in summary
+    # Regex stays rejected, and each checked copy of the field keeps its own diagnostic.
+    unknown = [item for item in _result(["k.*"]).diagnostics if item.code == "unknown_joint"]
+    assert len(unknown) > 1
+
+
+# ---------------------------------------------------------------- end to end
+
+E2E_MJCF = """<mujoco model="rel_bot">
+  <worldbody>
+    <body name="base" pos="0 0 0.5">
+      <inertial pos="0 0 0" mass="2.0" diaginertia="0.01 0.01 0.01"/>
+      <freejoint name="root"/>
+      <geom name="torso" type="box" size="0.1 0.1 0.05"/>
+      <body name="thigh" pos="0 0 -0.1">
+        <inertial pos="0 0 0" mass="0.5" diaginertia="0.002 0.002 0.002"/>
+        <joint name="hip" type="hinge" axis="0 1 0"/>
+        <geom name="thigh_geom" type="capsule" size="0.03 0.1"/>
+        <body name="shin" pos="0 0 -0.2">
+          <inertial pos="0 0 0" mass="0.3" diaginertia="0.001 0.001 0.001"/>
+          <joint name="knee" type="hinge" axis="0 1 0"/>
+          <geom name="shin_geom" type="capsule" size="0.02 0.1"/>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor name="hip_motor" joint="hip"/>
+    <motor name="knee_motor" joint="knee"/>
+  </actuator>
+</mujoco>
+"""
+
+# Runs the engine's manifest assembly in its own process: backend tests must not
+# import orbit_engine_mjlab. Only the live mjlab env is replaced, by the values
+# it exposes (model-order joints, float32 default_joint_pos, term joint ids).
+_ENGINE_EXPORT = """
+import json, struct, sys
+from types import SimpleNamespace as NS
+from orbit_engine_mjlab.export_policy import _export_manifest
+
+task = json.load(sys.stdin)
+names = ["hip", "knee"]
+home = task["scene"]["robot_init"]["joint_positions"]
+
+class Tensor(list):
+    def __getitem__(self, key):
+        return Tensor(list.__getitem__(self, i) for i in key[1])
+    def detach(self):
+        return self
+    cpu = detach
+    def tolist(self):
+        return list(self)
+
+def term(group, field):
+    params = next(f["params"] for f in task["observations"] if f["name"] == field)
+    ids = [names.index(n) for n in params["joint_names"]]
+    return NS(params={"asset_cfg": NS(name="robot", joint_ids=ids)})
+
+default = Tensor(struct.unpack("<f", struct.pack("<f", home[n]))[0] for n in names)
+env = NS(
+    observation_manager=NS(get_term_cfg=term),
+    scene={"robot": NS(joint_names=names, data=NS(default_joint_pos=default))},
+)
+print(json.dumps(_export_manifest(
+    env, task_revision=task, raw={"export_id": "xprt_e2e", "model_revision_id": "mrev"},
+    checkpoint_sha256="b" * 64, observation_dim=3, action_dim=1, action_clip={},
+    files={n: {"sha256": "c" * 64, "size_bytes": 1} for n in ("policy.onnx", "policy.pt")},
+    consistency={"max_abs_error": 1e-6, "passed": True, "num_samples": 2},
+)))
+"""
+
+
+def _engine_manifest(task_snapshot: dict[str, Any]) -> dict[str, Any]:
+    engine_src = Path(__file__).resolve().parents[2] / "engine-mjlab" / "src"
+    done = subprocess.run(
+        [sys.executable, "-B", "-c", _ENGINE_EXPORT],
+        input=json.dumps(task_snapshot),
+        env={**os.environ, "PYTHONPATH": str(engine_src)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def test_relative_teacher_from_export_to_distillation_and_evaluation(client, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    monkeypatch.setattr(test_ppo_profile, "MINIMAL_MJCF", E2E_MJCF)
+    ids = _seed_experiment(
+        client,
+        algorithm_profile=AlgorithmProfile(
+            id="distill_rel",
+            algorithm="distillation",
+            hyperparameters={"distill_coef": 1.0, "bc_coef": 1.0, "learning_rate": 3e-4},
+        ),
+    )
+    structure = extract_structure(mujoco.MjSpec.from_string(E2E_MJCF))
+    factory = client.app.state.session_factory
+    home = {"hip": math.pi / 2, "knee": -0.34906585}
+    fields = [
+        {
+            "name": "q",
+            "component_type": "joint_pos",
+            "params": {"joint_names": ["knee", "hip"], "relative_to": "default"},
+        },
+        {"name": "qd", "component_type": "joint_pos", "params": {"joint_names": ["hip"]}},
+    ]
+
+    def _obs_contract(contract_id: str, role: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+        return _contract(
+            contract_id=contract_id, role=role, policy_id=contract_id, fields=items, dimension=3
+        )
+
+    def _set_task(items: list[dict[str, Any]], positions: dict[str, float]) -> TaskRevision:
+        """The task revision distillation runs on; stored contracts carry no semantics."""
+        with session_scope(factory) as session:
+            repo = Repository(session, TaskRevision)
+            scene = TaskScene.model_validate(repo.get(ids["task_revision_id"]).scene).model_dump(mode="json")
+            scene["robot_init"] = {**scene["robot_init"], "joint_positions": positions}
+            contracts = [
+                _obs_contract("student", "student", items),
+                _obs_contract("critic", "critic", items),
+                _obs_contract("walk_teacher", "teacher", items),
+                _obs_contract("recovery_teacher", "teacher", items),
+            ]
+            mappings = []
+            for teacher in ("walk_teacher", "recovery_teacher"):
+                mapping = _mapping(f"map_{teacher}", teacher)
+                mapping["field_map"] = [
+                    {"source_field": name, "target_field": name} for name in ("q", "qd")
+                ]
+                mappings.append(ObservationMapping.model_validate(mapping).model_dump(mode="json"))
+            return repo.update(
+                ids["task_revision_id"],
+                scene=scene,
+                observations=items,
+                observation_contracts=[
+                    ObservationContract.model_validate(item).model_dump(mode="json")
+                    for item in contracts
+                ],
+                observation_mappings=mappings,
+                action_contracts=[
+                    ActionContract.model_validate(_action(policy)).model_dump(mode="json")
+                    for policy in ("student", "walk_teacher", "recovery_teacher")
+                ],
+            )
+
+    task = _set_task(fields, home)
+
+    # 1. Task validation, out-of-model-order names.
+    result = validate_task_against_model(task, structure)
+    assert result.status == "valid", result.diagnostics
+    assert all(
+        item["joint_pos_semantics"]["q"]["joint_names"] == ["knee", "hip"]
+        for item in result.observation_contracts
+    )
+
+    # 2. Engine export manifest and 3. backend manifest validation.
+    manifest = _engine_manifest(task_revision_snapshot(task))
+    assert manifest["joint_pos_semantics"]["q"] == {
+        "mode": "relative",
+        "relative_to": "default",
+        "joint_names": ["knee", "hip"],
+        "home": [-0.3490658, 1.5707964],
+    }
+    assert validate_manifest(manifest) == []
+
+    # 4. Import the exported contract as the teacher artifacts.
+    teachers = []
+    for index, teacher in enumerate(("walk_teacher", "recovery_teacher")):
+        payload = {
+            **manifest["observation_contract"],
+            "contract_id": teacher,
+            "role": "teacher",
+            "policy_id": teacher,
+        }
+        imported = client.post(
+            f"/api/v1/projects/{ids['project_id']}/teachers/import",
+            json={
+                "checkpoint_id": _seed_checkpoint(client, ids, f"weights-{index}".encode(), index),
+                "name": teacher,
+                "observation_contract": payload,
+                "action_contract": _action(teacher),
+                "normalization": payload["normalization"],
+                "network_architecture": {
+                    "actor_hidden_dims": [32, 32],
+                    "critic_hidden_dims": [32, 32],
+                    "activation": "elu",
+                },
+            },
+        )
+        assert imported.status_code == 201, imported.text
+        mapped = client.post(
+            "/api/v1/teachers/mappings",
+            json={
+                "project_id": ids["project_id"],
+                "teacher_artifact_id": imported.json()["id"],
+                "student_observation_contract": _obs_contract("student", "student", fields),
+                "student_action_contract": _action("student"),
+            },
+        )
+        assert mapped.status_code == 201, mapped.text
+        teachers.append({"expert_id": teacher, "policy_artifact_id": imported.json()["id"]})
+
+    # 5. Distillation preflight through the run API.
+    rules = _rules()
+    for expert in rules["experts"]:
+        expert["selection"]["field"] = expert["mask"]["field"] = "qd"
+    started: list[Any] = []
+    monkeypatch.setattr(
+        client.app.state.training_orchestrator,
+        "start_process",
+        lambda **kwargs: started.append(kwargs),
+    )
+    run = client.post(
+        f"/api/v1/experiments/{ids['experiment_id']}/runs",
+        json={"kind": "smoke", "created_by": "gui", "teachers": teachers, "expert_rule_config": rules},
+    ).json()
+    assert run["status"] != "failed", run["spec_snapshot"]
+    assert started
+
+    def _preflight() -> str | None:
+        with session_scope(factory) as session:
+            rejection, _ = check_distillation_start(
+                session=session,
+                store=client.app.state.artifact_store,
+                spec=Repository(session, ExperimentSpec).get(ids["experiment_id"]),
+                task_snap=task_revision_snapshot(
+                    Repository(session, TaskRevision).get(ids["task_revision_id"])
+                ),
+                algo_snap={"algorithm": "distillation", "hyperparameters": {}},
+                teachers=teachers,
+                expert_rule_config=rules,
+                resume_checkpoint_id=None,
+                warm_start_checkpoint_id=None,
+            )
+        return rejection.target if rejection is not None else None
+
+    # 6. Evaluation snapshot check of the imported teacher against the task contract.
+    def _snapshot_check() -> None:
+        with session_scope(factory) as session:
+            check_protocol_snapshots(
+                session,
+                protocol=SimpleNamespace(
+                    model_revision_id=ids["model_revision_id"],
+                    task_revision_id=ids["task_revision_id"],
+                ),
+                target=resolve_policy_artifact_target(session, teachers[0]["policy_artifact_id"]),
+            )
+
+    assert _preflight() is None
+    _snapshot_check()
+
+    # 7. Evaluation protocol.
+    def _protocol(scene: dict[str, Any]) -> None:
+        validate_protocol_payload(
+            {
+                "name": "rel",
+                "model_revision_id": ids["model_revision_id"],
+                "task_revision_id": task.id,
+                "seeds": [1],
+                "scenes": [{"scene_id": "s", "scene": scene}],
+                "num_episodes": 1,
+                "max_steps": 4,
+                "metrics": [
+                    {"metric_id": "locomotion", "group": "locomotion", "kind": "mean_reward"},
+                    {"metric_id": "recovery", "group": "recovery", "kind": "survival_rate"},
+                ],
+                "regression_thresholds": {"locomotion": 0.1, "recovery": 0.05},
+            },
+            task=task,
+            model_structure=structure,
+        )
+
+    base_scene = TaskScene.model_validate(task.scene).model_dump(mode="json")
+    _protocol(base_scene)
+
+    # The same chain rejects a changed HOME and a changed joint order.
+    changed_home = {**home, "knee": -0.5}
+    robot_init = {**base_scene["robot_init"], "joint_positions": changed_home}
+    with pytest.raises(EvaluationConfigError, match="HOME pose"):
+        _protocol({**base_scene, "robot_init": robot_init})
+
+    reordered = json.loads(json.dumps(fields))
+    reordered[0]["params"]["joint_names"] = ["hip", "knee"]
+    for items, positions in ((fields, changed_home), (reordered, home)):
+        changed = _set_task(items, positions)
+        tampered = json.loads(json.dumps(manifest))
+        tampered["task_revision"]["scene"] = changed.model_dump(mode="json")["scene"]
+        tampered["task_revision"]["observation_input"]["fields"] = items
+        assert any("mismatch" in item for item in validate_manifest(tampered))
+        assert _preflight() == "teachers[0].observation_contract.joint_pos_semantics"
+        with pytest.raises(EvaluationSnapshotMismatch):
+            _snapshot_check()

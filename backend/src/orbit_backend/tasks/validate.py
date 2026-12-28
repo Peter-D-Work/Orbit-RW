@@ -19,13 +19,11 @@ from orbit_backend.tasks.action_clip import ActionClipError, parse_action_clip, 
 from orbit_backend.tasks.finite import safe_float
 from orbit_backend.tasks.joint_pos import (
     JointPosParamError,
-    default_joint_names_from_task,
-    joint_pos_semantics,
     parse_joint_pos_relative_to,
-    resolve_joint_patterns,
     scene_robot_init_joint_positions,
-    semantics_has_relative,
     validate_relative_home,
+    validate_relative_joint_names,
+    with_task_semantics,
 )
 from orbit_backend.tasks.plugins import PluginLoadError, load_plugin_ref
 from orbit_backend.tasks.scene import (
@@ -191,7 +189,7 @@ def validate_task_against_model(
             )
             if resolved.component_type == "joint_pos":
                 _validate_joint_pos_relative(
-                    params, task=task, catalog=catalog, target=target, diagnostics=diagnostics
+                    component.params, task=task, catalog=catalog, target=target, diagnostics=diagnostics
                 )
 
             if resolved.component_type in _CLIP_COMPONENTS and params.get("clip") is not None:
@@ -309,15 +307,16 @@ def validate_task_against_model(
             )
         )
 
-    deduped: list[ValidationItem] = []
-    seen_diagnostics: set[tuple[str, str, str]] = set()
+    # Student fields are checked twice (observations and contracts); report relative errors once.
+    seen_relative: set[tuple[str, str]] = set()
+    unique: list[ValidationItem] = []
     for item in diagnostics:
-        key = (item.level, item.code, item.message)
-        if key in seen_diagnostics:
-            continue
-        seen_diagnostics.add(key)
-        deduped.append(item)
-    diagnostics = deduped
+        if item.code in _RELATIVE_JOINT_POS_CODES:
+            if (item.code, item.message) in seen_relative:
+                continue
+            seen_relative.add((item.code, item.message))
+        unique.append(item)
+    diagnostics = unique
     errors = [item for item in diagnostics if item.level == "ERROR"]
     status: Literal["valid", "invalid"] = "invalid" if errors else "valid"
     return TaskValidationResult(
@@ -496,15 +495,11 @@ class _ModelCatalog:
             if isinstance(item, dict) and item.get("type") == "hinge" and item.get("name")
         }
         self.actuators = _named_set(structure.get("actuators"))
-        self.actuator_targets: dict[str, str] = {}
         # target joint -> MJCF command field ("position" | "velocity" | "effort" | "unsupported")
         self.actuator_command_fields: dict[str, str] = {}
         for item in structure.get("actuators") or []:
-            if isinstance(item, dict):
-                if item.get("name") and item.get("target"):
-                    self.actuator_targets[str(item["name"])] = str(item["target"])
-                if item.get("target") and item.get("command_field"):
-                    self.actuator_command_fields.setdefault(str(item["target"]), str(item["command_field"]))
+            if isinstance(item, dict) and item.get("target") and item.get("command_field"):
+                self.actuator_command_fields.setdefault(str(item["target"]), str(item["command_field"]))
         self.sensors = _named_set(structure.get("sensors"))
         self.sensor_dims: dict[str, int] = {}
         for item in structure.get("sensors") or []:
@@ -541,15 +536,6 @@ class _ModelCatalog:
         if bound:
             return list(bound)
         if kind == "joint":
-            if self.role_lists.get("actuator"):
-                fallback = [
-                    self.actuator_targets[actuator]
-                    for actuator in self.role_lists["actuator"]
-                    if actuator in self.actuator_targets
-                    and self.actuator_targets[actuator] in self.joints
-                ]
-                if fallback:
-                    return fallback
             return sorted(self.hinge_joints)
         if kind == "body":
             return sorted(name for name in self.bodies if name != "world")
@@ -722,6 +708,16 @@ def _validate_task_timing(
             )
 
 
+_RELATIVE_JOINT_POS_CODES = frozenset(
+    {
+        "invalid_relative_to",
+        "invalid_home_joint_positions",
+        "relative_joint_pos_home_missing",
+        "relative_joint_pos_home_unmatched",
+    }
+)
+
+
 def _validate_joint_pos_relative(
     params: dict[str, Any],
     *,
@@ -730,21 +726,24 @@ def _validate_joint_pos_relative(
     target: str,
     diagnostics: list[ValidationItem],
 ) -> None:
-    """Validate ``joint_pos.params.relative_to`` and the HOME pose it needs."""
+    """Validate ``joint_pos.params.relative_to``, its joint names and HOME pose.
+
+    ``params`` must be the authored params, before ref defaults are expanded.
+    """
     try:
         relative_to = parse_joint_pos_relative_to(params, field_prefix=f"{target}.params")
         if relative_to == "default":
+            validate_relative_joint_names(params, field_prefix=f"{target}.params")
             validate_relative_home(
                 scene_robot_init_joint_positions(task.scene),
                 field_prefix=f"{target}.params",
                 available_joint_names=catalog.movable_joint_names,
             )
     except JointPosParamError as exc:
-        target_suffix = (
-            "scene.robot_init.joint_positions"
-            if exc.code == "relative_joint_pos_home_unmatched"
-            else "relative_to"
-        )
+        target_suffix = {
+            "relative_joint_pos_home_unmatched": "scene.robot_init.joint_positions",
+            "joint_pos_explicit_names_required": "joint_names",
+        }.get(exc.code, "relative_to")
         diagnostics.append(
             ValidationItem(
                 level="ERROR",
@@ -1749,11 +1748,9 @@ def _resolve_and_check_refs(
                 continue
         names: list[str]
         if isinstance(raw, str):
-            patterns = [raw]
             names = [raw]
         elif isinstance(raw, list) and raw == ["*"]:
             names = catalog.expand_star(kind)
-            patterns = list(names)
             if not names:
                 diagnostics.append(
                     ValidationItem(
@@ -1764,44 +1761,21 @@ def _resolve_and_check_refs(
                     )
                 )
         elif isinstance(raw, list):
-            patterns = [str(item) for item in raw]
-            names = list(patterns)
+            names = [str(item) for item in raw]
         else:
             continue
 
-        if component.component_type == "joint_pos" and kind == "joint":
-            relative = params.get("relative_to") == "default"
-            if names:
-                try:
-                    names = resolve_joint_patterns(
-                        patterns,
-                        catalog.movable_joint_names,
-                        preserve_order=relative,
+        known = catalog.names_for(kind)
+        for name in names:
+            if name not in known:
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code=f"unknown_{kind}",
+                        message=f"{kind} {name!r} does not exist on the bound ModelRevision",
+                        target=f"{target}.params.{param_name}",
                     )
-                except JointPosParamError as exc:
-                    diagnostics.append(
-                        ValidationItem(
-                            level="ERROR",
-                            code=exc.code,
-                            message=exc.message,
-                            target=f"{target}.params.{param_name}",
-                        )
-                    )
-                    resolved[param_name] = names
-                    params[param_name] = names
-                    continue
-        else:
-            known = catalog.names_for(kind)
-            for name in names:
-                if name not in known:
-                    diagnostics.append(
-                        ValidationItem(
-                            level="ERROR",
-                            code=f"unknown_{kind}",
-                            message=f"{kind} {name!r} does not exist on the bound ModelRevision",
-                            target=f"{target}.params.{param_name}",
-                        )
-                    )
+                )
         resolved[param_name] = names
         params[param_name] = names
     return resolved
@@ -1938,7 +1912,6 @@ def _validate_heterogeneous_observations(
 
     dimensions: dict[str, int] = {}
     contract_field_dims: dict[str, dict[str, int]] = {}
-    resolved_joint_pos_params: dict[str, dict[str, dict[str, Any]]] = {}
     for contract in contracts:
         dim = 0
         field_dims: dict[str, int] = {}
@@ -1973,11 +1946,8 @@ def _validate_heterogeneous_observations(
             )
             if resolved.component_type == "joint_pos":
                 _validate_joint_pos_relative(
-                    params, task=task, catalog=catalog, target=target, diagnostics=diagnostics
+                    component.params, task=task, catalog=catalog, target=target, diagnostics=diagnostics
                 )
-                resolved_joint_pos_params.setdefault(contract.contract_id, {})[
-                    component.name
-                ] = dict(params)
             field_dim = _compute_dim(
                 resolved,
                 params,
@@ -2069,32 +2039,11 @@ def _validate_heterogeneous_observations(
     if task.action_contracts:
         validate_action_contracts(list(task.action_contracts), diagnostics=diagnostics)
     summaries = contract_summaries(contracts, dimensions)
-    contracts_by_id = {contract.contract_id: contract for contract in contracts}
-    for summary in summaries:
-        contract_id = str(summary.get("contract_id") or "")
-        resolved_fields = resolved_joint_pos_params.get(contract_id, {})
-        for field_payload in summary.get("fields") or []:
-            if not isinstance(field_payload, dict):
-                continue
-            if field_payload.get("component_type") != "joint_pos":
-                continue
-            resolved_params = resolved_fields.get(str(field_payload.get("name") or ""))
-            if resolved_params is not None:
-                field_payload["params"] = dict(resolved_params)
-        contract = contracts_by_id.get(contract_id)
-        if contract is None:
-            continue
+    for index, summary in enumerate(summaries):
         try:
-            semantics = joint_pos_semantics(
-                list(contract.fields),
-                scene=task.scene,
-                default_joint_names=default_joint_names_from_task(task),
-                available_joint_names=catalog.movable_joint_names,
-            )
+            summaries[index] = with_task_semantics(summary, task.scene)
         except JointPosParamError:
-            continue
-        if semantics_has_relative(semantics):
-            summary["joint_pos_semantics"] = semantics
+            continue  # already reported as a diagnostic above
     return summaries
 
 

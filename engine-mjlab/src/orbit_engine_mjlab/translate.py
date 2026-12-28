@@ -678,21 +678,14 @@ def _robot_asset_cfg(
             _ROBOT_ENTITY,
             body_names=(_body_name_pattern(body_name),),
             joint_names=tuple(joint_names),
-            preserve_order=preserve_order,
         )
     if body_name is not None:
-        return SceneEntityCfg(
-            _ROBOT_ENTITY,
-            body_names=(_body_name_pattern(body_name),),
-            preserve_order=preserve_order,
-        )
+        return SceneEntityCfg(_ROBOT_ENTITY, body_names=(_body_name_pattern(body_name),))
     if joint_names is not None:
         return SceneEntityCfg(
-            _ROBOT_ENTITY,
-            joint_names=tuple(joint_names),
-            preserve_order=preserve_order,
+            _ROBOT_ENTITY, joint_names=tuple(joint_names), preserve_order=preserve_order
         )
-    return SceneEntityCfg(_ROBOT_ENTITY, preserve_order=preserve_order)
+    return SceneEntityCfg(_ROBOT_ENTITY)
 
 
 def _require_free_joint_root(catalog: Any, component_type: str, root_body: str | None) -> None:
@@ -1247,7 +1240,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                 home_positions = (
                     robot_init.get("joint_positions") if isinstance(robot_init, dict) else {}
                 )
-                available_joint_names = list(catalog.joint_order) or sorted(catalog.joints)
+                available_joint_names = sorted(catalog.joints - catalog.non_scalar_joints)
                 relative_to = validate_joint_pos_params(
                     params,
                     robot_init_joint_positions=home_positions,

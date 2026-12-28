@@ -28,11 +28,7 @@ from orbit_engine_mjlab.observation_contracts import (
     policy_input_contract,
 )
 from orbit_engine_mjlab.smoke_spec import SmokeSpec, SpecRejected, ensure_within_root, load_smoke_spec
-from orbit_engine_mjlab.translate_checks import (
-    default_joint_names_from_task,
-    joint_pos_semantics,
-    semantics_has_relative,
-)
+from orbit_engine_mjlab.translate_checks import joint_pos_semantics
 
 EXIT_OK = 0
 EXIT_INTERNAL = 1
@@ -112,42 +108,26 @@ def _scene_home_positions(scene: Any) -> dict[str, Any]:
 
 def _overlay_scene(task_revision: dict[str, Any], scene: dict[str, Any]) -> dict[str, Any]:
     copied = json.loads(json.dumps(task_revision))
-    fields = _joint_pos_fields(task_revision)
-    default_names = default_joint_names_from_task(task_revision)
-    base = joint_pos_semantics(
-        fields,
-        robot_init_joint_positions=_scene_home_positions(task_revision.get("scene")),
-        default_joint_names=default_names,
+    base_home = _scene_home_positions(task_revision.get("scene"))
+    # One field at a time: contracts may reuse a field name with other joints.
+    changed = sorted(
+        {
+            str(field.get("name") or "joint_pos")
+            for field in _joint_pos_fields(task_revision)
+            if (field.get("params") or {}).get("relative_to") is not None
+            and joint_pos_semantics([field], robot_init_joint_positions=_scene_home_positions(scene))
+            != joint_pos_semantics([field], robot_init_joint_positions=base_home)
+        }
     )
-    if semantics_has_relative(base):
-        overlaid = joint_pos_semantics(
-            fields,
-            robot_init_joint_positions=_scene_home_positions(scene),
-            default_joint_names=default_names,
+    if changed:
+        raise SpecRejected(
+            "OBS_MAPPING_INCOMPATIBLE",
+            (
+                "protocol scene changes the HOME pose used by relative joint_pos "
+                f"observation field(s) {', '.join(changed)}"
+            ),
+            "scene.robot_init.joint_positions",
         )
-        changed = sorted(
-            name
-            for name, entry in base.items()
-            if entry.get("mode") == "relative" and overlaid.get(name) != entry
-        )
-        unresolved_relative = any(
-            entry.get("mode") == "relative" and not entry.get("joint_names")
-            for entry in base.values()
-        )
-        if unresolved_relative and (
-            _scene_home_positions(task_revision.get("scene"))
-            != _scene_home_positions(scene)
-        ):
-            changed = sorted(set(changed) | {"relative joint_pos HOME"})
-        if changed:
-            raise SpecRejected(
-                "OBS_MAPPING_INCOMPATIBLE",
-                (
-                    "protocol scene changes the HOME pose used by relative joint_pos "
-                    f"observation field(s) {', '.join(changed)}"
-                ),
-                "scene.robot_init.joint_positions",
-            )
     copied["scene"] = dict(scene)
     return copied
 

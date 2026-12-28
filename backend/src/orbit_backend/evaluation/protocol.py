@@ -20,6 +20,13 @@ from orbit_backend.domain import (
     TaskRevision,
 )
 from orbit_backend.evaluation.errors import EvaluationConfigError
+from orbit_backend.tasks.joint_pos import (
+    JointPosParamError,
+    joint_pos_semantics,
+    model_structure_movable_joint_names,
+    scene_robot_init_joint_positions,
+    validate_relative_home,
+)
 from orbit_backend.tasks.observations import resolve_observation_contracts
 from orbit_backend.tasks.scene import TaskScene, default_task_scene, scene_to_hash_dict
 from orbit_backend.training.capabilities import check_task_capabilities
@@ -206,46 +213,36 @@ def _reject_relative_home_change(
     model_structure: dict[str, Any] | None = None,
 ) -> None:
     """Reject protocol scenes that change the HOME vector of a relative joint_pos field."""
-    from orbit_backend.tasks.joint_pos import (
-        default_joint_names_from_task,
-        joint_pos_semantics,
-        model_structure_movable_joint_names,
-        semantics_has_relative,
-    )
-
-    from orbit_backend.tasks.joint_pos import JointPosParamError
-
-    task_scene = scene_to_hash_dict(TaskScene.model_validate(task.scene))
-    fields: list[Any] = list(task.observations)
-    for contract in resolve_observation_contracts(task):
+    fields = list(task.observations)
+    for contract in task.observation_contracts:
         fields.extend(contract.fields)
-    default_names = default_joint_names_from_task(task)
-    available = model_structure_movable_joint_names(model_structure)
+    relative = [
+        field
+        for field in fields
+        if field.component_type == "joint_pos" and field.params.get("relative_to") is not None
+    ]
+    if not relative:
+        return
+    task_scene = scene_to_hash_dict(TaskScene.model_validate(task.scene))
     try:
-        task_semantics = joint_pos_semantics(
-            fields,
-            scene=task_scene,
-            default_joint_names=default_names,
-            available_joint_names=available,
+        validate_relative_home(
+            scene_robot_init_joint_positions(scene),
+            available_joint_names=model_structure_movable_joint_names(model_structure),
         )
-        if not semantics_has_relative(task_semantics):
-            return
-        scene_semantics = joint_pos_semantics(
-            fields,
-            scene=scene,
-            default_joint_names=default_names,
-            available_joint_names=available,
+        # One field at a time: contracts may reuse a field name with other joints.
+        changed = sorted(
+            {
+                field.name
+                for field in relative
+                if joint_pos_semantics([field], scene=scene)
+                != joint_pos_semantics([field], scene=task_scene)
+            }
         )
     except JointPosParamError as exc:
         raise EvaluationConfigError(
             f"scene {scene_id!r} cannot be validated against relative joint_pos "
             f"observations: {exc.message}"
         ) from exc
-    changed = sorted(
-        name
-        for name, entry in task_semantics.items()
-        if entry.get("mode") == "relative" and scene_semantics.get(name) != entry
-    )
     if changed:
         raise EvaluationConfigError(
             f"scene {scene_id!r} changes the HOME pose used by relative joint_pos "

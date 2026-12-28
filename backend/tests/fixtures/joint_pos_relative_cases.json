@@ -59,7 +59,7 @@
     }
   },
   {
-    "id": "relative_default_star_uses_controlled_joints",
+    "id": "relative_star_joint_names",
     "params": {
       "joint_names": [
         "*"
@@ -69,11 +69,7 @@
     "robot_init_joint_positions": {
       "hip": 0.2
     },
-    "valid": true,
-    "expected_home": {
-      "hip": 0.2,
-      "knee": 0.0
-    }
+    "valid": false
   },
   {
     "id": "relative_default_with_scale",
@@ -149,7 +145,7 @@
     }
   },
   {
-    "id": "relative_default_regex_joint_names",
+    "id": "relative_regex_joint_names",
     "params": {
       "joint_names": [
         "k.*"
@@ -159,10 +155,7 @@
     "robot_init_joint_positions": {
       "knee": -0.5
     },
-    "valid": true,
-    "expected_home": {
-      "knee": -0.5
-    }
+    "valid": false
   },
   {
     "id": "relative_default_regex_home_key",
@@ -250,6 +243,54 @@
     },
     "robot_init_joint_positions": {
       "hi": 0.2
+    },
+    "valid": false
+  },
+  {
+    "id": "relative_omitted_joint_names",
+    "params": {
+      "relative_to": "default"
+    },
+    "robot_init_joint_positions": {
+      "hip": 0.1
+    },
+    "valid": false
+  },
+  {
+    "id": "relative_empty_joint_names",
+    "params": {
+      "joint_names": [],
+      "relative_to": "default"
+    },
+    "robot_init_joint_positions": {
+      "hip": 0.1
+    },
+    "valid": false
+  },
+  {
+    "id": "relative_duplicate_joint_names",
+    "params": {
+      "joint_names": [
+        "hip",
+        "hip"
+      ],
+      "relative_to": "default"
+    },
+    "robot_init_joint_positions": {
+      "hip": 0.1
+    },
+    "valid": false
+  },
+  {
+    "id": "relative_unknown_joint_name",
+    "params": {
+      "joint_names": [
+        "ankle"
+      ],
+      "relative_to": "default"
+    },
+    "robot_init_joint_positions": {
+      "hip": 0.1
     },
     "valid": false
   }

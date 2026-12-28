@@ -22,9 +22,9 @@ from orbit_backend.tasks.binding import TaskRoleBinding, is_binding_empty
 from orbit_backend.tasks.joint_pos import (
     JointPosParamError,
     parse_joint_pos_relative_to,
-    resolve_joint_patterns,
     resolve_joint_pos_home,
     validate_relative_home,
+    validate_relative_joint_names,
 )
 from orbit_backend.tasks.observations import student_observation_fields
 from orbit_backend.tasks.registry import get_component
@@ -188,16 +188,20 @@ class TaskDebugSession:
             data.qpos[4] = float(init.orientation.x)
             data.qpos[5] = float(init.orientation.y)
             data.qpos[6] = float(init.orientation.z)
-        joint_names = self._all_movable_joints()
-        try:
-            home_values = resolve_joint_pos_home(
-                joint_names,
-                dict(init.joint_positions),
-                round_home=False,
-            )
-        except JointPosParamError as exc:
-            raise TaskDebugRejected(exc.message) from exc
-        for joint_name, position in zip(joint_names, home_values, strict=True):
+        positions = dict(init.joint_positions)
+        # Relative observations read q - HOME, so HOME resolves like mjlab does.
+        # Other tasks keep applying exact joint-name keys only.
+        if any(
+            item.component_type == "joint_pos" and item.params.get("relative_to") is not None
+            for item in student_observation_fields(self.task)
+        ):
+            names = self._all_movable_joints()
+            try:
+                home = resolve_joint_pos_home(names, positions, round_home=False)
+            except JointPosParamError as exc:
+                raise TaskDebugRejected(exc.message) from exc
+            positions = dict(zip(names, home, strict=True))
+        for joint_name, position in positions.items():
             joint_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, joint_name)
             if joint_id < 0:
                 continue
@@ -377,13 +381,11 @@ class TaskDebugSession:
             raw_names = component.params.get("joint_names")
             fallback = list(self.binding.controlled_joints)
             try:
-                relative_to = parse_joint_pos_relative_to(
-                    component.params, field_prefix=f"joint_pos.{component.name}"
-                )
-                if relative_to == "default":
-                    names = self._resolve_relative_joint_names(
-                        raw_names,
-                        fallback=fallback,
+                if parse_joint_pos_relative_to(component.params) == "default":
+                    names = validate_relative_joint_names(
+                        component.params,
+                        field_prefix=f"joint_pos.{component.name}",
+                        available_joint_names=self._all_movable_joints(),
                     )
                     home_pose = validate_relative_home(
                         self.scene.robot_init.joint_positions,
@@ -650,26 +652,6 @@ class TaskDebugSession:
         if isinstance(raw, str) and raw:
             return [raw]
         return list(fallback)
-
-    def _resolve_relative_joint_names(self, raw: Any, *, fallback: list[str]) -> list[str]:
-        if raw is None:
-            patterns = list(fallback)
-        elif isinstance(raw, list) and raw == ["*"]:
-            patterns = list(fallback) if fallback else self._all_hinge_joints()
-        elif isinstance(raw, list):
-            patterns = [str(item) for item in raw if str(item)]
-        elif isinstance(raw, str) and raw:
-            patterns = [raw]
-        else:
-            patterns = list(fallback)
-        try:
-            return resolve_joint_patterns(
-                patterns,
-                self._all_movable_joints(),
-                preserve_order=True,
-            )
-        except JointPosParamError as exc:
-            raise TaskDebugRejected(exc.message) from exc
 
     def _all_movable_joints(self) -> list[str]:
         names: list[str] = []

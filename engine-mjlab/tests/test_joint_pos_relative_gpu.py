@@ -171,10 +171,7 @@ def test_relative_joint_pos_matches_q_minus_home(tmp_path: Path) -> None:
         from orbit_engine_mjlab.export_policy import _resolved_joint_pos_semantics
         from orbit_engine_mjlab.observation_contracts import student_input_contract
 
-        semantics = _resolved_joint_pos_semantics(
-            env,
-            student_input_contract(_task(), available_joint_names=list(asset.joint_names)),
-        )
+        semantics = _resolved_joint_pos_semantics(env, student_input_contract(_task()))
         assert semantics["q_abs"] == {"mode": "absolute"}
         assert semantics["q_abs_rev"] == {"mode": "absolute"}
         assert semantics["q_rel"] == {
