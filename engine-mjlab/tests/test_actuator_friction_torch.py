@@ -17,6 +17,7 @@ from orbit_engine_mjlab.actuator_friction import (  # noqa: E402
 )
 from orbit_engine_mjlab.actuators import (  # noqa: E402
     ParametricServoActuatorCfg,
+    _require_per_world_friction_fields,
     extended_friction_budget_torch,
 )
 
@@ -127,3 +128,35 @@ def test_cfg_validation_enforces_friction_shape_rules() -> None:
             friction_stribeck_velocity=0.0009,
             friction_stribeck_alpha=1.5,
         )
+
+
+def test_require_per_world_friction_fields_rejects_unexpanded_stride_zero_views() -> None:
+    base = torch.zeros((1, 4))
+    expanded = base.expand(8, 4)
+    # mjlab's TorchArray exposes shape[0] == num_envs even when the underlying warp field
+    # is a shared (1, nv) buffer; only stride(0) == 0 reveals it.
+    assert expanded.shape[0] == 8 and expanded.stride(0) == 0
+    with pytest.raises(RuntimeError, match="not expanded per world"):
+        _require_per_world_friction_fields(expanded, expanded, 8)
+    real = torch.zeros((8, 4))
+    assert real.stride(0) != 0
+    # Either field unexpanded is rejected.
+    with pytest.raises(RuntimeError):
+        _require_per_world_friction_fields(real, expanded, 8)
+    with pytest.raises(RuntimeError):
+        _require_per_world_friction_fields(expanded, real, 8)
+    # Real per-world storage is accepted; single-world does not need expansion.
+    _require_per_world_friction_fields(real, real, 8)
+    _require_per_world_friction_fields(expanded, expanded, 1)
+
+
+def test_cfg_normalizes_explicit_tanh_shape_to_none() -> None:
+    legacy = ParametricServoActuatorCfg(
+        target_names_expr=("hip", "knee"),
+        stiffness=25.0,
+        damping=1.0,
+        effort_limit=10.0,
+        friction_shape="tanh",
+    )
+    assert legacy.friction_shape is None
+    assert legacy.uses_bam_m6_friction is False

@@ -1867,16 +1867,18 @@ def parse_scene_actuator_models(
         # Optional joint-property overrides and M6 friction shape (top-level only; they are
         # not calibration-table keys). All unset = legacy behavior.
         raw_friction_shape = entry.get("friction_shape")
-        if raw_friction_shape is not None and (
-            not isinstance(raw_friction_shape, str)
-            or raw_friction_shape not in ("tanh", "bam_m6")
-        ):
+        if raw_friction_shape is None or raw_friction_shape == "tanh":
+            # Explicit legacy "tanh" is normalized to None (same as unset, omitted from
+            # backend serialization) so it does not change content_sha256.
+            friction_shape = None
+        elif isinstance(raw_friction_shape, str) and raw_friction_shape == "bam_m6":
+            friction_shape = "bam_m6"
+        else:
             raise SpecRejected(
                 "UNSUPPORTED_BY_ENGINE",
                 f"{prefix}.friction_shape must be 'tanh' or 'bam_m6' (got {raw_friction_shape!r})",
                 f"{prefix}.friction_shape",
             )
-        friction_shape = raw_friction_shape
         joint_damping = _parse_optional_bounded_float(
             entry.get("joint_damping"),
             field_name=f"{prefix}.joint_damping",

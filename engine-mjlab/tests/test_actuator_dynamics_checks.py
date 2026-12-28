@@ -297,7 +297,7 @@ def test_parse_friction_shape_gating_and_min_stribeck_velocity() -> None:
         },
         controlled_joints=["hip", "knee"],
     )
-    assert parsed is not None and parsed[0].friction_shape == "tanh"
+    assert parsed is not None and parsed[0].friction_shape is None
     for bad in (
         {"friction_shape": "unknown"},
         {"friction_shape": True},

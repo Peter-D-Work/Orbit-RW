@@ -146,6 +146,47 @@ def _torch_field_tensor(value: Any) -> torch.Tensor:
     return torch.as_tensor(value)
 
 
+def _field_stride0(field: Any) -> int | None:
+    stride = getattr(field, "stride", None)
+    if stride is None:
+        return None
+    try:
+        value = stride(0) if callable(stride) else stride[0]
+        return int(value)
+    except Exception:
+        return None
+
+
+def _require_per_world_friction_fields(
+    frictionloss_field: Any,
+    damping_field: Any,
+    num_envs: int,
+) -> None:
+    """Raise unless dof_frictionloss/dof_damping have real per-world storage.
+
+    mjlab's ``TorchArray`` expands a shared ``(1, nv)`` Warp array to
+    ``(num_envs, nv)`` with ``stride(0) == 0``, so checking ``shape[0]`` alone can
+    never detect an unexpanded field: every world would silently share the last
+    env's friction budget. Require a non-zero stride along the world axis when
+    there is more than one env (same check as Replica's ``BamActuator``).
+    """
+    if num_envs <= 1:
+        return
+    for name, field in (
+        ("dof_frictionloss", frictionloss_field),
+        ("dof_damping", damping_field),
+    ):
+        stride0 = _field_stride0(field)
+        if stride0 is None or stride0 == 0:
+            raise RuntimeError(
+                "parametric_servo friction_shape='bam_m6' writes per-env "
+                f"{name}, but that model field is not expanded per world "
+                f"(shape[0]={getattr(field, 'shape', (None,))[0]}, stride(0)={stride0}); "
+                "the translator adds a startup event requiring these fields. "
+                "Call sim.expand_model_fields(('dof_frictionloss', 'dof_damping'))."
+            )
+
+
 def extended_friction_budget_torch(
     dq: torch.Tensor,
     motor_torque_prev: torch.Tensor,
@@ -284,9 +325,12 @@ class CommandDelayStage(ActuatorPipelineStage):
           those envs seeds the history with ``default_target`` instead of the
           zeroed joint target (matching the control-step mode's reset hold and
           avoiding a zero-target torque spike on robots whose HOME pose is
-          non-zero).  The lag is clamped to the available history length, so the
-          first action becomes effective as soon as history exists instead of
-          being held for ``lag`` whole control steps.
+          non-zero).  Pure zero-lag mode (``delay_physics_steps=0`` with no
+          range, i.e. ``max_physics_delay_steps == 0``) is a pass-through and does
+          not seed ``default_target`` (same as legacy ``delay_steps=0``).  The lag
+          is clamped to the available history length, so the first action becomes
+          effective as soon as history exists instead of being held for ``lag``
+          whole control steps.
         - Cannot be combined with the control-step delay fields.
     """
 
@@ -377,6 +421,7 @@ class CommandDelayStage(ActuatorPipelineStage):
         self._phys_len: torch.Tensor | None = None
         self._phys_delay: torch.Tensor | None = None
         self._phys_pending_reset: torch.Tensor | None = None
+        self._has_pending_phys_reset: bool = False
         self._phys_ptr: int = -1
 
     @property
@@ -413,6 +458,7 @@ class CommandDelayStage(ActuatorPipelineStage):
                 device=device,
             )
             self._phys_pending_reset = torch.zeros((num_envs,), dtype=torch.bool, device=device)
+            self._has_pending_phys_reset = False
             self._phys_ptr = -1
             return
         self._delay_steps = torch.full(
@@ -471,11 +517,12 @@ class CommandDelayStage(ActuatorPipelineStage):
         assert self._phys_delay is not None
         assert self._default_target is not None
         raw = self._extract_target(cmd)
-        if self._phys_pending_reset is not None and bool(self._phys_pending_reset.any()):
+        if self._has_pending_phys_reset and self._phys_pending_reset is not None:
             raw = torch.where(
                 self._phys_pending_reset.unsqueeze(1), self._default_target, raw
             )
             self._phys_pending_reset.zero_()
+            self._has_pending_phys_reset = False
         size = int(self._phys_hist.shape[1])
         self._phys_ptr = (self._phys_ptr + 1) % size
         self._phys_hist[:, self._phys_ptr, :] = raw
@@ -544,8 +591,12 @@ class CommandDelayStage(ActuatorPipelineStage):
                 return
             self._phys_len[resolved] = 0
             self._phys_delay[resolved] = self.initial_physics_delay_steps
-            if self._phys_pending_reset is not None:
+            if (
+                self._phys_pending_reset is not None
+                and self.max_physics_delay_steps > 0
+            ):
                 self._phys_pending_reset[resolved] = True
+                self._has_pending_phys_reset = True
             return
         if self._default_target is None or self._delay_steps is None:
             return
@@ -837,7 +888,16 @@ class ParametricServoActuatorCfg(ActuatorCfg):
       ``friction_stribeck_alpha`` (> 0), and ``load_friction_{motor,external}`` /
       ``load_friction_{motor,external}_stribeck`` / ``load_friction_{motor,external}_quad``:
       optional BAM M6 terms, only allowed when ``friction_shape == "bam_m6"``.
-      Velocity and alpha must be set as a pair.
+      Velocity and alpha must be set as a pair.  Explicit ``"tanh"`` is normalized
+      to ``None`` (legacy behavior, omitted from backend serialization).
+
+    Fidelity differences from Replica's ``BamActuator``:
+    - ``friction_scale`` (ORBIT's DR multiplier) scales both the written
+      ``dof_frictionloss`` budget and the written ``dof_damping`` viscous term
+      (Replica writes the unscaled viscous constant).
+    - ``motor_torque_prev`` used by the load-dependent terms is this actuator's
+      previous ``compute()`` clamped motor torque (zeroed on reset), not MuJoCo's
+      ``qfrc_actuator`` from the previous solve.
     """
 
     stiffness: float
@@ -885,7 +945,9 @@ class ParametricServoActuatorCfg(ActuatorCfg):
         _check_finite(self.kp_scale, name="kp_scale", strictly_positive=True)
         _check_finite(self.kd_scale, name="kd_scale", min_value=0.0)
         _check_finite(self.friction_scale, name="friction_scale", min_value=0.0)
-        if self.friction_shape not in (None, "tanh", "bam_m6"):
+        if self.friction_shape == "tanh":
+            self.friction_shape = None
+        if self.friction_shape not in (None, "bam_m6"):
             raise ValueError(
                 f"friction_shape must be 'tanh' or 'bam_m6' (got {self.friction_shape!r})"
             )
@@ -1021,6 +1083,7 @@ class ParametricServoActuator(Actuator[ParametricServoActuatorCfg]):
         self._bam_m6_friction: bool = cfg.uses_bam_m6_friction
         self._prev_motor_torque: torch.Tensor | None = None
         self._skip_prev_torque_update: torch.Tensor | None = None
+        self._skip_prev_update_pending: bool = False
         self._sim_data: Any = None
         self._sim_model: Any = None
         self._dof_ids: torch.Tensor | None = None
@@ -1077,6 +1140,7 @@ class ParametricServoActuator(Actuator[ParametricServoActuatorCfg]):
             self._skip_prev_torque_update = torch.zeros(
                 (num_envs,), dtype=torch.bool, device=device
             )
+            self._skip_prev_update_pending = False
             self._sim_data = data
             self._sim_model = model
             self._nv = int(mj_model.nv)
@@ -1106,6 +1170,7 @@ class ParametricServoActuator(Actuator[ParametricServoActuatorCfg]):
             self._prev_motor_torque.zero_()
             if self._skip_prev_torque_update is not None:
                 self._skip_prev_torque_update.fill_(True)
+                self._skip_prev_update_pending = True
             return
         resolved = _resolve_env_ids_tensor(
             self._prev_motor_torque.shape[0], self._prev_motor_torque.device, env_ids
@@ -1114,6 +1179,7 @@ class ParametricServoActuator(Actuator[ParametricServoActuatorCfg]):
             self._prev_motor_torque[resolved] = 0.0
             if self._skip_prev_torque_update is not None:
                 self._skip_prev_torque_update[resolved] = True
+                self._skip_prev_update_pending = True
 
     def _write_friction_budget(self, magnitude: torch.Tensor, damping: float) -> None:
         """Write the per-step friction budget into dof_frictionloss/dof_damping."""
@@ -1121,16 +1187,11 @@ class ParametricServoActuator(Actuator[ParametricServoActuatorCfg]):
         if not self._friction_fields_checked:
             frictionloss_field = self._sim_model.dof_frictionloss
             damping_field = self._sim_model.dof_damping
-            if (
-                frictionloss_field.shape[0] != self._prev_motor_torque.shape[0]  # type: ignore[union-attr]
-                or damping_field.shape[0] != self._prev_motor_torque.shape[0]  # type: ignore[union-attr]
-            ):
-                raise RuntimeError(
-                    "parametric_servo friction_shape='bam_m6' writes per-env "
-                    "dof_frictionloss/dof_damping, but those model fields are not expanded "
-                    "per world; the translator adds a startup event requiring these fields. "
-                    "Call sim.expand_model_fields(('dof_frictionloss', 'dof_damping'))."
-                )
+            _require_per_world_friction_fields(
+                frictionloss_field,
+                damping_field,
+                int(self._prev_motor_torque.shape[0]),  # type: ignore[union-attr]
+            )
             self._friction_fields_checked = True
         scaled_magnitude = magnitude * self.friction_scale
         scaled_damping = self.friction_scale * float(damping)
@@ -1254,8 +1315,8 @@ class ParametricServoActuator(Actuator[ParametricServoActuatorCfg]):
             tau_motor = torch.clamp(tau_drive, min=-effort_lim, max=effort_lim)
             torque_detached = tau_motor.detach()
             if (
-                self._skip_prev_torque_update is not None
-                and bool(self._skip_prev_torque_update.any())
+                self._skip_prev_update_pending
+                and self._skip_prev_torque_update is not None
             ):
                 self._prev_motor_torque.copy_(
                     torch.where(
@@ -1265,6 +1326,7 @@ class ParametricServoActuator(Actuator[ParametricServoActuatorCfg]):
                     )
                 )
                 self._skip_prev_torque_update.zero_()
+                self._skip_prev_update_pending = False
             else:
                 self._prev_motor_torque.copy_(torque_detached)
             return tau_motor

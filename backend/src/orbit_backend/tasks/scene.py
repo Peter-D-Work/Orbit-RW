@@ -435,10 +435,11 @@ class SceneActuatorModel(DomainModel):
     - ``backlash``: optional deadband+hysteresis transmission gap configuration
     - ``joint_damping``, ``joint_frictionloss``: optional MJCF joint property overrides
       for ``parametric_servo`` (0.0 zeros the MJCF value; unset keeps the MJCF value).
-    - ``friction_shape``: optional ``"tanh"`` (legacy smooth Coulomb, same as unset) or
-      ``"bam_m6"`` (Replica BAM M6 friction budget written into ``dof_frictionloss`` /
-      ``dof_damping`` every physics step, where MuJoCo's friction constraint supplies
-      static friction at rest).
+    - ``friction_shape``: optional ``"bam_m6"`` (Replica BAM M6 friction budget written
+      into ``dof_frictionloss`` / ``dof_damping`` every physics step, where MuJoCo's
+      friction constraint supplies static friction at rest).  ``None`` and explicit
+      legacy ``"tanh"`` are equivalent; ``"tanh"`` is normalized to ``None`` so it is
+      omitted from serialization and does not change ``content_sha256``.
     - ``friction_stribeck`` (N*m), ``friction_stribeck_velocity`` (rad/s, >= 1e-3),
       ``friction_stribeck_alpha``: optional Stribeck term for ``friction_shape="bam_m6"``.
       ``friction_stribeck_velocity`` and ``friction_stribeck_alpha`` must be set as a pair.
@@ -490,6 +491,15 @@ class SceneActuatorModel(DomainModel):
     load_friction_external_quad: float | None = None
     delay_physics_steps: int | None = None
     delay_physics_steps_range: list[int] | None = None
+
+    @field_validator("friction_shape", mode="before")
+    @classmethod
+    def _normalize_friction_shape(cls, value: Any) -> Any:
+        if value is None or value == "tanh":
+            return None
+        if value == "bam_m6":
+            return "bam_m6"
+        raise ValueError(f"friction_shape must be 'tanh' or 'bam_m6' (got {value!r})")
 
     @field_validator("target_names_expr")
     @classmethod

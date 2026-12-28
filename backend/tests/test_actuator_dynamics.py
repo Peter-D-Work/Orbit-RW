@@ -965,6 +965,29 @@ def test_new_optional_actuator_fields_are_omitted_when_unset_and_pinned_hash_is_
     )
     assert legacy_hash == "1e3c7eb2ca8b38a158b2d60fc5199f328d20edd4f1ec023611499bc704620422"
 
+    # Explicit legacy "tanh" normalizes to None, is omitted, and hashes identically to unset.
+    tanh_model = SceneActuatorModel.model_validate(
+        _parametric_servo_model(friction_shape="tanh")
+    )
+    assert tanh_model.friction_shape is None
+    assert "friction_shape" not in tanh_model.model_dump(mode="json")
+    tanh_scene = TaskScene(actuator_models=[tanh_model])
+    assert scene_to_hash_dict(tanh_scene) == scene_to_hash_dict(scene)
+    tanh_hash = task_content_sha256(
+        control_dt=0.02,
+        decimation=4,
+        commands=[],
+        observations=[],
+        actions=[],
+        rewards=[],
+        terminations=[],
+        events=[],
+        randomization=[],
+        curriculum=[],
+        scene=tanh_scene,
+    )
+    assert tanh_hash == legacy_hash
+
     extended = SceneActuatorModel.model_validate(
         _parametric_servo_model(
             delay_steps=0,

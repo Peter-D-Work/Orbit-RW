@@ -13,6 +13,14 @@ stiff friction constraint (``BAM_M6_FRICTION_SOLREF`` / ``SOLIMP``), exactly
 like Replica's BAM actuator.  MuJoCo's native friction constraint then supplies
 static friction at ``dq == 0``; no sign-based torque is subtracted.
 
+Fidelity differences from Replica's ``BamActuator`` (documented in
+``ParametricServoActuatorCfg``):
+- ORBIT's ``friction_scale`` DR multiplier scales both the friction budget and
+  the written ``dof_damping`` viscous term.
+- ``motor_torque_prev`` is the actuator's previous ``compute()`` clamped motor
+  torque (zeroed on reset), not MuJoCo's ``qfrc_actuator`` from the previous
+  solve.
+
 Parameter mapping (Replica BAM M6 -> ORBIT actuator model):
     friction_base                  -> friction_coulomb (existing field)
     friction_viscous               -> friction_viscous (existing field)

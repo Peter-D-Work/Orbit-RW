@@ -2025,6 +2025,17 @@ def test_orw66_physics_delay_range_resampling_and_per_env_reset_isolation() -> N
         observed.update(lags)
     assert len(observed) > 1, "delay_physics_steps_range should resample every physics step"
 
+    # Pure zero-lag mode is a pass-through and does not seed default_target on reset.
+    stage_zero = CommandDelayStage(command_field="position", delay_physics_steps=0)
+    stage_zero.initialize(2, 2, DEVICE, torch.full((2, 2), 9.0, device=DEVICE))
+    stage_zero.reset(
+        torch.tensor([0, 1], device=DEVICE),
+        default_target=torch.full((2, 2), 9.0, device=DEVICE),
+    )
+    assert stage_zero._has_pending_phys_reset is False
+    zero_out = stage_zero.apply(_cmd(torch.full((2, 2), 3.0, device=DEVICE)))
+    assert torch.allclose(zero_out.position_target, torch.full((2, 2), 3.0, device=DEVICE))
+
     # Per-env reset isolation with a fixed lag of 2 physics steps.
     stage = CommandDelayStage(command_field="position", delay_physics_steps=2)
     stage.initialize(4, 2, DEVICE, torch.zeros((4, 2), device=DEVICE))
