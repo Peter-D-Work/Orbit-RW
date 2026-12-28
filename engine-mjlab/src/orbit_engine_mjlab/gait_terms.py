@@ -6,6 +6,7 @@ Terms mjlab 1.3.0 already ships are reused unchanged. The rest follow the formul
 ``command_joint_pos_tracking``, ``command_joint_bias`` and ``robot_state_is_nan`` are ported from
 the Apache-2.0 training code of Replica (upstream ``pollen-robotics/microduck_rl``), modified to
 take explicit joint names and to reset per env.
+Source, license and changes: ``third_party/microduck-replica/``.
 """
 
 from __future__ import annotations
