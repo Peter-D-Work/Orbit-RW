@@ -73,6 +73,21 @@ _REQUIRED: dict[str, tuple[str, ...]] = {
     "command_joint_pos_tracking": ("joint_names", "command_name", "std"),
     "command_joint_bias": ("joint_names", "command_name"),
 }
+# Param defaults: the effective values of the Replica HD1910 runs (velocity; the gate_* values
+# come from standup_v2, the only run that gates). Used by the registry and the translator.
+GAIT_DEFAULTS: dict[str, dict[str, float]] = {
+    "posture_by_speed": {"walking_threshold": 0.01, "running_threshold": 1.5},
+    "feet_air_time": {"threshold_min": 0.125, "threshold_max": 0.3, "command_threshold": 0.01},
+    "feet_clearance": {"command_threshold": 0.01},
+    "feet_swing_height": {"command_threshold": 0.01},
+    "feet_slip": {"command_threshold": 0.01},
+    "command_joint_bias": {
+        "tau_s": 1.0,
+        "gate_height_high": 0.11,
+        "gate_tilt_full_deg": 20.0,
+        "gate_tilt_zero_deg": 45.0,
+    },
+}
 _MAX = 1.0e6
 _MIN_POSITIVE = 1.0e-6
 _POSITIVE = frozenset({"std", "tau_s", "target_height"})
@@ -92,11 +107,11 @@ _NON_NEGATIVE = frozenset(
 _NAME_LISTS = frozenset({"joint_names", "foot_site_names"})
 _STRINGS = frozenset({"body_name", "command_name"})
 _STD_TABLES = ("std_standing", "std_walking", "std_running")
-# Defaults of the pairs that must be ordered.
-_ORDERED: dict[str, tuple[tuple[str, float], tuple[str, float]]] = {
-    "posture_by_speed": (("walking_threshold", 0.5), ("running_threshold", 1.5)),
-    "feet_air_time": (("threshold_min", 0.05), ("threshold_max", 0.5)),
-    "command_joint_bias": (("gate_tilt_full_deg", 20.0), ("gate_tilt_zero_deg", 45.0)),
+# Pairs that must satisfy low <= high.
+_ORDERED: dict[str, tuple[str, str]] = {
+    "posture_by_speed": ("walking_threshold", "running_threshold"),
+    "feet_air_time": ("threshold_min", "threshold_max"),
+    "command_joint_bias": ("gate_tilt_full_deg", "gate_tilt_zero_deg"),
 }
 
 
@@ -174,12 +189,13 @@ def check_gait_component(
         if problem is not None:
             return key, problem
 
+    effective = {**GAIT_DEFAULTS.get(ctype, {}), **values}
     if ctype in _ORDERED:
-        (low_key, low_default), (high_key, high_default) = _ORDERED[ctype]
-        if values.get(low_key, low_default) > values.get(high_key, high_default):
+        low_key, high_key = _ORDERED[ctype]
+        if effective[low_key] > effective[high_key]:
             return high_key, f"{high_key} must be >= {low_key}"
     if ctype == "command_joint_bias" and "gate_height_low" in values:
-        if values["gate_height_low"] > values.get("gate_height_high", 0.11):
+        if values["gate_height_low"] > effective["gate_height_high"]:
             return "gate_height_high", "gate_height_high must be >= gate_height_low"
 
     sensors = sensors if isinstance(sensors, dict) else {}
@@ -217,6 +233,7 @@ def check_gait_component(
 
 
 __all__ = [
+    "GAIT_DEFAULTS",
     "GAIT_PARAMS",
     "GAIT_REWARD_PARAMS",
     "GAIT_TERMINATION_PARAMS",

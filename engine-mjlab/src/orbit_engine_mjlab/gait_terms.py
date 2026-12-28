@@ -5,7 +5,7 @@ Terms mjlab 1.3.0 already ships are reused unchanged. The rest follow the formul
 
 ``command_joint_pos_tracking``, ``command_joint_bias`` and ``robot_state_is_nan`` are ported from
 the Apache-2.0 training code of Replica (upstream ``pollen-robotics/microduck_rl``), modified to
-take explicit joint names and to reset per env.
+take explicit joint names.
 Source, license and changes: ``third_party/microduck-replica/``.
 """
 
@@ -102,16 +102,6 @@ class command_joint_bias:
         return out if gate is None else out * gate
 
 
-class feet_swing_height_resettable(feet_swing_height):
-    """mjlab ``feet_swing_height`` with the swing peak cleared on episode reset.
-
-    mjlab 1.3.0 (and so Replica) carries the peak of an unfinished swing into the next episode.
-    """
-
-    def reset(self, env_ids: Any = None) -> None:
-        self.peak_heights[slice(None) if env_ids is None else env_ids] = 0.0
-
-
 def robot_state_is_nan(
     env: Any, sensor_names: tuple[str, ...] = (), asset_cfg: SceneEntityCfg = _ROBOT
 ) -> torch.Tensor:
@@ -139,7 +129,7 @@ __all__ = [
     "feet_air_time",
     "feet_clearance",
     "feet_slip",
-    "feet_swing_height_resettable",
+    "feet_swing_height",
     "joint_pos_limits",
     "robot_state_is_nan",
     "self_collision_cost",

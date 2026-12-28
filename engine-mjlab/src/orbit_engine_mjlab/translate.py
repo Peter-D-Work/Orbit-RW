@@ -72,6 +72,7 @@ from mjlab.viewer import ViewerConfig
 
 from orbit_engine_mjlab import gait_terms
 from orbit_engine_mjlab.gait_params import (
+    GAIT_DEFAULTS,
     GAIT_REWARD_PARAMS,
     check_gait_component,
 )
@@ -826,7 +827,10 @@ def _gait_reward_term(
     base_body: str,
 ) -> RewardTermCfg:
     """Build one ORW-81 gait reward from params already accepted by ``_check_gait_params``."""
-    values = {key: value for key, value in params.items() if value is not None}
+    values = {
+        **GAIT_DEFAULTS.get(ctype, {}),
+        **{key: value for key, value in params.items() if value is not None},
+    }
     sensors = scene.get("sensors") or {}
 
     def joints(names: list[str]) -> SceneEntityCfg:
@@ -859,7 +863,7 @@ def _gait_reward_term(
         )
 
     def gated_by_command() -> dict[str, Any]:
-        return {"command_name": twist(), "command_threshold": values.get("command_threshold", 0.01)}
+        return {"command_name": twist(), "command_threshold": values["command_threshold"]}
 
     func: Any
     kwargs: dict[str, Any]
@@ -876,8 +880,8 @@ def _gait_reward_term(
             "std_standing": values["std_standing"],
             "std_walking": values["std_walking"],
             "std_running": values["std_running"],
-            "walking_threshold": values.get("walking_threshold", 0.5),
-            "running_threshold": values.get("running_threshold", 1.5),
+            "walking_threshold": values["walking_threshold"],
+            "running_threshold": values["running_threshold"],
         }
     elif ctype == "body_ang_vel_xy_l2":
         func, kwargs = gait_terms.body_angular_velocity_penalty, {"asset_cfg": body()}
@@ -890,10 +894,9 @@ def _gait_reward_term(
     elif ctype == "feet_air_time":
         func, kwargs = gait_terms.feet_air_time, {
             "sensor_name": FEET_CONTACT_SENSOR,
-            "threshold_min": values.get("threshold_min", 0.05),
-            "threshold_max": values.get("threshold_max", 0.5),
-            "command_name": twist(),
-            "command_threshold": values.get("command_threshold", 0.5),
+            "threshold_min": values["threshold_min"],
+            "threshold_max": values["threshold_max"],
+            **gated_by_command(),
         }
     elif ctype == "feet_clearance":
         func, kwargs = gait_terms.feet_clearance, {
@@ -903,7 +906,7 @@ def _gait_reward_term(
             **gated_by_command(),
         }
     elif ctype == "feet_swing_height":
-        func, kwargs = gait_terms.feet_swing_height_resettable, {
+        func, kwargs = gait_terms.feet_swing_height, {
             "sensor_name": FEET_CONTACT_SENSOR,
             "height_sensor_name": FOOT_HEIGHT_SENSOR,
             "target_height": values["target_height"],
@@ -1072,8 +1075,9 @@ def _foundation_sensors(params: dict[str, Any], catalog: Any) -> list[SensorCfg]
                 primary=match,
                 secondary=match,
                 fields=("found",),
-                # Not "none": MuJoCo compiles a found-only, unreduced sensor to the position
-                # stage, which mujoco_warp never evaluates (it reads 0 forever). With one slot,
+                # Not "none": MuJoCo 4.1 (ORBIT's) compiles a found-only, unreduced sensor to
+                # the position stage, which mujoco_warp never evaluates (it reads 0 forever).
+                # MuJoCo 3.10 (Replica's) does not, so Replica's "none" sensor works. With one slot,
                 # ``found`` is the match count under either reduction.
                 reduce="maxforce",
                 num_slots=1,

@@ -188,22 +188,22 @@ def test_feet_clearance() -> None:
     torch.testing.assert_close(got, ((heights - 0.02).abs() * speed).sum(dim=1) * ACTIVE)
 
 
-def test_feet_swing_height_peak_and_reset() -> None:
+def test_feet_swing_height_peak_carries_over_reset() -> None:
     env, _, _, contact = _env()
     heights = torch.full((N, F), 0.03)
     env.scene["foot_height"] = _Heights(heights)
-    term = gait_terms.feet_swing_height_resettable(_cfg(height_sensor_name="foot_height"), env)
+    term = gait_terms.feet_swing_height(_cfg(height_sensor_name="foot_height"), env)
     args = ("feet_contact", "foot_height", 0.02, "twist", 0.01)
 
     contact.found = torch.zeros(N, F, dtype=torch.long)
     assert term(env, *args).abs().sum() == 0
     heights.fill_(0.01)  # peak stays 0.03
     term(env, *args)
-    term.reset(torch.tensor([2]))
+    assert not hasattr(term, "reset")  # so the reward manager never clears the peak
     contact.found = torch.ones(N, F, dtype=torch.long)
     env.scene.first_contact[:] = True
-    # (0.03 / 0.02 - 1)^2 per foot; env 2 was reset so its peak is 0 -> 1 per foot.
-    torch.testing.assert_close(term(env, *args), torch.tensor([0.0, 0.5, 2.0, 0.0]))
+    # (0.03 / 0.02 - 1)^2 = 0.25 per foot, summed over two feet, times the command gate.
+    torch.testing.assert_close(term(env, *args), 0.5 * ACTIVE)
     assert term.peak_heights.abs().sum() == 0
 
 

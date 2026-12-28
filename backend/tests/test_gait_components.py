@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from orbit_backend.domain import TaskComponentRef
-from orbit_backend.tasks.gait_params import GAIT_PARAMS, check_gait_component
+from orbit_backend.tasks.gait_params import GAIT_DEFAULTS, GAIT_PARAMS, check_gait_component
 from orbit_backend.tasks.registry import BUILTIN_COMPONENTS
 from orbit_backend.tasks.validate import _validate_gait_component
 from orbit_backend.training.capabilities import _check_gait_item
@@ -50,3 +50,14 @@ def test_shared_cases(case) -> None:
     diagnostics: list = []
     _validate_gait_component(_Task(), ctype, params, target="rewards[0].x", diagnostics=diagnostics)
     assert (not diagnostics) == case["valid"]
+
+
+def test_registry_defaults_are_the_shared_defaults() -> None:
+    # engine-mjlab/tests/test_gait_params.py pins GAIT_DEFAULTS to the Replica env.yaml values.
+    for component_type in GAIT_PARAMS:
+        declared = {
+            key: spec.default
+            for key, spec in BUILTIN_COMPONENTS[component_type].params_schema.items()
+            if spec.default is not None
+        }
+        assert declared == GAIT_DEFAULTS.get(component_type, {}), component_type

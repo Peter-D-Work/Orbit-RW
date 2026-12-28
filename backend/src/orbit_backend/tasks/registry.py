@@ -11,6 +11,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from orbit_backend.tasks.gait_params import GAIT_DEFAULTS
+
 TaskSection = Literal[
     "commands",
     "observations",
@@ -485,8 +487,8 @@ def _build_registry() -> dict[str, BuiltinComponent]:
                 "std_standing": _p("json", required=True, description="Object of joint name regex to std (rad); each joint matches exactly one"),
                 "std_walking": _p("json", required=True, description="Object of joint name regex to std (rad); each joint matches exactly one"),
                 "std_running": _p("json", required=True, description="Object of joint name regex to std (rad); each joint matches exactly one"),
-                "walking_threshold": _p("float", default=0.5),
-                "running_threshold": _p("float", default=1.5),
+                "walking_threshold": _p("float", default=GAIT_DEFAULTS["posture_by_speed"]["walking_threshold"]),
+                "running_threshold": _p("float", default=GAIT_DEFAULTS["posture_by_speed"]["running_threshold"]),
             },
             ref_params={"joint_names": "joint"},
         ),
@@ -519,10 +521,10 @@ def _build_registry() -> dict[str, BuiltinComponent]:
             section="rewards",
             description="Number of feet whose air time is inside (threshold_min, threshold_max). Needs scene.sensors.feet_contact.",
             params_schema={
-                "threshold_min": _p("float", default=0.05, unit="s"),
-                "threshold_max": _p("float", default=0.5, unit="s"),
+                "threshold_min": _p("float", default=GAIT_DEFAULTS["feet_air_time"]["threshold_min"], unit="s"),
+                "threshold_max": _p("float", default=GAIT_DEFAULTS["feet_air_time"]["threshold_max"], unit="s"),
                 "command_name": _p("string", description="Velocity command (default: the first uniform_velocity command)"),
-                "command_threshold": _p("float", default=0.5, description="Active when |lin_xy| + |yaw rate| of the command exceeds this"),
+                "command_threshold": _p("float", default=GAIT_DEFAULTS["feet_air_time"]["command_threshold"], description="Active when |lin_xy| + |yaw rate| of the command exceeds this"),
             },
         ),
         BuiltinComponent(
@@ -532,7 +534,7 @@ def _build_registry() -> dict[str, BuiltinComponent]:
             params_schema={
                 "target_height": _p("float", required=True, unit="m"),
                 "command_name": _p("string", description="Velocity command (default: the first uniform_velocity command)"),
-                "command_threshold": _p("float", default=0.01, description="Active when |lin_xy| + |yaw rate| of the command exceeds this"),
+                "command_threshold": _p("float", default=GAIT_DEFAULTS["feet_clearance"]["command_threshold"], description="Active when |lin_xy| + |yaw rate| of the command exceeds this"),
             },
         ),
         BuiltinComponent(
@@ -542,7 +544,7 @@ def _build_registry() -> dict[str, BuiltinComponent]:
             params_schema={
                 "target_height": _p("float", required=True, unit="m"),
                 "command_name": _p("string", description="Velocity command (default: the first uniform_velocity command)"),
-                "command_threshold": _p("float", default=0.01, description="Active when |lin_xy| + |yaw rate| of the command exceeds this"),
+                "command_threshold": _p("float", default=GAIT_DEFAULTS["feet_swing_height"]["command_threshold"], description="Active when |lin_xy| + |yaw rate| of the command exceeds this"),
             },
         ),
         BuiltinComponent(
@@ -552,7 +554,7 @@ def _build_registry() -> dict[str, BuiltinComponent]:
             params_schema={
                 "foot_site_names": _p("string_list", required=True, description="One site per feet_contact geom, same order"),
                 "command_name": _p("string", description="Velocity command (default: the first uniform_velocity command)"),
-                "command_threshold": _p("float", default=0.01, description="Active when |lin_xy| + |yaw rate| of the command exceeds this"),
+                "command_threshold": _p("float", default=GAIT_DEFAULTS["feet_slip"]["command_threshold"], description="Active when |lin_xy| + |yaw rate| of the command exceeds this"),
             },
             ref_params={"foot_site_names": "site"},
         ),
@@ -580,11 +582,11 @@ def _build_registry() -> dict[str, BuiltinComponent]:
             params_schema={
                 "joint_names": _p("string_list", required=True, description="Joints in command element order"),
                 "command_name": _p("string", required=True, description="uniform_vector command of joint offsets from the default pose"),
-                "tau_s": _p("float", default=1.0, unit="s"),
+                "tau_s": _p("float", default=GAIT_DEFAULTS["command_joint_bias"]["tau_s"], unit="s"),
                 "gate_height_low": _p("float", unit="m"),
-                "gate_height_high": _p("float", default=0.11, unit="m"),
-                "gate_tilt_full_deg": _p("float", default=20.0, unit="deg"),
-                "gate_tilt_zero_deg": _p("float", default=45.0, unit="deg"),
+                "gate_height_high": _p("float", default=GAIT_DEFAULTS["command_joint_bias"]["gate_height_high"], unit="m"),
+                "gate_tilt_full_deg": _p("float", default=GAIT_DEFAULTS["command_joint_bias"]["gate_tilt_full_deg"], unit="deg"),
+                "gate_tilt_zero_deg": _p("float", default=GAIT_DEFAULTS["command_joint_bias"]["gate_tilt_zero_deg"], unit="deg"),
             },
             ref_params={"joint_names": "joint"},
         ),

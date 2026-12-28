@@ -33,6 +33,14 @@ _PARAMS = {
     "command_joint_pos_tracking": {**_HEAD, "std": 0.5},
     "command_joint_bias": {**_HEAD, "gate_height_low": 0.09},
 }
+_COMMANDS = [
+    {"name": "twist", "component_type": "uniform_velocity", "params": {}},
+    {
+        "name": "head",
+        "component_type": "uniform_vector",
+        "params": {"dimension": 2, "low": [-0.1, -0.1], "high": [0.1, 0.1]},
+    },
+]
 
 
 def test_gait_terms_smoke(tmp_path: Path) -> None:
@@ -43,14 +51,7 @@ def test_gait_terms_smoke(tmp_path: Path) -> None:
     assert set(_PARAMS) == set(GAIT_REWARD_PARAMS)
     task = _task()
     task["scene"].update(_FOUNDATIONS)
-    task["commands"] = [
-        {"name": "twist", "component_type": "uniform_velocity", "params": {}},
-        {
-            "name": "head",
-            "component_type": "uniform_vector",
-            "params": {"dimension": 2, "low": [-0.1, -0.1], "high": [0.1, 0.1]},
-        },
-    ]
+    task["commands"] = _COMMANDS
     task["observations"] = [{"name": "actions", "component_type": "last_action", "params": {}}]
     task["rewards"] = [{"name": k, "component_type": k, "params": v, "weight": 1.0} for k, v in _PARAMS.items()]
     task["terminations"] = [{"name": "nan_state", "component_type": "nan_state", "params": {}}]
@@ -78,3 +79,23 @@ def test_gait_terms_smoke(tmp_path: Path) -> None:
         assert not env.termination_manager.terminated.any()
     finally:
         env.close()
+
+
+def test_omitted_params_translate_to_the_replica_values(tmp_path: Path) -> None:
+    """The built terms carry the defaults, so an unset param behaves like the teacher run."""
+    from orbit_engine_mjlab.gait_params import GAIT_DEFAULTS
+    from orbit_engine_mjlab.translate import build_env_cfg
+
+    task = _task()
+    task["scene"].update(_FOUNDATIONS)
+    task["commands"] = _COMMANDS
+    task["observations"] = [{"name": "actions", "component_type": "last_action", "params": {}}]
+    task["curriculum"] = []
+    task["rewards"] = [
+        {"name": k, "component_type": k, "params": {x: y for x, y in _PARAMS[k].items() if x not in GAIT_DEFAULTS[k]},
+         "weight": 1.0}
+        for k in GAIT_DEFAULTS
+    ]
+    cfg = build_env_cfg(_smoke_spec(tmp_path, task, mjcf_xml=_MJCF, num_envs=4))
+    for name, term in cfg.rewards.items():
+        assert {key: term.params[key] for key in GAIT_DEFAULTS[name]} == GAIT_DEFAULTS[name], name
