@@ -499,7 +499,7 @@ export function TrainingStudioPage(props: Props) {
             {(algorithmProfiles.find(item => item.id === experiment.algorithm_profile_id)?.algorithm === "distillation") && (
               <section className="ws-panel">
                 <h2>{t("Distillation start")}</h2>
-                <p className="ws-muted">{t("Distillation uses teachers, expert rules, and optional student warm start. Resume is rejected.")}</p>
+                <p className="ws-muted">{t("Distillation uses teachers, expert rules, and optional student warm start. Resume keeps the same teachers and never re-applies the warm start.")}</p>
                 {teacherRows.map((row, index) => (
                   <div className="training-param-row" key={index}>
                     <label>
