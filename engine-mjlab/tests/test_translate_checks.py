@@ -34,6 +34,7 @@ from orbit_engine_mjlab.translate_checks import (
 )
 
 from orbit_engine_mjlab.gait_params import GAIT_PARAMS
+from orbit_engine_mjlab.pose_params import POSE_REWARD_PARAMS
 
 ALL_BUILTIN_COMPONENTS = frozenset(
     {
@@ -78,6 +79,7 @@ ALL_BUILTIN_COMPONENTS = frozenset(
         "action_scale_randomize",
         "reward_weight_curriculum",
         *GAIT_PARAMS,
+        *POSE_REWARD_PARAMS,
     }
 )
 
@@ -86,7 +88,7 @@ def _extract_translator_supported_components(translate_path: Path) -> set[str]:
     tree = ast.parse(translate_path.read_text(encoding="utf-8"))
     found: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name in {"build_env_cfg", "_gait_reward_term"}:
+        if isinstance(node, ast.FunctionDef) and node.name in {"build_env_cfg", "_gait_reward_term", "_pose_reward_term"}:
             for inner in ast.walk(node):
                 if (
                     isinstance(inner, ast.Compare)

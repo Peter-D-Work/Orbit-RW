@@ -12,6 +12,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from orbit_backend.tasks.gait_params import GAIT_DEFAULTS
+from orbit_backend.tasks.pose_params import POSE_DEFAULTS
 
 TaskSection = Literal[
     "commands",
@@ -498,6 +499,10 @@ def _build_registry() -> dict[str, BuiltinComponent]:
             description="Squared world-frame roll and pitch rate of a body. Penalty: use a negative weight.",
             params_schema={
                 "body_name": _p("string", description="Target body (defaults to role_binding.base_body)"),
+                "gate_height_low": _p("float", unit="m", description="Setting it gates the term on root height and tilt"),
+                "gate_height_high": _p("float", default=GAIT_DEFAULTS["body_ang_vel_xy_l2"]["gate_height_high"], unit="m"),
+                "gate_tilt_full_deg": _p("float", default=GAIT_DEFAULTS["body_ang_vel_xy_l2"]["gate_tilt_full_deg"], unit="deg"),
+                "gate_tilt_zero_deg": _p("float", default=GAIT_DEFAULTS["body_ang_vel_xy_l2"]["gate_tilt_zero_deg"], unit="deg"),
             },
             ref_params={"body_name": "body"},
         ),
@@ -589,6 +594,113 @@ def _build_registry() -> dict[str, BuiltinComponent]:
                 "gate_tilt_zero_deg": _p("float", default=GAIT_DEFAULTS["command_joint_bias"]["gate_tilt_zero_deg"], unit="deg"),
             },
             ref_params={"joint_names": "joint"},
+        ),
+        BuiltinComponent(
+            component_type="joint_target_gaussian",
+            section="rewards",
+            description="Mean over joints of exp(-((q - target) / std)^2).",
+            params_schema={
+                "joint_names": _p("string_list", required=True),
+                "std": _p("float", default=POSE_DEFAULTS["joint_target_gaussian"]["std"], unit="rad"),
+                "target_overrides": _p("json", description="Object of joint name to target angle (rad); other joints target the default pose"),
+            },
+            ref_params={"joint_names": "joint"},
+        ),
+        BuiltinComponent(
+            component_type="joint_target_l1",
+            section="rewards",
+            description="Mean over joints of |q - target|. Penalty: use a negative weight.",
+            params_schema={
+                "joint_names": _p("string_list", required=True),
+                "target_overrides": _p("json", description="Object of joint name to target angle (rad); other joints target the default pose"),
+            },
+            ref_params={"joint_names": "joint"},
+        ),
+        BuiltinComponent(
+            component_type="base_height_gaussian",
+            section="rewards",
+            description="exp(-((height - target_height) / std)^2) of a body above the env origin.",
+            params_schema={
+                "body_name": _p("string", description="Target body (defaults to role_binding.base_body)"),
+                "target_height": _p("float", required=True, unit="m"),
+                "std": _p("float", required=True, unit="m"),
+            },
+            ref_params={"body_name": "body"},
+        ),
+        BuiltinComponent(
+            component_type="base_height_l1",
+            section="rewards",
+            description="|height - target_height| of a body above the env origin. Penalty: use a negative weight.",
+            params_schema={
+                "body_name": _p("string", description="Target body (defaults to role_binding.base_body)"),
+                "target_height": _p("float", required=True, unit="m"),
+            },
+            ref_params={"body_name": "body"},
+        ),
+        BuiltinComponent(
+            component_type="base_vertical_accel_l1",
+            section="rewards",
+            description="|change of body world-z velocity / control dt|. Penalty: use a negative weight.",
+            params_schema={
+                "body_name": _p("string", description="Target body (defaults to role_binding.base_body)"),
+            },
+            ref_params={"body_name": "body"},
+        ),
+        BuiltinComponent(
+            component_type="upright_cos",
+            section="rewards",
+            description="cos(tilt) of a body.",
+            params_schema={
+                "body_name": _p("string", description="Target body (defaults to role_binding.base_body)"),
+            },
+            ref_params={"body_name": "body"},
+        ),
+        BuiltinComponent(
+            component_type="upright_cos_gaussian",
+            section="rewards",
+            description="exp(-(1 - cos(tilt)) / std^2) of a body, optionally faded in between two heights.",
+            params_schema={
+                "body_name": _p("string", description="Target body (defaults to role_binding.base_body)"),
+                "std": _p("float", default=POSE_DEFAULTS["upright_cos_gaussian"]["std"]),
+                "gate_height_low": _p("float", unit="m"),
+                "gate_height_high": _p("float", unit="m"),
+            },
+            ref_params={"body_name": "body"},
+        ),
+        BuiltinComponent(
+            component_type="standing_composite",
+            section="rewards",
+            description="Product of height, upright and joint pose Gaussians.",
+            params_schema={
+                "body_name": _p("string", description="Target body (defaults to role_binding.base_body)"),
+                "target_height": _p("float", required=True, unit="m"),
+                "height_std": _p("float", required=True, unit="m"),
+                "upright_std": _p("float", default=POSE_DEFAULTS["standing_composite"]["upright_std"]),
+                "pose_std": _p("float", default=POSE_DEFAULTS["standing_composite"]["pose_std"], unit="rad"),
+                "joint_names": _p("string_list", required=True),
+                "target_overrides": _p("json", description="Object of joint name to target angle (rad); other joints target the default pose"),
+            },
+            ref_params={"body_name": "body", "joint_names": "joint"},
+        ),
+        BuiltinComponent(
+            component_type="body_pose_command_tracking",
+            section="rewards",
+            description="Weighted mean of height, roll and pitch Gaussians against a (dx, dy, dz, roll, pitch, yaw) command.",
+            params_schema={
+                "body_name": _p("string", description="Target body (defaults to role_binding.base_body)"),
+                "command_name": _p("string", required=True, description="uniform_vector command of dimension 6"),
+                "nominal_height": _p("float", required=True, unit="m"),
+                "z_std": _p("float", required=True, unit="m"),
+                "angle_std": _p("float", default=POSE_DEFAULTS["body_pose_command_tracking"]["angle_std"], unit="rad"),
+                "axis_weights": _p("float_list", default=POSE_DEFAULTS["body_pose_command_tracking"]["axis_weights"], description="z, roll, pitch"),
+            },
+            ref_params={"body_name": "body"},
+        ),
+        BuiltinComponent(
+            component_type="joint_torque_rate_l2",
+            section="rewards",
+            description="Sum over actuators of the squared actuator force change per control step. Penalty: use a negative weight.",
+            params_schema={},
         ),
         BuiltinComponent(
             component_type="nan_state",

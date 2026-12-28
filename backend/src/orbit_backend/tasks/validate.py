@@ -34,6 +34,7 @@ from orbit_backend.tasks.scene import (
     check_scene_collision_geoms,
 )
 from orbit_backend.tasks.gait_params import GAIT_PARAMS, check_gait_component
+from orbit_backend.tasks.pose_params import POSE_REWARD_PARAMS, check_pose_component
 from orbit_backend.tasks.recovery_params import (
     RECOVERY_COMPONENT_TYPES,
     check_recovery_component,
@@ -219,7 +220,7 @@ def validate_task_against_model(
                     diagnostics=diagnostics,
                 )
 
-            if resolved.component_type in GAIT_PARAMS:
+            if resolved.component_type in GAIT_PARAMS or resolved.component_type in POSE_REWARD_PARAMS:
                 _validate_gait_component(
                     task,
                     resolved.component_type,
@@ -945,9 +946,10 @@ def _validate_gait_component(
     target: str,
     diagnostics: list[ValidationItem],
 ) -> None:
-    """ORW-81 gait rules (tasks/gait_params.py); entity names are checked through ref_params."""
+    """ORW-81/82 rules (tasks/gait_params.py, pose_params.py); entity names are checked through ref_params."""
     scene = task.scene if isinstance(task.scene, dict) else task.scene.model_dump()
-    problem = check_gait_component(
+    check = check_pose_component if component_type in POSE_REWARD_PARAMS else check_gait_component
+    problem = check(
         component_type,
         params,
         sensors=scene.get("sensors"),

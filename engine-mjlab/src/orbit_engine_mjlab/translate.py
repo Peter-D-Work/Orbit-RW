@@ -70,11 +70,16 @@ from mjlab.utils.mujoco import detect_command_field
 from mjlab.utils.spec_config import CollisionCfg
 from mjlab.viewer import ViewerConfig
 
-from orbit_engine_mjlab import gait_terms
+from orbit_engine_mjlab import gait_terms, pose_terms
 from orbit_engine_mjlab.gait_params import (
     GAIT_DEFAULTS,
     GAIT_REWARD_PARAMS,
     check_gait_component,
+)
+from orbit_engine_mjlab.pose_params import (
+    POSE_DEFAULTS,
+    POSE_REWARD_PARAMS,
+    check_pose_component,
 )
 from orbit_engine_mjlab.mdp_terms import (
     event_param_curriculum,
@@ -807,7 +812,8 @@ def _check_gait_params(
     scene: dict[str, Any],
     command_items: list[dict[str, Any]],
 ) -> None:
-    problem = check_gait_component(ctype, params, sensors=scene.get("sensors"), commands=command_items)
+    check = check_pose_component if ctype in POSE_REWARD_PARAMS else check_gait_component
+    problem = check(ctype, params, sensors=scene.get("sensors"), commands=command_items)
     if problem is None:
         return
     target, message = problem
@@ -884,7 +890,12 @@ def _gait_reward_term(
             "running_threshold": values["running_threshold"],
         }
     elif ctype == "body_ang_vel_xy_l2":
-        func, kwargs = gait_terms.body_angular_velocity_penalty, {"asset_cfg": body()}
+        if "gate_height_low" in values:
+            func = pose_terms.body_ang_vel_xy_l2_gated
+            kwargs = {key: value for key, value in values.items() if key.startswith("gate_")}
+            kwargs["asset_cfg"] = body()
+        else:
+            func, kwargs = gait_terms.body_angular_velocity_penalty, {"asset_cfg": body()}
     elif ctype == "angular_momentum_l2":
         func, kwargs = gait_terms.angular_momentum_penalty, {"sensor_name": ANGULAR_MOMENTUM_SENSOR}
     elif ctype == "joint_pos_limits":
@@ -932,6 +943,80 @@ def _gait_reward_term(
         kwargs = {key: value for key, value in values.items() if key != "joint_names"}
         kwargs["joint_order"] = tuple(values["joint_names"])
         kwargs["asset_cfg"] = joints(values["joint_names"])
+    return RewardTermCfg(func=func, weight=weight, params=kwargs)
+
+
+def _pose_reward_term(
+    ctype: str,
+    params: dict[str, Any],
+    *,
+    weight: float,
+    catalog: Any,
+    base_body: str,
+) -> RewardTermCfg:
+    """Build one ORW-82 reward from params already accepted by ``_check_gait_params``."""
+    values = {
+        **POSE_DEFAULTS.get(ctype, {}),
+        **{key: value for key, value in params.items() if value is not None},
+    }
+
+    def body() -> SceneEntityCfg:
+        target = resolve_target_body(
+            values, base_body=base_body, bodies=catalog.bodies, component_type=ctype
+        )
+        return _robot_asset_cfg(body_name=target)
+
+    def joints() -> dict[str, Any]:
+        names = values["joint_names"]
+        _validate_names_present(names, allowed=catalog.joints, kind="joint")
+        overrides = values.get("target_overrides") or {}
+        return {
+            "asset_cfg": _robot_asset_cfg(
+                joint_names=[_body_name_pattern(n) for n in names], preserve_order=True
+            ),
+            "target_overrides": tuple(
+                (names.index(name), float(angle)) for name, angle in overrides.items()
+            ),
+        }
+
+    def pick(*keys: str) -> dict[str, Any]:
+        return {key: values[key] for key in keys}
+
+    func: Any
+    kwargs: dict[str, Any]
+    if ctype == "joint_target_gaussian":
+        func, kwargs = pose_terms.joint_target_gaussian, {**pick("std"), **joints()}
+    elif ctype == "joint_target_l1":
+        func, kwargs = pose_terms.joint_target_l1, joints()
+    elif ctype == "base_height_gaussian":
+        func = pose_terms.base_height_gaussian
+        kwargs = {**pick("target_height", "std"), "asset_cfg": body()}
+    elif ctype == "base_height_l1":
+        func, kwargs = pose_terms.base_height_l1, {**pick("target_height"), "asset_cfg": body()}
+    elif ctype == "base_vertical_accel_l1":
+        func, kwargs = pose_terms.base_vertical_accel_l1, {"asset_cfg": body()}
+    elif ctype == "upright_cos":
+        func, kwargs = pose_terms.upright_cos, {"asset_cfg": body()}
+    elif ctype == "upright_cos_gaussian":
+        gate = pick("gate_height_low", "gate_height_high") if "gate_height_low" in values else {}
+        func, kwargs = pose_terms.upright_cos_gaussian, {**pick("std"), **gate, "asset_cfg": body()}
+    elif ctype == "standing_composite":
+        func = pose_terms.standing_composite
+        kwargs = {
+            **pick("target_height", "height_std", "upright_std", "pose_std"),
+            **joints(),
+            "body_cfg": body(),
+        }
+    elif ctype == "body_pose_command_tracking":
+        func = pose_terms.body_pose_command_tracking
+        kwargs = {
+            **pick("command_name", "nominal_height", "z_std", "angle_std"),
+            "axis_weights": tuple(values["axis_weights"]),
+            "asset_cfg": body(),
+        }
+    else:
+        assert ctype == "joint_torque_rate_l2", ctype
+        func, kwargs = pose_terms.joint_torque_rate_l2, {}
     return RewardTermCfg(func=func, weight=weight, params=kwargs)
 
 
@@ -1939,6 +2024,11 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                 command_items=command_items,
                 catalog=catalog,
                 base_body=base_body,
+            )
+        elif ctype in POSE_REWARD_PARAMS:
+            _check_gait_params(ctype, params, name=name, scene=scene, command_items=command_items)
+            rewards[name] = _pose_reward_term(
+                ctype, params, weight=weight, catalog=catalog, base_body=base_body
             )
         else:
             raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported reward: {ctype}", ctype)
