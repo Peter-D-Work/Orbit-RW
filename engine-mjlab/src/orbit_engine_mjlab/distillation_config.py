@@ -5,6 +5,7 @@ Must never import torch, mjlab, warp, or rsl_rl.
 
 from __future__ import annotations
 
+import copy
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -655,6 +656,35 @@ def split_vector_fields(
             "observation_contracts.fields",
         )
     return result
+
+
+def inference_algorithm_profile(
+    algorithm_payload: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Strip distillation training-only keys for evaluation and export specs.
+
+    Mirrors student_ppo_algorithm without requiring distillation loss
+    coefficients, so an evaluation/export spec can never fail on a
+    training-only warm_start flag. Training specs still go through
+    validate_distillation_config/load_smoke_spec unchanged.
+    """
+    if not isinstance(algorithm_payload, dict):
+        return algorithm_payload
+    if algorithm_payload.get("algorithm") != DISTILLATION_ALGORITHM_KIND:
+        return algorithm_payload
+    raw_hparams = algorithm_payload.get("hyperparameters")
+    hparams = raw_hparams if isinstance(raw_hparams, dict) else {}
+    training_only = set(DISTILLATION_HYPERPARAMETER_KEYS) - set(PPO_NETWORK_KEYS)
+    cleaned = {
+        key: copy.deepcopy(value)
+        for key, value in hparams.items()
+        if key not in training_only
+    }
+    return {
+        "id": algorithm_payload.get("id") or "distillation_default",
+        "algorithm": "rsl_rl_ppo",
+        "hyperparameters": cleaned,
+    }
 
 
 def student_ppo_algorithm(algorithm_payload: dict[str, Any] | None) -> dict[str, Any]:
