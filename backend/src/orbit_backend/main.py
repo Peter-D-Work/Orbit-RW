@@ -48,6 +48,7 @@ from orbit_backend.policy.errors import PolicyError
 from orbit_backend.policy.routes import policy_error_handler
 from orbit_backend.policy.routes import router as policy_router
 from orbit_backend.training.errors import TrainingError
+from orbit_backend.training.gpu_lock import GpuLock
 from orbit_backend.training.orchestrator import TrainingOrchestrator
 from orbit_backend.teachers.errors import TeacherError
 from orbit_backend.teachers.routes import router as teachers_router
@@ -65,6 +66,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     orchestrator = TrainingOrchestrator(
         session_factory=session_factory,
         artifact_store=artifact_store,
+        gpu_lock=GpuLock(settings.workspace / "locks" / "gpu.lock"),
     )
     evaluation_orchestrator = EvaluationOrchestrator(
         session_factory=session_factory,

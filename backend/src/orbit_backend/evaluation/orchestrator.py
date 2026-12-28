@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import secrets
 import threading
@@ -29,6 +30,8 @@ from orbit_backend.training.process import ManagedProcess
 
 JobKind = Literal["evaluation", "export"]
 
+
+logger = logging.getLogger(__name__)
 
 @dataclass
 class LiveJob:
@@ -125,40 +128,74 @@ class EvaluationOrchestrator:
                 if not acquired:
                     raise RuntimeError("GPU locked by another job")
 
-            log_path = output_dir / f"{kind}.log"
-            proc = ManagedProcess(
-                argv=argv,
-                cwd=None,
-                env=env,
-                stdout_path=log_path,
-                stderr_path=log_path,
-            )
+            stop_flag = threading.Event()
+            proc: ManagedProcess | None = None
             try:
+                log_path = output_dir / f"{kind}.log"
+                proc = ManagedProcess(
+                    argv=argv,
+                    cwd=None,
+                    env=env,
+                    stdout_path=log_path,
+                    stderr_path=log_path,
+                    pass_fds=self._gpu_lock.pass_fds(job_id) if acquired else (),
+                )
                 pid = proc.start()
-            except Exception:
-                if acquired and self._gpu_lock is not None:
-                    self._gpu_lock.release(job_id)
+                job = LiveJob(
+                    job_id=job_id, kind=kind, status="running", pid=pid,
+                    live_path=output_dir / "live.json" if kind == "evaluation" else None,
+                )
+                self._processes[job_id] = proc
+                self._jobs[job_id] = job
+                self._stop_flags[job_id] = stop_flag
+                watcher = threading.Thread(
+                    target=self._watch_job,
+                    args=(job_id, kind, output_dir, stop_flag, use_gpu, meta),
+                    name=f"orbit-{kind}-{job_id}",
+                    daemon=True,
+                )
+                self._watchers[job_id] = watcher
+                watcher.start()
+                return self.get_job(job_id)  # type: ignore[return-value]
+            except BaseException:
+                stop_flag.set()
+                try:
+                    if proc is not None:
+                        proc.kill()
+                finally:
+                    self._jobs.pop(job_id, None)
+                    self._cleanup(job_id, use_gpu=use_gpu)
                 raise
 
-            job = LiveJob(
-                job_id=job_id, kind=kind, status="running", pid=pid,
-                live_path=output_dir / "live.json" if kind == "evaluation" else None,
-            )
-            self._processes[job_id] = proc
-            self._jobs[job_id] = job
-            stop_flag = threading.Event()
-            self._stop_flags[job_id] = stop_flag
-            watcher = threading.Thread(
-                target=self._watch_job,
-                args=(job_id, kind, output_dir, stop_flag, use_gpu, meta),
-                name=f"orbit-{kind}-{job_id}",
-                daemon=True,
-            )
-            self._watchers[job_id] = watcher
-            watcher.start()
-            return self.get_job(job_id)  # type: ignore[return-value]
-
     def _watch_job(
+        self,
+        job_id: str,
+        kind: JobKind,
+        output_dir: Path,
+        stop_flag: threading.Event,
+        use_gpu: bool,
+        meta: dict[str, Any],
+    ) -> None:
+        try:
+            self._watch_job_loop(job_id, kind, output_dir, stop_flag, use_gpu, meta)
+        except Exception as exc:
+            logger.exception("watcher failed for job %s", job_id)
+            job = self._jobs.get(job_id)
+            if job is not None:
+                job.status = "failed"
+                job.last_error = f"watcher failed: {exc}"
+        finally:
+            # A set flag means whoever set it owns the cleanup.
+            with self._lock:
+                if not stop_flag.is_set():
+                    proc = self._processes.get(job_id)
+                    try:
+                        if proc is not None and proc.poll() is None:
+                            proc.stop()
+                    finally:
+                        self._cleanup(job_id, use_gpu=use_gpu)
+
+    def _watch_job_loop(
         self,
         job_id: str,
         kind: JobKind,

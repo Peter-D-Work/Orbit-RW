@@ -68,6 +68,18 @@ class ManagedProcess:
         )
         return self._proc.pid
 
+    def kill(self) -> None:
+        """SIGKILL the whole group and reap the child (failed-start cleanup)."""
+        if self._proc is None:
+            return
+        try:
+            # ``start_new_session`` makes the child's PID its process group id.
+            os.killpg(self._proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        self._proc.wait(timeout=5.0)
+        self._close_handles()
+
     def poll(self) -> int | None:
         if self._proc is None:
             return None

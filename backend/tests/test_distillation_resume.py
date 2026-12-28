@@ -17,13 +17,16 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from orbit_backend.db.engine import session_scope
 from orbit_backend.db.repository import Repository
 from orbit_backend.domain import Checkpoint, ExperimentRun
 from orbit_backend.main import create_app
-from orbit_backend.training.ownership import ENGINE_LOCK, acquire
+from orbit_backend.training.errors import InvalidRunTransition
+from orbit_backend.training.gpu_lock import GpuLock
+from orbit_backend.training.ownership import ENGINE_LOCK, SUPERVISOR_LOCK, acquire, is_held
 from orbit_backend.training.service import ExperimentService
 from conftest import BASE_URL
 from test_distillation import (
@@ -272,11 +275,8 @@ def test_orphaned_engine_is_reconciled_only_after_it_exits(client, monkeypatch) 
     _publish(output_dir, 1)
     with session_scope(client.app.state.session_factory) as session:
         Repository(session, ExperimentRun).update(run["id"], status="running")
-    fd = acquire(output_dir / ENGINE_LOCK)
-    engine = subprocess.Popen(["sleep", "60"], pass_fds=(fd,), start_new_session=True)
-    os.write(fd, str(engine.pid).encode())
-    os.close(fd)
     orchestrator = client.app.state.training_orchestrator
+    engine = _orphan_engine(client, run["id"], output_dir)
     try:
         assert orchestrator.mark_interrupted_on_startup() == 0
         current = client.get(f"/api/v1/runs/{run['id']}").json()
@@ -351,3 +351,181 @@ def test_resume_accepts_the_same_teachers_listed_in_another_order(client, monkey
     )
     assert child["status"] != "failed", child["spec_snapshot"].get("error")
     assert started
+
+
+def _orphan_engine(client, run_id: str, output_dir: Path) -> subprocess.Popen:
+    """A live process holding what a real engine inherits from a backend that died."""
+    workspace = client.app.state.settings.workspace
+    gpu = GpuLock(workspace / "locks" / "gpu.lock")
+    assert gpu.try_acquire(run_id, kind="train")
+    fd = acquire(output_dir / ENGINE_LOCK)
+    engine = subprocess.Popen(["sleep", "60"], pass_fds=(fd, *gpu.pass_fds(run_id)), start_new_session=True)
+    os.pwrite(fd, str(engine.pid).encode(), 0)
+    os.close(fd)
+    gpu.release(run_id)
+    return engine
+
+
+def _body(ids) -> dict[str, Any]:  # type: ignore[no-untyped-def]
+    return {"kind": "smoke", "created_by": "gui", "teachers": ids["teachers"], "expert_rule_config": _rules()}
+
+
+def _idle_engine(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    monkeypatch.setattr(
+        ExperimentService,
+        "_build_engine_argv",
+        lambda self, *, spec_path, output_dir: [sys.executable, "-c", "import time; time.sleep(60)"],
+    )
+
+
+def _latest_run(client) -> ExperimentRun:  # type: ignore[no-untyped-def]
+    with session_scope(client.app.state.session_factory) as session:
+        return max(Repository(session, ExperimentRun).find(limit=100), key=lambda row: row.created_at)
+
+
+def test_two_running_backends_share_one_gpu_lock(client, settings, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    ids = _seed_distillation(client)
+    _idle_engine(monkeypatch)
+    url = f"/api/v1/experiments/{ids['experiment_id']}/runs"
+    with TestClient(create_app(settings), base_url=BASE_URL) as other:
+        first = client.post(url, json=_body(ids)).json()
+        try:
+            refused = other.post(url, json=_body(ids))
+            assert refused.status_code == 409, refused.text
+            assert refused.json()["error"]["code"] == "GPU_LOCKED"
+            assert first["id"] in refused.json()["error"]["message"]
+            # Evaluation uses the same lock object, so it is refused across processes too.
+            assert not other.app.state.evaluation_orchestrator._gpu_lock.try_acquire("evl", kind="evaluation")
+        finally:
+            client.post(f"/api/v1/runs/{first['id']}/stop")
+        assert other.app.state.training_orchestrator.gpu_lock.try_acquire("evl", kind="evaluation")
+        other.app.state.training_orchestrator.gpu_lock.release("evl")
+
+
+@pytest.mark.parametrize("paused", [False, True])
+def test_stop_ends_an_orphaned_engine(client, monkeypatch, paused: bool) -> None:  # type: ignore[no-untyped-def]
+    ids = _seed_distillation(client)
+    run = _parent(client, ids, monkeypatch)
+    output_dir = Path(run["spec_snapshot"]["output_dir"])
+    _publish(output_dir, 1)
+    with session_scope(client.app.state.session_factory) as session:
+        Repository(session, ExperimentRun).update(run["id"], status="paused" if paused else "running")
+    engine = _orphan_engine(client, run["id"], output_dir)
+    orchestrator = client.app.state.training_orchestrator
+    try:
+        if paused:
+            os.killpg(engine.pid, signal.SIGSTOP)
+        orchestrator.mark_interrupted_on_startup()
+        response = client.post(f"/api/v1/runs/{run['id']}/stop")
+        assert response.status_code == 200, response.text
+        assert engine.wait(timeout=5) != 0
+    finally:
+        if engine.poll() is None:
+            os.killpg(engine.pid, signal.SIGKILL)
+            engine.wait()
+    assert _status(client, run["id"]) == "stopped"
+    assert [row.iteration for row in _checkpoints(client, run["id"])] == [1]
+    assert orchestrator.gpu_lock.holder is None
+
+
+def test_stop_never_signals_a_group_that_does_not_hold_the_engine_lock(client, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    ids = _seed_distillation(client)
+    run = _parent(client, ids, monkeypatch)
+    output_dir = Path(run["spec_snapshot"]["output_dir"])
+    engine = _orphan_engine(client, run["id"], output_dir)
+    bystander = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    try:
+        (output_dir / ENGINE_LOCK).write_text(str(bystander.pid), encoding="utf-8")
+        response = client.post(f"/api/v1/runs/{run['id']}/stop")
+        assert response.status_code == 409, response.text
+        assert "does not own" in response.json()["error"]["message"]
+        assert bystander.poll() is None and engine.poll() is None
+    finally:
+        for process in (engine, bystander):
+            process.kill()
+            process.wait()
+
+
+def test_failure_after_launch_kills_the_engine_before_unlocking(client, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    ids = _seed_distillation(client)
+    _idle_engine(monkeypatch)
+    orchestrator = client.app.state.training_orchestrator
+    real_set = orchestrator._set_db_status
+    launched = []
+
+    def failing(run_id, status, **kwargs):  # type: ignore[no-untyped-def]
+        if status == "running":
+            launched.append(orchestrator._processes[run_id])
+            raise OSError(28, "No space left on device")
+        real_set(run_id, status, **kwargs)
+
+    monkeypatch.setattr(orchestrator, "_set_db_status", failing)
+    with pytest.raises(OSError):
+        client.post(f"/api/v1/experiments/{ids['experiment_id']}/runs", json=_body(ids))
+    assert launched[0].returncode == -signal.SIGKILL
+    assert orchestrator.gpu_lock.holder is None
+    assert orchestrator._processes == {} and orchestrator._supervisor_locks == {}
+    assert _latest_run(client).status == "failed"
+
+
+@pytest.mark.parametrize("name", [ENGINE_LOCK, SUPERVISOR_LOCK])
+def test_unusable_run_lock_file_releases_the_gpu_and_does_not_abort_startup(client, monkeypatch, tmp_path: Path, name: str) -> None:  # type: ignore[no-untyped-def]
+    ids = _seed_distillation(client)
+    run = _parent(client, ids, monkeypatch)
+    output_dir = Path(run["spec_snapshot"]["output_dir"])
+    monkeypatch.undo()  # ``_parent`` stubbed start_process
+    orchestrator = client.app.state.training_orchestrator
+    for obstacle in ("directory", "symlink"):
+        target = tmp_path / obstacle
+        target.mkdir()
+        if obstacle == "directory":
+            (target / name).mkdir()
+        else:
+            (target / name).symlink_to(tmp_path / "elsewhere")
+        with pytest.raises(InvalidRunTransition):
+            orchestrator.start_process(run_id=obstacle, kind="smoke", argv=["true"], output_dir=target)
+        assert orchestrator.gpu_lock.holder is None
+        assert not is_held(target / SUPERVISOR_LOCK)
+    (output_dir / name).symlink_to(tmp_path / "elsewhere")
+    with session_scope(client.app.state.session_factory) as session:
+        Repository(session, ExperimentRun).update(run["id"], status="running")
+    assert orchestrator.mark_interrupted_on_startup() == 1
+
+
+@pytest.mark.parametrize("broken", ["_enrich_distillation_lineage", "_scan_checkpoints", "metrics"])
+def test_watcher_errors_never_leave_the_gpu_locked(client, monkeypatch, broken: str) -> None:  # type: ignore[no-untyped-def]
+    ids = _seed_distillation(client)
+    monkeypatch.setattr(
+        ExperimentService,
+        "_build_engine_argv",
+        lambda self, *, spec_path, output_dir: [sys.executable, "-c", "pass"],
+    )
+    orchestrator = client.app.state.training_orchestrator
+
+    def boom(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise OSError("boom")
+
+    if broken == "metrics":
+        monkeypatch.setattr("orbit_backend.training.orchestrator._read_metrics_tail", boom)
+    else:
+        monkeypatch.setattr(orchestrator, broken, boom)
+    run = client.post(f"/api/v1/experiments/{ids['experiment_id']}/runs", json=_body(ids)).json()
+    _wait(lambda: orchestrator.gpu_lock.holder is None and not orchestrator._processes)
+    assert orchestrator._supervisor_locks == {}
+    # Failing bookkeeping does not turn a finished run into a failed one.
+    assert _status(client, run["id"]) == ("failed" if broken == "metrics" else "completed")
+
+
+def test_stop_cleans_up_when_bookkeeping_fails(client, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    ids = _seed_distillation(client)
+    _idle_engine(monkeypatch)
+    orchestrator = client.app.state.training_orchestrator
+    run = client.post(f"/api/v1/experiments/{ids['experiment_id']}/runs", json=_body(ids)).json()
+
+    def boom(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise OSError("boom")
+
+    monkeypatch.setattr(orchestrator, "_scan_checkpoints", boom)
+    response = client.post(f"/api/v1/runs/{run['id']}/stop")
+    assert response.status_code == 200, response.text
+    assert orchestrator.gpu_lock.holder is None and orchestrator._processes == {}

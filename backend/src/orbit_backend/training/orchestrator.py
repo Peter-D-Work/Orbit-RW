@@ -31,6 +31,7 @@ from orbit_backend.training.ownership import (
     acquire,
     engine_alive_message,
     is_held,
+    stop_engine,
 )
 from orbit_backend.training.process import ManagedProcess
 from orbit_backend.training.resources import sample_resources
@@ -78,7 +79,7 @@ class TrainingOrchestrator:
     ) -> None:
         self._session_factory = session_factory
         self._artifact_store = artifact_store
-        self._gpu_lock = gpu_lock or GpuLock()
+        self._gpu_lock = gpu_lock or GpuLock(artifact_store.root / "locks" / "gpu.lock")
         self._resource_interval_s = resource_interval_s
         self._stop_term_timeout_s = stop_term_timeout_s
         self._lock = threading.RLock()
@@ -97,35 +98,37 @@ class TrainingOrchestrator:
     def mark_interrupted_on_startup(self) -> int:
         """Mark unfinished runs interrupted. Never kill by historical PID.
 
-        A run whose engine or supervising backend is still alive is left alone,
-        holds the GPU lock, and is reconciled once both are gone.
+        A run whose engine or supervising backend is still alive is left alone
+        and reconciled once both are gone. A live engine keeps the GPU locked
+        through its inherited descriptor.
         """
         with session_scope(self._session_factory) as session:
             runs = [
                 run for run in Repository(session, ExperimentRun).find(limit=10_000)
                 if run.status in INTERRUPTIBLE_STATUSES
             ]
-        self._gpu_lock.force_clear()
         count = 0
         for run in runs:
-            root = self._own_output_dir(run)
-            if not self._is_owned(root):
-                self._interrupt(run.id, "interrupted")
-                count += 1
-                continue
-            with self._lock:
-                self._foreign[run.id] = root
-            self._gpu_lock.try_acquire(run.id, kind=run.kind)
-            message = f"run {run.id} was left {run.status}: " + (
-                engine_alive_message(root) or "another backend is still supervising it."
-            )
-            logger.warning(message)
-            if not is_held(root / SUPERVISOR_LOCK):
-                self._set_db_status(run.id, run.status, extra={"orphan": message})
-            threading.Thread(
-                target=self._watch_foreign, args=(run.id, run.kind, root),
-                name=f"orbit-orphan-{run.id}", daemon=True,
-            ).start()
+            try:
+                root = self._own_output_dir(run)
+                if not self._is_owned(root):
+                    self._interrupt(run.id, "interrupted")
+                    count += 1
+                    continue
+                with self._lock:
+                    self._foreign[run.id] = root
+                message = f"run {run.id} was left {run.status}: " + (
+                    engine_alive_message(root) or "another backend is still supervising it."
+                )
+                logger.warning(message)
+                if not is_held(root / SUPERVISOR_LOCK):
+                    self._set_db_status(run.id, run.status, extra={"orphan": message})
+                threading.Thread(
+                    target=self._watch_foreign, args=(run.id, root),
+                    name=f"orbit-orphan-{run.id}", daemon=True,
+                ).start()
+            except Exception:
+                logger.exception("could not reconcile run %s", run.id)
         return count
 
     def _own_output_dir(self, run: ExperimentRun) -> Path:
@@ -139,10 +142,9 @@ class TrainingOrchestrator:
     def _is_owned(root: Path) -> bool:
         return is_held(root / SUPERVISOR_LOCK) or is_held(root / ENGINE_LOCK)
 
-    def _watch_foreign(self, run_id: str, kind: str, root: Path) -> None:
+    def _watch_foreign(self, run_id: str, root: Path) -> None:
         try:
             while self._is_owned(root):
-                self._gpu_lock.try_acquire(run_id, kind=kind)
                 time.sleep(0.2)
             result = _read_result_json(root / "result.json")
             done = bool(result) and result.get("status") == "completed"
@@ -152,7 +154,28 @@ class TrainingOrchestrator:
         finally:
             with self._lock:
                 self._foreign.pop(run_id, None)
-            self._gpu_lock.release(run_id)
+
+    def _stop_orphan(self, run_id: str) -> LiveRunState:
+        """Stop a live engine that no backend supervises any more."""
+        with session_scope(self._session_factory) as session:
+            run = Repository(session, ExperimentRun).get(run_id)
+        root = self._own_output_dir(run) if run is not None else None
+        if root is None or not is_held(root / ENGINE_LOCK):
+            if root is not None and is_held(root / SUPERVISOR_LOCK):
+                raise InvalidRunTransition(f"another backend supervises run {run_id}; stop it there")
+            raise RunNotFound(f"no active process for run {run_id}")
+        # Holding the supervisor lock keeps watchers and other stop requests out.
+        supervisor_fd = acquire(root / SUPERVISOR_LOCK)
+        if supervisor_fd is None:
+            raise InvalidRunTransition(f"another backend supervises run {run_id}; stop it there")
+        try:
+            reason = stop_engine(root, term_timeout_s=self._stop_term_timeout_s)
+            if reason is not None:
+                raise InvalidRunTransition(f"cannot stop run {run_id}: {reason}")
+            self._interrupt(run_id, "stopped")
+        finally:
+            os.close(supervisor_fd)
+        return LiveRunState(run_id=run_id, status="stopped")
 
     def _interrupt(self, run_id: str, status: str) -> None:
         """Close out a dead unfinished run and register what it saved."""
@@ -227,63 +250,77 @@ class TrainingOrchestrator:
         with self._lock:
             if run_id in self._processes:
                 raise InvalidRunTransition(f"run already has an active process: {run_id}")
-            if not self._gpu_lock.try_acquire(run_id, kind=kind):
+            try:
+                acquired = self._gpu_lock.try_acquire(run_id, kind=kind)
+            except OSError as exc:
+                raise InvalidRunTransition(f"cannot use the GPU lock file: {exc}") from exc
+            if not acquired:
                 holder = self._gpu_lock.holder
                 held_by = holder.run_id if holder else "unknown"
                 raise GpuLocked(f"GPU locked by run {held_by}")
 
-            log_path = output_dir / "train.log"
-            supervisor_fd = acquire(output_dir / SUPERVISOR_LOCK)
-            engine_fd = acquire(output_dir / ENGINE_LOCK)
-            if supervisor_fd is None or engine_fd is None:
-                for fd in (supervisor_fd, engine_fd):
-                    if fd is not None:
-                        os.close(fd)
-                self._gpu_lock.release(run_id)
-                raise InvalidRunTransition(f"run already has a live process: {run_id}")
-            proc = ManagedProcess(
-                argv=argv,
-                cwd=cwd,
-                env=env,
-                stdout_path=log_path,
-                stderr_path=log_path,
-                pass_fds=(engine_fd,),
-            )
+            supervisor_fd: int | None = None
+            engine_fd: int | None = None
+            proc: ManagedProcess | None = None
+            stop_flag = threading.Event()
             try:
+                try:
+                    supervisor_fd = acquire(output_dir / SUPERVISOR_LOCK)
+                    engine_fd = acquire(output_dir / ENGINE_LOCK)
+                except OSError as exc:
+                    raise InvalidRunTransition(f"cannot use the run lock files: {exc}") from exc
+                if supervisor_fd is None or engine_fd is None:
+                    raise InvalidRunTransition(f"run already has a live process: {run_id}")
+                log_path = output_dir / "train.log"
+                proc = ManagedProcess(
+                    argv=argv,
+                    cwd=cwd,
+                    env=env,
+                    stdout_path=log_path,
+                    stderr_path=log_path,
+                    pass_fds=(engine_fd, *self._gpu_lock.pass_fds(run_id)),
+                )
                 pid = proc.start()
                 os.ftruncate(engine_fd, 0)
                 os.pwrite(engine_fd, str(pid).encode(), 0)
-            except Exception:
-                os.close(supervisor_fd)
-                self._gpu_lock.release(run_id)
+
+                state = LiveRunState(
+                    run_id=run_id,
+                    status="starting",
+                    output_dir=output_dir,
+                    pid=pid,
+                    pgid=proc.pgid,
+                )
+                self._processes[run_id] = proc
+                self._states[run_id] = state
+                self._stop_flags[run_id] = stop_flag
+                self._supervisor_locks[run_id] = supervisor_fd
+                watcher = threading.Thread(
+                    target=self._watch_run,
+                    args=(run_id, output_dir, stop_flag),
+                    name=f"orbit-run-{run_id}",
+                    daemon=True,
+                )
+                self._watchers[run_id] = watcher
+                watcher.start()
+                self._set_db_status(run_id, "running")
+                state.status = "running"
+                return self.get_live_state(run_id)  # type: ignore[return-value]
+            except BaseException:
+                # Never leave an engine nobody supervises: kill it before unlocking.
+                stop_flag.set()
+                try:
+                    if proc is not None:
+                        proc.kill()
+                finally:
+                    if supervisor_fd is not None:
+                        self._supervisor_locks[run_id] = supervisor_fd
+                    self._cleanup_run(run_id)
                 raise
             finally:
                 # The engine keeps its inherited copy; the lock lives as long as it does.
-                os.close(engine_fd)
-            self._supervisor_locks[run_id] = supervisor_fd
-
-            state = LiveRunState(
-                run_id=run_id,
-                status="starting",
-                output_dir=output_dir,
-                pid=pid,
-                pgid=proc.pgid,
-            )
-            self._processes[run_id] = proc
-            self._states[run_id] = state
-            stop_flag = threading.Event()
-            self._stop_flags[run_id] = stop_flag
-            watcher = threading.Thread(
-                target=self._watch_run,
-                args=(run_id, output_dir, stop_flag),
-                name=f"orbit-run-{run_id}",
-                daemon=True,
-            )
-            self._watchers[run_id] = watcher
-            watcher.start()
-            self._set_db_status(run_id, "running")
-            state.status = "running"
-            return self.get_live_state(run_id)  # type: ignore[return-value]
+                if engine_fd is not None:
+                    os.close(engine_fd)
 
     def pause(self, run_id: str) -> LiveRunState:
         with self._lock:
@@ -309,6 +346,10 @@ class TrainingOrchestrator:
 
     def stop(self, run_id: str) -> LiveRunState:
         with self._lock:
+            supervised = run_id in self._processes
+        if not supervised:
+            return self._stop_orphan(run_id)
+        with self._lock:
             proc, state = self._require_active(run_id)
             if state.status in {"stopping", "stopped", "completed", "failed", "interrupted"}:
                 raise InvalidRunTransition(f"cannot stop run in status {state.status}")
@@ -317,6 +358,12 @@ class TrainingOrchestrator:
             if flag is not None:
                 flag.set()
             state.status = "stopping"
+            metrics = list(state.metrics)
+            log_tail = list(state.log_tail)
+            resources = dict(state.resources)
+            last_error = state.last_error
+        code: int | None = None
+        try:
             self._set_db_status(run_id, "stopping")
             # If paused, SIGCONT first so SIGTERM is delivered.
             if state.pause_warning:
@@ -324,26 +371,33 @@ class TrainingOrchestrator:
                     proc.resume()
                 except ProcessLookupError:
                     pass
-            metrics = list(state.metrics)
-            log_tail = list(state.log_tail)
-            resources = dict(state.resources)
-            last_error = state.last_error
-        code = proc.stop(term_timeout_s=self._stop_term_timeout_s)
-        self._scan_checkpoints(run_id, state, final=True)
-        self._enrich_distillation_lineage(run_id, state)
-        with self._lock:
-            self._set_db_status(run_id, "stopped", extra={"returncode": code})
-            self._cleanup_run(run_id)
-            return LiveRunState(
-                run_id=run_id,
-                status="stopped",
-                pid=None,
-                pgid=None,
-                metrics=metrics,
-                log_tail=log_tail,
-                resources=resources,
-                last_error=last_error,
-            )
+            code = proc.stop(term_timeout_s=self._stop_term_timeout_s)
+            self._best_effort(run_id, lambda: self._scan_checkpoints(run_id, state, final=True))
+            self._best_effort(run_id, lambda: self._enrich_distillation_lineage(run_id, state))
+        finally:
+            with self._lock:
+                try:
+                    self._set_db_status(run_id, "stopped", extra={"returncode": code})
+                finally:
+                    self._cleanup_run(run_id)
+        return LiveRunState(
+            run_id=run_id,
+            status="stopped",
+            pid=None,
+            pgid=None,
+            metrics=metrics,
+            log_tail=log_tail,
+            resources=resources,
+            last_error=last_error,
+        )
+
+    @staticmethod
+    def _best_effort(run_id: str, step: Callable[[], None]) -> None:
+        """Bookkeeping that must never decide a run's fate."""
+        try:
+            step()
+        except Exception:
+            logger.exception("run bookkeeping failed for %s", run_id)
 
     def _require_active(self, run_id: str) -> tuple[ManagedProcess, LiveRunState]:
         proc = self._processes.get(run_id)
@@ -389,6 +443,22 @@ class TrainingOrchestrator:
             Repository(session, ExperimentRun).update(run_id, **changes)
 
     def _watch_run(self, run_id: str, output_dir: Path, stop_flag: threading.Event) -> None:
+        try:
+            self._watch_loop(run_id, output_dir, stop_flag)
+        except Exception as exc:
+            logger.exception("watcher failed for run %s", run_id)
+            with self._lock:
+                proc = self._processes.get(run_id)
+                if stop_flag.is_set() or proc is None:
+                    return  # ``stop`` owns the cleanup
+            try:
+                proc.stop(term_timeout_s=self._stop_term_timeout_s)
+                self._set_db_status(run_id, "failed", extra={"error": f"watcher failed: {exc}"})
+            finally:
+                with self._lock:
+                    self._cleanup_run(run_id)
+
+    def _watch_loop(self, run_id: str, output_dir: Path, stop_flag: threading.Event) -> None:
         metrics_path = output_dir / "metrics.jsonl"
         log_path = output_dir / "train.log"
         last_resource = 0.0
@@ -410,9 +480,9 @@ class TrainingOrchestrator:
                     return
                 state.metrics, state.log_tail, state.resources = metrics, log_tail, resources
 
-            self._scan_checkpoints(run_id, state, final=code is not None)
+            self._best_effort(run_id, lambda: self._scan_checkpoints(run_id, state, final=code is not None))
             if code is not None:
-                self._enrich_distillation_lineage(run_id, state)
+                self._best_effort(run_id, lambda: self._enrich_distillation_lineage(run_id, state))
             if not all(metrics_row_finite(row) for row in metrics):
                 state.last_error = "non-finite metric detected"
             failed = state.last_error in {"non-finite metric detected", "checkpoint contains non-finite tensors"}
