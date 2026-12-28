@@ -560,7 +560,7 @@ def test_ppo_rejects_distillation_start_fields(client, monkeypatch) -> None:  # 
     assert started == []
 
 
-def test_resume_and_teacher_warm_start_are_rejected(client, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+def test_resume_from_non_distillation_run_and_teacher_warm_start_are_rejected(client, monkeypatch) -> None:  # type: ignore[no-untyped-def]
     ids = _seed_distillation(client)
     student_ckpt = _seed_checkpoint(client, ids, b"student-weights", 6)
     run, started = _start(

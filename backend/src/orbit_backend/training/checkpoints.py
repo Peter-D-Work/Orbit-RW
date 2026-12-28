@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import time
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -89,6 +91,31 @@ def checkpoint_tensors_finite(path: Path) -> tuple[bool, bool]:
             except Exception:
                 return False, True
     return True, True
+
+
+def published_checkpoint_ok(path: Path) -> bool:
+    """True when ``path`` and its finite-check marker are a trustworthy published save.
+
+    The engine writes the marker only after loading the checkpoint and checking
+    every tensor. The backend environment usually has no torch, so here the marker
+    must match the bytes and the file must be an intact torch zip archive; a full
+    load also runs when torch is importable.
+    """
+    marker_path = path.with_suffix(".finite.json")
+    if any(item.is_symlink() or not item.is_file() for item in (path, marker_path)):
+        return False
+    try:
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        if not isinstance(marker, dict) or marker.get("sha256") != sha256_file(path):
+            return False
+        with zipfile.ZipFile(path) as archive:
+            if archive.testzip() is not None:
+                return False
+            if not any(name.endswith("/data.pkl") for name in archive.namelist()):
+                return False
+    except (OSError, ValueError, zipfile.BadZipFile):
+        return False
+    return checkpoint_tensors_finite(path)[0]
 
 
 def metrics_row_finite(row: dict[str, Any]) -> bool:

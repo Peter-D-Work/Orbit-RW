@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import secrets
 import threading
@@ -25,10 +26,19 @@ from orbit_backend.evaluation.manifest import (
 )
 from orbit_backend.storage.artifacts import ArtifactStore
 from orbit_backend.training.algorithms import inference_algorithm_profile
+from orbit_backend.training.ownership import (
+    ENGINE_LOCK,
+    SUPERVISOR_LOCK,
+    acquire,
+    is_held,
+    stop_engine,
+)
 from orbit_backend.training.process import ManagedProcess
 
 JobKind = Literal["evaluation", "export"]
 
+
+logger = logging.getLogger(__name__)
 
 @dataclass
 class LiveJob:
@@ -60,27 +70,74 @@ class EvaluationOrchestrator:
         self._watchers: dict[str, threading.Thread] = {}
         self._stop_flags: dict[str, threading.Event] = {}
         self._export_results: dict[str, dict[str, Any]] = {}
+        self._supervisor_locks: dict[str, int] = {}
+        if gpu_lock is not None:
+            gpu_lock.on_busy = self.reap_orphans
+
+    def reap_orphans(self) -> None:
+        """Terminate evaluation/export engines whose supervising backend is gone.
+
+        Nothing can collect their results and they have no stop route, yet they keep
+        the GPU locked. Both kinds are cheap to rerun (protocol cells are kept), so
+        they are stopped, after verifying the group holds the job's engine lock.
+        """
+        stopped: set[str] = set()
+        for kind in ("evaluations", "exports"):
+            for lock in self._artifact_store.root.glob(f"*/{kind}/*/work/{ENGINE_LOCK}"):
+                work = lock.parent
+                if work.resolve() != work or not is_held(lock):
+                    continue
+                try:
+                    supervisor_fd = acquire(work / SUPERVISOR_LOCK)
+                    if supervisor_fd is None:
+                        continue  # another live backend owns this job
+                    try:
+                        reason = stop_engine(work, term_timeout_s=5.0)
+                    finally:
+                        os.close(supervisor_fd)
+                except OSError:
+                    logger.exception("could not reap orphaned job in %s", work)
+                    continue
+                if reason is None:
+                    logger.warning("stopped orphaned %s job %s", kind, work.parent.name)
+                    stopped.add(work.parent.name)
+                else:
+                    logger.warning("orphaned job %s left running: %s", work.parent.name, reason)
+        if stopped:
+            self._close_unowned(stopped)
+
+    def _is_owned(self, evaluation_id: str) -> bool:
+        return any(
+            is_held(work / SUPERVISOR_LOCK) or is_held(work / ENGINE_LOCK)
+            for work in self._artifact_store.root.glob(f"*/evaluations/{evaluation_id}/work")
+        )
 
     def mark_interrupted_on_startup(self) -> int:
+        self.reap_orphans()
+        return self._close_unowned(None)
+
+    def _close_unowned(self, only: set[str] | None) -> int:
+        """Close running rows that no live backend or engine owns."""
         count = 0
         with session_scope(self._session_factory) as session:
             repo = Repository(session, Evaluation)
-            while pending := repo.find(status="running", limit=100):
-                for item in pending:
-                    if item.protocol_id is not None:
-                        # Protocol cells persist to disk per (scene, seed); keep the
-                        # evaluation resumable instead of marking it failed.
-                        repo.update(item.id, status="interrupted", summary_metrics={
-                            **item.summary_metrics,
-                            "interrupted": True,
-                            "resumable": True,
-                            "error": "interrupted by server restart",
-                        })
-                    else:
-                        repo.update(item.id, status="failed", summary_metrics={
-                            **item.summary_metrics, "error": "interrupted by server restart",
-                        })
-                    count += 1
+            for item in repo.find(status="running", limit=10_000):
+                if (only is not None and item.id not in only) or self._is_owned(item.id):
+                    continue
+                if item.protocol_id is not None:
+                    # Protocol cells persist to disk per (scene, seed); keep the
+                    # evaluation resumable instead of marking it failed.
+                    repo.update(item.id, status="interrupted", summary_metrics={
+                        **item.summary_metrics,
+                        "interrupted": True,
+                        "resumable": True,
+                        "error": "interrupted by server restart",
+                    })
+                else:
+                    repo.update(item.id, status="failed", summary_metrics={
+                        **item.summary_metrics, "error": "interrupted by server restart",
+                    })
+                count += 1
         return count
 
     def get_job(self, job_id: str) -> LiveJob | None:
@@ -125,40 +182,87 @@ class EvaluationOrchestrator:
                 if not acquired:
                     raise RuntimeError("GPU locked by another job")
 
-            log_path = output_dir / f"{kind}.log"
-            proc = ManagedProcess(
-                argv=argv,
-                cwd=None,
-                env=env,
-                stdout_path=log_path,
-                stderr_path=log_path,
-            )
-            try:
-                pid = proc.start()
-            except Exception:
-                if acquired and self._gpu_lock is not None:
-                    self._gpu_lock.release(job_id)
-                raise
-
-            job = LiveJob(
-                job_id=job_id, kind=kind, status="running", pid=pid,
-                live_path=output_dir / "live.json" if kind == "evaluation" else None,
-            )
-            self._processes[job_id] = proc
-            self._jobs[job_id] = job
             stop_flag = threading.Event()
-            self._stop_flags[job_id] = stop_flag
-            watcher = threading.Thread(
-                target=self._watch_job,
-                args=(job_id, kind, output_dir, stop_flag, use_gpu, meta),
-                name=f"orbit-{kind}-{job_id}",
-                daemon=True,
-            )
-            self._watchers[job_id] = watcher
-            watcher.start()
-            return self.get_job(job_id)  # type: ignore[return-value]
+            proc: ManagedProcess | None = None
+            engine_fd: int | None = None
+            try:
+                supervisor_fd = acquire(output_dir / SUPERVISOR_LOCK)
+                if supervisor_fd is None:
+                    raise RuntimeError(f"job already active: {job_id}")
+                self._supervisor_locks[job_id] = supervisor_fd
+                engine_fd = acquire(output_dir / ENGINE_LOCK)
+                if engine_fd is None:
+                    raise RuntimeError(f"job already active: {job_id}")
+                log_path = output_dir / f"{kind}.log"
+                proc = ManagedProcess(
+                    argv=argv,
+                    cwd=None,
+                    env=env,
+                    stdout_path=log_path,
+                    stderr_path=log_path,
+                    pass_fds=(engine_fd, *(self._gpu_lock.pass_fds(job_id) if acquired else ())),
+                )
+                pid = proc.start()
+                os.pwrite(engine_fd, str(pid).encode(), 0)
+                os.ftruncate(engine_fd, len(str(pid)))
+                job = LiveJob(
+                    job_id=job_id, kind=kind, status="running", pid=pid,
+                    live_path=output_dir / "live.json" if kind == "evaluation" else None,
+                )
+                self._processes[job_id] = proc
+                self._jobs[job_id] = job
+                self._stop_flags[job_id] = stop_flag
+                watcher = threading.Thread(
+                    target=self._watch_job,
+                    args=(job_id, kind, output_dir, stop_flag, use_gpu, meta),
+                    name=f"orbit-{kind}-{job_id}",
+                    daemon=True,
+                )
+                self._watchers[job_id] = watcher
+                watcher.start()
+                return self.get_job(job_id)  # type: ignore[return-value]
+            except BaseException:
+                stop_flag.set()
+                try:
+                    if proc is not None:
+                        proc.kill()
+                finally:
+                    self._jobs.pop(job_id, None)
+                    self._cleanup(job_id, use_gpu=use_gpu)
+                raise
+            finally:
+                if engine_fd is not None:
+                    os.close(engine_fd)
 
     def _watch_job(
+        self,
+        job_id: str,
+        kind: JobKind,
+        output_dir: Path,
+        stop_flag: threading.Event,
+        use_gpu: bool,
+        meta: dict[str, Any],
+    ) -> None:
+        try:
+            self._watch_job_loop(job_id, kind, output_dir, stop_flag, use_gpu, meta)
+        except Exception as exc:
+            logger.exception("watcher failed for job %s", job_id)
+            job = self._jobs.get(job_id)
+            if job is not None:
+                job.status = "failed"
+                job.last_error = f"watcher failed: {exc}"
+        finally:
+            # A set flag means whoever set it owns the cleanup.
+            with self._lock:
+                if not stop_flag.is_set():
+                    proc = self._processes.get(job_id)
+                    try:
+                        if proc is not None and proc.poll() is None:
+                            proc.stop()
+                    finally:
+                        self._cleanup(job_id, use_gpu=use_gpu)
+
+    def _watch_job_loop(
         self,
         job_id: str,
         kind: JobKind,
@@ -217,6 +321,9 @@ class EvaluationOrchestrator:
         self._stop_flags.pop(job_id, None)
         self._processes.pop(job_id, None)
         self._watchers.pop(job_id, None)
+        supervisor_fd = self._supervisor_locks.pop(job_id, None)
+        if supervisor_fd is not None:
+            os.close(supervisor_fd)
         if use_gpu and self._gpu_lock is not None:
             self._gpu_lock.release(job_id)
 

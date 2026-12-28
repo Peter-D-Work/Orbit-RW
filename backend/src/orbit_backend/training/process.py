@@ -20,6 +20,7 @@ class ManagedProcess:
     env: dict[str, str] | None = None
     stdout_path: Path | None = None
     stderr_path: Path | None = None
+    pass_fds: tuple[int, ...] = ()
     _proc: subprocess.Popen[bytes] | None = field(default=None, init=False, repr=False)
     _stdout_handle: IO[bytes] | None = field(default=None, init=False, repr=False)
     _stderr_handle: IO[bytes] | None = field(default=None, init=False, repr=False)
@@ -63,8 +64,21 @@ class ManagedProcess:
             stderr=stderr,
             shell=False,
             start_new_session=True,
+            pass_fds=self.pass_fds,
         )
         return self._proc.pid
+
+    def kill(self) -> None:
+        """SIGKILL the whole group and reap the child (failed-start cleanup)."""
+        if self._proc is None:
+            return
+        try:
+            # ``start_new_session`` makes the child's PID its process group id.
+            os.killpg(self._proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        self._proc.wait(timeout=5.0)
+        self._close_handles()
 
     def poll(self) -> int | None:
         if self._proc is None:
