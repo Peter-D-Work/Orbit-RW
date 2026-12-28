@@ -1397,6 +1397,25 @@ def _check_actuator_dynamics_randomize_params(
                 target="actuator_dynamics_randomize.delay_steps_range",
             )
 
+    if raw_delay is not None and isinstance(raw_delay, (list, tuple)) and len(raw_delay) == 2:
+        for model_item in raw_models:
+            if not isinstance(model_item, dict):
+                continue
+            if target_name is not None and model_item.get("name") != target_name:
+                continue
+            if (
+                model_item.get("delay_physics_steps") is not None
+                or model_item.get("delay_physics_steps_range") is not None
+            ):
+                return CapabilityRejection(
+                    code="UNSUPPORTED_BY_ENGINE",
+                    message=(
+                        "actuator_dynamics_randomize.delay_steps_range (control steps) cannot be "
+                        f"combined with physics-step delay on actuator model {model_item.get('name')!r}"
+                    ),
+                    target="actuator_dynamics_randomize.delay_steps_range",
+                )
+
     raw_half_gap = params.get("half_gap_range")
     if raw_half_gap is not None:
         rej = _check_finite_range_pair(
