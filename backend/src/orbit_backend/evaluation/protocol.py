@@ -20,6 +20,13 @@ from orbit_backend.domain import (
     TaskRevision,
 )
 from orbit_backend.evaluation.errors import EvaluationConfigError
+from orbit_backend.tasks.joint_pos import (
+    JointPosParamError,
+    joint_pos_semantics,
+    model_structure_movable_joint_names,
+    scene_robot_init_joint_positions,
+    validate_relative_home,
+)
 from orbit_backend.tasks.observations import resolve_observation_contracts
 from orbit_backend.tasks.scene import TaskScene, default_task_scene, scene_to_hash_dict
 from orbit_backend.training.capabilities import check_task_capabilities
@@ -198,6 +205,52 @@ def _reject_unexecutable_scene(
         )
 
 
+def _reject_relative_home_change(
+    task: TaskRevision,
+    scene_id: str,
+    scene: dict[str, Any],
+    *,
+    model_structure: dict[str, Any] | None = None,
+) -> None:
+    """Reject protocol scenes that change the HOME vector of a relative joint_pos field."""
+    fields = list(task.observations)
+    for contract in task.observation_contracts:
+        fields.extend(contract.fields)
+    relative = [
+        field
+        for field in fields
+        if field.component_type == "joint_pos" and field.params.get("relative_to") is not None
+    ]
+    if not relative:
+        return
+    task_scene = scene_to_hash_dict(TaskScene.model_validate(task.scene))
+    try:
+        validate_relative_home(
+            scene_robot_init_joint_positions(scene),
+            available_joint_names=model_structure_movable_joint_names(model_structure),
+        )
+        # One field at a time: contracts may reuse a field name with other joints.
+        changed = sorted(
+            {
+                field.name
+                for field in relative
+                if joint_pos_semantics([field], scene=scene)
+                != joint_pos_semantics([field], scene=task_scene)
+            }
+        )
+    except JointPosParamError as exc:
+        raise EvaluationConfigError(
+            f"scene {scene_id!r} cannot be validated against relative joint_pos "
+            f"observations: {exc.message}"
+        ) from exc
+    if changed:
+        raise EvaluationConfigError(
+            f"scene {scene_id!r} changes the HOME pose used by relative joint_pos "
+            f"observation field(s) {', '.join(changed)}; protocol scenes must preserve "
+            "scene.robot_init.joint_positions HOME for relative observations"
+        )
+
+
 def validate_protocol_payload(
     payload: dict[str, Any],
     *,
@@ -257,6 +310,9 @@ def validate_protocol_payload(
             inherit_task_scene=inherit_raw,
         )
         _reject_unexecutable_scene(
+            task, scene_id, parsed_scene, model_structure=model_structure
+        )
+        _reject_relative_home_change(
             task, scene_id, parsed_scene, model_structure=model_structure
         )
         entry: dict[str, Any] = {"scene_id": scene_id, "scene": parsed_scene}

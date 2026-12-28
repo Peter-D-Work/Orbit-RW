@@ -24,6 +24,12 @@ from orbit_backend.domain import (
     TeacherStudentMapping,
 )
 from orbit_backend.storage.artifacts import ArtifactStore
+from orbit_backend.tasks.joint_pos import (
+    JointPosParamError,
+    JointPosSemanticsMissing,
+    contract_joint_pos_semantics,
+    with_task_semantics,
+)
 from orbit_backend.tasks.observations import (
     derive_action_contract,
     policy_input_contract,
@@ -117,6 +123,13 @@ def _payloads_align(left: dict[str, Any], right: dict[str, Any]) -> str | None:
         return "fields[].name"
     if left.get("declared_dimension") != right.get("declared_dimension"):
         return "declared_dimension"
+    try:
+        left_semantics = contract_joint_pos_semantics(left)
+        right_semantics = contract_joint_pos_semantics(right)
+    except JointPosSemanticsMissing:
+        return "joint_pos_semantics"
+    if left_semantics != right_semantics:
+        return "joint_pos_semantics"
     left_timestep = str(left.get("timestep") or "")
     right_timestep = str(right.get("timestep") or "")
     if not left_timestep or left_timestep != right_timestep:
@@ -237,7 +250,10 @@ def check_distillation_start(
     observation_mappings_out: list[dict[str, Any]] = []
     seen_artifacts: set[str] = set()
     seen_experts: set[str] = set()
-    student_payload = policy_input_contract(task, policy_id="student")
+    try:
+        student_payload = policy_input_contract(task, policy_id="student")
+    except JointPosParamError as exc:
+        return _reject("TASK_INVALID", exc.message, "observation_contracts"), None
     student_action = _task_action(task, policy_id=str(student.policy_id or "student"), action_dim=int(action_dim or 0))
     if action_dim is not None and int(action_dim) > 0 and student_action.dimension != int(action_dim):
         return (
@@ -315,7 +331,11 @@ def check_distillation_start(
                 None,
             )
         artifact_obs = dict(artifact.observation_contract or {})
-        mismatch = _payloads_align(artifact_obs, teacher_task_contract.model_dump(mode="json"))
+        try:
+            teacher_payload = with_task_semantics(teacher_task_contract.model_dump(mode="json"), task.scene)
+        except JointPosParamError as exc:
+            return _reject("TASK_INVALID", exc.message, f"observation_contracts.{expert_id}"), None
+        mismatch = _payloads_align(artifact_obs, teacher_payload)
         if mismatch is not None:
             return (
                 _reject(
@@ -340,9 +360,15 @@ def check_distillation_start(
                 continue
             mapped_student = dict(row.student_observation_contract or {})
             mapped_teacher = dict(row.teacher_observation_contract or {})
+            # The mapped student contract describes the task's student; derive what it omits.
+            if not mapped_student.get("joint_pos_semantics"):
+                try:
+                    mapped_student = with_task_semantics(mapped_student, task.scene)
+                except JointPosParamError:
+                    continue
             if _payloads_align(mapped_student, student_payload) is not None:
                 continue
-            if _payloads_align(mapped_teacher, teacher_task_contract.model_dump(mode="json")) is not None:
+            if _payloads_align(mapped_teacher, teacher_payload) is not None:
                 continue
             matching_map = row
             break

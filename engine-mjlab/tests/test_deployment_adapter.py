@@ -293,6 +293,48 @@ def test_unset_adapter_is_noop_and_unknown_adapter_rejected(tmp_path: Path) -> N
     assert excinfo.value.code == EXPORT_ADAPTER_NOT_FOUND
 
 
+def test_preflight_can_detect_joint_pos_semantics_mismatch(tmp_path: Path) -> None:
+    workspace, out, manifest = _make_export_dir(tmp_path)
+    expected = {
+        "q": {
+            "mode": "relative",
+            "relative_to": "default",
+            "joint_names": ["hip", "knee"],
+            "home": [0.25, 0.0],
+        }
+    }
+    manifest["joint_pos_semantics"] = expected
+    manifest["observation_contract"] = {
+        "contract_id": "student",
+        "role": "student",
+        "joint_pos_semantics": expected,
+    }
+    seen: dict[str, Any] = {}
+
+    class _SemanticsAdapter(_MockAdapter):
+        def preflight(self, context: DeploymentExportContext) -> dict[str, Any]:
+            seen["context_semantics"] = context.joint_pos_semantics
+            seen["payload_semantics"] = context.to_payload()["joint_pos_semantics"]
+            runtime_home = {"q": {**expected["q"], "home": [0.0, 0.0]}}
+            passed = context.joint_pos_semantics == runtime_home
+            return {
+                "passed": passed,
+                "checks": [{"name": "joint_pos_semantics", "passed": passed}],
+                "errors": [] if passed else ["joint_pos_semantics: home mismatch"],
+            }
+
+    with pytest.raises(DeploymentAdapterError) as excinfo:
+        _run_with_adapter(
+            _context(out, manifest),
+            lambda: _SemanticsAdapter(),
+            "semantics-mismatch",
+        )
+    assert excinfo.value.code == EXPORT_ADAPTER_PREFLIGHT_FAILED
+    assert "joint_pos_semantics: home mismatch" in excinfo.value.message
+    assert seen["context_semantics"] == expected
+    assert seen["payload_semantics"] == expected
+
+
 def test_preflight_false_and_hook_failure_block_export(tmp_path: Path) -> None:
     workspace, out, manifest = _make_export_dir(tmp_path)
     context = _context(out, manifest)

@@ -91,6 +91,8 @@ def build_manifest(
     threshold = float(consistency.get("threshold", ONNX_MAX_ABS_ERROR_THRESHOLD))
     max_err = float(consistency["max_abs_error"])
     passed = bool(consistency.get("passed", max_err < threshold))
+    task_contract = task_revision_contract(task_revision)
+    observation_contract = task_contract.get("observation_input")
     manifest = {
         "schema_version": MANIFEST_SCHEMA_VERSION,
         "created_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
@@ -99,9 +101,9 @@ def build_manifest(
         "checkpoint_sha256": checkpoint_sha256,
         "model_revision_id": model_revision_id,
         "task_revision_id": task_revision.get("id"),
-        "task_revision": task_revision_contract(task_revision),
+        "task_revision": task_contract,
         "observation_dim": int(observation_dim),
-        "observation_contract": task_revision_contract(task_revision).get("observation_input"),
+        "observation_contract": observation_contract,
         "action_dim": int(action_dim),
         "files": files,
         "consistency": {
@@ -112,6 +114,8 @@ def build_manifest(
             "backend": consistency.get("backend", "onnxruntime"),
         },
     }
+    if isinstance(observation_contract, dict) and observation_contract.get("joint_pos_semantics"):
+        manifest["joint_pos_semantics"] = dict(observation_contract["joint_pos_semantics"])
     if deployment_extensions is not None:
         manifest["deployment_extensions"] = deployment_extensions
     return manifest
@@ -172,8 +176,47 @@ def validate_manifest(manifest: dict[str, Any]) -> list[str]:
     else:
         problems.append("consistency must be an object")
     _validate_deployment_extensions(manifest, problems)
+    _validate_joint_pos_semantics(manifest, problems)
     return problems
 
+
+def _validate_joint_pos_semantics(manifest: dict[str, Any], problems: list[str]) -> None:
+    """Every copy of ``joint_pos_semantics`` must equal the derivation from the task."""
+    from orbit_backend.tasks.joint_pos import (
+        JointPosParamError,
+        joint_pos_semantics,
+        semantics_has_relative,
+    )
+
+    def _dict(value: Any) -> dict[str, Any]:
+        return value if isinstance(value, dict) else {}
+
+    contract = _dict(manifest.get("observation_contract"))
+    task = _dict(manifest.get("task_revision"))
+    task_contract = _dict(task.get("observation_input"))
+    fields = task_contract.get("fields") or task.get("observations")
+    try:
+        expected = joint_pos_semantics(
+            [item for item in fields if isinstance(item, dict)] if isinstance(fields, list) else [],
+            scene=task.get("scene"),
+        )
+    except JointPosParamError as exc:
+        problems.append(f"joint_pos_semantics cannot be derived: {exc.message}")
+        return
+    relative = semantics_has_relative(expected)
+    copies = {
+        "joint_pos_semantics": manifest.get("joint_pos_semantics"),
+        "observation_contract.joint_pos_semantics": contract.get("joint_pos_semantics"),
+        "task_revision.observation_input.joint_pos_semantics": task_contract.get(
+            "joint_pos_semantics"
+        ),
+    }
+    for label, value in copies.items():
+        if value is None:
+            if relative:
+                problems.append(f"{label} is missing")
+        elif value != expected:
+            problems.append(f"{label} mismatch with task_revision fields and HOME")
 
 _PROTECTED_DEPLOYMENT_FILES = frozenset(
     {

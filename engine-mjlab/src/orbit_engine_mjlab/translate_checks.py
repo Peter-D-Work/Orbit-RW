@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import re
+import struct
 from pathlib import Path
 from typing import Any
 
@@ -2243,4 +2244,223 @@ def parse_actuator_dynamics_randomize(
         friction_scale_range=friction_range,
         delay_steps_range=delay_range,
         half_gap_range=half_gap_range,
+    )
+
+
+RELATIVE_TO_DEFAULT = "default"
+# Shared with backend tasks/joint_pos.py: float32 default_joint_pos values are
+# rounded to this many decimals before being written to contracts/manifests.
+JOINT_POS_HOME_DECIMALS = 7
+_REGEX_META = re.compile(r"[.^$*+?{}\[\]\\|()]")
+
+
+def parse_joint_pos_relative_to(
+    params: Any,
+    *,
+    field_prefix: str = "joint_pos",
+) -> str | None:
+    """Return ``"default"`` for relative joint_pos observations, ``None`` if unset."""
+    if not isinstance(params, dict):
+        return None
+    raw = params.get("relative_to")
+    if raw is None:
+        return None
+    if raw != RELATIVE_TO_DEFAULT or not isinstance(raw, str):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_prefix}.relative_to must be 'default' (got {raw!r})",
+            f"{field_prefix}.relative_to",
+        )
+    return raw
+
+
+def validate_joint_pos_home(
+    robot_init_joint_positions: Any,
+    *,
+    field_prefix: str = "joint_pos",
+    available_joint_names: list[str] | None = None,
+) -> dict[str, float]:
+    """Validate the explicit HOME pose required by ``relative_to='default'``.
+
+    When ``available_joint_names`` is known, every HOME pattern must match at
+    least one model joint so a typo cannot silently resolve to 0.0.
+    """
+    if not isinstance(robot_init_joint_positions, dict) or not robot_init_joint_positions:
+        raise SpecRejected(
+            "BINDING_INCOMPLETE",
+            (
+                f"{field_prefix}.relative_to='default' requires a non-empty "
+                "scene.robot_init.joint_positions HOME pose"
+            ),
+            f"{field_prefix}.relative_to",
+        )
+    home: dict[str, float] = {}
+    for raw_name, raw_value in robot_init_joint_positions.items():
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                "scene.robot_init.joint_positions keys must be non-empty joint names",
+                "scene.robot_init.joint_positions",
+            )
+        try:
+            pattern = re.compile(raw_name)
+        except re.error as exc:
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"scene.robot_init.joint_positions key {raw_name!r} is not a valid pattern: {exc}",
+                "scene.robot_init.joint_positions",
+            ) from exc
+        if available_joint_names is not None:
+            has_regex_meta = bool(_REGEX_META.search(raw_name))
+            if has_regex_meta:
+                matched = any(pattern.match(name) for name in available_joint_names)
+            else:
+                matched = any(pattern.fullmatch(name) for name in available_joint_names)
+            if not matched:
+                raise SpecRejected(
+                    "BINDING_INCOMPLETE",
+                    (
+                        f"scene.robot_init.joint_positions key {raw_name!r} matches no joint "
+                        f"of the bound model ({sorted(available_joint_names)})"
+                    ),
+                    "scene.robot_init.joint_positions",
+                )
+        value = _finite_float(
+            raw_value,
+            field_name=f"scene.robot_init.joint_positions.{raw_name}",
+            target=f"scene.robot_init.joint_positions.{raw_name}",
+        )
+        home[raw_name] = value
+    return home
+
+
+def canonical_home_value(value: Any) -> float:
+    """Canonicalize a HOME scalar like the float32 runtime tensor, then round.
+
+    Both the backend JSON builder and the engine export builder use this exact
+    function so pi/2 and similar values compare byte-for-byte.
+    """
+    as_f32 = struct.unpack("<f", struct.pack("<f", float(value)))[0]
+    return round(float(as_f32), JOINT_POS_HOME_DECIMALS)
+
+
+def resolve_joint_pos_home(
+    joint_names: list[str],
+    joint_positions: dict[str, float],
+) -> list[float]:
+    """Resolve HOME values with mjlab ``resolve_expr`` semantics (match, default 0.0).
+
+    Values are canonicalized to float32 and rounded to the shared contract
+    precision ``JOINT_POS_HOME_DECIMALS``.
+    """
+    patterns = [(re.compile(pattern), float(value)) for pattern, value in joint_positions.items()]
+    resolved: list[float] = []
+    for name in joint_names:
+        for pattern, value in patterns:
+            if pattern.match(name):
+                resolved.append(canonical_home_value(value))
+                break
+        else:
+            resolved.append(0.0)
+    return resolved
+
+
+def validate_relative_joint_names(
+    params: dict[str, Any],
+    *,
+    field_prefix: str = "joint_pos",
+    available_joint_names: list[str] | None = None,
+) -> list[str]:
+    """Return the explicit literal ``joint_names`` that relative mode requires."""
+    names = params.get("joint_names")
+    if (
+        not isinstance(names, list)
+        or not names
+        or not all(isinstance(item, str) and item and not _REGEX_META.search(item) for item in names)
+        or len(set(names)) != len(names)
+    ):
+        raise SpecRejected(
+            "BINDING_INCOMPLETE",
+            (
+                f"{field_prefix}.relative_to='default' requires joint_names to list explicit, "
+                f"unique joint names; regex, '*' and omitted joint_names are not supported "
+                f"(got {names!r})"
+            ),
+            f"{field_prefix}.joint_names",
+        )
+    if available_joint_names is not None:
+        unknown = [name for name in names if name not in available_joint_names]
+        if unknown:
+            raise SpecRejected(
+                "BINDING_INCOMPLETE",
+                f"{field_prefix}.joint_names {unknown} do not exist on the bound model",
+                f"{field_prefix}.joint_names",
+            )
+    return list(names)
+
+
+def validate_joint_pos_params(
+    params: Any,
+    *,
+    robot_init_joint_positions: Any,
+    field_prefix: str = "joint_pos",
+    available_joint_names: list[str] | None = None,
+) -> str | None:
+    """Validate ``joint_pos.params`` semantics; returns relative target or ``None``."""
+    relative_to = parse_joint_pos_relative_to(params, field_prefix=field_prefix)
+    if relative_to == RELATIVE_TO_DEFAULT:
+        validate_relative_joint_names(
+            params, field_prefix=field_prefix, available_joint_names=available_joint_names
+        )
+        validate_joint_pos_home(
+            robot_init_joint_positions,
+            field_prefix=field_prefix,
+            available_joint_names=available_joint_names,
+        )
+    return relative_to
+
+
+def relative_joint_pos_values(asset_data: Any, joint_ids: Any) -> Any:
+    """``q - default_joint_pos`` for selected joints (works on torch tensors or numpy)."""
+    return asset_data.joint_pos[:, joint_ids] - asset_data.default_joint_pos[:, joint_ids]
+
+
+def joint_pos_semantics(
+    fields: list[Any],
+    *,
+    robot_init_joint_positions: Any = None,
+) -> dict[str, dict[str, Any]]:
+    """Build the manifest/contract ``joint_pos_semantics`` mapping per field."""
+    joint_positions = robot_init_joint_positions if isinstance(robot_init_joint_positions, dict) else {}
+    result: dict[str, dict[str, Any]] = {}
+    for field in fields:
+        if not isinstance(field, dict):
+            continue
+        if str(field.get("component_type") or "") != "joint_pos":
+            continue
+        name = str(field.get("name") or field.get("component_type") or "")
+        if not name:
+            continue
+        params = dict(field.get("params") or {})
+        relative_to = parse_joint_pos_relative_to(params, field_prefix=f"joint_pos.{name}")
+        if relative_to is None:
+            result[name] = {"mode": "absolute"}
+            continue
+        home_map = validate_joint_pos_home(joint_positions, field_prefix=f"joint_pos.{name}")
+        names = validate_relative_joint_names(params, field_prefix=f"joint_pos.{name}")
+        result[name] = {
+            "mode": "relative",
+            "relative_to": RELATIVE_TO_DEFAULT,
+            "joint_names": names,
+            "home": resolve_joint_pos_home(names, home_map),
+        }
+    return result
+
+
+def semantics_has_relative(semantics: dict[str, Any] | None) -> bool:
+    if not isinstance(semantics, dict):
+        return False
+    return any(
+        isinstance(entry, dict) and entry.get("mode") == "relative"
+        for entry in semantics.values()
     )
