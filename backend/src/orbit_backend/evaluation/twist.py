@@ -43,11 +43,34 @@ def normalize_twist_override(raw: Any) -> dict[str, Any] | None:
     unknown = sorted(set(raw) - _ALLOWED_KEYS)
     if unknown:
         raise ValueError(f"twist_override has unknown field(s): {', '.join(unknown)}")
+    def _custom_values() -> dict[str, Any]:
+        missing = [key for key in ("vx", "vy", "wz") if raw.get(key) is None]
+        if missing:
+            raise ValueError(
+                "custom twist_override requires vx, vy and wz (or use preset)"
+            )
+        vx = _number(raw["vx"], field="twist_override.vx")
+        vy = _number(raw["vy"], field="twist_override.vy")
+        wz = _number(raw["wz"], field="twist_override.wz")
+        if abs(vx) > _MAX_LIN or abs(vy) > _MAX_LIN:
+            raise ValueError(f"twist_override vx/vy must be within +/-{_MAX_LIN} m/s")
+        if abs(wz) > _MAX_ANG:
+            raise ValueError(f"twist_override wz must be within +/-{_MAX_ANG} rad/s")
+        return {"preset": "custom", "vx": vx, "vy": vy, "wz": wz}
+
     preset_raw = raw.get("preset")
     if preset_raw is not None:
-        if not isinstance(preset_raw, str) or preset_raw not in PRESETS:
+        if not isinstance(preset_raw, str):
             raise ValueError(
-                "twist_override.preset must be one of: " + ", ".join(sorted(PRESETS))
+                "twist_override.preset must be one of: custom, "
+                + ", ".join(sorted(PRESETS))
+            )
+        if preset_raw == "custom":
+            return _custom_values()
+        if preset_raw not in PRESETS:
+            raise ValueError(
+                "twist_override.preset must be one of: custom, "
+                + ", ".join(sorted(PRESETS))
             )
         preset_values = PRESETS[preset_raw]
         supplied = {key: raw[key] for key in ("vx", "vy", "wz") if key in raw and raw[key] is not None}
@@ -62,25 +85,12 @@ def normalize_twist_override(raw: Any) -> dict[str, Any] | None:
                     + ", ".join(sorted(mismatched))
                 )
         return {"preset": preset_raw, **preset_values}
-    missing = [key for key in ("vx", "vy", "wz") if raw.get(key) is None]
-    if missing:
-        raise ValueError(
-            "custom twist_override requires vx, vy and wz (or use preset)"
-        )
-    vx = _number(raw["vx"], field="twist_override.vx")
-    vy = _number(raw["vy"], field="twist_override.vy")
-    wz = _number(raw["wz"], field="twist_override.wz")
-    if abs(vx) > _MAX_LIN or abs(vy) > _MAX_LIN:
-        raise ValueError(f"twist_override vx/vy must be within +/-{_MAX_LIN} m/s")
-    if abs(wz) > _MAX_ANG:
-        raise ValueError(f"twist_override wz must be within +/-{_MAX_ANG} rad/s")
-    return {"preset": "custom", "vx": vx, "vy": vy, "wz": wz}
+    return _custom_values()
 
 
 def find_twist_command_name(task: Any) -> str | None:
-    """The task's uniform_velocity command name (prefers ``twist``), or ``None``."""
+    """First uniform_velocity command in declaration order (same as translator), or ``None``."""
     commands = task.get("commands") if isinstance(task, dict) else getattr(task, "commands", None)
-    fallback: str | None = None
     for item in commands if isinstance(commands, (list, tuple)) else []:
         if isinstance(item, dict):
             ctype = item.get("component_type")
@@ -90,12 +100,8 @@ def find_twist_command_name(task: Any) -> str | None:
             name = getattr(item, "name", None)
         if ctype != "uniform_velocity":
             continue
-        command_name = str(name) if name else "uniform_velocity"
-        if command_name == "twist":
-            return command_name
-        if fallback is None:
-            fallback = command_name
-    return fallback
+        return str(name) if name else "uniform_velocity"
+    return None
 
 
 def validate_twist_override(raw: Any, *, task: Any) -> dict[str, Any] | None:

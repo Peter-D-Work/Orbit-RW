@@ -355,23 +355,28 @@ export function EvaluationLabPage(props: Props) {
       const protocolTwist = twistOverridePayload(
         protocolTwistPreset, protocolTwistVx, protocolTwistVy, protocolTwistWz,
       );
-      const payload = protocolJson.trim()
-        ? JSON.parse(protocolJson) as Record<string, unknown>
-        : {
-            name: "lab-protocol",
-            model_revision_id: selectedRow.model_revision_id,
-            task_revision_id: selectedRow.task_revision_id,
-            seeds: [seed, seed + 1],
-            scenes: [{ scene_id: "flat", scene: {} }],
-            num_episodes: numEpisodes,
-            max_steps: maxSteps,
-            metrics: [
-              { metric_id: "locomotion_return", group: "locomotion", kind: "episode_return" },
-              { metric_id: "recovery_success", group: "recovery", kind: "survival_rate" },
-            ],
-            regression_thresholds: { locomotion_return: 0.1, recovery_success: 0.05 },
-            ...(protocolTwist ? { twist_override: protocolTwist } : {}),
-          };
+      let payload: Record<string, unknown>;
+      if (protocolJson.trim()) {
+        payload = JSON.parse(protocolJson) as Record<string, unknown>;
+        // The selector always wins over a hand-written twist_override in the JSON.
+        if (protocolTwist) payload = { ...payload, twist_override: protocolTwist };
+      } else {
+        payload = {
+          name: "lab-protocol",
+          model_revision_id: selectedRow.model_revision_id,
+          task_revision_id: selectedRow.task_revision_id,
+          seeds: [seed, seed + 1],
+          scenes: [{ scene_id: "flat", scene: {} }],
+          num_episodes: numEpisodes,
+          max_steps: maxSteps,
+          metrics: [
+            { metric_id: "locomotion_return", group: "locomotion", kind: "episode_return" },
+            { metric_id: "recovery_success", group: "recovery", kind: "survival_rate" },
+          ],
+          regression_thresholds: { locomotion_return: 0.1, recovery_success: 0.05 },
+          ...(protocolTwist ? { twist_override: protocolTwist } : {}),
+        };
+      }
       const created = await createEvaluationProtocol(props.projectId, payload);
       setProtocol(created);
       setProtocolJson(JSON.stringify({

@@ -25,12 +25,15 @@ def test_presets_and_custom_values() -> None:
         "vy": 0.0,
         "wz": 0.5,
     }
-    assert normalize_twist_override({"vx": 0.1, "vy": 0.2, "wz": -0.3}) == {
+    custom = normalize_twist_override({"vx": 0.1, "vy": 0.2, "wz": -0.3})
+    assert custom == {
         "preset": "custom",
         "vx": 0.1,
         "vy": 0.2,
         "wz": -0.3,
     }
+    assert normalize_twist_override(custom) == custom
+    assert normalize_twist_override(normalize_twist_override({"preset": "turn_in_place"})) == normalize_twist_override({"preset": "turn_in_place"})
     assert normalize_twist_override(None) is None
 
 
@@ -41,13 +44,14 @@ def test_rejects_invalid_values() -> None:
         {"vx": float("inf"), "vy": 0.0, "wz": 0.0},
         {"vx": 99.0, "vy": 0.0, "wz": 0.0},
         {"preset": "straight", "wz": 1.0},
+        {"preset": "custom", "vx": 0.1},
         {"vx": 0.2, "vy": 0.0, "wz": 0.0, "foo": 1},
     ):
         with pytest.raises(ValueError):
             normalize_twist_override(bad)
 
 
-def test_find_twist_command_prefers_twist_name_and_rejects_missing() -> None:
+def test_find_twist_command_uses_declaration_order_like_translator() -> None:
     assert find_twist_command_name({"commands": []}) is None
     assert find_twist_command_name({
         "commands": [{"name": "aux", "component_type": "uniform_vector"}]
@@ -56,6 +60,12 @@ def test_find_twist_command_prefers_twist_name_and_rejects_missing() -> None:
         "commands": [
             {"name": "velocity", "component_type": "uniform_velocity"},
             {"name": "twist", "component_type": "uniform_velocity"},
+        ]
+    }) == "velocity"
+    assert find_twist_command_name({
+        "commands": [
+            {"name": "twist", "component_type": "uniform_velocity"},
+            {"name": "velocity", "component_type": "uniform_velocity"},
         ]
     }) == "twist"
     assert find_twist_command_name({

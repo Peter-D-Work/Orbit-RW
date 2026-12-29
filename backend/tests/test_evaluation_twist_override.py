@@ -52,18 +52,23 @@ def test_normalize_twist_override_presets_and_custom() -> None:
         "vy": 0.0,
         "wz": 0.5,
     }
-    assert normalize_twist_override({"vx": 0.3, "vy": -0.1, "wz": 0.4}) == {
+    custom = normalize_twist_override({"vx": 0.3, "vy": -0.1, "wz": 0.4})
+    assert custom == {
         "preset": "custom",
         "vx": 0.3,
         "vy": -0.1,
         "wz": 0.4,
     }
+    # Canonical persisted values validate idempotently.
+    assert normalize_twist_override(custom) == custom
+    assert normalize_twist_override(normalize_twist_override("straight")) == normalize_twist_override("straight")
     for bad in (
         {"preset": "nope"},
         {"vx": 0.2},
         {"vx": float("nan"), "vy": 0.0, "wz": 0.0},
         {"vx": 0.2, "vy": 0.0, "wz": 0.0, "extra": 1},
         {"preset": "straight", "vx": 0.9},
+        {"preset": "custom", "vx": 0.2},
     ):
         with pytest.raises(ValueError):
             normalize_twist_override(bad)
@@ -331,3 +336,55 @@ print(json.dumps({"ok": True}))
     old_payload = client.get(f"/api/v1/evaluations/{old_id}/trajectory").json()
     assert "twist" not in old_payload["frames"][0]
     assert old_payload["frames"][0]["joint_pos"]
+
+
+def test_custom_twist_override_protocol_start_and_resume(client, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
+    from test_evaluation_resume_and_inheritance import _write_cell_worker
+
+    ids = _seed_checkpoint(client, client.app.state.settings.workspace)
+    _add_twist_command(client, ids["task_revision_id"])
+    created = client.post(
+        f"/api/v1/projects/{ids['project_id']}/evaluation-protocols",
+        json=_protocol_body(ids, twist_override={"vx": 0.3, "vy": -0.1, "wz": 0.4}),
+    )
+    assert created.status_code == 201, created.text
+    protocol = created.json()
+    expected = {"preset": "custom", "vx": 0.3, "vy": -0.1, "wz": 0.4}
+    assert protocol["twist_override"] == expected
+
+    counter = tmp_path / "computed.log"
+    script = _write_cell_worker(tmp_path, counter, crash_once=True)
+    captured: list[dict] = []
+
+    from orbit_backend.evaluation import service as service_mod
+
+    def _argv(self, *, module: str, spec_path: Path, output_dir: Path) -> list[str]:  # noqa: ANN001
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        captured.append(spec)
+        return [sys.executable, str(script), "--spec", str(spec_path), "--output-dir", str(output_dir)]
+
+    original = service_mod.EvaluationService._build_engine_argv
+    service_mod.EvaluationService._build_engine_argv = _argv  # type: ignore[method-assign]
+    try:
+        first = client.post(
+            f"/api/v1/evaluation-protocols/{protocol['id']}/evaluations",
+            json={"checkpoint_id": ids["checkpoint_id"], "prefer_gpu": False},
+        )
+        assert first.status_code == 201, first.text
+        first_id = first.json()["id"]
+        _wait_status(lambda: client.get(f"/api/v1/evaluations/{first_id}").json(), want="failed")
+        resumed = client.post(f"/api/v1/evaluations/{first_id}/resume", json={"prefer_gpu": False})
+        assert resumed.status_code == 201, resumed.text
+        detail = _wait_status(
+            lambda: client.get(f"/api/v1/evaluations/{resumed.json()['id']}").json(),
+            want="completed",
+        )
+    finally:
+        service_mod.EvaluationService._build_engine_argv = original  # type: ignore[method-assign]
+
+    assert len(captured) == 2
+    assert captured[0]["twist_override"] == expected
+    assert captured[1]["twist_override"] == expected
+    assert detail["evaluation"]["summary_metrics"]["twist_override"] == expected
+    forensics = client.get(detail["forensics_url"]).json()
+    assert forensics["twist_override"] == expected
