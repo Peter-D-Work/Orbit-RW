@@ -141,6 +141,27 @@ Critic dims: 76 velocity, 74 standup.
 - Note: `joint_pos` without `relative_to="default"` returns absolute angles, which caused the
   survival gap measured in ORW-65. Both teachers need the relative form.
 
+### 2.4 Implemented (ORW-80, PET-191)
+
+- Any observation field takes `params.noise: [lo, hi]` and
+  `params.delay: {min_lag, max_lag, update_period, per_env, hold_prob}`, on `student` and `teacher`
+  contracts only. `enable_corruption` has no setting: a group is corrupted when one of its fields has
+  noise.
+- Components: `imu_ang_vel`, `imu_projected_gravity` (`max_misalignment_deg`, default 6), and
+  `foot_height`, `foot_air_time`, `foot_contact`, `foot_contact_forces`, which read
+  `scene.sensors.foot_height` / `feet_contact` and take no params. The critic gyro is
+  `sensor_reading` on the model's gyro sensor.
+- Evaluation and export remove noise and the mounting error, collapse a random lag to `min_lag` and
+  keep a constant lag. `scene.randomization.observation_corruption: true` keeps the configured
+  inputs. `joint_pos.biased` still follows `domain_randomization`.
+- Distillation teacher groups are clean by default, without `biased`. Replica labels actions from
+  the student's own corrupted observations:
+  `scene.randomization.teacher_observation_corruption: true` feeds a teacher the student's tensor
+  when its contract has the same fields in the same order.
+- Replica evaluates and exports in play mode with actor corruption still on. ORBIT differs on
+  purpose.
+- The exported manifest omits `critic` / `privileged` contracts and the training-only params.
+
 ## 3. ORW-81: walking rewards and terminations (velocity)
 
 `c` = twist command `(vx, vy, wz)`; `|c|t = norm(c_xy) + abs(c_wz)`; `active = |c|t > 0.01`.

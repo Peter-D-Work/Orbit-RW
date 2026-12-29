@@ -1,0 +1,1134 @@
+{
+ "cases": [
+  {
+   "id": "noise_student",
+   "contracts": [
+    {
+     "role": "student",
+     "fields": [
+      {
+       "name": "v",
+       "component_type": "joint_vel",
+       "params": {
+        "noise": [
+         -0.25,
+         0.25
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "sensors": {
+    "feet_contact": {
+     "geom_names": [
+      "left_foot_collision",
+      "right_foot_collision"
+     ]
+    },
+    "foot_height": {
+     "site_names": [
+      "left_sole",
+      "right_sole"
+     ]
+    }
+   },
+   "valid": true
+  },
+  {
+   "id": "noise_teacher",
+   "contracts": [
+    {
+     "role": "teacher",
+     "fields": [
+      {
+       "name": "v",
+       "component_type": "joint_vel",
+       "params": {
+        "noise": [
+         -0.25,
+         0.25
+        ],
+        "delay": {
+         "min_lag": 1,
+         "max_lag": 1
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "sensors": {
+    "feet_contact": {
+     "geom_names": [
+      "left_foot_collision",
+      "right_foot_collision"
+     ]
+    },
+    "foot_height": {
+     "site_names": [
+      "left_sole",
+      "right_sole"
+     ]
+    }
+   },
+   "valid": true
+  },
+  {
+   "id": "noise_critic",
+   "contracts": [
+    {
+     "role": "critic",
+     "fields": [
+      {
+       "name": "v",
+       "component_type": "joint_vel",
+       "params": {
+        "noise": [
+         -0.25,
+         0.25
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "sensors": {
+    "feet_contact": {
+     "geom_names": [
+      "left_foot_collision",
+      "right_foot_collision"
+     ]
+    },
+    "foot_height": {
+     "site_names": [
+      "left_sole",
+      "right_sole"
+     ]
+    }
+   },
+   "valid": false
+  },
+  {
+   "id": "delay_critic",
+   "contracts": [
+    {
+     "role": "critic",
+     "fields": [
+      {
+       "name": "v",
+       "component_type": "joint_vel",
+       "params": {
+        "delay": {
+         "min_lag": 1,
+         "max_lag": 1
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "sensors": {
+    "feet_contact": {
+     "geom_names": [
+      "left_foot_collision",
+      "right_foot_collision"
+     ]
+    },
+    "foot_height": {
+     "site_names": [
+      "left_sole",
+      "right_sole"
+     ]
+    }
+   },
+   "valid": false
+  },
+  {
+   "id": "noise_evaluation",
+   "contracts": [
+    {
+     "role": "evaluation",
+     "fields": [
+      {
+       "name": "v",
+       "component_type": "joint_vel",
+       "params": {
+        "noise": [
+         -0.25,
+         0.25
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "sensors": {
+    "feet_contact": {
+     "geom_names": [
+      "left_foot_collision",
+      "right_foot_collision"
+     ]
+    },
+    "foot_height": {
+     "site_names": [
+      "left_sole",
+      "right_sole"
+     ]
+    }
+   },
+   "valid": false
+  },
+  {
+   "id": "noise_privileged",
+   "contracts": [
+    {
+     "role": "privileged",
+     "fields": [
+      {
+       "name": "v",
+       "component_type": "joint_vel",
+       "params": {
+        "noise": [
+         -0.25,
+         0.25
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "sensors": {
+    "feet_contact": {
+     "geom_names": [
+      "left_foot_collision",
+      "right_foot_collision"
+     ]
+    },
+    "foot_height": {
+     "site_names": [
+      "left_sole",
+      "right_sole"
+     ]
+    }
+   },
+   "valid": false
+  },
+  {
+   "id": "clean_critic",
+   "contracts": [
+    {
+     "role": "critic",
+     "fields": [
+      {
+       "name": "v",
+       "component_type": "joint_vel",
+       "params": {}
+      }
+     ]
+    }
+   ],
+   "sensors": {
+    "feet_contact": {
+     "geom_names": [
+      "left_foot_collision",
+      "right_foot_collision"
+     ]
+    },
+    "foot_height": {
+     "site_names": [
+      "left_sole",
+      "right_sole"
+     ]
+    }
+   },
+   "valid": true
+  },
+  {
+   "id": "noise_reversed",
+   "contracts": [
+    {
+     "role": "student",
+     "fields": [
+      {
+       "name": "v",
+       "component_type": "joint_vel",
+       "params": {
+        "noise": [
+         0.1,
+         -0.1
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "sensors": {
+    "feet_contact": {
+     "geom_names": [
+      "left_foot_collision",
+      "right_foot_collision"
+     ]
+    },
+    "foot_height": {
+     "site_names": [
+      "left_sole",
+      "right_sole"
+     ]
+    }
+   },
+   "valid": false
+  },
+  {
+   "id": "noise_empty_range",
+   "contracts": [
+    {
+     "role": "student",
+     "fields": [
+      {
+       "name": "v",
+       "component_type": "joint_vel",
+       "params": {
+        "noise": [
+         0.1,
+         0.1
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "sensors": {
+    "feet_contact": {
+     "geom_names": [
+      "left_foot_collision",
+      "right_foot_collision"
+     ]
+    },
+    "foot_height": {
+     "site_names": [
+      "left_sole",
+      "right_sole"
+     ]
+    }
+   },
+   "valid": false
+  },
+  {
+   "id": "noise_scalar",
+   "contracts": [
+    {
+     "role": "student",
+     "fields": [
+      {
+       "name": "v",
+       "component_type": "joint_vel",
+       "params": {
+        "noise": 0.1
+       }
+      }
+     ]
+    }
+   ],
+   "sensors": {
+    "feet_contact": {
+     "geom_names": [
+      "left_foot_collision",
+      "right_foot_collision"
+     ]
+    },
+    "foot_height": {
+     "site_names": [
+      "left_sole",
+      "right_sole"
+     ]
+    }
+   },
+   "valid": false
+  },
+  {
+   "id": "noise_bool",
+   "contracts": [
+    {
+     "role": "student",
+     "fields": [
+      {
+       "name": "v",
+       "component_type": "joint_vel",
+       "params": {
+        "noise": [
+         false,
+         true
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "sensors": {
+    "feet_contact": {
+     "geom_names": [
+      "left_foot_collision",
+      "right_foot_collision"
+     ]
+    },
+    "foot_height": {
+     "site_names": [
+      "left_sole",
+      "right_sole"
+     ]
+    }
+   },
+   "valid": false
+  },
+  {
+   "id": "delay_no_max",
+   "contracts": [
+    {
+     "role": "student",
+     "fields": [
+      {
+       "name": "v",
+       "component_type": "joint_vel",
+       "params": {
+        "delay": {
+         "min_lag": 1
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "sensors": {
+    "feet_contact": {
+     "geom_names": [
+      "left_foot_collision",
+      "right_foot_collision"
+     ]
+    },
+    "foot_height": {
+     "site_names": [
+      "left_sole",
+      "right_sole"
+     ]
+    }
+   },
+   "valid": false
+  },
+  {
+   "id": "delay_min_over_max",
+   "contracts": [
+    {
+     "role": "student",
+     "fields": [
+      {
+       "name": "v",
+       "component_type": "joint_vel",
+       "params": {
+        "delay": {
+         "min_lag": 2,
+         "max_lag": 1
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "sensors": {
+    "feet_contact": {
+     "geom_names": [
+      "left_foot_collision",
+      "right_foot_collision"
+     ]
+    },
+    "foot_height": {
+     "site_names": [
+      "left_sole",
+      "right_sole"
+     ]
+    }
+   },
+   "valid": false
+  },
+  {
+   "id": "delay_float",
+   "contracts": [
+    {
+     "role": "student",
+     "fields": [
+      {
+       "name": "v",
+       "component_type": "joint_vel",
+       "params": {
+        "delay": {
+         "max_lag": 1.5
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "sensors": {
+    "feet_contact": {
+     "geom_names": [
+      "left_foot_collision",
+      "right_foot_collision"
+     ]
+    },
+    "foot_height": {
+     "site_names": [
+      "left_sole",
+      "right_sole"
+     ]
+    }
+   },
+   "valid": false
+  },
+  {
+   "id": "delay_unknown_key",
+   "contracts": [
+    {
+     "role": "student",
+     "fields": [
+      {
+       "name": "v",
+       "component_type": "joint_vel",
+       "params": {
+        "delay": {
+         "max_lag": 1,
+         "lag": 1
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "sensors": {
+    "feet_contact": {
+     "geom_names": [
+      "left_foot_collision",
+      "right_foot_collision"
+     ]
+    },
+    "foot_height": {
+     "site_names": [
+      "left_sole",
+      "right_sole"
+     ]
+    }
+   },
+   "valid": false
+  },
+  {
+   "id": "delay_hold_prob",
+   "contracts": [
+    {
+     "role": "student",
+     "fields": [
+      {
+       "name": "v",
+       "component_type": "joint_vel",
+       "params": {
+        "delay": {
+         "max_lag": 1,
+         "hold_prob": 1.5
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "sensors": {
+    "feet_contact": {
+     "geom_names": [
+      "left_foot_collision",
+      "right_foot_collision"
+     ]
+    },
+    "foot_height": {
+     "site_names": [
+      "left_sole",
+      "right_sole"
+     ]
+    }
+   },
+   "valid": false
+  },
+  {
+   "id": "delay_per_env",
+   "contracts": [
+    {
+     "role": "student",
+     "fields": [
+      {
+       "name": "v",
+       "component_type": "joint_vel",
+       "params": {
+        "delay": {
+         "max_lag": 1,
+         "per_env": 1
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "sensors": {
+    "feet_contact": {
+     "geom_names": [
+      "left_foot_collision",
+      "right_foot_collision"
+     ]
+    },
+    "foot_height": {
+     "site_names": [
+      "left_sole",
+      "right_sole"
+     ]
+    }
+   },
+   "valid": false
+  },
+  {
+   "id": "angle_on_clean_type",
+   "contracts": [
+    {
+     "role": "student",
+     "fields": [
+      {
+       "name": "v",
+       "component_type": "joint_vel",
+       "params": {
+        "max_misalignment_deg": 6.0
+       }
+      }
+     ]
+    }
+   ],
+   "sensors": {
+    "feet_contact": {
+     "geom_names": [
+      "left_foot_collision",
+      "right_foot_collision"
+     ]
+    },
+    "foot_height": {
+     "site_names": [
+      "left_sole",
+      "right_sole"
+     ]
+    }
+   },
+   "valid": false
+  },
+  {
+   "id": "imu_default",
+   "contracts": [
+    {
+     "role": "student",
+     "fields": [
+      {
+       "name": "w",
+       "component_type": "imu_ang_vel",
+       "params": {
+        "body_name": "base"
+       }
+      }
+     ]
+    }
+   ],
+   "sensors": {
+    "feet_contact": {
+     "geom_names": [
+      "left_foot_collision",
+      "right_foot_collision"
+     ]
+    },
+    "foot_height": {
+     "site_names": [
+      "left_sole",
+      "right_sole"
+     ]
+    }
+   },
+   "valid": true
+  },
+  {
+   "id": "imu_negative",
+   "contracts": [
+    {
+     "role": "student",
+     "fields": [
+      {
+       "name": "w",
+       "component_type": "imu_ang_vel",
+       "params": {
+        "body_name": "base",
+        "max_misalignment_deg": -1
+       }
+      }
+     ]
+    }
+   ],
+   "sensors": {
+    "feet_contact": {
+     "geom_names": [
+      "left_foot_collision",
+      "right_foot_collision"
+     ]
+    },
+    "foot_height": {
+     "site_names": [
+      "left_sole",
+      "right_sole"
+     ]
+    }
+   },
+   "valid": false
+  },
+  {
+   "id": "imu_critic",
+   "contracts": [
+    {
+     "role": "critic",
+     "fields": [
+      {
+       "name": "w",
+       "component_type": "imu_ang_vel",
+       "params": {
+        "body_name": "base"
+       }
+      }
+     ]
+    }
+   ],
+   "sensors": {
+    "feet_contact": {
+     "geom_names": [
+      "left_foot_collision",
+      "right_foot_collision"
+     ]
+    },
+    "foot_height": {
+     "site_names": [
+      "left_sole",
+      "right_sole"
+     ]
+    }
+   },
+   "valid": false
+  },
+  {
+   "id": "imu_mismatch",
+   "contracts": [
+    {
+     "role": "student",
+     "fields": [
+      {
+       "name": "w",
+       "component_type": "imu_ang_vel",
+       "params": {
+        "body_name": "base",
+        "max_misalignment_deg": 3.0
+       }
+      },
+      {
+       "name": "g",
+       "component_type": "imu_projected_gravity",
+       "params": {
+        "body_name": "base"
+       }
+      }
+     ]
+    }
+   ],
+   "sensors": {
+    "feet_contact": {
+     "geom_names": [
+      "left_foot_collision",
+      "right_foot_collision"
+     ]
+    },
+    "foot_height": {
+     "site_names": [
+      "left_sole",
+      "right_sole"
+     ]
+    }
+   },
+   "valid": false
+  },
+  {
+   "id": "feet",
+   "contracts": [
+    {
+     "role": "critic",
+     "fields": [
+      {
+       "name": "foot_height",
+       "component_type": "foot_height",
+       "params": {}
+      },
+      {
+       "name": "foot_air_time",
+       "component_type": "foot_air_time",
+       "params": {}
+      },
+      {
+       "name": "foot_contact",
+       "component_type": "foot_contact",
+       "params": {}
+      },
+      {
+       "name": "foot_contact_forces",
+       "component_type": "foot_contact_forces",
+       "params": {}
+      }
+     ]
+    }
+   ],
+   "sensors": {
+    "feet_contact": {
+     "geom_names": [
+      "left_foot_collision",
+      "right_foot_collision"
+     ]
+    },
+    "foot_height": {
+     "site_names": [
+      "left_sole",
+      "right_sole"
+     ]
+    }
+   },
+   "valid": true
+  },
+  {
+   "id": "feet_no_sensors",
+   "contracts": [
+    {
+     "role": "critic",
+     "fields": [
+      {
+       "name": "foot_height",
+       "component_type": "foot_height",
+       "params": {}
+      },
+      {
+       "name": "foot_air_time",
+       "component_type": "foot_air_time",
+       "params": {}
+      },
+      {
+       "name": "foot_contact",
+       "component_type": "foot_contact",
+       "params": {}
+      },
+      {
+       "name": "foot_contact_forces",
+       "component_type": "foot_contact_forces",
+       "params": {}
+      }
+     ]
+    }
+   ],
+   "sensors": null,
+   "valid": false
+  },
+  {
+   "id": "height_missing",
+   "contracts": [
+    {
+     "role": "critic",
+     "fields": [
+      {
+       "name": "foot_height",
+       "component_type": "foot_height",
+       "params": {}
+      }
+     ]
+    }
+   ],
+   "sensors": {
+    "feet_contact": {
+     "geom_names": [
+      "left_foot_collision",
+      "right_foot_collision"
+     ]
+    }
+   },
+   "valid": false
+  }
+ ],
+ "sensors": {
+  "feet_contact": {
+   "geom_names": [
+    "left_foot_collision",
+    "right_foot_collision"
+   ]
+  },
+  "foot_height": {
+   "site_names": [
+    "left_sole",
+    "right_sole"
+   ]
+  }
+ },
+ "teacher": {
+  "actor": [
+   {
+    "name": "base_ang_vel",
+    "component_type": "imu_ang_vel",
+    "params": {
+     "body_name": "base",
+     "max_misalignment_deg": 6.0,
+     "noise": [
+      -0.03,
+      0.03
+     ],
+     "delay": {
+      "min_lag": 0,
+      "max_lag": 1,
+      "update_period": 64,
+      "per_env": true,
+      "hold_prob": 0.0
+     }
+    }
+   },
+   {
+    "name": "projected_gravity",
+    "component_type": "imu_projected_gravity",
+    "params": {
+     "body_name": "base",
+     "max_misalignment_deg": 6.0,
+     "noise": [
+      -0.01,
+      0.01
+     ],
+     "delay": {
+      "min_lag": 0,
+      "max_lag": 1,
+      "update_period": 64,
+      "per_env": true,
+      "hold_prob": 0.0
+     }
+    }
+   },
+   {
+    "name": "joint_pos",
+    "component_type": "joint_pos",
+    "params": {
+     "joint_names": "$JOINTS",
+     "relative_to": "default",
+     "biased": true,
+     "noise": [
+      -0.001,
+      0.001
+     ]
+    }
+   },
+   {
+    "name": "joint_vel",
+    "component_type": "joint_vel",
+    "params": {
+     "joint_names": "$JOINTS",
+     "noise": [
+      -0.25,
+      0.25
+     ],
+     "delay": {
+      "min_lag": 1,
+      "max_lag": 1
+     }
+    }
+   },
+   {
+    "name": "actions",
+    "component_type": "last_action",
+    "params": {}
+   },
+   {
+    "name": "command",
+    "component_type": "velocity_commands",
+    "params": {}
+   },
+   {
+    "name": "head_command",
+    "component_type": "vector_commands",
+    "params": {
+     "command_name": "head_pose"
+    }
+   },
+   {
+    "name": "body_command",
+    "component_type": "vector_commands",
+    "params": {
+     "command_name": "body_pose"
+    }
+   }
+  ],
+  "velocity_critic": [
+   {
+    "name": "base_lin_vel",
+    "component_type": "base_lin_vel",
+    "params": {
+     "body_name": "base"
+    }
+   },
+   {
+    "name": "base_ang_vel",
+    "component_type": "sensor_reading",
+    "params": {
+     "sensor_names": [
+      "imu_gyro"
+     ]
+    }
+   },
+   {
+    "name": "projected_gravity",
+    "component_type": "projected_gravity",
+    "params": {
+     "body_name": "base"
+    }
+   },
+   {
+    "name": "joint_pos",
+    "component_type": "joint_pos",
+    "params": {
+     "joint_names": "$JOINTS",
+     "relative_to": "default"
+    }
+   },
+   {
+    "name": "joint_vel",
+    "component_type": "joint_vel",
+    "params": {
+     "joint_names": "$JOINTS"
+    }
+   },
+   {
+    "name": "actions",
+    "component_type": "last_action",
+    "params": {}
+   },
+   {
+    "name": "command",
+    "component_type": "velocity_commands",
+    "params": {}
+   },
+   {
+    "name": "foot_height",
+    "component_type": "foot_height",
+    "params": {}
+   },
+   {
+    "name": "foot_air_time",
+    "component_type": "foot_air_time",
+    "params": {}
+   },
+   {
+    "name": "foot_contact",
+    "component_type": "foot_contact",
+    "params": {}
+   },
+   {
+    "name": "foot_contact_forces",
+    "component_type": "foot_contact_forces",
+    "params": {}
+   },
+   {
+    "name": "head_command",
+    "component_type": "vector_commands",
+    "params": {
+     "command_name": "head_pose"
+    }
+   },
+   {
+    "name": "body_command",
+    "component_type": "vector_commands",
+    "params": {
+     "command_name": "body_pose"
+    }
+   }
+  ],
+  "standup_critic": [
+   {
+    "name": "base_lin_vel",
+    "component_type": "base_lin_vel",
+    "params": {
+     "body_name": "base"
+    }
+   },
+   {
+    "name": "base_ang_vel",
+    "component_type": "sensor_reading",
+    "params": {
+     "sensor_names": [
+      "imu_gyro"
+     ]
+    }
+   },
+   {
+    "name": "projected_gravity",
+    "component_type": "projected_gravity",
+    "params": {
+     "body_name": "base"
+    }
+   },
+   {
+    "name": "joint_pos",
+    "component_type": "joint_pos",
+    "params": {
+     "joint_names": "$JOINTS",
+     "relative_to": "default"
+    }
+   },
+   {
+    "name": "joint_vel",
+    "component_type": "joint_vel",
+    "params": {
+     "joint_names": "$JOINTS"
+    }
+   },
+   {
+    "name": "actions",
+    "component_type": "last_action",
+    "params": {}
+   },
+   {
+    "name": "command",
+    "component_type": "velocity_commands",
+    "params": {}
+   },
+   {
+    "name": "foot_air_time",
+    "component_type": "foot_air_time",
+    "params": {}
+   },
+   {
+    "name": "foot_contact",
+    "component_type": "foot_contact",
+    "params": {}
+   },
+   {
+    "name": "foot_contact_forces",
+    "component_type": "foot_contact_forces",
+    "params": {}
+   },
+   {
+    "name": "head_command",
+    "component_type": "vector_commands",
+    "params": {
+     "command_name": "head_pose"
+    }
+   },
+   {
+    "name": "body_command",
+    "component_type": "vector_commands",
+    "params": {
+     "command_name": "body_pose"
+    }
+   }
+  ]
+ }
+}

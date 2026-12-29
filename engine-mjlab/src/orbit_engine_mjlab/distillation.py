@@ -44,6 +44,7 @@ from orbit_engine_mjlab.expert_rules_torch import (
     ErrorTracker,
     route_teacher_outputs,
 )
+from orbit_engine_mjlab.observation_params import teacher_reads_student_group
 from orbit_engine_mjlab.observation_contracts import (
     observation_group_name,
     resolve_observation_contracts,
@@ -907,6 +908,9 @@ def run_distillation(
         teacher_hashes_before[str(item["policy_artifact_id"])] = digest
         contract = dict(item.get("observation_contract") or {})
         group = str(item.get("observation_group") or observation_group_name(contract))
+        student = next((c for c in contracts if c.get("role") == "student"), {})
+        if teacher_reads_student_group(task_revision, contract.get("fields"), student.get("fields")):
+            group = "actor"
         obs_dim = int(contract.get("declared_dimension") or 0)
         if obs_dim < 1:
             raise SpecRejected(

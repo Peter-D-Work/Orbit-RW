@@ -14,6 +14,7 @@ import copy
 from typing import Any
 
 from .gait_params import _MAX, _MIN_POSITIVE, _number
+from .observation_params import nominal_observations
 
 # component_type -> allowed params (events)
 DR_EVENT_PARAMS: dict[str, frozenset[str]] = {
@@ -238,12 +239,15 @@ def _midpoint(pair: Any) -> list[float]:
 def nominal_evaluation_task(task: dict[str, Any]) -> dict[str, Any]:
     """The task as evaluation and export run it: ORW-83 domain randomization switched off.
 
+    Observations are cleaned too, under their own flag (``observation_params.nominal_observations``).
+
     The DR events are removed (model values, no encoder bias), and ``reset_root_state.pose_range``,
     ``supply_voltage_range`` and ``voltage_sag_gain_range`` collapse to their midpoints, which
     keeps the nominal spawn height and supply model. ``scene.randomization.domain_randomization:
     true`` keeps the task unchanged. Everything else (pushes, reset jitter, ``task.randomization``)
     is untouched, and malformed values are left for the validators to reject.
     """
+    task = nominal_observations(task)
     scene = task.get("scene")
     randomization = scene.get("randomization") if isinstance(scene, dict) else None
     if isinstance(randomization, dict) and randomization.get("domain_randomization") is True:

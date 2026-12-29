@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from orbit_backend.envdiag.service import resolve_engine_root
 from orbit_backend.tasks.finite import describe_problem, first_non_finite, safe_float
 from orbit_backend.tasks.gait_params import GAIT_PARAMS, check_gait_component
+from orbit_backend.tasks.observation_params import CORRUPTION_FLAGS, check_observation_contracts
 from orbit_backend.tasks.dr_params import (
     DR_EVENT_PARAMS,
     check_dr_component,
@@ -88,6 +89,7 @@ _SCALE_PARAM_COMPONENTS: frozenset[str] = frozenset(
     {
         "base_lin_vel",
         "base_ang_vel",
+        "imu_ang_vel",
         "joint_pos",
         "joint_vel",
         "joint_position",
@@ -417,6 +419,25 @@ def _check_uniform_vector_params(params: Any) -> CapabilityRejection | None:
     return None
 
 
+def _check_observation_corruption(
+    task_snapshot: dict[str, Any], contracts: list[Any]
+) -> CapabilityRejection | None:
+    """ORW-80 rules, shared with the engine through ``tasks.observation_params``."""
+    if not contracts:
+        # The legacy list is used for the student, critic and evaluation groups alike.
+        fields = task_snapshot.get("observations")
+        if not isinstance(fields, list) or not fields:
+            return None
+        contracts = [{"role": role, "fields": fields} for role in ("student", "critic", "evaluation")]
+    scene = task_snapshot.get("scene")
+    problem = check_observation_contracts(
+        contracts, sensors=scene.get("sensors") if isinstance(scene, dict) else None
+    )
+    if problem is None:
+        return None
+    return CapabilityRejection(code="UNSUPPORTED_BY_ENGINE", message=problem[1], target=problem[0])
+
+
 def _check_joint_pos_params(
     params: Any,
     *,
@@ -501,6 +522,10 @@ def check_task_capabilities(
                     target="observation_contracts",
                 )
             extra_observation_fields.extend(item for item in fields if isinstance(item, dict))
+
+    rej = _check_observation_corruption(task_snapshot, raw_contracts)
+    if rej is not None:
+        return rej
 
     for section in TASK_SECTIONS:
         items = task_snapshot.get(section) or []
@@ -906,12 +931,12 @@ def check_task_capabilities(
                             target=f"scene.randomization.{key}",
                         )
                     continue
-                if key == "domain_randomization":
+                if key == "domain_randomization" or key in CORRUPTION_FLAGS:
                     if val is not None and not isinstance(val, bool):
                         return CapabilityRejection(
                             code="UNSUPPORTED_BY_ENGINE",
-                            message="scene.randomization.domain_randomization must be a boolean",
-                            target="scene.randomization.domain_randomization",
+                            message=f"scene.randomization.{key} must be a boolean",
+                            target=f"scene.randomization.{key}",
                         )
                     continue
                 if val is not None:

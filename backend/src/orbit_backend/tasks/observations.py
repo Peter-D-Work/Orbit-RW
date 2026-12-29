@@ -47,6 +47,12 @@ _DEFAULT_FRAMES: dict[str, str] = {
     "vector_commands": "command",
     "contact": "body",
     "sensor_reading": "sensor",
+    "imu_ang_vel": "body",
+    "imu_projected_gravity": "body",
+    "foot_height": "world",
+    "foot_air_time": "body",
+    "foot_contact": "body",
+    "foot_contact_forces": "world",
 }
 
 

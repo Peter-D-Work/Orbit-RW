@@ -12,6 +12,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from orbit_backend.tasks.gait_params import GAIT_DEFAULTS
+from orbit_backend.tasks.observation_params import IMU_DEFAULT_MAX_MISALIGNMENT_DEG
 from orbit_backend.tasks.pose_params import POSE_DEFAULTS
 
 TaskSection = Literal[
@@ -27,7 +28,7 @@ TaskSection = Literal[
 
 RefKind = Literal["joint", "body", "sensor", "actuator", "geom", "site"]
 ParamType = Literal["float", "int", "bool", "string", "float_list", "string_list", "json"]
-DimMode = Literal["none", "fixed", "refs"]
+DimMode = Literal["none", "fixed", "refs", "sensor"]
 
 
 class ParamSpec(BaseModel):
@@ -155,6 +156,68 @@ def _build_registry() -> dict[str, BuiltinComponent]:
             ref_params={"body_name": "body"},
             dim_mode="fixed",
             dim_fixed=3,
+            output_unit="1",
+        ),
+        BuiltinComponent(
+            component_type="imu_ang_vel",
+            section="observations",
+            description=(
+                "Base angular velocity (body state, not the gyro) rotated by a per-env IMU mounting "
+                "error that imu_projected_gravity shares."
+            ),
+            params_schema={
+                "body_name": _p("string", required=True),
+                "scale": _p("float", default=1.0),
+                "max_misalignment_deg": _p("float", default=IMU_DEFAULT_MAX_MISALIGNMENT_DEG, unit="deg"),
+            },
+            ref_params={"body_name": "body"},
+            dim_mode="fixed",
+            dim_fixed=3,
+            output_unit="rad/s",
+        ),
+        BuiltinComponent(
+            component_type="imu_projected_gravity",
+            section="observations",
+            description="Projected gravity rotated by the same per-env IMU mounting error as imu_ang_vel.",
+            params_schema={
+                "body_name": _p("string", required=True),
+                "max_misalignment_deg": _p("float", default=IMU_DEFAULT_MAX_MISALIGNMENT_DEG, unit="deg"),
+            },
+            ref_params={"body_name": "body"},
+            dim_mode="fixed",
+            dim_fixed=3,
+            output_unit="1",
+        ),
+        BuiltinComponent(
+            component_type="foot_height",
+            section="observations",
+            description="Height of each scene.sensors.foot_height site above terrain (non-finite as 0).",
+            params_schema={},
+            dim_mode="sensor",
+            output_unit="m",
+        ),
+        BuiltinComponent(
+            component_type="foot_air_time",
+            section="observations",
+            description="Current air time of each scene.sensors.feet_contact geom (non-finite as 0).",
+            params_schema={},
+            dim_mode="sensor",
+            output_unit="s",
+        ),
+        BuiltinComponent(
+            component_type="foot_contact",
+            section="observations",
+            description="Contact flag of each scene.sensors.feet_contact geom.",
+            params_schema={},
+            dim_mode="sensor",
+            output_unit="1",
+        ),
+        BuiltinComponent(
+            component_type="foot_contact_forces",
+            section="observations",
+            description="sign(F) * log1p(abs(F)) of each feet_contact net force, 3 per geom (non-finite as 0).",
+            params_schema={},
+            dim_mode="sensor",
             output_unit="1",
         ),
         BuiltinComponent(
@@ -1000,6 +1063,15 @@ def _build_registry() -> dict[str, BuiltinComponent]:
             },
         ),
     ]
+    # ORW-80: every observation field accepts training-only corruption params.
+    for item in items:
+        if item.section == "observations":
+            item.params_schema["noise"] = _p(
+                "float_list", description="Additive uniform noise [low, high]; student/teacher contracts only"
+            )
+            item.params_schema["delay"] = _p(
+                "json", description="{min_lag, max_lag, update_period, per_env, hold_prob} in control steps"
+            )
     registry = {item.component_type: item for item in items}
     if len(registry) != len(items):
         raise RuntimeError("duplicate builtin component_type in registry")

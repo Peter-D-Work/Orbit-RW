@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from orbit_engine_mjlab.dr_params import check_friction_flags, check_supply_fields
+from orbit_engine_mjlab.observation_params import CORRUPTION_FLAGS
 from orbit_engine_mjlab.smoke_spec import SpecRejected, ensure_within_root
 
 _MUJOCO_PLANE_FRICTION = 1.0
@@ -26,6 +27,8 @@ SUPPORTED_SCENE_RANDOMIZATION_FIELDS: tuple[str, ...] = (
 )
 # Not a range: keeps ORW-83 domain randomization on during evaluation and export.
 SCENE_EVALUATION_DR_FLAG = "domain_randomization"
+# Booleans (not ranges): the ORW-83 flag and the two ORW-80 observation flags.
+SCENE_BOOL_FLAGS = (SCENE_EVALUATION_DR_FLAG, *CORRUPTION_FLAGS)
 
 
 @dataclass(frozen=True)
@@ -119,17 +122,18 @@ def parse_scene_randomization(scene: dict[str, Any]) -> SceneRandomizationRanges
             "scene.randomization",
         )
 
-    flag = randomization.get(SCENE_EVALUATION_DR_FLAG)
-    if flag is not None and not isinstance(flag, bool):
-        raise SpecRejected(
-            "UNSUPPORTED_BY_ENGINE",
-            f"scene.randomization.{SCENE_EVALUATION_DR_FLAG} must be a boolean",
-            f"scene.randomization.{SCENE_EVALUATION_DR_FLAG}",
-        )
+    for name in SCENE_BOOL_FLAGS:
+        flag = randomization.get(name)
+        if flag is not None and not isinstance(flag, bool):
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"scene.randomization.{name} must be a boolean",
+                f"scene.randomization.{name}",
+            )
     unknown_keys = sorted(
         key
         for key in randomization
-        if key not in SUPPORTED_SCENE_RANDOMIZATION_FIELDS and key != SCENE_EVALUATION_DR_FLAG
+        if key not in SUPPORTED_SCENE_RANDOMIZATION_FIELDS and key not in SCENE_BOOL_FLAGS
     )
     for key in unknown_keys:
         if _is_non_empty_range(randomization[key]):

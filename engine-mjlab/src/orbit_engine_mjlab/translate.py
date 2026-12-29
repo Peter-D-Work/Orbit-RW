@@ -51,6 +51,10 @@ from mjlab.sensor import (
     TerrainHeightSensorCfg,
 )
 from mjlab.sim import MujocoCfg, SimulationCfg
+from mjlab.tasks.velocity.mdp import foot_air_time as velocity_foot_air_time
+from mjlab.tasks.velocity.mdp import foot_contact as velocity_foot_contact
+from mjlab.tasks.velocity.mdp import foot_contact_forces as velocity_foot_contact_forces
+from mjlab.tasks.velocity.mdp import foot_height as velocity_foot_height
 from mjlab.tasks.velocity.mdp import (
     UniformVelocityCommandCfg,
     illegal_contact,
@@ -66,8 +70,9 @@ from mjlab.terrains import (
     TerrainEntityCfg,
     TerrainGeneratorCfg,
 )
-from mjlab.utils.lab_api.math import quat_apply_inverse
+from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse, quat_from_angle_axis
 from mjlab.utils.mujoco import detect_command_field
+from mjlab.utils.noise import UniformNoiseCfg
 from mjlab.utils.spec_config import CollisionCfg
 from mjlab.viewer import ViewerConfig
 
@@ -117,6 +122,13 @@ from orbit_engine_mjlab.observation_contracts import (
     validate_observation_bundle,
 )
 from orbit_engine_mjlab.ppo_config import validate_algorithm_profile
+from orbit_engine_mjlab.observation_params import (
+    TEACHER_CORRUPTION_FLAG,
+    corruption_enabled,
+    delay_settings,
+    misalignment_deg,
+    nominal_fields,
+)
 from orbit_engine_mjlab.dr_params import (
     DR_DEFAULTS,
     DR_EVENT_PARAMS,
@@ -373,6 +385,58 @@ def joint_vel(
     """Absolute joint velocities for selected joints."""
     asset: Entity = env.scene[asset_cfg.name]
     return asset.data.joint_vel[:, asset_cfg.joint_ids]
+
+
+def _imu_mounting_quat(env: Any, asset_cfg: SceneEntityCfg, max_misalignment_deg: float) -> torch.Tensor:
+    """Per-env constant IMU mounting error, shared by every term that reads the same body.
+
+    Ported from microduck-replica ``_imu_misalignment_quat``: a uniform axis and an angle
+    ``U(0, max)``, sampled on first use and never resampled. Axis and unit angle are cached
+    rather than the quaternion, so a clean group (``max = 0``) does not disturb a corrupted one.
+    """
+    cache = getattr(env, "_orbit_imu_mounting", None)
+    if cache is None:
+        cache = env._orbit_imu_mounting = {}
+    key = str(asset_cfg.body_names or "")
+    if key not in cache:
+        axis = torch.randn(env.num_envs, 3, device=env.device)
+        axis = axis / (torch.norm(axis, dim=-1, keepdim=True) + 1e-8)
+        cache[key] = (axis, torch.rand(env.num_envs, device=env.device))
+    axis, unit = cache[key]
+    return quat_from_angle_axis(unit * math.radians(max_misalignment_deg), axis)
+
+
+def imu_ang_vel(
+    env: Any, asset_cfg: SceneEntityCfg, max_misalignment_deg: float, root: bool = True
+) -> torch.Tensor:
+    """Body angular velocity (root link state, not the gyro) seen through the mounting error."""
+    values = (base_ang_vel if root else body_ang_vel)(env, asset_cfg=asset_cfg)
+    return quat_apply(_imu_mounting_quat(env, asset_cfg, max_misalignment_deg), values)
+
+
+def imu_projected_gravity(
+    env: Any, asset_cfg: SceneEntityCfg, max_misalignment_deg: float, root: bool = True
+) -> torch.Tensor:
+    """Projected gravity seen through the mounting error."""
+    values = (projected_gravity if root else body_projected_gravity)(env, asset_cfg=asset_cfg)
+    return quat_apply(_imu_mounting_quat(env, asset_cfg, max_misalignment_deg), values)
+
+
+def _finite(values: torch.Tensor) -> torch.Tensor:
+    return torch.nan_to_num(values, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def foot_height_obs(env: Any, sensor_name: str) -> torch.Tensor:
+    """NaN-safe mjlab ``foot_height`` (microduck-replica ``foot_height_safe``)."""
+    return _finite(velocity_foot_height(env, sensor_name))
+
+
+def foot_air_time_obs(env: Any, sensor_name: str) -> torch.Tensor:
+    return _finite(velocity_foot_air_time(env, sensor_name))
+
+
+def foot_contact_forces_obs(env: Any, sensor_name: str) -> torch.Tensor:
+    return _finite(velocity_foot_contact_forces(env, sensor_name))
 
 
 def contact_obs(env: Any, sensor_name: str) -> torch.Tensor:
@@ -1693,6 +1757,13 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                 default=1.0,
                 field_name=f"observations.{group_name}.{name}.scale",
             )
+            corruption: dict[str, Any] = {}
+            if params.get("noise") is not None:
+                low, high = params["noise"]
+                corruption["noise"] = UniformNoiseCfg(n_min=float(low), n_max=float(high))
+            delay = delay_settings(params)
+            if delay is not None:
+                corruption.update({f"delay_{key}": value for key, value in delay.items()})
             if ctype == "joint_pos":
                 joint_names = _string_list(params.get("joint_names"), default=controlled_joints)
                 robot_init = scene.get("robot_init") or {}
@@ -1751,6 +1822,44 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                     func=projected_gravity if is_root else body_projected_gravity,
                     params={"asset_cfg": asset_cfg},
                     scale=scale,
+                )
+            elif ctype == "imu_ang_vel":
+                is_root, asset_cfg = _resolve_body_binding(params, component_type=ctype)
+                obs_terms[name] = ObservationTermCfg(
+                    func=imu_ang_vel,
+                    params={
+                        "asset_cfg": asset_cfg,
+                        "max_misalignment_deg": misalignment_deg(params),
+                        "root": is_root,
+                    },
+                    scale=scale,
+                )
+            elif ctype == "imu_projected_gravity":
+                is_root, asset_cfg = _resolve_body_binding(params, component_type=ctype)
+                obs_terms[name] = ObservationTermCfg(
+                    func=imu_projected_gravity,
+                    params={
+                        "asset_cfg": asset_cfg,
+                        "max_misalignment_deg": misalignment_deg(params),
+                        "root": is_root,
+                    },
+                    scale=scale,
+                )
+            elif ctype == "foot_height":
+                obs_terms[name] = ObservationTermCfg(
+                    func=foot_height_obs, params={"sensor_name": FOOT_HEIGHT_SENSOR}, scale=scale
+                )
+            elif ctype == "foot_air_time":
+                obs_terms[name] = ObservationTermCfg(
+                    func=foot_air_time_obs, params={"sensor_name": FEET_CONTACT_SENSOR}, scale=scale
+                )
+            elif ctype == "foot_contact":
+                obs_terms[name] = ObservationTermCfg(
+                    func=velocity_foot_contact, params={"sensor_name": FEET_CONTACT_SENSOR}, scale=scale
+                )
+            elif ctype == "foot_contact_forces":
+                obs_terms[name] = ObservationTermCfg(
+                    func=foot_contact_forces_obs, params={"sensor_name": FEET_CONTACT_SENSOR}, scale=scale
                 )
             elif ctype == "last_action":
                 obs_terms[name] = ObservationTermCfg(func=last_action, scale=scale)
@@ -1833,12 +1942,20 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                 )
             else:
                 raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported observation: {ctype}", ctype)
+            for key, value in corruption.items():
+                setattr(obs_terms[name], key, value)
         return obs_terms
 
     observations: dict[str, ObservationGroupCfg] = {}
+    actor_fields: list[dict[str, Any]] = []
     for contract in contracts:
         group_name = observation_group_name(contract)
         fields = [item for item in (contract.get("fields") or []) if isinstance(item, dict)]
+        # Distillation teachers read clean inputs unless the scene opts in.
+        if contract.get("role") == "teacher" and not corruption_enabled(scene, TEACHER_CORRUPTION_FLAG):
+            fields = nominal_fields(fields, drop_bias=True)
+        if group_name == "actor":
+            actor_fields = fields
         terms = _build_obs_terms(fields, group_name=group_name)
         if not terms:
             raise SpecRejected(
@@ -1847,14 +1964,21 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                 "observation_contracts",
             )
         observations[group_name] = ObservationGroupCfg(
-            terms=terms, concatenate_terms=True, enable_corruption=False
+            terms=terms,
+            concatenate_terms=True,
+            enable_corruption=any(term.noise is not None for term in terms.values()),
         )
 
     if "actor" not in observations:
         raise SpecRejected("UNKNOWN_COMPONENT", "observations must not be empty", "observations")
     if "critic" not in observations:
+        clean = nominal_fields(actor_fields)
         observations["critic"] = ObservationGroupCfg(
-            terms=dict(observations["actor"].terms),
+            terms=(
+                dict(observations["actor"].terms)
+                if clean == actor_fields
+                else _build_obs_terms(clean, group_name="critic")
+            ),
             concatenate_terms=True,
             enable_corruption=False,
         )
