@@ -126,7 +126,7 @@ def check_curriculum_component(
         if not isinstance(name, str) or not name.strip():
             return "command_name", "command_name must be a non-empty string"
         parameter = params.get("parameter")
-        if parameter not in COMMAND_PARAMETERS:
+        if not isinstance(parameter, str) or parameter not in COMMAND_PARAMETERS:
             return "parameter", f"parameter must be one of {sorted(COMMAND_PARAMETERS)}"
         if commands is not None:
             expected = COMMAND_PARAMETERS[parameter]
@@ -135,7 +135,10 @@ def check_curriculum_component(
             )
             if command is None or command.get("component_type") != expected:
                 return "command_name", f"{name!r} is not a declared {expected} command"
-            dimension = (command.get("params") or {}).get("dimension")
+            command_params = command.get("params")
+            if command_params is not None and not isinstance(command_params, dict):
+                return "command_name", f"command {name!r} params must be an object"
+            dimension = (command_params or {}).get("dimension")
 
     stages = params.get("stages")
     if not isinstance(stages, list) or not 1 <= len(stages) <= _MAX_STAGES:
@@ -163,6 +166,41 @@ def check_curriculum_component(
             problem = _check_ranges(value, dimension)
             if problem is not None:
                 return f"{path}.value", problem
+    return None
+
+
+def check_curriculum_set(items: list[Any]) -> tuple[int, str] | None:
+    """``(item index, message)`` for a repeated curriculum name or a second curriculum on one target.
+
+    Either would silently override the other: the engine keys curricula by name, and the last one
+    computed wins a shared reward weight, command parameter or event parameter.
+    """
+    names: set[str] = set()
+    targets: dict[tuple[str, ...], str] = {}
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        ctype = item.get("component_type")
+        name = str(item.get("name") or ctype)
+        if name in names:
+            return index, f"duplicate curriculum name {name!r}"
+        names.add(name)
+        params = item.get("params")
+        if not isinstance(params, dict):
+            continue
+        if ctype in ("reward_weight_curriculum", "reward_weight_stage_curriculum"):
+            target = ("reward weight", params.get("target_name"))
+        elif ctype == "command_param_curriculum":
+            target = ("command", params.get("command_name"), params.get("parameter"))
+        elif ctype == "event_param_curriculum":
+            target = ("event", params.get("target_event"), params.get("parameter"))
+        else:
+            continue
+        if not all(isinstance(part, str) for part in target):
+            continue  # malformed params are rejected by the component checks
+        if target in targets:
+            return index, f"{name!r} and {targets[target]!r} both set {' '.join(target)}"
+        targets[target] = name
     return None
 
 

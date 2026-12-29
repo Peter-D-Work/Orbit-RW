@@ -135,6 +135,7 @@ from orbit_engine_mjlab.curriculum_params import (
     VELOCITY_MIX_PARAMS,
     check_command_params,
     check_curriculum_component,
+    check_curriculum_set,
 )
 from orbit_engine_mjlab.curriculum_terms import (
     TurnInPlaceVelocityCommandCfg,
@@ -2711,6 +2712,9 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
     # Curriculum
     curriculum: dict[str, CurriculumTermCfg] = {}
     steps_per_iteration = validate_algorithm_profile(spec.algorithm).num_steps_per_env
+    conflict = check_curriculum_set(_component_items(task, "curriculum"))
+    if conflict is not None:
+        raise SpecRejected("UNSUPPORTED_BY_ENGINE", conflict[1], f"curriculum[{conflict[0]}]")
     for item in _component_items(task, "curriculum"):
         ctype = str(item["component_type"])
         _require_supported(ctype)

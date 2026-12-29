@@ -22,6 +22,7 @@ from orbit_backend.tasks.curriculum_params import (
     CURRICULUM_TYPES,
     check_command_params,
     check_curriculum_component,
+    check_curriculum_set,
 )
 from orbit_backend.tasks.dr_params import (
     DR_EVENT_PARAMS,
@@ -531,6 +532,13 @@ def check_task_capabilities(
     rej = _check_observation_corruption(task_snapshot, raw_contracts)
     if rej is not None:
         return rej
+
+    curriculum = task_snapshot.get("curriculum")
+    duplicate = check_curriculum_set(curriculum) if isinstance(curriculum, list) else None
+    if duplicate is not None:
+        return CapabilityRejection(
+            code="UNSUPPORTED_BY_ENGINE", message=duplicate[1], target=f"curriculum[{duplicate[0]}]"
+        )
 
     for section in TASK_SECTIONS:
         items = task_snapshot.get(section) or []

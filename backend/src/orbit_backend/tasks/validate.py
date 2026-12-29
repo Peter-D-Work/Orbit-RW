@@ -39,6 +39,7 @@ from orbit_backend.tasks.curriculum_params import (
     CURRICULUM_TYPES,
     check_command_params,
     check_curriculum_component,
+    check_curriculum_set,
 )
 from orbit_backend.tasks.dr_params import (
     DR_EVENT_PARAMS,
@@ -165,6 +166,17 @@ def validate_task_against_model(
         diagnostics.append(
             ValidationItem(
                 level="ERROR", code="invalid_randomization", message=conflict[1], target=conflict[0]
+            )
+        )
+
+    duplicate = check_curriculum_set([item.model_dump() for item in task.curriculum])
+    if duplicate is not None:
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code="duplicate_curriculum",
+                message=duplicate[1],
+                target=f"curriculum[{duplicate[0]}]",
             )
         )
 

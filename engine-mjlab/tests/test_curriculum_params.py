@@ -10,9 +10,14 @@ import pytest
 from orbit_engine_mjlab.curriculum_params import (
     check_command_params,
     check_curriculum_component,
+    check_curriculum_set,
     staged_value,
 )
-from orbit_engine_mjlab.recovery_checks import CurriculumStage, evaluate_event_curriculum
+from orbit_engine_mjlab.recovery_checks import (
+    CurriculumStage,
+    check_recovery_component,
+    evaluate_event_curriculum,
+)
 
 # backend/tests/test_curriculum_components.py asserts the same cases.
 TABLE = json.loads(
@@ -57,3 +62,21 @@ def test_teacher_stage_switches_at_the_replica_step(task: str, name: str, spec: 
         assert read(threshold - 1) == values[index - 1]
         assert read(threshold) == values[index]
     assert read(10**9) == values[-1]
+
+
+@pytest.mark.parametrize("case", TABLE["sets"], ids=[c["id"] for c in TABLE["sets"]])
+def test_curriculum_set(case) -> None:
+    assert (check_curriculum_set(case["items"]) is None) == case["valid"]
+
+
+def test_command_with_non_object_params_is_rejected() -> None:
+    commands = [{"name": "h", "component_type": "uniform_vector", "params": [2]}]
+    params = {"command_name": "h", "parameter": "ranges", "stages": [{"iteration": 0, "value": {}}]}
+    assert check_curriculum_component("command_param_curriculum", params, commands=commands)
+
+
+@pytest.mark.parametrize("mode,valid", [(None, True), ("reset", True), ("startup", False)])
+def test_range_curriculum_needs_a_reset_event(mode, valid) -> None:
+    events = [{"name": "com", "component_type": "body_com_randomize", "params": {"mode": mode} if mode else {}}]
+    params = {"target_event": "com", "parameter": "range", "stages": [{"iteration": 0, "value": 0.001}]}
+    assert (not check_recovery_component("event_param_curriculum", params, events=events)) == valid

@@ -412,6 +412,111 @@
     "zero_command_prob": 2
    },
    "valid": false
+  },
+  {
+   "id": "parameter-list",
+   "component_type": "command_param_curriculum",
+   "params": {
+    "command_name": "head_pose",
+    "parameter": [
+     "ranges"
+    ],
+    "stages": [
+     {
+      "iteration": 0,
+      "value": {
+       "low": [
+        -1,
+        -1
+       ],
+       "high": [
+        1,
+        1
+       ]
+      }
+     }
+    ]
+   },
+   "valid": false
+  },
+  {
+   "id": "parameter-dict",
+   "component_type": "command_param_curriculum",
+   "params": {
+    "command_name": "head_pose",
+    "parameter": {
+     "a": 1
+    },
+    "stages": [
+     {
+      "iteration": 0,
+      "value": {
+       "low": [
+        -1,
+        -1
+       ],
+       "high": [
+        1,
+        1
+       ]
+      }
+     }
+    ]
+   },
+   "valid": false
+  },
+  {
+   "id": "boundary-list",
+   "component_type": "command_param_curriculum",
+   "params": {
+    "command_name": "head_pose",
+    "parameter": "ranges",
+    "stages": [
+     {
+      "iteration": 0,
+      "value": {
+       "low": [
+        -1,
+        -1
+       ],
+       "high": [
+        1,
+        1
+       ]
+      }
+     }
+    ],
+    "boundary": [
+     "at"
+    ]
+   },
+   "valid": false
+  },
+  {
+   "id": "command-name-list",
+   "component_type": "command_param_curriculum",
+   "params": {
+    "command_name": [
+     "head_pose"
+    ],
+    "parameter": "ranges",
+    "stages": [
+     {
+      "iteration": 0,
+      "value": {
+       "low": [
+        -1,
+        -1
+       ],
+       "high": [
+        1,
+        1
+       ]
+      }
+     }
+    ]
+   },
+   "valid": false
   }
  ],
  "teachers": {
@@ -673,5 +778,155 @@
     ]
    }
   }
- }
+ },
+ "sets": [
+  {
+   "id": "distinct",
+   "valid": true,
+   "items": [
+    {
+     "name": "a",
+     "component_type": "reward_weight_stage_curriculum",
+     "params": {
+      "target_name": "r"
+     }
+    },
+    {
+     "name": "b",
+     "component_type": "reward_weight_stage_curriculum",
+     "params": {
+      "target_name": "s"
+     }
+    },
+    {
+     "name": "c",
+     "component_type": "command_param_curriculum",
+     "params": {
+      "command_name": "h",
+      "parameter": "ranges"
+     }
+    },
+    {
+     "name": "d",
+     "component_type": "event_param_curriculum",
+     "params": {
+      "target_event": "e",
+      "parameter": "range"
+     }
+    },
+    {
+     "name": "f",
+     "component_type": "event_param_curriculum",
+     "params": {
+      "target_event": "e2",
+      "parameter": "range"
+     }
+    }
+   ]
+  },
+  {
+   "id": "same-name",
+   "valid": false,
+   "items": [
+    {
+     "name": "a",
+     "component_type": "reward_weight_stage_curriculum",
+     "params": {
+      "target_name": "r"
+     }
+    },
+    {
+     "name": "a",
+     "component_type": "reward_weight_stage_curriculum",
+     "params": {
+      "target_name": "s"
+     }
+    }
+   ]
+  },
+  {
+   "id": "same-reward",
+   "valid": false,
+   "items": [
+    {
+     "name": "a",
+     "component_type": "reward_weight_stage_curriculum",
+     "params": {
+      "target_name": "r"
+     }
+    },
+    {
+     "name": "b",
+     "component_type": "reward_weight_stage_curriculum",
+     "params": {
+      "target_name": "r"
+     }
+    }
+   ]
+  },
+  {
+   "id": "same-reward-legacy",
+   "valid": false,
+   "items": [
+    {
+     "name": "a",
+     "component_type": "reward_weight_stage_curriculum",
+     "params": {
+      "target_name": "r"
+     }
+    },
+    {
+     "name": "b",
+     "component_type": "reward_weight_curriculum",
+     "params": {
+      "target_name": "r"
+     }
+    }
+   ]
+  },
+  {
+   "id": "same-command",
+   "valid": false,
+   "items": [
+    {
+     "name": "a",
+     "component_type": "command_param_curriculum",
+     "params": {
+      "command_name": "h",
+      "parameter": "ranges"
+     }
+    },
+    {
+     "name": "b",
+     "component_type": "command_param_curriculum",
+     "params": {
+      "command_name": "h",
+      "parameter": "ranges"
+     }
+    }
+   ]
+  },
+  {
+   "id": "same-event",
+   "valid": false,
+   "items": [
+    {
+     "name": "a",
+     "component_type": "event_param_curriculum",
+     "params": {
+      "target_event": "e",
+      "parameter": "range"
+     }
+    },
+    {
+     "name": "b",
+     "component_type": "event_param_curriculum",
+     "params": {
+      "target_event": "e",
+      "parameter": "range"
+     }
+    }
+   ]
+  }
+ ]
 }

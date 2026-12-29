@@ -7,16 +7,17 @@ from pathlib import Path
 
 import pytest
 
-from orbit_backend.domain import TaskComponentRef
+from orbit_backend.domain import TaskComponentRef, TaskRevision, new_id
 from orbit_backend.tasks.curriculum_params import (
     CURRICULUM_TYPES,
     VELOCITY_MIX_PARAMS,
+    check_curriculum_set,
     nominal_commands_and_curricula,
 )
 from orbit_backend.tasks.recovery_params import check_recovery_component
 from orbit_backend.tasks.registry import BUILTIN_COMPONENTS
-from orbit_backend.tasks.validate import _validate_curriculum_component
-from orbit_backend.training.capabilities import _check_curriculum_item
+from orbit_backend.tasks.validate import _validate_curriculum_component, validate_task_against_model
+from orbit_backend.training.capabilities import _check_curriculum_item, check_task_capabilities
 
 ROOT = Path(__file__).resolve().parents[2]
 # engine-mjlab/tests/test_curriculum_params.py asserts the same cases.
@@ -96,3 +97,34 @@ def test_evaluation_drops_command_mix_and_stage_curricula_only() -> None:
     assert [c["params"] for c in nominal["commands"]] == [{"lin_vel_x": [-1, 1]}, {"dimension": 1}]
     assert [c["component_type"] for c in nominal["curriculum"]] == ["event_param_curriculum", "reward_weight_curriculum"]
     assert len(task["curriculum"]) == 5  # the input is not mutated
+
+
+@pytest.mark.parametrize("case", TABLE["sets"], ids=[c["id"] for c in TABLE["sets"]])
+def test_curriculum_set(case) -> None:
+    assert (check_curriculum_set(case["items"]) is None) == case["valid"]
+
+
+def test_range_curriculum_on_a_startup_event_is_rejected() -> None:
+    events = [{"name": "com", "component_type": "body_com_randomize", "params": {"mode": "startup"}}]
+    params = {"target_event": "com", "parameter": "range", "stages": [{"iteration": 0, "value": 0.001}]}
+    assert check_recovery_component("event_param_curriculum", params, events=events)
+
+
+def test_both_backend_validators_reject_a_duplicate_curriculum() -> None:
+    params = {"target_name": "alive", "stages": [{"iteration": 0, "value": 1.0}]}
+    items = [{"name": n, "component_type": "reward_weight_stage_curriculum", "params": params} for n in "ab"]
+
+    rejection = check_task_capabilities({"curriculum": items})
+    assert rejection is not None and rejection.target == "curriculum[1]"
+
+    task = TaskRevision(
+        task_id=new_id("tsk"),
+        revision_number=1,
+        control_dt=0.02,
+        decimation=4,
+        rewards=[TaskComponentRef(name="alive", component_type="constant_reward")],
+        curriculum=[TaskComponentRef(**item) for item in items],
+        content_sha256="0" * 64,
+    )
+    result = validate_task_against_model(task, {})
+    assert "duplicate_curriculum" in {d.code for d in result.diagnostics}

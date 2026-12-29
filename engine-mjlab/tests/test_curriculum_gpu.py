@@ -119,3 +119,17 @@ def test_curricula_and_command_mix(tmp_path: Path) -> None:
         assert 0.005 < offset.abs().max().item() <= 0.01 + 1e-6
     finally:
         env.close()
+
+
+def test_translator_rejects_a_duplicate_curriculum(tmp_path: Path) -> None:
+    from orbit_engine_mjlab.smoke_spec import SpecRejected
+    from orbit_engine_mjlab.translate import build_env_cfg
+
+    task = _task()
+    task["rewards"] = [_item("alive", "constant_reward", value=1.0)]
+    task["curriculum"] = [
+        _item(n, "reward_weight_stage_curriculum", target_name="alive", stages=_stages(1.0)) for n in ("a", "b")
+    ]
+    with pytest.raises(SpecRejected) as excinfo:
+        build_env_cfg(_smoke_spec(tmp_path, task, mjcf_xml=_MJCF, num_envs=1))
+    assert excinfo.value.target == "curriculum[1]"

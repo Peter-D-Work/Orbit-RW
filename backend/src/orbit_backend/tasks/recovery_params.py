@@ -655,6 +655,16 @@ def check_event_param_curriculum(
                         "parameter",
                     )
                 )
+            elif parameter == "range":
+                target_params = item.get("params")
+                if isinstance(target_params, dict) and target_params.get("mode") == "startup":
+                    out.append(
+                        _issue(
+                            "unknown_event_target",
+                            f"parameter 'range' needs a reset-mode event; {target!r} samples only at startup",
+                            "target_event",
+                        )
+                    )
             elif parameter == "mode_weights":
                 target_params = item.get("params")
                 mode_names = mixture_mode_names(target_params) if isinstance(target_params, dict) else None
