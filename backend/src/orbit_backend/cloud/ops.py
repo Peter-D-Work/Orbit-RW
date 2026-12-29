@@ -61,17 +61,33 @@ HEALTH_SCRIPT = (
 )
 
 ACTIVE_JOBS_SCRIPT = (
-    "import json, os, sqlite3, sys\n"
+    "import fcntl, glob, json, os, sqlite3, sys\n"
     "path = sys.argv[1]\n"
-    "if not os.path.exists(path):\n"
-    "    print(json.dumps({'exists': False, 'active': []}))\n"
-    "else:\n"
+    "ws = os.path.dirname(path)\n"
+    "active = []\n"
+    "exists = os.path.exists(path)\n"
+    "if exists:\n"
     "    con = sqlite3.connect(path, timeout=30)\n"
     "    runs = con.execute(\"SELECT id, status FROM experiment_runs WHERE status IN ('starting','running','paused','stopping')\").fetchall()\n"
     "    evals = con.execute(\"SELECT id, status FROM evaluations WHERE status = 'running'\").fetchall()\n"
-    "    active = [{'id': r[0], 'status': r[1], 'kind': 'run'} for r in runs]\n"
+    "    active += [{'id': r[0], 'status': r[1], 'kind': 'run'} for r in runs]\n"
     "    active += [{'id': e[0], 'status': e[1], 'kind': 'evaluation'} for e in evals]\n"
-    "    print(json.dumps({'exists': True, 'active': active}))\n"
+    "for lock in sorted(glob.glob(os.path.join(ws, 'artifacts', '*/exports/*/work/engine.lock'))):\n"
+    "    try:\n"
+    "        handle = open(lock, 'r+', encoding='utf-8')\n"
+    "    except OSError:\n"
+    "        continue\n"
+    "    try:\n"
+    "        try:\n"
+    "            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+    "        except BlockingIOError:\n"
+    "            export_id = os.path.basename(os.path.dirname(os.path.dirname(lock)))\n"
+    "            active.append({'id': export_id, 'status': 'running', 'kind': 'export'})\n"
+    "        else:\n"
+    "            fcntl.flock(handle, fcntl.LOCK_UN)\n"
+    "    finally:\n"
+    "        handle.close()\n"
+    "print(json.dumps({'exists': exists, 'active': active}))\n"
 )
 
 BACKEND_PID_SCRIPT = (
@@ -231,7 +247,8 @@ PULL_PREP_SCRIPT = (
     "    return (\n"
     "        name == 'live.json'\n"
     "        or name.endswith('.tmp')\n"
-    "        or name in ('evaluation.log', 'train.log', 'metrics.jsonl')\n"
+    "        or name.endswith('.log')\n"
+    "        or name == 'metrics.jsonl'\n"
     "        or 'tfevents' in name\n"
     "        or name.startswith('events.out.tfevents')\n"
     "    )\n"
@@ -382,6 +399,15 @@ def _build_start_command(state: InstanceState, remote_port: int) -> str:
     )
 
 
+def _deps_check_command(state: InstanceState, deps_hash: str) -> str:
+    return (
+        f"if [ \"$(cat {q(state.deps_marker_file)} 2>/dev/null)\" = {q(deps_hash)} ] && "
+        f"{q(state.backend_python)} -c 'import sqlite3' >/dev/null 2>&1 && "
+        f"{q(state.engine_python)} -c 'import sqlite3' >/dev/null 2>&1; "
+        "then echo ORBIT_DEPS_OK; fi"
+    )
+
+
 def _build_deps_install_command(
     state: InstanceState,
     platform: CompsharePlatform,
@@ -389,12 +415,16 @@ def _build_deps_install_command(
 ) -> str:
     mirror = " ".join(f"{name}={q(value)}" for name, value in platform.mirror_env().items())
     python = q(platform.python_version)
+    backend_venv = q(f"{state.backend_dir}/.venv")
+    engine_venv = q(f"{state.engine_dir}/.venv")
     return (
         "set -e; "
         'export PATH="$HOME/.local/bin:$PATH"; '
         f"if ! command -v uv >/dev/null 2>&1; then {platform.uv_install_command}; fi; "
         f"uv python install {python}; "
+        f"if ! {q(state.backend_python)} -c 'import sqlite3' >/dev/null 2>&1; then rm -rf {backend_venv}; fi; "
         f"cd {q(state.backend_dir)} && {mirror} uv sync --frozen --no-dev --python {python}; "
+        f"if ! {q(state.engine_python)} -c 'import sqlite3' >/dev/null 2>&1; then rm -rf {engine_venv}; fi; "
         f"cd {q(state.engine_dir)} && {mirror} uv sync --frozen --python {python}; "
         f"printf '%s\\n' {q(deps_hash)} > {q(state.deps_marker_file)}"
     )
@@ -928,7 +958,7 @@ def cmd_up(
             runner,
             target,
             key,
-            f"cat {q(state.deps_marker_file)} 2>/dev/null || true",
+            _deps_check_command(state, deps_hash),
             known_hosts=known_hosts,
             timeout=30.0,
             heartbeat=heartbeat,
@@ -938,8 +968,8 @@ def cmd_up(
             return 1
         if engine_held:
             reporter("skip", "install dependencies", "live engine holds engine/GPU lock; skipping uv sync")
-        elif marker.stdout.strip() == deps_hash:
-            reporter("skip", "install dependencies", "lockfiles unchanged; dependencies already installed")
+        elif "ORBIT_DEPS_OK" in marker.stdout:
+            reporter("skip", "install dependencies", "lockfiles unchanged and both venvs run; dependencies already installed")
         else:
             install_cmd = _build_deps_install_command(state, platform, deps_hash)
             install = run_remote(
@@ -1191,7 +1221,8 @@ def _is_volatile_artifact_name(name: str) -> bool:
     return (
         name == "live.json"
         or name.endswith(".tmp")
-        or name in ("evaluation.log", "train.log", "metrics.jsonl")
+        or name.endswith(".log")
+        or name == "metrics.jsonl"
         or "tfevents" in name
         or name.startswith("events.out.tfevents")
     )
@@ -1500,14 +1531,17 @@ def cmd_down(
         )
         active_runs = [item for item in active_jobs if item.get("kind", "run") == "run"]
         active_evals = [item for item in active_jobs if item.get("kind") == "evaluation"]
+        active_exports = [item for item in active_jobs if item.get("kind") == "export"]
         eval_ids_text = ", ".join(str(item.get("id")) for item in active_evals if isinstance(item, dict))
+        export_ids_text = ", ".join(str(item.get("id")) for item in active_exports if isinstance(item, dict))
         if backend_healthy:
             if yes:
                 reporter("skip", "stop active jobs", f"--yes given; stopping active job(s): {described}")
             else:
-                if active_evals:
+                if active_evals or active_exports:
+                    unstoppable_ids = ", ".join(part for part in (eval_ids_text, export_ids_text) if part)
                     prompt_text = (
-                        f"Active job(s): {described}. Active evaluation(s) {eval_ids_text} cannot be "
+                        f"Active job(s): {described}. Active evaluation/export(s) {unstoppable_ids} cannot be "
                         "stopped through the API; pulling final results and shutting down will LOSE "
                         "them. Type 'yes' to stop active runs, pull final results and continue: "
                     )
@@ -1580,6 +1614,13 @@ def cmd_down(
                     "active evaluations",
                     f"active evaluation(s) {eval_ids_text} have no stop API; they will be LOST when the "
                     "instance shuts down (final results are pulled first; volatile progress files are best-effort)",
+                )
+            if active_exports:
+                reporter(
+                    "note",
+                    "active exports",
+                    f"active export(s) {export_ids_text} have no stop API; they will be LOST when the "
+                    "instance shuts down (final results are pulled first; volatile log files are best-effort)",
                 )
         else:
             if yes:

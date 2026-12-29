@@ -380,14 +380,65 @@ def test_remote_driver_scripts_verify_identity_and_unstable_fingerprint(tmp_path
     # Volatile progress files never gate stability and stay out of the fingerprint.
     live = ws / "artifacts" / "live.json"
     live.write_text('{"step": 1}')
+    (ws / "artifacts" / "export.log").write_text("exporting\n")
+    (ws / "artifacts" / "engine.log").write_text("engine\n")
     with_live = prep()
     assert with_live["unstable"] == []
-    assert with_live["volatile_files"] == 1
+    assert with_live["volatile_files"] == 3
     assert with_live["fingerprint"] == stable["fingerprint"]
     live.write_text('{"step": 2, "changed": true}')
     still = prep()
-    assert still["volatile_files"] == 1
+    assert still["volatile_files"] == 3
     assert still["fingerprint"] == stable["fingerprint"]
+
+
+def test_active_jobs_script_counts_active_exports(tmp_path: Path) -> None:
+    import json
+    import sqlite3
+
+    from orbit_backend.cloud.ops import ACTIVE_JOBS_SCRIPT
+
+    workspace = tmp_path / "workspace"
+    (workspace / "artifacts").mkdir(parents=True)
+    con = sqlite3.connect(str(workspace / "orbit.db"))
+    con.execute("CREATE TABLE experiment_runs (id TEXT, status TEXT)")
+    con.execute("CREATE TABLE evaluations (id TEXT, status TEXT)")
+    con.commit()
+    con.close()
+    work = workspace / "artifacts" / "prj" / "exports" / "xprt_1" / "work"
+    work.mkdir(parents=True)
+    export_lock = work / "engine.lock"
+    export_lock.write_text("", encoding="utf-8")
+
+    def run_script() -> list[dict]:
+        out = subprocess.run(
+            [sys.executable, "-c", ACTIVE_JOBS_SCRIPT, str(workspace / "orbit.db")],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(out.stdout.strip().splitlines()[-1])["active"]
+
+    assert run_script() == []
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import fcntl, sys, time; f = open(sys.argv[1], 'r+'); "
+            "fcntl.flock(f, fcntl.LOCK_EX); print('locked', flush=True); time.sleep(30)",
+            str(export_lock),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "locked"
+        assert run_script() == [{"id": "xprt_1", "status": "running", "kind": "export"}]
+    finally:
+        holder.terminate()
+        holder.wait(timeout=5)
+    assert run_script() == []
 
 
 def test_engine_lock_script_detects_held_locks(tmp_path: Path) -> None:

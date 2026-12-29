@@ -107,6 +107,21 @@ FAKE_SSH = textwrap.dedent(
         if os.path.exists(path):
             sys.stdout.write(open(path, encoding="utf-8").read())
         sys.exit(0)
+    if "ORBIT_DEPS_OK" in command:
+        match = re.search(r"(/cloud/[^\s'\"]*deps\.marker)", command)
+        marker_path = match.group(1) if match else None
+        healthy = (
+            marker_path is not None
+            and os.path.exists(mapped(marker_path))
+            and os.path.exists(state_path("venv_installed"))
+            and (
+                os.environ.get("FAKE_VENV_BROKEN") != "1"
+                or os.path.exists(state_path("venv_repaired"))
+            )
+        )
+        if healthy:
+            print("ORBIT_DEPS_OK")
+        sys.exit(0)
     if "uv sync" in command:
         match = re.search(r"printf '%s\\n' ([0-9a-f]{64}) > ('[^']+'|\S+)", command)
         if not match:
@@ -118,6 +133,7 @@ FAKE_SSH = textwrap.dedent(
         with open(target, "w", encoding="utf-8") as handle:
             handle.write(match.group(1) + "\n")
         open(state_path("venv_installed"), "w", encoding="utf-8").write("1")
+        open(state_path("venv_repaired"), "w", encoding="utf-8").write("1")
         sys.exit(0)
     if "ORBIT_HEALTH_OK" in command:
         if os.environ.get("FAKE_SSH_HEALTH_DOWN") == "1":
@@ -152,7 +168,7 @@ FAKE_SSH = textwrap.dedent(
         if os.path.exists(state_path("backend_pid_alive")):
             print("ORBIT_BACKEND_PID_ALIVE")
         sys.exit(0)
-    if "LOCK_EX" in decoded and "engine.lock" in decoded:
+    if "LOCK_EX" in decoded and "gpu_lock" in decoded and "experiment_runs" not in decoded:
         if os.environ.get("FAKE_NO_PYTHON3") == "1" and not os.path.exists(state_path("venv_installed")):
             print("ORBIT_NO_PYTHON")
             sys.exit(127)
@@ -443,6 +459,7 @@ def fake_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]
         "FAKE_BACKEND_PY_MISSING",
         "FAKE_NO_PYTHON3",
         "FAKE_RSYNC_TRUNCATE_ARTIFACT",
+        "FAKE_VENV_BROKEN",
     ):
         monkeypatch.delenv(name, raising=False)
     return {"bin": bin_dir, "state": state, "remote": remote, "tmp": tmp_path}
@@ -725,6 +742,40 @@ def test_forget_host_allows_reconfirming_a_changed_key(fake_env: dict[str, Path]
 
 def known_hosts_empty(path: Path) -> bool:
     return not path.exists() or path.read_text(encoding="utf-8").strip() == ""
+
+
+def test_up_reinstalls_when_marker_survives_but_venv_is_broken(
+    fake_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tmp = fake_env["tmp"]
+    rc, _ = _run_up(fake_env)
+    assert rc == 0
+    marker_file = fake_env["remote"] / "cloud" / "orbit-rw" / "run" / "deps.marker"
+    assert marker_file.is_file()
+    (fake_env["state"] / "started").unlink(missing_ok=True)
+    (fake_env["state"] / "started_port").unlink(missing_ok=True)
+    (fake_env["state"] / "venv_repaired").unlink(missing_ok=True)
+    monkeypatch.setenv("FAKE_VENV_BROKEN", "1")
+    uv_before = len([c for c in _ssh_calls(tmp) if "uv sync" in c[-1]])
+
+    rc2, steps2 = _run_up(fake_env)
+    assert rc2 == 0, steps2
+    uv_after = [c[-1] for c in _ssh_calls(tmp) if "uv sync" in c[-1]]
+    assert len(uv_after) == uv_before + 1
+    install_cmd = uv_after[-1]
+    assert "command -v uv" in install_cmd
+    assert "uv python install 3.12" in install_cmd
+    assert "rm -rf /cloud/orbit-rw/code/backend/.venv" in install_cmd
+    assert "rm -rf /cloud/orbit-rw/code/engine-mjlab/.venv" in install_cmd
+    assert any(step == "install dependencies" and status == "done" for status, step, _ in steps2)
+
+    # Once both venvs run again, the surviving marker skips reinstall.
+    (fake_env["state"] / "started").unlink(missing_ok=True)
+    (fake_env["state"] / "started_port").unlink(missing_ok=True)
+    rc3, steps3 = _run_up(fake_env)
+    assert rc3 == 0, steps3
+    assert any(step == "install dependencies" and status == "skip" for status, step, _ in steps3)
+    assert len([c for c in _ssh_calls(tmp) if "uv sync" in c[-1]]) == uv_before + 1
 
 
 def test_up_rejects_old_driver(fake_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1476,6 +1527,40 @@ def test_down_pulls_final_results_during_live_evaluation_and_warns_lost(
     assert (pulled / "artifacts" / "run" / "live.json").exists()
 
 
+def test_down_counts_active_exports_as_active_jobs(
+    fake_env: dict[str, Path],
+) -> None:
+    tmp = fake_env["tmp"]
+    rc, _ = _run_up(fake_env)
+    assert rc == 0
+    home = tmp / "cloud-home"
+    _populate_workspace(fake_env)
+    (fake_env["state"] / "active_runs.json").write_text(
+        json.dumps([{"id": "xprt_active", "status": "running", "kind": "export"}]),
+        encoding="utf-8",
+    )
+    prompts: list[str] = []
+
+    def confirm_no(prompt: str) -> str:
+        prompts.append(prompt)
+        return "no"
+
+    steps, reporter = _collect()
+    rc = ops.cmd_down(home=home, runner=Runner(), reporter=reporter, confirm=confirm_no, tunnels=FakeTunnels())
+    assert rc == 1
+    assert any("xprt_active" in prompt and "LOSE" in prompt for prompt in prompts)
+    assert not (fake_env["state"] / "shutdown").exists()
+
+    steps2, reporter2 = _collect()
+    rc2 = ops.cmd_down(
+        home=home, runner=Runner(), reporter=reporter2, yes=True, tunnels=FakeTunnels(),
+        stability_wait_attempts=2, stability_wait_delay=0.0, sleep=lambda _s: None,
+    )
+    assert rc2 == 0, steps2
+    assert any(step == "active exports" and "LOST" in detail and "xprt_active" in detail for _, step, detail in steps2)
+    assert (fake_env["state"] / "shutdown").exists()
+
+
 def test_pull_works_during_training_copying_volatile_files_best_effort(
     fake_env: dict[str, Path],
 ) -> None:
@@ -1488,6 +1573,8 @@ def test_pull_works_during_training_copying_volatile_files_best_effort(
         ("live.json", '{"step": 1}'),
         ("metrics.jsonl", '{"iter": 1}\n'),
         ("train.log", "iter 1\n"),
+        ("export.log", "exporting\n"),
+        ("engine.log", "engine\n"),
         ("events.out.tfevents.1", "tensorboard"),
     ):
         path = ws / "artifacts" / "run" / name
@@ -1499,7 +1586,7 @@ def test_pull_works_during_training_copying_volatile_files_best_effort(
         stability_wait_attempts=1, stability_wait_delay=0.0, sleep=lambda _s: None,
     )
     assert rc == 0, steps
-    for name in ("live.json", "metrics.jsonl", "train.log", "events.out.tfevents.1"):
+    for name in ("live.json", "metrics.jsonl", "train.log", "export.log", "engine.log", "events.out.tfevents.1"):
         assert (dest / "workspace" / "artifacts" / "run" / name).exists()
     assert (dest / "workspace" / "artifacts" / "run" / "ckpt.bin").read_bytes() == b"weights-data"
 
