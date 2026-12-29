@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Body, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_serializer
 from sqlalchemy.exc import IntegrityError
 
 from orbit_backend.agent.audit import record_audit, resolve_actor
@@ -45,6 +45,7 @@ class ModelRevisionOut(BaseModel):
     revision_number: int = Field(ge=1)
     parent_revision_id: str | None = None
     overrides: list[dict[str, Any]] = Field(default_factory=list)
+    source_bundle_artifact_id: str | None = None
     validation_status: Literal["pending", "valid", "invalid"]
     diagnostics: list[dict[str, Any]]
     structure: dict[str, Any]
@@ -52,6 +53,13 @@ class ModelRevisionOut(BaseModel):
     content_sha256: str
     dry_run: bool = False
     diff: dict[str, list[dict[str, Any]]] | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_source_bundle(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict) and data.get("source_bundle_artifact_id") is None:
+            data.pop("source_bundle_artifact_id", None)
+        return data
 
 
 class ModelValidateIn(BaseModel):
@@ -94,9 +102,17 @@ class RevisionSummaryOut(BaseModel):
     revision_number: int
     parent_revision_id: str | None
     overrides: list[dict[str, Any]]
+    source_bundle_artifact_id: str | None = None
     validation_status: Literal["pending", "valid", "invalid"]
     content_sha256: str
     created_at: str
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_source_bundle(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict) and data.get("source_bundle_artifact_id") is None:
+            data.pop("source_bundle_artifact_id", None)
+        return data
 
 
 class DiffOut(BaseModel):
@@ -215,6 +231,7 @@ def list_model_revisions(model_id: str, request: Request) -> list[RevisionSummar
                 revision_number=item.revision_number,
                 parent_revision_id=item.parent_revision_id,
                 overrides=[override.model_dump(mode="json") for override in item.overrides],
+                source_bundle_artifact_id=item.source_bundle_artifact_id,
                 validation_status=item.validation_status,
                 content_sha256=item.content_sha256,
                 created_at=item.created_at.isoformat(),
@@ -493,6 +510,7 @@ def _to_response(result: ImportResult, *, dry_run: bool = False) -> ModelRevisio
         revision_number=result.revision.revision_number,
         parent_revision_id=result.revision.parent_revision_id,
         overrides=[item.model_dump(mode="json") for item in result.revision.overrides],
+        source_bundle_artifact_id=result.revision.source_bundle_artifact_id,
         validation_status=result.revision.validation_status,
         diagnostics=list(result.revision.diagnostics),
         structure=result.structure,

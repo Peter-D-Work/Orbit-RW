@@ -791,11 +791,32 @@ def resolve_mjcf_assets_dir(
         )
         return resolved if resolved.is_dir() else None
 
-    # ORBIT stores compiled revisions at models/<model_id>/revisions/<rev_id>/compiled.xml
-    # while original meshes/textures remain under models/<model_id>/original/.
+    # ORBIT stores compiled revisions at models/<model_id>/revisions/<rev_id>/compiled.xml.
+    # A revision may carry its own bundle at revisions/<rev_id>/original/ (ORW-74);
+    # otherwise external meshes/textures remain under models/<model_id>/original/.
     if compiled_mjcf_path.parent.parent.name != "revisions":
         return None
-    candidate = compiled_mjcf_path.parent.parent.parent / "original"
+    revision_dir = compiled_mjcf_path.parent
+    revisions_root = revision_dir.parent
+    revision_local = revision_dir / "original"
+    if not revision_local.is_symlink() and revision_local.is_dir():
+        resolved = revision_local.resolve()
+        try:
+            resolved.relative_to(workspace_resolved)
+        except ValueError:
+            return None
+        return resolved
+
+    # A revision that inherits another revision's bundle carries this marker; never
+    # silently fall back to the base model original/ when model_assets_dir is absent.
+    if (revision_dir / "source_bundle.json").is_file():
+        raise SpecRejected(
+            "PATH_ESCAPE",
+            "revision inherits a source bundle; model_assets_dir is required",
+            str(compiled_mjcf_path),
+        )
+
+    candidate = revisions_root.parent / "original"
     if candidate.is_symlink() or not candidate.is_dir():
         return None
     resolved = candidate.resolve()

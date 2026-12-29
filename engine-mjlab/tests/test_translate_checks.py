@@ -343,6 +343,107 @@ def test_collect_mjcf_assets_auto_discovers_original_and_compiles(tmp_path: Path
     assert model.nmesh == 1
 
 
+def test_collect_mjcf_assets_prefers_revision_local_bundle(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    model_root = ws / "artifacts" / "prj_1" / "models" / "mdl_1"
+    rev_dir = model_root / "revisions" / "mrev_2"
+    base_assets = model_root / "original" / "assets"
+    rev_assets = rev_dir / "original" / "assets"
+    base_assets.mkdir(parents=True)
+    rev_assets.mkdir(parents=True)
+
+    base_stl = b"base-stl-bytes"
+    rev_stl = _binary_tetrahedron_stl()
+    (base_assets / "link.stl").write_bytes(base_stl)
+    (rev_assets / "link.stl").write_bytes(rev_stl)
+
+    compiled = rev_dir / "compiled.xml"
+    compiled.write_text(
+        """<mujoco model="mesh_bot">
+  <asset><mesh name="link" file="assets/link.stl"/></asset>
+  <worldbody><body name="base"><geom type="mesh" mesh="link"/></body></worldbody>
+</mujoco>
+""",
+        encoding="utf-8",
+    )
+
+    assets = collect_mjcf_assets(compiled, workspace_root=ws)
+    assert assets == {"assets/link.stl": rev_stl}
+
+
+def test_collect_mjcf_assets_rejects_inherited_bundle_without_explicit_dir(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    model_root = ws / "artifacts" / "prj_1" / "models" / "mdl_1"
+    parent_rev = model_root / "revisions" / "mrev_2"
+    child_rev = model_root / "revisions" / "mrev_3"
+    base_assets = model_root / "original" / "assets"
+    parent_assets = parent_rev / "original" / "assets"
+    base_assets.mkdir(parents=True)
+    parent_assets.mkdir(parents=True)
+    child_rev.mkdir(parents=True)
+
+    base_stl = b"base-stl-bytes"
+    parent_stl = _binary_tetrahedron_stl()
+    (base_assets / "link.stl").write_bytes(base_stl)
+    (parent_assets / "link.stl").write_bytes(parent_stl)
+    (child_rev / "source_bundle.json").write_text(
+        '{"source_bundle_artifact_id": "art_2"}', encoding="utf-8"
+    )
+
+    compiled = child_rev / "compiled.xml"
+    compiled.write_text(
+        """<mujoco model="mesh_bot">
+  <asset><mesh name="link" file="assets/link.stl"/></asset>
+  <worldbody><body name="base"><geom type="mesh" mesh="link"/></body></worldbody>
+</mujoco>
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SpecRejected) as excinfo:
+        collect_mjcf_assets(compiled, workspace_root=ws)
+    assert excinfo.value.code == "PATH_ESCAPE"
+
+    # Backend specs for bundle-backed revisions always pass model_assets_dir; that
+    # resolves the inherited parent bundle rather than the base model original.
+    assets = collect_mjcf_assets(
+        compiled,
+        workspace_root=ws,
+        model_assets_dir=parent_rev / "original",
+    )
+    assert assets == {"assets/link.stl": parent_stl}
+
+
+def test_collect_mjcf_assets_base_revision_ignores_bundle_sibling(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    model_root = ws / "artifacts" / "prj_1" / "models" / "mdl_1"
+    base_rev = model_root / "revisions" / "mrev_1"
+    bundle_sibling = model_root / "revisions" / "mrev_2"
+    base_assets = model_root / "original" / "assets"
+    sibling_assets = bundle_sibling / "original" / "assets"
+    base_rev.mkdir(parents=True)
+    sibling_assets.mkdir(parents=True)
+    base_assets.mkdir(parents=True)
+
+    base_stl = b"base-stl-bytes"
+    sibling_stl = _binary_tetrahedron_stl()
+    (base_assets / "link.stl").write_bytes(base_stl)
+    (sibling_assets / "link.stl").write_bytes(sibling_stl)
+
+    compiled = base_rev / "compiled.xml"
+    compiled.write_text(
+        """<mujoco model="mesh_bot">
+  <asset><mesh name="link" file="assets/link.stl"/></asset>
+  <worldbody><body name="base"><geom type="mesh" mesh="link"/></body></worldbody>
+</mujoco>
+""",
+        encoding="utf-8",
+    )
+
+    assets = collect_mjcf_assets(compiled, workspace_root=ws)
+    assert assets == {"assets/link.stl": base_stl}
+
+
 def test_collect_mjcf_assets_explicit_nested_dir_and_escape(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     nested = ws / "artifacts" / "prj_1" / "models" / "mdl_1" / "original" / "nested"

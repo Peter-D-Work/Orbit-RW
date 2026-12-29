@@ -69,6 +69,7 @@ class ModelRevision(BaseModel):
     parent_revision_id: str | None = None
     overrides: list[ParameterOverride] = Field(default_factory=list)
     compiled_mjcf_artifact_id: str | None = None
+    source_bundle_artifact_id: str | None = None  # 可选：版本自带资产包；未设置时沿用模型原始包
     validation_status: Literal["pending", "valid", "invalid"] = "pending"
     diagnostics: list[dict[str, Any]] = Field(default_factory=list)
     content_sha256: str
@@ -230,7 +231,7 @@ RNG 状态不在本契约内保存。
     └── <project_id>/
         ├── models/<model_id>/
         │   ├── original/                   # 只读原始 MJCF 与 Mesh/Texture
-        │   └── revisions/<mrev_id>/        # 编译后的 MJCF 与校验报告
+        │   └── revisions/<mrev_id>/        # 编译后的 MJCF 与校验报告；自带资产包时含 original/
         ├── runs/<run_id>/
         │   ├── checkpoints/model_<iter>.pt
         │   ├── logs/stdout.log

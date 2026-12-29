@@ -55,7 +55,7 @@ from orbit_backend.evaluation.twist import validate_twist_override
 from orbit_backend.ids import new_id
 from orbit_backend.mjcf.errors import InvalidMjcfPackage
 from orbit_backend.mjcf.overrides import OverrideError
-from orbit_backend.mjcf.service import ModelImportService
+from orbit_backend.mjcf.service import ModelImportService, revision_assets_dir
 from orbit_backend.storage.artifacts import ArtifactStore
 from orbit_backend.training.algorithms import inference_algorithm_profile
 from orbit_backend.training.capabilities import check_algorithm_profile
@@ -607,12 +607,11 @@ class EvaluationService:
         compiled_path = self._store.resolve(compiled.relative_path)
         model_assets_dir: Path | None = None
         robot = Repository(self._session, RobotModel).get(model_rev.model_id)
-        if robot is not None and robot.base_asset_bundle_id is not None:
-            bundle = Repository(self._session, Artifact).get(robot.base_asset_bundle_id)
-            if bundle is not None:
-                bundle_dir = self._store.resolve(bundle.relative_path).parent
-                if bundle_dir.is_dir():
-                    model_assets_dir = bundle_dir
+        if robot is not None:
+            try:
+                model_assets_dir = revision_assets_dir(self._store, self._session, robot, model_rev)
+            except InvalidMjcfPackage as exc:
+                raise EvaluationConfigError(str(exc)) from exc
         weight_artifact: Artifact = target["weight_artifact"]
         weight_path = self._store.resolve(weight_artifact.relative_path)
         return {
@@ -870,12 +869,11 @@ class EvaluationService:
         compiled_path = self._store.resolve(compiled.relative_path)
         model_assets_dir: Path | None = None
         robot = Repository(self._session, RobotModel).get(model_rev.model_id)
-        if robot is not None and robot.base_asset_bundle_id is not None:
-            bundle = Repository(self._session, Artifact).get(robot.base_asset_bundle_id)
-            if bundle is not None:
-                bundle_dir = self._store.resolve(bundle.relative_path).parent
-                if bundle_dir.is_dir():
-                    model_assets_dir = bundle_dir
+        if robot is not None:
+            try:
+                model_assets_dir = revision_assets_dir(self._store, self._session, robot, model_rev)
+            except InvalidMjcfPackage as exc:
+                raise EvaluationConfigError(str(exc)) from exc
         # Prefer the frozen run snapshot so eval/export rebuild the trained network.
         algorithm = run.spec_snapshot.get("algorithm")
         if algorithm is None:
