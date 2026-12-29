@@ -38,7 +38,7 @@ from orbit_backend.domain import (
 from orbit_backend.envdiag.service import resolve_engine_root
 from orbit_backend.mjcf.errors import InvalidMjcfPackage
 from orbit_backend.mjcf.overrides import OverrideError
-from orbit_backend.mjcf.service import ModelImportService
+from orbit_backend.mjcf.service import ModelImportService, revision_assets_dir
 from orbit_backend.storage.artifacts import ArtifactStore
 from orbit_backend.tasks.binding import (
     TaskRoleBinding,
@@ -1269,13 +1269,9 @@ class ExperimentService:
 
     def _resolve_model_assets_dir(self, model_rev: ModelRevision) -> Path | None:
         robot = Repository(self._session, RobotModel).get(model_rev.model_id)
-        if robot is None or robot.base_asset_bundle_id is None:
+        if robot is None:
             return None
-        bundle = Repository(self._session, Artifact).get(robot.base_asset_bundle_id)
-        if bundle is None:
-            return None
-        bundle_path = self._store.resolve(bundle.relative_path)
-        return bundle_path.parent if bundle_path.parent.is_dir() else None
+        return revision_assets_dir(self._store, self._session, robot, model_rev)
 
     def _run_output_dir(self, project_id: str, experiment_id: str, run_id: str) -> Path:
         return (

@@ -12,7 +12,7 @@ from orbit_backend.storage.errors import ArtifactTooLarge, InvalidArtifactPath
 from orbit_backend.storage.paths import validate_relative_path
 
 MAX_FILE_BYTES = 16 * 1024 * 1024
-MAX_FILE_COUNT = 128
+MAX_FILE_COUNT = 512
 MAX_TOTAL_BYTES = 64 * 1024 * 1024
 MAX_COMPRESSION_RATIO = 100
 

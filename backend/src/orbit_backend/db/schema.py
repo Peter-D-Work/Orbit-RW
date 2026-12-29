@@ -101,6 +101,7 @@ model_revisions = Table(
     Column("parent_revision_id", ID, ForeignKey("model_revisions.id"), nullable=True),
     Column("overrides", JSON, nullable=False),
     Column("compiled_mjcf_artifact_id", ID, ForeignKey("artifacts.id"), nullable=True),
+    Column("source_bundle_artifact_id", ID, ForeignKey("artifacts.id"), nullable=True),
     Column("validation_status", String(16), nullable=False),
     Column("diagnostics", JSON, nullable=False),
     Column("content_sha256", String(64), nullable=False),

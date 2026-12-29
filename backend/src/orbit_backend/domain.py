@@ -122,11 +122,23 @@ class ModelRevision(ImmutableDomainModel):
     parent_revision_id: ModelRevisionId | None = None
     overrides: list[ParameterOverride] = Field(default_factory=list)
     compiled_mjcf_artifact_id: ArtifactId | None = None
+    # Optional self-contained asset bundle for this revision (ORW-74). Unset means
+    # the revision compiles from the robot model's base bundle.
+    source_bundle_artifact_id: ArtifactId | None = None
     validation_status: ValidationStatus = "pending"
     diagnostics: list[dict[str, Any]] = Field(default_factory=list)
     content_sha256: Sha256
     created_by: CreatedBy
     created_at: datetime = Field(default_factory=utcnow)
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_optional_sections(self, handler: Any) -> Any:
+        # Unset source bundles serialize exactly like revisions from before ORW-74;
+        # legacy content_sha256 values must not change.
+        data = handler(self)
+        if isinstance(data, dict) and data.get("source_bundle_artifact_id") is None:
+            data.pop("source_bundle_artifact_id", None)
+        return data
 
 
 class TaskDefinition(DomainModel):

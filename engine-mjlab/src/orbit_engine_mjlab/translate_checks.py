@@ -791,19 +791,25 @@ def resolve_mjcf_assets_dir(
         )
         return resolved if resolved.is_dir() else None
 
-    # ORBIT stores compiled revisions at models/<model_id>/revisions/<rev_id>/compiled.xml
-    # while original meshes/textures remain under models/<model_id>/original/.
+    # ORBIT stores compiled revisions at models/<model_id>/revisions/<rev_id>/compiled.xml.
+    # A revision may carry its own bundle at revisions/<rev_id>/original/ (ORW-74);
+    # otherwise external meshes/textures remain under models/<model_id>/original/.
     if compiled_mjcf_path.parent.parent.name != "revisions":
         return None
-    candidate = compiled_mjcf_path.parent.parent.parent / "original"
-    if candidate.is_symlink() or not candidate.is_dir():
-        return None
-    resolved = candidate.resolve()
-    try:
-        resolved.relative_to(workspace_resolved)
-    except ValueError:
-        return None
-    return resolved
+    candidates = (
+        compiled_mjcf_path.parent / "original",
+        compiled_mjcf_path.parent.parent.parent / "original",
+    )
+    for candidate in candidates:
+        if candidate.is_symlink() or not candidate.is_dir():
+            continue
+        resolved = candidate.resolve()
+        try:
+            resolved.relative_to(workspace_resolved)
+        except ValueError:
+            continue
+        return resolved
+    return None
 
 
 def collect_mjcf_assets(

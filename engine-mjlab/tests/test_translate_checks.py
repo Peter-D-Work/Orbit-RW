@@ -343,6 +343,34 @@ def test_collect_mjcf_assets_auto_discovers_original_and_compiles(tmp_path: Path
     assert model.nmesh == 1
 
 
+def test_collect_mjcf_assets_prefers_revision_local_bundle(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    model_root = ws / "artifacts" / "prj_1" / "models" / "mdl_1"
+    rev_dir = model_root / "revisions" / "mrev_2"
+    base_assets = model_root / "original" / "assets"
+    rev_assets = rev_dir / "original" / "assets"
+    base_assets.mkdir(parents=True)
+    rev_assets.mkdir(parents=True)
+
+    base_stl = b"base-stl-bytes"
+    rev_stl = _binary_tetrahedron_stl()
+    (base_assets / "link.stl").write_bytes(base_stl)
+    (rev_assets / "link.stl").write_bytes(rev_stl)
+
+    compiled = rev_dir / "compiled.xml"
+    compiled.write_text(
+        """<mujoco model="mesh_bot">
+  <asset><mesh name="link" file="assets/link.stl"/></asset>
+  <worldbody><body name="base"><geom type="mesh" mesh="link"/></body></worldbody>
+</mujoco>
+""",
+        encoding="utf-8",
+    )
+
+    assets = collect_mjcf_assets(compiled, workspace_root=ws)
+    assert assets == {"assets/link.stl": rev_stl}
+
+
 def test_collect_mjcf_assets_explicit_nested_dir_and_escape(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     nested = ws / "artifacts" / "prj_1" / "models" / "mdl_1" / "original" / "nested"
