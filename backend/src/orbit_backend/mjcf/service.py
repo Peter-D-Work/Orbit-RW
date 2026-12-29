@@ -291,6 +291,29 @@ class ModelImportService:
             compile_error=outcome.compile_error,
         )
 
+    def apply_geometry_patch(
+        self,
+        *,
+        model_id: str,
+        revision_id: str,
+        spec_bytes: bytes,
+        package_mesh_files: dict[str, bytes],
+        dry_run: bool = False,
+        created_by: CreatedBy = "gui",
+    ) -> Any:
+        """Apply a Blender replacement_spec + metric STL package (ORW-76)."""
+        from orbit_backend.blender.patch import apply_revision_geometry_patch
+
+        return apply_revision_geometry_patch(
+            self,
+            model_id=model_id,
+            revision_id=revision_id,
+            spec_bytes=spec_bytes,
+            package_mesh_files=package_mesh_files,
+            dry_run=dry_run,
+            created_by=created_by,
+        )
+
     def list_revisions(self, *, model_id: str) -> list[ModelRevision]:
         robot = Repository(self._session, RobotModel).get(model_id)
         if robot is None:

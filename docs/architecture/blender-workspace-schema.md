@@ -16,9 +16,10 @@ It has **no `bpy` and no `orbit_backend` dependencies**:
 | `orbit_blender.profile` | stdlib | `robot_profile.json` parsing, validation, protected-part and collision-rule helpers |
 | `orbit_blender.workspace` | stdlib | Deterministic workspace ZIP builder and verified reader |
 | `orbit_blender.mjcf` | `mujoco` | Builds manifest v2 from `MjSpec` + compiled `MjModel` |
+| `orbit_blender.patch` | stdlib | `replacement_spec.json` parsing/validation, STL checks, in-place XML write-back (PET-187; see [blender-geometry-patch.md](blender-geometry-patch.md)) |
 
 Importing `orbit_blender` (and the `manifest`, `profile`, `workspace`,
-`paths`, `errors` submodules) never imports `mujoco` or `orbit_backend`
+`paths`, `errors`, `patch` submodules) never imports `mujoco` or `orbit_backend`
 (enforced by a test). Only `orbit_blender.mjcf` imports MuJoCo, so Blender's
 Python can vendor the package and use everything except extraction.
 
@@ -477,8 +478,12 @@ bundle directory; `original/` artifacts are never modified.
 
 ## 6. Consumer contract notes
 
-* **PET-187 (geometry patch)**: read the workspace with
-  `read_workspace_zip`; use `manifest.source.revision_id` and the source
+* **PET-187 (geometry patch)**: implemented in `tools/orbit_blender/patch.py`
+  and `POST /api/v1/models/{model_id}/revisions/{revision_id}/geometry-patch`;
+  the exact `replacement_spec.json` format, package layout, validation rules,
+  dry-run response and error codes are specified in
+  [blender-geometry-patch.md](blender-geometry-patch.md). Read the workspace
+  with `read_workspace_zip`; use `manifest.source.revision_id` and the source
   hashes for staleness checks; refuse patches targeting elements where
   `patchable` is `false` (unnamed elements and `world`); match incoming
   replacement meshes against `mesh.source_path` (bundle-relative, for XML
@@ -487,7 +492,7 @@ bundle directory; `original/` artifacts are never modified.
   `profile.check_collision_rules` / `protected_mesh_ids` when a profile is
   present and fall back to generic validation when it is absent.
 * **PET-188 (Blender add-on)**: vendor the pure modules (`manifest`, `profile`,
-  `workspace`, `paths`, `errors`) — do not import `orbit_blender.mjcf`.
+  `workspace`, `paths`, `errors`, `patch`) — do not import `orbit_blender.mjcf`.
   Build one Empty per non-world body (parent from `body.parent`) using
   `body.pos`/`body.quat`; mesh geoms load `workspace_path` raw bytes and apply
   the mesh vertex transform from §2.4 (`ref_pos`/`ref_quat`/`scale`, then

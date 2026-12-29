@@ -186,7 +186,8 @@ async def _artifact_error_handler(_request: Request, exc: Exception) -> JSONResp
 
 async def _mjcf_import_error_handler(_request: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, MjcfImportError)
-    return error_response(exc.http_status, exc.code, str(exc))
+    details = getattr(exc, "details", None)
+    return error_response(exc.http_status, exc.code, str(exc), details=details or None)
 
 
 async def _simulation_error_handler(_request: Request, exc: Exception) -> JSONResponse:

@@ -28,3 +28,15 @@ class ProfileValidationError(OrbitBlenderError):
 
 class WorkspaceValidationError(OrbitBlenderError):
     code = "INVALID_BLENDER_WORKSPACE"
+
+
+class PatchValidationError(OrbitBlenderError):
+    """Invalid geometry patch specification, package or XML target."""
+
+    code = "INVALID_GEOMETRY_PATCH"
+
+
+class PatchStaleError(OrbitBlenderError):
+    """Geometry patch is bound to a stale revision or outdated source hashes."""
+
+    code = "STALE_GEOMETRY_PATCH"
