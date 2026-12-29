@@ -73,6 +73,7 @@ export type SceneGeom = {
   quat: [number, number, number, number];
   rgba: [number, number, number, number];
   mesh: string | null;
+  scale: [number, number, number];
 };
 
 export type ModelScene = {

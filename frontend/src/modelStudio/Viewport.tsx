@@ -353,7 +353,12 @@ export async function createGeomObject(
       ? geom.mesh
       : `${originalPrefix}/${geom.mesh}`;
     const buffer = await fetchRevisionFile(modelId, revisionId, filePath);
-    return loadMeshBuffer(geom.mesh, buffer, material);
+    const object = await loadMeshBuffer(geom.mesh, buffer, material);
+    const [sx, sy, sz] = geom.scale ?? [1, 1, 1];
+    if (sx !== 1 || sy !== 1 || sz !== 1) {
+      object.scale.set(sx, sy, sz);
+    }
+    return object;
   }
   return new THREE.Mesh(createPrimitiveGeometry(geom), material);
 }
