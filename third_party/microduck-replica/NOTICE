@@ -57,6 +57,15 @@ ORBIT behaviour ported from microduck-replica (ORW-80)
   The mounting error is cached per body as axis and unit angle, the body is a
   parameter, and sensor names come from the ORBIT scene.
 
+ORBIT code ported from microduck-replica (ORW-84)
+  engine-mjlab/src/orbit_engine_mjlab/curriculum_terms.py
+    TurnInPlaceVelocityCommand   from VelocityCommandCommandOnly
+  engine-mjlab/src/orbit_engine_mjlab/translate.py
+    UniformVectorCommand zero_command_prob   from UniformPoseCommand
+  engine-mjlab/src/orbit_engine_mjlab/curriculum_params.py, curriculum_terms.py
+    stage semantics re-implemented from reward_weight, standing_envs_curriculum,
+    push_curriculum, com_range_curriculum and pose_command_range_curriculum
+
 Changes made for ORBIT
   Joint names and command names are task parameters instead of fixed neck joints.
   Passive backlash joints are not read, and the optional fine_std term is omitted.

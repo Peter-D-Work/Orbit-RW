@@ -330,7 +330,7 @@ class push_root_velocity:
 
 
 class event_param_curriculum:
-    """Drive ``mode_weights`` / ``velocity_scale`` of an event from the training step counter.
+    """Drive ``mode_weights`` / ``velocity_scale`` / ``range`` of an event from the training step counter.
 
     mjlab computes curriculum terms at the start of every ``_reset_idx``, before reset events,
     so the value used by a reset is always the one for the current step.
@@ -338,10 +338,11 @@ class event_param_curriculum:
 
     def __init__(self, cfg: Any, env: Any) -> None:
         params = cfg.params
-        self._target = env.event_manager.get_term_cfg(params["target_event"]).func
+        self._term_cfg = env.event_manager.get_term_cfg(params["target_event"])
+        self._target = self._term_cfg.func
         parameter = params["parameter"]
         required = "set_mode_weights" if parameter == "mode_weights" else "velocity_scale"
-        if not hasattr(self._target, required):
+        if parameter != "range" and not hasattr(self._target, required):
             raise ValueError(f"event {params['target_event']!r} does not support parameter {parameter!r}")
         self._apply(
             int(env.common_step_counter),
@@ -349,6 +350,7 @@ class event_param_curriculum:
             params["interpolation"],
             params["stages"],
             params["mode_names"],
+            params["boundary"],
         )
 
     def _apply(
@@ -358,13 +360,17 @@ class event_param_curriculum:
         interpolation: str,
         stages: tuple[CurriculumStage, ...],
         mode_names: tuple[str, ...],
+        boundary: str,
     ) -> Any:
-        value = evaluate_event_curriculum(stages, interpolation, step)
+        value = evaluate_event_curriculum(stages, interpolation, step, boundary)
         if parameter == "mode_weights":
             assert isinstance(value, tuple)
             self._target.set_mode_weights(value)
             return {name: float(w) for name, w in zip(mode_names, value, strict=True)}
         assert not isinstance(value, tuple)
+        if parameter == "range":
+            self._term_cfg.params["ranges"] = (-float(value), float(value))
+            return float(value)
         self._target.velocity_scale = float(value)
         return float(value)
 
@@ -377,9 +383,12 @@ class event_param_curriculum:
         interpolation: str,
         stages: tuple[CurriculumStage, ...],
         mode_names: tuple[str, ...],
+        boundary: str,
     ) -> Any:
         del env_ids, target_event
-        return self._apply(int(env.common_step_counter), parameter, interpolation, stages, mode_names)
+        return self._apply(
+            int(env.common_step_counter), parameter, interpolation, stages, mode_names, boundary
+        )
 
 
 # ------------------------------------------------------------------------------------- rewards

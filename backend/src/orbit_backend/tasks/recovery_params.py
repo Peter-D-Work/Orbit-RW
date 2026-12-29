@@ -84,6 +84,7 @@ MODE_KEYS: frozenset[str] = frozenset(
 CURRICULUM_PARAMETERS: dict[str, str] = {
     "mode_weights": "reset_pose_mixture",
     "velocity_scale": "push_root_velocity",
+    "range": "body_com_randomize",
 }
 CURRICULUM_INTERPOLATIONS: tuple[str, ...] = ("linear", "step")
 RECOVERY_MODES: tuple[str, ...] = ("once", "continuous")
@@ -541,6 +542,10 @@ def _check_stage_value(
     path: str,
     mode_names: list[str] | None,
 ) -> list[ParamIssue]:
+    if parameter == "range":
+        if not _num_in(value, 0.0, MAX_PARAM_MAGNITUDE):
+            return [_issue("param_out_of_range", "range stage value must be a finite number >= 0", path)]
+        return []
     if parameter == "velocity_scale":
         if not _num_in(value, 0.0, MAX_VELOCITY_SCALE):
             return [
@@ -590,7 +595,7 @@ def check_event_param_curriculum(
 
     ``events=None`` skips target resolution (component-only check).
     """
-    out = _check_unknown_params(params, ("target_event", "parameter", "stages", "interpolation"))
+    out = _check_unknown_params(params, ("target_event", "parameter", "stages", "interpolation", "boundary"))
     target = params.get("target_event")
     if not isinstance(target, str) or not target or target != target.strip():
         out.append(
@@ -621,6 +626,12 @@ def check_event_param_curriculum(
             )
         )
 
+    boundary = params.get("boundary")
+    if boundary is not None and (boundary not in ("at", "after") or interpolation != "step"):
+        out.append(
+            _issue("param_out_of_range", "boundary must be 'at' or 'after' and needs interpolation 'step'", "boundary")
+        )
+
     mode_names: list[str] | None = None
     if target is not None and parameter is not None and events is not None:
         matches = [item for item in events if isinstance(item, dict) and item.get("name") == target]
@@ -644,6 +655,16 @@ def check_event_param_curriculum(
                         "parameter",
                     )
                 )
+            elif parameter == "range":
+                target_params = item.get("params")
+                if isinstance(target_params, dict) and target_params.get("mode") == "startup":
+                    out.append(
+                        _issue(
+                            "unknown_event_target",
+                            f"parameter 'range' needs a reset-mode event; {target!r} samples only at startup",
+                            "target_event",
+                        )
+                    )
             elif parameter == "mode_weights":
                 target_params = item.get("params")
                 mode_names = mixture_mode_names(target_params) if isinstance(target_params, dict) else None

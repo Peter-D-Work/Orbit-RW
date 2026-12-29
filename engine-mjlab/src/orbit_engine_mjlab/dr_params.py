@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 from typing import Any
 
+from .curriculum_params import nominal_commands_and_curricula
 from .gait_params import _MAX, _MIN_POSITIVE, _number
 from .observation_params import nominal_observations
 
@@ -239,7 +240,8 @@ def _midpoint(pair: Any) -> list[float]:
 def nominal_evaluation_task(task: dict[str, Any]) -> dict[str, Any]:
     """The task as evaluation and export run it: ORW-83 domain randomization switched off.
 
-    Observations are cleaned too, under their own flag (``observation_params.nominal_observations``).
+    Observations are cleaned too, under their own flag (``observation_params.nominal_observations``),
+    and ORW-84 command mix and curricula are always off (``curriculum_params``).
 
     The DR events are removed (model values, no encoder bias), and ``reset_root_state.pose_range``,
     ``supply_voltage_range`` and ``voltage_sag_gain_range`` collapse to their midpoints, which
@@ -247,7 +249,7 @@ def nominal_evaluation_task(task: dict[str, Any]) -> dict[str, Any]:
     true`` keeps the task unchanged. Everything else (pushes, reset jitter, ``task.randomization``)
     is untouched, and malformed values are left for the validators to reject.
     """
-    task = nominal_observations(task)
+    task = nominal_commands_and_curricula(nominal_observations(task))
     scene = task.get("scene")
     randomization = scene.get("randomization") if isinstance(scene, dict) else None
     if isinstance(randomization, dict) and randomization.get("domain_randomization") is True:

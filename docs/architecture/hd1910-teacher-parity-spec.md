@@ -424,6 +424,35 @@ Standup only:
 Step counter: resume must restore `common_step_counter` (`MjlabOnPolicyRunner.load` does, and ORBIT
 resume goes through it). ORBIT warm start resets it to 0, which is correct for a new curriculum.
 
+### 6.3 Implemented (ORW-84, PET-195)
+
+Commands: `uniform_velocity` takes `resampling_time_range`, `rel_standing_envs`, `rel_forward_envs`,
+`rel_heading_envs`, `heading_control_stiffness`, `rel_turn_in_place_envs` and
+`turn_in_place_min_fraction` (0.4); `uniform_vector` takes `zero_command_prob`. Unset params keep the
+previous behaviour, so set `rel_heading_envs: 0` explicitly (the mjlab default is 1.0).
+
+Stage curricula take `stages: [{iteration, value}]` starting at iteration 0. The env-step threshold is
+`iteration * num_steps_per_env`, so parity needs `num_steps_per_env: 24`. Replica's functions differ in
+whether a stage applies on its step (`>=`, `boundary: "at"`, default) or one step later (`>`,
+`boundary: "after"`). mjlab's `reward_curriculum` uses `>=` and is therefore not used.
+
+| Replica function | Curricula | ORBIT component | `boundary` |
+| --- | --- | --- | --- |
+| `reward_weight` | all `*_weight` rows | `reward_weight_stage_curriculum` | `after` |
+| `standing_envs_curriculum` | `standing_envs` | `command_param_curriculum`, `rel_standing_envs` | `after` |
+| `pose_command_range_curriculum` | `head_pose_range`, `body_pose_range` | `command_param_curriculum`, `ranges` `{low, high}` | `at` |
+| `com_range_curriculum` | `com_range`, `head_com_range` | `event_param_curriculum`, `range`, `interpolation: step` | `after` |
+| `push_curriculum` | `push_magnitude` | `event_param_curriculum`, `velocity_scale` 0, 0.26667, 1, `step` | `after` |
+| `event_param_curriculum` | `ground_state_mix` | `event_param_curriculum`, `mode_weights`, `step` | `at` |
+
+`body_pose_range` in velocity is a single constant stage and can be omitted. Resume restores
+`common_step_counter`; the walking teacher's resumed run started at counter 288048 with every
+curriculum at its last stage. ORBIT warm start resets it to 0.
+
+Evaluation and export always remove the stage curricula, `event_param_curriculum` with `range`, the
+velocity params above and `zero_command_prob`. `reward_weight_curriculum` and the other
+`event_param_curriculum` parameters behave as before.
+
 ## 7. ORW-85: PPO
 
 | Setting | Teachers | ORBIT | Action |

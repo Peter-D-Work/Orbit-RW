@@ -79,6 +79,8 @@ ALL_BUILTIN_COMPONENTS = frozenset(
         "actuator_dynamics_randomize",
         "action_scale_randomize",
         "reward_weight_curriculum",
+        "reward_weight_stage_curriculum",
+        "command_param_curriculum",
         "imu_ang_vel",
         "imu_projected_gravity",
         "foot_height",
