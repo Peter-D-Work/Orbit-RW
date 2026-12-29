@@ -274,6 +274,47 @@ def _persist_completed_cell(
     _atomic_write_json(cells_dir / f"{cell_key}.json", payload)
 
 
+def install_safe_video_recorder(recorder: Any) -> dict[str, str | None]:
+    """Make a VideoRecorder tolerate frame-render and video-encode failures.
+
+    Failures in ``_record_frame`` (render) or ``_finish_recording`` (encode on
+    episode end / close) are recorded in the returned state instead of failing
+    the evaluation; recording is disabled and partial state cleared.
+    """
+    state: dict[str, str | None] = {"error": None}
+    original_record_frame = recorder._record_frame  # noqa: SLF001
+    original_finish_recording = recorder._finish_recording  # noqa: SLF001
+
+    def _reset_recording_state() -> None:
+        recorder.is_recording = False
+        recorder.current_video_frames = []
+        recorder.current_video_path = None
+        recorder.trigger_type = None
+
+    def _safe_record_frame() -> None:
+        if state["error"] is not None:
+            return
+        try:
+            original_record_frame()
+        except Exception as exc:
+            state["error"] = f"{type(exc).__name__}: {exc}"
+            _reset_recording_state()
+
+    def _safe_finish_recording() -> None:
+        if state["error"] is not None:
+            _reset_recording_state()
+            return
+        try:
+            original_finish_recording()
+        except Exception as exc:
+            state["error"] = f"{type(exc).__name__}: {exc}"
+            _reset_recording_state()
+
+    recorder._record_frame = _safe_record_frame  # type: ignore[method-assign]  # noqa: SLF001
+    recorder._finish_recording = _safe_finish_recording  # type: ignore[method-assign]  # noqa: SLF001
+    return state
+
+
 def _resolve_eval_contract(smoke: SmokeSpec, raw: dict[str, Any]) -> tuple[str, dict[str, Any], str]:
     policy_id = str(raw.get("policy_id") or "student")
     raw_contract = raw.get("observation_contract")
@@ -663,7 +704,7 @@ def _run_single_evaluation(
         return None
 
     env: Any = None
-    video_runtime_error: str | None = None
+    video_recorder_state: dict[str, str | None] = {"error": None}
     try:
         if record_video:
             try:
@@ -697,21 +738,7 @@ def _run_single_evaluation(
                 video_length=max_steps * num_episodes,
                 disable_logger=True,
             )
-            recorder = env
-            original_record_frame = recorder._record_frame  # noqa: SLF001
-
-            def _safe_record_frame() -> None:
-                nonlocal video_runtime_error
-                if video_runtime_error is not None:
-                    return
-                try:
-                    original_record_frame()
-                except Exception as exc:
-                    video_runtime_error = f"{type(exc).__name__}: {exc}"
-                    recorder.is_recording = False
-                    recorder.current_video_frames = []
-
-            recorder._record_frame = _safe_record_frame  # type: ignore[method-assign]  # noqa: SLF001
+            video_recorder_state = install_safe_video_recorder(env)
         agent_cfg = build_ppo_runner_cfg(
             max_iterations=1,
             algorithm=strip_ppo_training_hyperparameters(smoke.algorithm),
@@ -856,10 +883,11 @@ def _run_single_evaluation(
         if env is not None:
             env.close()
 
+    video_runtime_error = video_recorder_state.get("error")
     if video_runtime_error is not None:
         record_video = False
         video_skipped_reason = (
-            f"video rendering failed during rollout ({video_runtime_error}); "
+            f"video recording failed during rollout ({video_runtime_error}); "
             "the evaluation ran without video"
         )
     traj_path = output_dir / "trajectory.npz"
