@@ -21,6 +21,7 @@ dependencies = [
 
 [project.scripts]
 orw = "orbit_backend.cli:main"
+orbit-cloud = "orbit_backend.cloud.cli:main"
 orw-mcp = "orbit_backend.mcp_server:main"
 
 [dependency-groups]

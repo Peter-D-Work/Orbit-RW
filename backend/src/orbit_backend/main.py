@@ -12,7 +12,7 @@ from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic.json_schema import models_json_schema
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -21,7 +21,7 @@ from orbit_backend.agent.audit import install_audit_middleware
 from orbit_backend.agent.events import EventBus
 from orbit_backend.agent.routes import router as agent_router
 from orbit_backend.api import router
-from orbit_backend.config import Settings
+from orbit_backend.config import ConfigError, Settings
 from orbit_backend.db.engine import make_engine, make_session_factory, session_scope
 from orbit_backend.db.migrate import upgrade_to_head
 from orbit_backend.db.seed import seed_reference_data
@@ -135,7 +135,48 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     _install_openapi(app)
+    _install_frontend(app, settings)
     return app
+
+
+_BACKEND_ONLY_PREFIXES = ("api", "health")
+_BACKEND_ONLY_PATHS = frozenset({"/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"})
+
+
+def _install_frontend(app: FastAPI, settings: Settings) -> None:
+    """Serve a built frontend from the backend origin when ORBIT_FRONTEND_DIR is set.
+
+    Opt-in: when ``frontend_dir`` is unset nothing is mounted and routing is
+    unchanged. When set, real files inside the directory are served directly and
+    any other non-API GET path falls back to ``index.html`` for client-side
+    routing. API health/unknown paths keep their JSON 404 responses.
+    """
+    if settings.frontend_dir is None:
+        return
+    root = settings.frontend_dir.resolve()
+    index = root / "index.html"
+    if not root.is_dir() or not index.is_file():
+        raise ConfigError(f"ORBIT_FRONTEND_DIR must be a directory containing index.html: {root}")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def spa_frontend(full_path: str) -> FileResponse:
+        normalized = full_path.strip("/")
+        first_segment = normalized.split("/", 1)[0] if normalized else ""
+        if first_segment in _BACKEND_ONLY_PREFIXES or (full_path and f"/{normalized}" in _BACKEND_ONLY_PATHS):
+            raise StarletteHTTPException(status_code=404)
+        if normalized:
+            try:
+                candidate = (root / normalized).resolve()
+            except (OSError, ValueError):
+                candidate = None
+            if (
+                candidate is not None
+                and candidate.is_relative_to(root)
+                and candidate.is_file()
+                and candidate != index
+            ):
+                return FileResponse(candidate)
+        return FileResponse(index)
 
 
 async def _artifact_error_handler(_request: Request, exc: Exception) -> JSONResponse:
