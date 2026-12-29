@@ -1,15 +1,23 @@
-"""SSH, key setup, askpass and rsync helpers for orbit-cloud.
+"""SSH, host-key trust, key setup, askpass and rsync helpers for orbit-cloud.
 
 Security invariants:
-- SSH host keys use ``StrictHostKeyChecking=accept-new`` (trust on first use,
-  then reject changed keys). ``StrictHostKeyChecking=no`` is never emitted.
-- Passwords only ever live in the environment of the single askpass ssh child;
-  they are never stored in state, argv, or logs.
+- Host keys are fetched once, their SHA256 fingerprints are shown to the user
+  for explicit confirmation, and all later connections use
+  ``StrictHostKeyChecking=yes`` against an orbit-cloud-owned known_hosts file
+  with ``UserKnownHostsFile`` and ``GlobalKnownHostsFile`` pinned on the
+  command line so user ssh config cannot disable verification.
+- The password is handed only to the short-lived askpass helper through a
+  0600 file that the helper deletes after reading; it is never placed in the
+  environment of ssh itself (which ProxyCommand etc. would inherit), argv,
+  state, or logs.
 - Every remote shell value is quoted with ``shlex.quote``.
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
 import os
 import shlex
 import subprocess
@@ -23,6 +31,9 @@ from orbit_backend.cloud.errors import CloudError
 from orbit_backend.cloud.target import SshTarget
 
 DEFAULT_KEY_NAME = "orbit_cloud_ed25519"
+ASKPASS_TEMP_PREFIX = "orbit-cloud-askpass-"
+
+HostKeyConfirmer = Callable[[SshTarget, list[tuple[str, str]]], bool]
 
 
 @dataclass(frozen=True)
@@ -69,10 +80,104 @@ def q(value: str) -> str:
     return shlex.quote(value)
 
 
+def known_hosts_entry(target: SshTarget) -> str:
+    if int(target.port) == 22:
+        return target.host
+    return f"[{target.host}]:{int(target.port)}"
+
+
+def _known_hosts_has(known_hosts: Path, entry: str) -> bool:
+    if not known_hosts.is_file():
+        return False
+    try:
+        lines = known_hosts.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.split()[0] == entry:
+            return True
+    return False
+
+
+def _fingerprint(key_b64: str) -> str:
+    try:
+        blob = base64.b64decode(key_b64.strip(), validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise CloudError("ssh-keyscan returned an invalid host key") from exc
+    digest = base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
+    return f"SHA256:{digest}"
+
+
+def ensure_host_key_trusted(
+    runner: Runner,
+    target: SshTarget,
+    known_hosts: Path,
+    confirm_host_key: HostKeyConfirmer,
+) -> bool:
+    """Ensure the orbit-cloud known_hosts file pins this host key.
+
+    Returns True when a new key was fetched and confirmed, False when the host
+    was already pinned (subsequent ssh connections still verify with
+    StrictHostKeyChecking=yes and will fail on key changes).
+    """
+    entry = known_hosts_entry(target)
+    if _known_hosts_has(known_hosts, entry):
+        return False
+
+    scan = runner.run(
+        ["ssh-keyscan", "-T", "5", "-p", str(target.port), target.host],
+        timeout=15.0,
+    )
+    if scan.returncode != 0:
+        raise CloudError(
+            f"could not fetch SSH host key from {target.host}:{target.port}: "
+            f"{scan.stderr.strip() or 'ssh-keyscan failed'}"
+        )
+    keys: list[tuple[str, str]] = []
+    for line in scan.stdout.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        fields = stripped.split()
+        if len(fields) < 3:
+            continue
+        key_type, key_b64 = fields[1], fields[2]
+        if key_type.startswith("ssh-") or key_type.startswith("ecdsa-") or key_type.startswith("sk-"):
+            keys.append((key_type, key_b64))
+    if not keys:
+        raise CloudError(f"ssh-keyscan returned no usable host key for {target.host}:{target.port}")
+
+    fingerprints = [(key_type, _fingerprint(key_b64)) for key_type, key_b64 in keys]
+    if not confirm_host_key(target, fingerprints):
+        raise CloudError("host key was not confirmed; aborted before sending any password")
+    known_hosts.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        known_hosts.parent.chmod(0o700)
+    except OSError:
+        pass
+    needs_newline = known_hosts.is_file() and known_hosts.stat().st_size > 0 and not known_hosts.read_bytes().endswith(b"\n")
+    with open(known_hosts, "a", encoding="utf-8") as handle:
+        if needs_newline:
+            handle.write("\n")
+        for key_type, key_b64 in keys:
+            handle.write(f"{entry} {key_type} {key_b64}\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    try:
+        known_hosts.chmod(0o600)
+    except OSError:
+        pass
+    return True
+
+
 def _ssh_prefix(
     target: SshTarget,
     *,
     key_path: Path | None,
+    known_hosts: Path,
     batch_mode: bool = True,
     heartbeat: tuple[int, int] = (30, 3),
 ) -> list[str]:
@@ -87,7 +192,9 @@ def _ssh_prefix(
             "-o", "PubkeyAuthentication=no",
         ]
     argv += [
-        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", f"UserKnownHostsFile={known_hosts}",
+        "-o", "GlobalKnownHostsFile=/dev/null",
         "-o", f"ServerAliveInterval={int(heartbeat[0])}",
         "-o", f"ServerAliveCountMax={int(heartbeat[1])}",
         "-o", "ConnectTimeout=15",
@@ -103,25 +210,53 @@ def build_ssh_argv(
     key_path: Path | None,
     remote_command: str,
     *,
+    known_hosts: Path,
     batch_mode: bool = True,
     heartbeat: tuple[int, int] = (30, 3),
 ) -> list[str]:
-    argv = _ssh_prefix(target, key_path=key_path, batch_mode=batch_mode, heartbeat=heartbeat)
+    argv = _ssh_prefix(
+        target,
+        key_path=key_path,
+        known_hosts=known_hosts,
+        batch_mode=batch_mode,
+        heartbeat=heartbeat,
+    )
     argv += [target.destination, remote_command]
     return argv
 
 
 @contextmanager
 def _askpass_env(password: str) -> Iterator[dict[str, str]]:
-    with tempfile.TemporaryDirectory(prefix="orbit-cloud-askpass-") as tmp:
-        script = Path(tmp) / "askpass.sh"
-        script.write_text("#!/bin/sh\nprintf '%s\\n' \"$ORBIT_CLOUD_SSH_PASSWORD\"\n", encoding="utf-8")
+    """Provide ssh with an askpass helper that reads a short-lived 0600 file.
+
+    The secret is not in the returned environment (only the helper script path
+    is), and the helper removes the secret file after its first read.
+    """
+    with tempfile.TemporaryDirectory(prefix=ASKPASS_TEMP_PREFIX) as tmp:
+        tmp_path = Path(tmp)
+        try:
+            tmp_path.chmod(0o700)
+        except OSError:
+            pass
+        secret_file = tmp_path / "secret"
+        secret_file.write_text(password + ("\n" if not password.endswith("\n") else ""), encoding="utf-8")
+        secret_file.chmod(0o600)
+        script = tmp_path / "askpass.sh"
+        quoted_secret = shlex.quote(str(secret_file))
+        script.write_text(
+            "#!/bin/sh\n"
+            f"SECRET_FILE={quoted_secret}\n"
+            'if [ -f "$SECRET_FILE" ]; then\n'
+            '  cat "$SECRET_FILE"\n'
+            '  rm -f "$SECRET_FILE"\n'
+            "fi\n",
+            encoding="utf-8",
+        )
         script.chmod(0o700)
         yield {
             "SSH_ASKPASS": str(script),
             "SSH_ASKPASS_REQUIRE": "force",
             "DISPLAY": "orbit-cloud",
-            "ORBIT_CLOUD_SSH_PASSWORD": password,
         }
 
 
@@ -131,11 +266,35 @@ def run_remote(
     key_path: Path,
     remote_command: str,
     *,
+    known_hosts: Path,
     timeout: float = 120.0,
     heartbeat: tuple[int, int] = (30, 3),
 ) -> CommandResult:
-    argv = build_ssh_argv(target, key_path, remote_command, batch_mode=True, heartbeat=heartbeat)
+    argv = build_ssh_argv(
+        target,
+        key_path,
+        remote_command,
+        known_hosts=known_hosts,
+        batch_mode=True,
+        heartbeat=heartbeat,
+    )
     return runner.run(argv, timeout=timeout)
+
+
+def _validate_pubkey(raw: str) -> str:
+    if "\x00" in raw:
+        raise CloudError("public key contains a NUL byte")
+    stripped = raw.strip()
+    lines = stripped.splitlines()
+    if len(lines) != 1:
+        raise CloudError("public key must be exactly one line")
+    line = lines[0].strip()
+    if not line or line.startswith("-"):
+        raise CloudError("public key is empty or malformed")
+    fields = line.split()
+    if len(fields) < 2 or not fields[0].startswith(("ssh-", "ecdsa-", "sk-")):
+        raise CloudError("public key is malformed")
+    return line
 
 
 def _ensure_local_keypair(runner: Runner, target: SshTarget, ssh_dir: Path) -> tuple[Path, str]:
@@ -163,17 +322,43 @@ def _ensure_local_keypair(runner: Runner, target: SshTarget, ssh_dir: Path) -> t
         except OSError:
             pass
     if pub.is_file():
-        pubkey = pub.read_text(encoding="utf-8").strip()
+        raw = pub.read_text(encoding="utf-8")
     else:
         result = runner.run(["ssh-keygen", "-y", "-f", str(key)], timeout=30.0)
         if result.returncode != 0 or not result.stdout.strip():
             raise CloudError(
                 f"no public key next to {key}; passphrase-protected identity files need a .pub file"
             )
-        pubkey = result.stdout.strip()
-    if not pubkey.startswith(("ssh-", "ecdsa-", "sk-")):
-        raise CloudError("unexpected public key format")
-    return key, pubkey
+        raw = result.stdout
+    return key, _validate_pubkey(raw)
+
+
+def _looks_like_host_key_failure(stderr: str) -> bool:
+    lowered = stderr.lower()
+    return (
+        "host key verification failed" in lowered
+        or "remote host identification has changed" in lowered
+        or "host key is known" in lowered
+    )
+
+
+def _key_auth_result(
+    runner: Runner,
+    target: SshTarget,
+    key_path: Path,
+    *,
+    known_hosts: Path,
+    heartbeat: tuple[int, int] = (30, 3),
+) -> CommandResult:
+    argv = build_ssh_argv(
+        target,
+        key_path,
+        "true",
+        known_hosts=known_hosts,
+        batch_mode=True,
+        heartbeat=heartbeat,
+    )
+    return runner.run(argv, timeout=20.0)
 
 
 def key_auth_works(
@@ -181,19 +366,20 @@ def key_auth_works(
     target: SshTarget,
     key_path: Path,
     *,
+    known_hosts: Path,
     heartbeat: tuple[int, int] = (30, 3),
 ) -> bool:
-    argv = build_ssh_argv(target, key_path, "true", batch_mode=True, heartbeat=heartbeat)
-    return runner.run(argv, timeout=20.0).returncode == 0
+    return _key_auth_result(runner, target, key_path, known_hosts=known_hosts, heartbeat=heartbeat).returncode == 0
 
 
 def authorized_keys_command(pubkey: str) -> str:
-    """Remote command that idempotently appends a public key (value quoted)."""
+    """Remote command that idempotently appends a one-line public key."""
+    line = _validate_pubkey(pubkey)
     return (
         "umask 077; mkdir -p ~/.ssh; touch ~/.ssh/authorized_keys; "
         "chmod 700 ~/.ssh; chmod 600 ~/.ssh/authorized_keys; "
-        f"grep -qxF {q(pubkey)} ~/.ssh/authorized_keys || "
-        f"printf '%s\\n' {q(pubkey)} >> ~/.ssh/authorized_keys"
+        f"grep -qxF {q(line)} ~/.ssh/authorized_keys || "
+        f"printf '%s\\n' {q(line)} >> ~/.ssh/authorized_keys"
     )
 
 
@@ -202,18 +388,25 @@ def setup_key_auth(
     target: SshTarget,
     *,
     ssh_dir: Path,
+    known_hosts: Path,
     password_provider: Callable[[], str],
+    confirm_host_key: HostKeyConfirmer,
     heartbeat: tuple[int, int] = (30, 3),
 ) -> tuple[Path, bool]:
-    """Ensure key-based login works. Returns (key_path, already_configured).
+    """Pin/verify the host key and ensure key-based login works.
 
-    If the key is not accepted yet, request the one-time password through
-    ``password_provider`` and install the public key over a password ssh call
-    whose password is passed only via an askpass environment variable.
+    Returns (key_path, already_configured).
     """
+    ensure_host_key_trusted(runner, target, known_hosts, confirm_host_key)
     key, pubkey = _ensure_local_keypair(runner, target, ssh_dir)
-    if key_auth_works(runner, target, key, heartbeat=heartbeat):
+    first = _key_auth_result(runner, target, key, known_hosts=known_hosts, heartbeat=heartbeat)
+    if first.returncode == 0:
         return key, True
+    if _looks_like_host_key_failure(first.stderr):
+        raise CloudError(
+            "host key verification failed: the pinned key in "
+            f"{known_hosts} does not match the server; refusing to send credentials"
+        )
 
     password = password_provider()
     if not password:
@@ -222,6 +415,7 @@ def setup_key_auth(
         target,
         None,
         authorized_keys_command(pubkey),
+        known_hosts=known_hosts,
         batch_mode=False,
         heartbeat=heartbeat,
     )
@@ -229,17 +423,36 @@ def setup_key_auth(
         result = runner.run(argv, env=env, timeout=30.0)
     del password
     if result.returncode != 0:
+        if _looks_like_host_key_failure(result.stderr):
+            raise CloudError(
+                "host key verification failed while installing the public key; no password was saved"
+            )
         raise CloudError(
             "password login failed (host key may have changed or the password is wrong); "
             "no password was saved"
         )
-    if not key_auth_works(runner, target, key, heartbeat=heartbeat):
+    second = _key_auth_result(runner, target, key, known_hosts=known_hosts, heartbeat=heartbeat)
+    if second.returncode != 0:
+        if _looks_like_host_key_failure(second.stderr):
+            raise CloudError("host key verification failed after public key install")
         raise CloudError("public key install completed but key login still fails")
     return key, False
 
 
-def ssh_rsh_string(target: SshTarget, key_path: Path, *, heartbeat: tuple[int, int] = (30, 3)) -> str:
-    prefix = _ssh_prefix(target, key_path=key_path, batch_mode=True, heartbeat=heartbeat)
+def ssh_rsh_string(
+    target: SshTarget,
+    key_path: Path,
+    *,
+    known_hosts: Path,
+    heartbeat: tuple[int, int] = (30, 3),
+) -> str:
+    prefix = _ssh_prefix(
+        target,
+        key_path=key_path,
+        known_hosts=known_hosts,
+        batch_mode=True,
+        heartbeat=heartbeat,
+    )
     return " ".join(shlex.quote(arg) for arg in prefix)
 
 
@@ -247,17 +460,26 @@ def build_rsync_argv(
     target: SshTarget,
     key_path: Path,
     *,
+    known_hosts: Path,
     source: str,
     destination: str,
     excludes: tuple[str, ...] = (),
     delete: bool = False,
+    files_from: Path | None = None,
     heartbeat: tuple[int, int] = (30, 3),
 ) -> list[str]:
     """Build an rsync argv. ``-s`` (--protect-args) keeps remote paths unexpanded."""
     argv = ["rsync", "-az", "-s"]
     if delete:
         argv.append("--delete")
+    if files_from is not None:
+        argv += ["--from0", f"--files-from={files_from}"]
     for pattern in excludes:
         argv.append(f"--exclude={pattern}")
-    argv += ["-e", ssh_rsh_string(target, key_path, heartbeat=heartbeat), source, destination]
+    argv += [
+        "-e",
+        ssh_rsh_string(target, key_path, known_hosts=known_hosts, heartbeat=heartbeat),
+        source,
+        destination,
+    ]
     return argv

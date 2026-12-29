@@ -20,6 +20,16 @@ class SshTarget:
     port: int = 22
     identity: Path | None = None
 
+    def __post_init__(self) -> None:
+        if not self.user or self.user.startswith("-") or not _USER_RE.match(self.user):
+            raise CloudError(f"invalid ssh user: {self.user!r} (must not start with '-')")
+        if not self.host or self.host.startswith("-") or not _HOST_RE.match(self.host):
+            raise CloudError(f"invalid host: {self.host!r} (must not start with '-')")
+        if self.identity is not None and str(self.identity).startswith("-"):
+            raise CloudError(f"invalid identity file: {self.identity!s} (must not start with '-')")
+        if not 1 <= int(self.port) <= 65535:
+            raise CloudError(f"port out of range: {self.port}")
+
     @property
     def destination(self) -> str:
         return f"{self.user}@{self.host}"
@@ -62,13 +72,19 @@ def parse_ssh_command(text: str) -> SshTarget:
                 if not 1 <= port <= 65535:
                     raise CloudError(f"port out of range: {port}")
             elif token == "-i":
+                if value.startswith("-"):
+                    raise CloudError(f"invalid identity file: {value!r} (must not start with '-')")
                 identity = Path(value).expanduser()
             else:
+                if value.startswith("-"):
+                    raise CloudError(f"invalid ssh user: {value!r} (must not start with '-')")
                 user = value
             index += 2
             continue
         if token.startswith("-"):
             raise CloudError(f"unsupported ssh option: {token}")
+        if token.startswith("@") or token.startswith(":"):
+            raise CloudError(f"invalid destination: {token!r}")
         if host is not None:
             raise CloudError(f"unexpected extra argument: {token}")
         if "@" in token:

@@ -47,12 +47,19 @@ def build_tunnel_argv(
     target: SshTarget,
     key_path: Path,
     *,
+    known_hosts: Path,
     local_port: int,
     remote_port: int,
     heartbeat: tuple[int, int] = (COMPSHARE.ssh_heartbeat_interval, COMPSHARE.ssh_heartbeat_count),
 ) -> list[str]:
     """Build the ssh tunnel argv. Local bind is restricted to 127.0.0.1."""
-    argv = _ssh_prefix(target, key_path=key_path, batch_mode=True, heartbeat=heartbeat)
+    argv = _ssh_prefix(
+        target,
+        key_path=key_path,
+        known_hosts=known_hosts,
+        batch_mode=True,
+        heartbeat=heartbeat,
+    )
     argv += [
         "-N",
         "-o", "ExitOnForwardFailure=yes",
@@ -93,14 +100,52 @@ def pid_alive(pid_file: Path) -> int | None:
     return pid
 
 
-def _is_supervisor_process(pid: int) -> bool:
-    """Avoid signalling an unrelated process that reused a stale pid."""
-    cmdline_path = Path(f"/proc/{pid}/cmdline")
+TUNNEL_MARKER = "orbit_backend.cloud.tunnel"
+TUNNEL_MARKER_BYTES = TUNNEL_MARKER.encode()
+
+
+def _process_args_via_ps(pid: int) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "args="],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def _is_supervisor_process(
+    pid: int,
+    *,
+    proc_root: Path | None = None,
+    ps_reader: Any = None,
+) -> bool:
+    """Verify the pid belongs to our tunnel supervisor.
+
+    Uses /proc when readable; otherwise falls back to ``ps``. If identity
+    cannot be established, returns False: an unknown pid is never treated as
+    ours.
+    """
+    root = proc_root if proc_root is not None else Path("/proc")
+    cmdline_path = root / str(pid) / "cmdline"
     try:
         cmdline = cmdline_path.read_bytes()
     except OSError:
-        return True
-    return b"orbit_backend.cloud.tunnel" in cmdline
+        cmdline = None
+    if cmdline is not None:
+        return TUNNEL_MARKER_BYTES in cmdline
+    reader = ps_reader if ps_reader is not None else _process_args_via_ps
+    args = reader(pid)
+    if not args:
+        return False
+    return TUNNEL_MARKER in args
 
 
 def _port_is_free(port: int) -> bool:
@@ -241,6 +286,7 @@ def run_supervisor(
     argv = build_tunnel_argv(
         state.target(),
         Path(state.key_path),
+        known_hosts=state.known_hosts(home),
         local_port=state.local_port,
         remote_port=state.remote_port,
     )

@@ -66,6 +66,7 @@ class InstanceState:
     local_port: int
     created_at: str
     updated_at: str
+    known_hosts_path: str = ""
     last_pull: dict[str, Any] | None = None
     last_shutdown: dict[str, Any] | None = None
 
@@ -104,6 +105,11 @@ class InstanceState:
     def target(self) -> SshTarget:
         return SshTarget(user=self.user, host=self.host, port=self.port)
 
+    def known_hosts(self, home: Path) -> Path:
+        if self.known_hosts_path:
+            return Path(self.known_hosts_path)
+        return home / "known_hosts"
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -119,6 +125,7 @@ class InstanceState:
             raise CloudError(f"state file is missing fields: {', '.join(sorted(missing))}")
         return cls(
             **{name: data[name] for name in fields},
+            known_hosts_path=str(data.get("known_hosts_path") or ""),
             last_pull=data.get("last_pull"),
             last_shutdown=data.get("last_shutdown"),
         )

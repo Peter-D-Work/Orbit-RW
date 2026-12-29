@@ -69,9 +69,14 @@ class CompsharePlatform:
     ssh_heartbeat_count: int = 3
     # ASSUMPTION: the docs only describe shutting down from the console or via
     # the StopCompShareInstance OpenAPI (which needs UCloud API keys). Phase 1
-    # asks the container to power off over SSH; verify the instance reaches
-    # "已关机" in the console and use the console button if it does not.
-    shutdown_remote_command: str = "nohup sh -c 'sleep 1; shutdown -h now' >/dev/null 2>&1 &"
+    # asks the container to power off over SSH only when the shutdown binary is
+    # present; the CLI reports failure when it is missing or the request fails
+    # and always asks the user to verify 已关机 in the console.
+    shutdown_remote_command: str = (
+        "if ! command -v shutdown >/dev/null 2>&1; then echo ORBIT_SHUTDOWN_MISSING; exit 127; fi; "
+        "nohup sh -c 'sleep 1; shutdown -h now' >/dev/null 2>&1 < /dev/null & "
+        "echo ORBIT_SHUTDOWN_REQUESTED"
+    )
     recycle_notes: tuple[str, ...] = (
         "Pay-as-you-go instance shut down with no arrears: instance, system disk and EIP are "
         "recycled at 12:00 on day 7 after shutdown (restarting resets the timer). Attached data "
