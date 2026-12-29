@@ -71,7 +71,7 @@ def _extract_translator_supported_components(translate_path: Path) -> set[str]:
     tree = ast.parse(translate_path.read_text(encoding="utf-8"))
     found: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name in {"build_env_cfg", "_gait_reward_term", "_pose_reward_term"}:
+        if isinstance(node, ast.FunctionDef) and node.name in {"build_env_cfg", "_gait_reward_term", "_pose_reward_term", "_dr_event_term"}:
             for inner in ast.walk(node):
                 if (
                     isinstance(inner, ast.Compare)
@@ -113,7 +113,7 @@ def test_capabilities_json_matches_translator_and_no_gpu_imports() -> None:
     translator_components = _extract_translator_supported_components(translate_path)
     assert caps.components == translator_components
     assert caps.components == frozenset(BUILTIN_COMPONENTS.keys())
-    assert len(caps.components) == 63
+    assert len(caps.components) == 68
     assert caps.plugins is False
     assert {
         "scene.randomization.friction_range",

@@ -260,6 +260,20 @@ apply to model defaults and do not accumulate.
 | supply voltage, sag gain, delay | section 1 | both | partial | none | section 1 |
 | `reset_action_history` | reset: clears reward history buffers | both | stateful rewards already reset | | each stateful component implements `reset(env_ids)`, except `feet_swing_height`, which keeps mjlab's carry-over |
 
+Implemented in ORW-83 (PET-194). `reset_base`, `push_robot` and `reset_robot_joints` map to
+`reset_root_state` (`pose_range`, an offset on the default root pose), `push_root_velocity` and
+`reset_joints`; the other rows to the components named above, which call mjlab's `dr` functions.
+Supply voltage and sag are actuator model fields `supply_voltage_range`, `voltage_sag_gain_range`
+and `voltage_floor` (run values `[7.4, 8.0]`, `[0.0, 0.2]`, `7.0`; unset keeps the old behaviour),
+and encoder bias reaches the actor observation through `joint_pos.biased`. `base_com` and
+`expand_bam_friction_fields` have no component (section 8). The IMU misalignment belongs to ORW-80.
+
+Evaluation (protocol and checkpoint) and export switch this randomization off: the five DR events
+are removed, and `reset_root_state.pose_range`, `supply_voltage_range` and `voltage_sag_gain_range`
+collapse to their midpoints. A scene with `randomization.domain_randomization: true` keeps it, for
+robustness scenes. Pushes, `reset_joints` / `reset_pose_mixture` sampling and `task.randomization`
+run in evaluation as before.
+
 ### 5.1 Ground-state spawn (standup)
 
 Mode drawn per env per reset from the weights (section 6 schedules them). `yaw ~ U(-pi, pi)`.

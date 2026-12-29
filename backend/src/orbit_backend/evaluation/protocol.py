@@ -20,6 +20,7 @@ from orbit_backend.domain import (
     TaskRevision,
 )
 from orbit_backend.evaluation.errors import EvaluationConfigError
+from orbit_backend.tasks.dr_params import nominal_evaluation_task
 from orbit_backend.tasks.joint_pos import (
     JointPosParamError,
     joint_pos_semantics,
@@ -197,6 +198,7 @@ def _reject_unexecutable_scene(
 ) -> None:
     snapshot = task_revision_snapshot(task)
     snapshot["scene"] = scene
+    snapshot = nominal_evaluation_task(snapshot)  # check what the engine will evaluate
     rejection = check_task_capabilities(
         snapshot,
         model_structure=model_structure,

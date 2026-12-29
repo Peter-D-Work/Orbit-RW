@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import re
 from typing import Any
 
@@ -116,6 +117,13 @@ from orbit_engine_mjlab.observation_contracts import (
     validate_observation_bundle,
 )
 from orbit_engine_mjlab.ppo_config import validate_algorithm_profile
+from orbit_engine_mjlab.dr_params import (
+    DR_DEFAULTS,
+    DR_EVENT_PARAMS,
+    check_dr_component,
+    check_dr_conflicts,
+    check_pose_range,
+)
 from orbit_engine_mjlab.smoke_spec import (
     SmokeSpec,
     SpecRejected,
@@ -335,19 +343,27 @@ def body_height_below_minimum(
 def joint_pos(
     env: Any,
     asset_cfg: SceneEntityCfg = SceneEntityCfg(_ROBOT_ENTITY),
+    biased: bool = False,
 ) -> torch.Tensor:
-    """Absolute joint positions for selected joints."""
+    """Absolute joint positions for selected joints (``biased`` adds the encoder bias)."""
     asset: Entity = env.scene[asset_cfg.name]
-    return asset.data.joint_pos[:, asset_cfg.joint_ids]
+    values = asset.data.joint_pos[:, asset_cfg.joint_ids]
+    if biased:
+        values = values + asset.data.encoder_bias[:, asset_cfg.joint_ids]
+    return values
 
 
 def joint_pos_rel(
     env: Any,
     asset_cfg: SceneEntityCfg = SceneEntityCfg(_ROBOT_ENTITY),
+    biased: bool = False,
 ) -> torch.Tensor:
     """Joint positions relative to the default (HOME) pose for selected joints."""
     asset: Entity = env.scene[asset_cfg.name]
-    return relative_joint_pos_values(asset.data, asset_cfg.joint_ids)
+    values = relative_joint_pos_values(asset.data, asset_cfg.joint_ids)
+    if biased:
+        values = values + asset.data.encoder_bias[:, asset_cfg.joint_ids]
+    return values
 
 
 def joint_vel(
@@ -701,6 +717,71 @@ def _body_name_pattern(body_name: str) -> str:
     if re.search(r"[.^$*+?{}\[\]\\|()]", body_name):
         return re.escape(body_name)
     return body_name
+
+
+def _dr_event_term(ctype: str, params: dict[str, Any], catalog: Any, *, field_name: str) -> EventTermCfg:
+    """ORW-83 domain randomization events, each one mjlab ``dr`` term.
+
+    Using mjlab's functions directly keeps their model-field expansion and constant
+    recomputation declarations.
+    """
+    problem = check_dr_component(ctype, params)
+    if problem is not None:
+        where, message = problem
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{ctype} {field_name}: {message}",
+            f"{field_name}.params.{where}" if where else f"{field_name}.params",
+        )
+    values = {**DR_DEFAULTS[ctype], **{k: v for k, v in params.items() if v is not None}}
+
+    def names(key: str, allowed: Any) -> tuple[str, ...] | None:
+        selected = values.get(key)
+        if selected is None:
+            return None
+        missing = [n for n in selected if n not in allowed]
+        if missing:
+            raise SpecRejected(
+                "NAME_MISSING",
+                f"{ctype} {key} not found in the compiled model: {missing}",
+                f"{field_name}.params.{key}",
+            )
+        return tuple(_body_name_pattern(n) for n in selected)
+
+    scalar_joints = catalog.joints - catalog.non_scalar_joints
+    selection: dict[str, Any] = {}
+    for key, allowed in (
+        ("geom_names", catalog.geoms),
+        ("body_names", catalog.bodies),
+        ("joint_names", scalar_joints),
+    ):
+        selected = names(key, allowed)
+        if selected is not None:
+            selection[key] = selected
+    asset_cfg = SceneEntityCfg(_ROBOT_ENTITY, **selection)
+
+    def pair(key: str) -> tuple[float, float]:
+        return (float(values[key][0]), float(values[key][1]))
+
+    if ctype == "geom_friction_randomize":
+        func, kwargs = dr.geom_friction, {
+            "ranges": pair("range"),
+            "operation": values["operation"],
+            "shared_random": values["shared"],
+        }
+    elif ctype == "encoder_bias_randomize":
+        func, kwargs = dr.encoder_bias, {"bias_range": pair("range")}
+    elif ctype == "body_com_randomize":
+        func, kwargs = dr.body_com_offset, {"ranges": pair("range"), "operation": "add"}
+    elif ctype == "joint_armature_randomize":
+        func, kwargs = dr.joint_armature, {"ranges": pair("scale_range"), "operation": "scale"}
+    elif ctype == "body_mass_inertia_randomize":
+        # pseudo-inertia scales mass and inertia by exp(2 * alpha)
+        low, high = pair("scale_range")
+        func, kwargs = dr.pseudo_inertia, {"alpha_range": (0.5 * math.log(low), 0.5 * math.log(high))}
+    else:
+        raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported event: {ctype}", ctype)
+    return EventTermCfg(func=func, mode=values["mode"], params={"asset_cfg": asset_cfg, **kwargs})
 
 
 def _robot_asset_cfg(
@@ -1625,13 +1706,21 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                     field_prefix=f"observations.{group_name}.{name}",
                     available_joint_names=available_joint_names,
                 )
+                biased = params.get("biased")
+                if biased is not None and not isinstance(biased, bool):
+                    raise SpecRejected(
+                        "UNSUPPORTED_BY_ENGINE",
+                        f"observations.{group_name}.{name}.biased must be a boolean",
+                        f"observations.{group_name}.{name}.biased",
+                    )
                 obs_terms[name] = ObservationTermCfg(
                     func=joint_pos_rel if relative_to == "default" else joint_pos,
                     params={
                         "asset_cfg": _robot_asset_cfg(
                             joint_names=joint_names,
                             preserve_order=relative_to == "default",
-                        )
+                        ),
+                        **({"biased": True} if biased else {}),
                     },
                     scale=scale,
                 )
@@ -2155,24 +2244,42 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
         if scene_rand.robot_xy_range is not None
         else {}
     )
+    conflict = check_dr_conflicts(
+        _component_items(task, "events"), _component_items(task, "randomization"), scene
+    )
+    if conflict is not None:
+        raise SpecRejected("UNSUPPORTED_BY_ENGINE", conflict[1], conflict[0])
     for item in _component_items(task, "events"):
         ctype = str(item["component_type"])
         _require_supported(ctype)
         params = item.get("params") or {}
         name = str(item.get("name") or ctype)
-        if ctype == "reset_root_state":
+        if ctype in DR_EVENT_PARAMS:
+            events[name] = _dr_event_term(ctype, params, catalog, field_name=f"events.{name}")
+        elif ctype == "reset_root_state":
             resolve_reset_root_body(
                 params,
                 base_body=base_body,
                 root_body=root_body,
                 bodies=catalog.bodies,
             )
+            problem = check_pose_range(params.get("pose_range"))
+            if problem is not None:
+                raise SpecRejected(
+                    "UNSUPPORTED_BY_ENGINE",
+                    f"events.{name}: {problem[1]}",
+                    f"events.{name}.params.{problem[0]}",
+                )
+            pose_range = {
+                axis: (float(low), float(high))
+                for axis, (low, high) in (params.get("pose_range") or {}).items()
+            }
             has_reset_root_state = True
             events[name] = EventTermCfg(
                 func=reset_root_state_uniform,
                 mode="reset",
                 params={
-                    "pose_range": dict(root_xy_pose_range),
+                    "pose_range": {**root_xy_pose_range, **pose_range},
                     "velocity_range": {},
                     "asset_cfg": _robot_asset_cfg(),
                 },
@@ -2216,7 +2323,11 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
             events[name] = EventTermCfg(
                 func=reset_pose_mixture,
                 mode="reset",
-                params={"modes": mixture.modes, "asset_cfg": _robot_asset_cfg()},
+                params={
+                    "modes": mixture.modes,
+                    "asset_cfg": _robot_asset_cfg(),
+                    "clamp_joint_positions": mixture.clamp_joint_positions,
+                },
             )
         elif ctype == "push_root_velocity":
             push = parse_push_root_velocity(params, field_name=f"events.{name}")
@@ -2375,6 +2486,8 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                     "delay_steps_range": dr_spec.delay_steps_range,
                     "half_gap_range": dr_spec.half_gap_range,
                     "entity_name": _ROBOT_ENTITY,
+                    "friction_shared": dr_spec.friction_shared,
+                    "scale_viscous": dr_spec.scale_viscous,
                 },
             )
         else:

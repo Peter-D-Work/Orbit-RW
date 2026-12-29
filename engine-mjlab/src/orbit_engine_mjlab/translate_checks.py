@@ -9,6 +9,7 @@ import struct
 from pathlib import Path
 from typing import Any
 
+from orbit_engine_mjlab.dr_params import check_friction_flags, check_supply_fields
 from orbit_engine_mjlab.smoke_spec import SpecRejected, ensure_within_root
 
 _MUJOCO_PLANE_FRICTION = 1.0
@@ -23,6 +24,8 @@ SUPPORTED_SCENE_RANDOMIZATION_FIELDS: tuple[str, ...] = (
     "gravity_z_range",
     "robot_xy_range",
 )
+# Not a range: keeps ORW-83 domain randomization on during evaluation and export.
+SCENE_EVALUATION_DR_FLAG = "domain_randomization"
 
 
 @dataclass(frozen=True)
@@ -116,8 +119,17 @@ def parse_scene_randomization(scene: dict[str, Any]) -> SceneRandomizationRanges
             "scene.randomization",
         )
 
+    flag = randomization.get(SCENE_EVALUATION_DR_FLAG)
+    if flag is not None and not isinstance(flag, bool):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"scene.randomization.{SCENE_EVALUATION_DR_FLAG} must be a boolean",
+            f"scene.randomization.{SCENE_EVALUATION_DR_FLAG}",
+        )
     unknown_keys = sorted(
-        key for key in randomization if key not in SUPPORTED_SCENE_RANDOMIZATION_FIELDS
+        key
+        for key in randomization
+        if key not in SUPPORTED_SCENE_RANDOMIZATION_FIELDS and key != SCENE_EVALUATION_DR_FLAG
     )
     for key in unknown_keys:
         if _is_non_empty_range(randomization[key]):
@@ -1282,6 +1294,9 @@ _ALLOWED_ACTUATOR_MODEL_KEYS: frozenset[str] = frozenset(
         "load_friction_external_stribeck",
         "load_friction_motor_quad",
         "load_friction_external_quad",
+        "supply_voltage_range",
+        "voltage_sag_gain_range",
+        "voltage_floor",
     }
 )
 _ALLOWED_BACKLASH_KEYS: frozenset[str] = frozenset(
@@ -1301,6 +1316,8 @@ _ALLOWED_ACTUATOR_DR_KEYS: frozenset[str] = frozenset(
         "friction_scale_range",
         "delay_steps_range",
         "half_gap_range",
+        "friction_shared",
+        "scale_viscous",
     }
 )
 _ALLOWED_CALIBRATION_KEYS: frozenset[str] = frozenset(
@@ -1375,6 +1392,9 @@ class ActuatorModelSpec:
     load_friction_external_quad: float | None = None
     delay_physics_steps: int | None = None
     delay_physics_steps_range: tuple[int, int] | None = None
+    supply_voltage_range: tuple[float, float] | None = None
+    voltage_sag_gain_range: tuple[float, float] | None = None
+    voltage_floor: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1388,6 +1408,8 @@ class ActuatorDynamicsRandomizeSpec:
     friction_scale_range: tuple[float, float] | None = None
     delay_steps_range: tuple[int, int] | None = None
     half_gap_range: tuple[float, float] | None = None
+    friction_shared: bool = False
+    scale_viscous: bool = True
 
 
 def _parse_non_negative_float(value: Any, *, field_name: str) -> float:
@@ -2004,6 +2026,14 @@ def parse_scene_actuator_models(
                 matched_for_model.append(jname)
             exprs.append(expr)
 
+        problem = check_supply_fields(entry, model_count=len(raw_models))
+        if problem is not None:
+            raise SpecRejected(
+                "UNSUPPORTED_BY_ENGINE",
+                f"{prefix}: {problem[1]}",
+                f"{prefix}.{problem[0]}",
+            )
+
         raw_cal = entry.get("calibration")
         cal: dict[str, Any] = {}
         if raw_cal is not None:
@@ -2389,6 +2419,9 @@ def parse_scene_actuator_models(
                 load_friction_external_quad=load_friction_external_quad,
                 delay_physics_steps=delay_physics_steps,
                 delay_physics_steps_range=delay_physics_steps_range,
+                supply_voltage_range=_opt_pair(entry.get("supply_voltage_range")),
+                voltage_sag_gain_range=_opt_pair(entry.get("voltage_sag_gain_range")),
+                voltage_floor=None if entry.get("voltage_floor") is None else float(entry["voltage_floor"]),
             )
         )
 
@@ -2477,6 +2510,14 @@ def parse_actuator_dynamics_randomize(
                 f"{field_name}.half_gap_range",
             )
 
+    flag_problem = check_friction_flags(params)
+    if flag_problem is not None:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name}: {flag_problem[1]}",
+            f"{field_name}.{flag_problem[0]}",
+        )
+
     if not any(
         x is not None
         for x in (kp_range, kd_range, voltage_range, friction_range, delay_range, half_gap_range)
@@ -2495,7 +2536,13 @@ def parse_actuator_dynamics_randomize(
         friction_scale_range=friction_range,
         delay_steps_range=delay_range,
         half_gap_range=half_gap_range,
+        friction_shared=params.get("friction_shared") is True,
+        scale_viscous=params.get("scale_viscous") is not False,
     )
+
+
+def _opt_pair(value: Any) -> tuple[float, float] | None:
+    return None if value is None else (float(value[0]), float(value[1]))
 
 
 RELATIVE_TO_DEFAULT = "default"

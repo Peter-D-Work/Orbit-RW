@@ -137,7 +137,8 @@ class reset_pose_mixture:
     Modes are drawn independently per env from the categorical distribution given by the
     current mode weights (inverse CDF on ``torch.rand``, so seeded runs are reproducible and
     zero-weight modes are never drawn). Root positions are relative to ``env_origins``.
-    Joint positions are ``default + offset + U(-noise, noise)`` clamped to the soft limits and
+    Joint positions are ``default + offset + U(-noise, noise) + N(0, noise_std)``, clamped to the
+    soft limits unless ``clamp_joint_positions`` is false, and
     all joint velocities are zero. Orientation noise is a world-frame rotation applied on top
     of the mode orientation.
 
@@ -159,6 +160,10 @@ class reset_pose_mixture:
         self._last_positive = max(i for i, spec in enumerate(self._specs) if spec.weight > 0.0)
         self._built = False
         self.last_mode_ids = torch.full((env.num_envs,), -1, dtype=torch.long, device=self._device)
+        self._clamp = bool(cfg.params.get("clamp_joint_positions", True))
+        # Gaussian noise draws from the RNG only when a mode asks for it, so other tasks keep
+        # their random stream.
+        self._has_noise_std = any(spec.joint_noise_std > 0.0 for spec in self._specs)
 
     # -- curriculum hook -------------------------------------------------------------------
 
@@ -192,7 +197,7 @@ class reset_pose_mixture:
         num_joints = len(joint_index)
         pos, quat, has_quat = [], [], []
         pos_noise, ori_noise, lin_lo, lin_hi, ang_lo, ang_hi = [], [], [], [], [], []
-        offsets, joint_noise = [], []
+        offsets, joint_noise, joint_noise_std = [], [], []
         for spec in self._specs:
             pos.append([nan if v is None else v for v in spec.position])
             has_quat.append(spec.quat is not None)
@@ -210,6 +215,7 @@ class reset_pose_mixture:
                 row[joint_index[name]] = value
             offsets.append(row)
             joint_noise.append(spec.joint_noise)
+            joint_noise_std.append(spec.joint_noise_std)
 
         def f32(data: Any) -> torch.Tensor:
             return torch.tensor(data, dtype=torch.float32, device=dev)
@@ -221,6 +227,7 @@ class reset_pose_mixture:
         self._ang_lo, self._ang_hi = f32(ang_lo), f32(ang_hi)
         self._offsets = f32(offsets).reshape(len(self._specs), num_joints)
         self._joint_noise = f32(joint_noise)
+        self._joint_noise_std = f32(joint_noise_std)
         self._built = True
 
     def _sample_modes(self, n: int) -> torch.Tensor:
@@ -237,8 +244,9 @@ class reset_pose_mixture:
         env_ids: Any,
         modes: Any,
         asset_cfg: SceneEntityCfg = SceneEntityCfg(_ROBOT_ENTITY),
+        clamp_joint_positions: bool = True,
     ) -> None:
-        del modes  # captured at construction; weights may be changed by the curriculum
+        del modes, clamp_joint_positions  # captured at construction; the curriculum changes weights
         ids = resolve_env_ids(env, env_ids)
         n = int(ids.numel())
         if n == 0:
@@ -278,8 +286,12 @@ class reset_pose_mixture:
             assert default_pos is not None and default_vel is not None and limits is not None
             joint_pos = default_pos[ids] + self._offsets[idx]
             joint_pos = joint_pos + sym(joint_pos.shape[1]) * self._joint_noise[idx].unsqueeze(1)
-            lim = limits[ids]
-            joint_pos = torch.maximum(torch.minimum(joint_pos, lim[..., 1]), lim[..., 0])
+            if self._has_noise_std:
+                gauss = torch.randn((total, joint_pos.shape[1]), device=dev, dtype=torch.float32)[ids]
+                joint_pos = joint_pos + gauss * self._joint_noise_std[idx].unsqueeze(1)
+            if self._clamp:
+                lim = limits[ids]
+                joint_pos = torch.maximum(torch.minimum(joint_pos, lim[..., 1]), lim[..., 0])
             asset.write_joint_state_to_sim(joint_pos, default_vel[ids].clone(), env_ids=ids)
         self.last_mode_ids[ids] = idx
 

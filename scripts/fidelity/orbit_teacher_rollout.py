@@ -165,7 +165,15 @@ def _prepare_task(
             if event.get("component_type") == "reset_joints":
                 event.setdefault("params", {})["position_range"] = [0.0, 0.0]
     if disable_dr:
+        from orbit_engine_mjlab.dr_params import nominal_evaluation_task
+
         t["randomization"] = []
+        t = nominal_evaluation_task(t)
+        if pin_initial_state:
+            # pose_range offsets would move the root away from the pinned (0, 0, z0).
+            for event in t.get("events", []):
+                if event.get("component_type") == "reset_root_state":
+                    (event.get("params") or {}).pop("pose_range", None)
     # Curriculum only changes commands / DR; evaluation protocol does not run it.
     t["curriculum"] = []
     return t

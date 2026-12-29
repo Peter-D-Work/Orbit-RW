@@ -884,6 +884,13 @@ class ParametricServoActuatorCfg(ActuatorCfg):
       ``viscous_damping=0.0`` (the MJCF values would otherwise double-count) and
       the per-world model fields must be expanded (the translator adds a startup
       event that does this).
+    - ``supply_voltage_range``: ``(low, high)`` V, one supply voltage per env sampled once at
+      startup (replaces ``operating_voltage``).
+    - ``voltage_sag_gain_range``: ``(low, high)`` V/(N*m), one gain per env sampled once at
+      startup.  Replaces the per-joint resistance sag with Replica BAM's whole-actuator sag
+      ``V_eff = max(V - gain * sum_j |tau_prev_j|, voltage_floor)`` over this actuator's
+      joints, using the previous physics step's motor torque (zeroed on reset).
+    - ``voltage_floor``: V (> 0, optional), lower bound of the sagged voltage.
     - ``friction_stribeck`` (N*m), ``friction_stribeck_velocity`` (rad/s, >= 1e-3),
       ``friction_stribeck_alpha`` (> 0), and ``load_friction_{motor,external}`` /
       ``load_friction_{motor,external}_stribeck`` / ``load_friction_{motor,external}_quad``:
@@ -925,6 +932,9 @@ class ParametricServoActuatorCfg(ActuatorCfg):
     load_friction_external_stribeck: float | None = None
     load_friction_motor_quad: float | None = None
     load_friction_external_quad: float | None = None
+    supply_voltage_range: tuple[float, float] | None = None
+    voltage_sag_gain_range: tuple[float, float] | None = None
+    voltage_floor: float | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -1089,6 +1099,9 @@ class ParametricServoActuator(Actuator[ParametricServoActuatorCfg]):
         self._dof_ids: torch.Tensor | None = None
         self._nv: int = 0
         self._friction_fields_checked: bool = False
+        self.scale_viscous: bool = True
+        self.sag_gain: torch.Tensor | None = None
+        self._bus_prev_torque: torch.Tensor | None = None
 
     def edit_spec(self, spec: mujoco.MjSpec, target_names: list[str]) -> None:
         for target_name in target_names:
@@ -1133,6 +1146,14 @@ class ParametricServoActuator(Actuator[ParametricServoActuatorCfg]):
             dtype=torch.float32,
             device=device,
         )
+        if self.cfg.supply_voltage_range is not None:
+            low, high = self.cfg.supply_voltage_range
+            supply = torch.empty((num_envs, 1), dtype=torch.float32, device=device).uniform_(low, high)
+            self.voltage[:] = supply
+        if self.cfg.voltage_sag_gain_range is not None:
+            low, high = self.cfg.voltage_sag_gain_range
+            self.sag_gain = torch.empty((num_envs, 1), dtype=torch.float32, device=device).uniform_(low, high)
+            self._bus_prev_torque = torch.zeros((num_envs, num_targets), dtype=torch.float32, device=device)
         if self._bam_m6_friction:
             self._prev_motor_torque = torch.zeros(
                 (num_envs, num_targets), dtype=torch.float32, device=device
@@ -1164,6 +1185,11 @@ class ParametricServoActuator(Actuator[ParametricServoActuatorCfg]):
 
     def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
         super().reset(env_ids)
+        if self._bus_prev_torque is not None:
+            if env_ids is None:
+                self._bus_prev_torque.zero_()
+            else:
+                self._bus_prev_torque[env_ids] = 0.0
         if self._prev_motor_torque is None:
             return
         if env_ids is None:
@@ -1194,7 +1220,10 @@ class ParametricServoActuator(Actuator[ParametricServoActuatorCfg]):
             )
             self._friction_fields_checked = True
         scaled_magnitude = magnitude * self.friction_scale
-        scaled_damping = self.friction_scale * float(damping)
+        if self.scale_viscous:
+            scaled_damping = self.friction_scale * float(damping)
+        else:
+            scaled_damping = torch.full_like(self.friction_scale, float(damping))
         self._sim_model.dof_frictionloss[:, self._dof_ids] = scaled_magnitude
         self._sim_model.dof_damping[:, self._dof_ids] = scaled_damping
 
@@ -1270,6 +1299,10 @@ class ParametricServoActuator(Actuator[ParametricServoActuatorCfg]):
         effort_lim = self.cfg.effort_limit
         i_est = torch.clamp(tau_raw.abs(), max=effort_lim) / self.cfg.torque_constant
         v_eff = torch.clamp(self.voltage - i_est * self.cfg.voltage_sag_resistance, min=0.0)
+        if self.sag_gain is not None:
+            assert self._bus_prev_torque is not None
+            load = self._bus_prev_torque.abs().sum(dim=-1, keepdim=True)
+            v_eff = torch.clamp(self.voltage - self.sag_gain * load, min=self.cfg.voltage_floor or 0.0)
         v_ratio = v_eff / self.cfg.nominal_voltage
         tau_lim_v = effort_lim * v_ratio
 
@@ -1300,6 +1333,8 @@ class ParametricServoActuator(Actuator[ParametricServoActuatorCfg]):
             neg_lim = torch.maximum(neg_lim, ts_neg)
 
         tau_drive = torch.clamp(tau_raw, min=neg_lim, max=pos_lim)
+        if self._bus_prev_torque is not None:
+            self._bus_prev_torque.copy_(torch.clamp(tau_drive.detach(), min=-effort_lim, max=effort_lim))
 
         # BAM M6 friction shape: write the friction budget into MuJoCo's native
         # dof_frictionloss/dof_damping every physics step (like Replica's BamActuator) so the
@@ -1333,9 +1368,10 @@ class ParametricServoActuator(Actuator[ParametricServoActuatorCfg]):
 
         # Legacy tanh Coulomb + viscous friction torque opposing joint motion.
         if self.cfg.friction_viscous > 0.0 or self.cfg.friction_coulomb > 0.0:
-            tau_fric = self.friction_scale * (
-                self.cfg.friction_viscous * cmd.vel
-                + self.cfg.friction_coulomb * torch.tanh(cmd.vel / 0.05)
+            viscous_scale = self.friction_scale if self.scale_viscous else 1.0
+            tau_fric = (
+                viscous_scale * self.cfg.friction_viscous * cmd.vel
+                + self.friction_scale * self.cfg.friction_coulomb * torch.tanh(cmd.vel / 0.05)
             )
             tau_out = tau_drive - tau_fric
         else:
@@ -1703,6 +1739,9 @@ def build_actuator_cfgs(
                 load_friction_external_stribeck=spec.load_friction_external_stribeck,
                 load_friction_motor_quad=spec.load_friction_motor_quad,
                 load_friction_external_quad=spec.load_friction_external_quad,
+                supply_voltage_range=spec.supply_voltage_range,
+                voltage_sag_gain_range=spec.voltage_sag_gain_range,
+                voltage_floor=spec.voltage_floor,
             )
         else:
             raise ValueError(f"Unsupported actuator kind: {spec.kind!r}")
@@ -1736,6 +1775,8 @@ def actuator_dynamics_randomize(
     delay_steps_range: tuple[int, int] | None = None,
     half_gap_range: tuple[float, float] | None = None,
     entity_name: str = "robot",
+    friction_shared: bool = False,
+    scale_viscous: bool = True,
 ) -> None:
     """Reset event that samples per-environment actuator dynamics parameters in-place."""
     entity: Entity = env.scene[entity_name]
@@ -1743,6 +1784,11 @@ def actuator_dynamics_randomize(
     n_reset = len(resolved)
     if n_reset == 0:
         return
+
+    shared_friction = None
+    if friction_shared and friction_scale_range is not None:
+        lo, hi = float(friction_scale_range[0]), float(friction_scale_range[1])
+        shared_friction = lo + (hi - lo) * torch.rand((n_reset, 1), device=env.device, dtype=torch.float32)
 
     for act in entity.actuators:
         if not isinstance(act, DelayedActuatorWrapper):
@@ -1766,6 +1812,8 @@ def actuator_dynamics_randomize(
             act.backlash_stage.set_half_gap(gaps, resolved)
 
         if isinstance(inner, ParametricServoActuator):
+            if friction_scale_range is not None:
+                inner.scale_viscous = scale_viscous
             kp_s = None
             if kp_scale_range is not None:
                 lo, hi = float(kp_scale_range[0]), float(kp_scale_range[1])
@@ -1782,7 +1830,9 @@ def actuator_dynamics_randomize(
                     lo + (hi - lo) * torch.rand((n_reset, 1), device=env.device, dtype=torch.float32)
                 ).expand(n_reset, num_targets)
             fric_s = None
-            if friction_scale_range is not None:
+            if shared_friction is not None:
+                fric_s = shared_friction.expand(n_reset, num_targets)
+            elif friction_scale_range is not None:
                 lo, hi = float(friction_scale_range[0]), float(friction_scale_range[1])
                 fric_s = lo + (hi - lo) * torch.rand((n_reset, num_targets), device=env.device, dtype=torch.float32)
             inner.set_dynamics_params(

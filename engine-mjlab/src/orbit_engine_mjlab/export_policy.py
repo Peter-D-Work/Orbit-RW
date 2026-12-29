@@ -19,6 +19,7 @@ import stat
 import sys
 import traceback
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,7 @@ from orbit_engine_mjlab.deployment_adapter import (
     run_configured_deployment_adapter,
     verify_output_dir_guard,
 )
+from orbit_engine_mjlab.dr_params import nominal_evaluation_task
 from orbit_engine_mjlab.observation_contracts import student_input_contract
 from orbit_engine_mjlab.ppo_config import strip_ppo_training_hyperparameters
 from orbit_engine_mjlab.smoke_spec import SmokeSpec, SpecRejected, ensure_within_root, load_smoke_spec
@@ -589,7 +591,7 @@ def run_export(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -> di
     checkpoint = Path(str(raw["checkpoint_path"])).resolve()
     checkpoint = ensure_within_root(checkpoint, smoke.output_dir, field_name="checkpoint_path")
 
-    env_cfg = build_env_cfg(smoke)
+    env_cfg = build_env_cfg(replace(smoke, task_revision=nominal_evaluation_task(smoke.task_revision)))
     env_cfg.scene.num_envs = 1
     env = ManagerBasedRlEnv(cfg=env_cfg, device=device)
     raw_env = env
