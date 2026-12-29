@@ -229,7 +229,20 @@ def test_addon_workspace_to_backend_patch_round_trip(
     sole_local = _new_tetra_local(0.05)
     sole_snapshot = addon.snapshot_from_local_vertices(plan, "sole_vis", sole_local)
 
-    exported = addon.export_patch(plan, [head_snapshot, sole_snapshot])
+    # Default export refuses to silently change the unnamed geom sharing the sole mesh.
+    with pytest.raises(addon.AddonError, match="shared by geoms|non-patchable"):
+        addon.export_patch(plan, [head_snapshot, sole_snapshot])
+    with pytest.raises(addon.AddonError, match="non-patchable"):
+        addon.export_patch(
+            plan, [head_snapshot, sole_snapshot], allow_shared_mesh_replace=True
+        )
+
+    exported = addon.export_patch(
+        plan,
+        [head_snapshot, sole_snapshot],
+        allow_shared_mesh_replace=True,
+        allow_all_users=True,
+    )
     assert exported.empty is False
     assert {op["action"] for op in exported.spec["meshes"]} == {"replace"}
     mesh_ops = {op["source_path"]: op for op in exported.spec["meshes"]}

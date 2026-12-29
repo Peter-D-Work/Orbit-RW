@@ -1,4 +1,4 @@
-import { useRef, useState, type ChangeEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import { useT } from "../i18n";
 import { ActionLabel, Badge, Button, Feedback } from "../design";
 import {
@@ -7,6 +7,7 @@ import {
   blenderWorkspaceUrl,
   type GeometryPatchResponse,
 } from "./blenderApi";
+import { LatestRequestGuard } from "./blenderPanel";
 
 type BlenderPanelProps = {
   modelId: string;
@@ -31,34 +32,61 @@ function formatProblem(item: unknown): string {
 export function BlenderPanel(props: BlenderPanelProps) {
   const t = useT();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const requestGuard = useRef(new LatestRequestGuard());
+  const revisionRef = useRef(props.revisionId);
+  revisionRef.current = props.revisionId;
   const [file, setFile] = useState<File | null>(null);
   const [preview, setPreview] = useState<GeometryPatchResponse | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    requestGuard.current.invalidate();
+    setFile(null);
+    setPreview(null);
+    setError(null);
+    setBusy(false);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+  }, [props.revisionId]);
+
   async function onPickFile(event: ChangeEvent<HTMLInputElement>) {
     const selected = event.target.files?.[0] ?? null;
     event.target.value = "";
+    const token = requestGuard.current.next();
+    const revisionId = props.revisionId;
+    const isActive = () =>
+      requestGuard.current.isCurrent(token) && revisionRef.current === revisionId;
     setPreview(null);
     setError(null);
     setFile(selected);
-    if (!selected) return;
+    if (!selected) {
+      setBusy(false);
+      return;
+    }
     setBusy(true);
     try {
-      setPreview(await applyGeometryPatch(props.modelId, props.revisionId, selected, true));
+      const result = await applyGeometryPatch(props.modelId, revisionId, selected, true);
+      if (!isActive()) return;
+      setPreview(result);
     } catch (err) {
+      if (!isActive()) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(false);
+      if (isActive()) setBusy(false);
     }
   }
 
   async function onConfirm() {
     if (!file || !preview) return;
+    const token = requestGuard.current.next();
+    const revisionId = props.revisionId;
+    const isActive = () =>
+      requestGuard.current.isCurrent(token) && revisionRef.current === revisionId;
     setBusy(true);
     setError(null);
     try {
-      const result = await applyGeometryPatch(props.modelId, props.revisionId, file, false);
+      const result = await applyGeometryPatch(props.modelId, revisionId, file, false);
+      if (!isActive()) return;
       setPreview(result);
       if (result.new_revision_id) {
         props.onApplied(result.new_revision_id);
@@ -66,16 +94,19 @@ export function BlenderPanel(props: BlenderPanelProps) {
         setError(t("Patch did not create a new revision."));
       }
     } catch (err) {
+      if (!isActive()) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(false);
+      if (isActive()) setBusy(false);
     }
   }
 
   function onCancel() {
+    requestGuard.current.invalidate();
     setFile(null);
     setPreview(null);
     setError(null);
+    setBusy(false);
     if (fileInputRef.current) fileInputRef.current.value = "";
   }
 

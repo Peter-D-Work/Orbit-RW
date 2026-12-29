@@ -112,15 +112,18 @@ def _source(files: dict[str, bytes], root: str = "robot.xml") -> dict[str, Any]:
     }
 
 
-def _build_workspace(tmp_path: Path) -> tuple[bytes, addon.ScenePlan, dict[str, Any]]:
+def _build_workspace(
+    tmp_path: Path, *, with_profile: bool = True
+) -> tuple[bytes, addon.ScenePlan, dict[str, Any]]:
     files = {
         "robot.xml": ROBOT_XML.encode("utf-8"),
         "assets/head.stl": TETRA_STL,
         "assets/sole.stl": TETRA_STL,
         "assets/shared.stl": TETRA_STL,
         "assets/core.stl": TETRA_STL,
-        "robot_profile.json": json.dumps(PROFILE).encode("utf-8"),
     }
+    if with_profile:
+        files["robot_profile.json"] = json.dumps(PROFILE).encode("utf-8")
     for rel, data in files.items():
         target = tmp_path / rel
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -130,10 +133,11 @@ def _build_workspace(tmp_path: Path) -> tuple[bytes, addon.ScenePlan, dict[str, 
     manifest = build_scene_manifest(
         spec, model, source=_source(files), root_mjcf="robot.xml"
     )
+    profile_bytes = files.get("robot_profile.json")
     archive, _doc = workspace_schema.build_workspace_zip(
         manifest=manifest,
         source_files=files,
-        profile_bytes=files["robot_profile.json"],
+        profile_bytes=profile_bytes,
     )
     plan = addon.load_workspace_plan(archive)
     return archive, plan, manifest
@@ -258,8 +262,120 @@ def test_original_snapshot_matches_manifest_mesh_transform_including_negative_sc
         scaled = [rotated_ref[i] * mesh["scale"][i] for i in range(3)]
         rotated_geom = _quat_rotate(geom["quat"], scaled)
         expected.append(tuple(geom["pos"][i] + rotated_geom[i] for i in range(3)))
-    for actual, wanted in zip(snapshot.vertices, expected):
-        assert actual == pytest.approx(wanted, abs=1e-6)
+    assert len(snapshot.vertices) == len(expected)
+    for actual in snapshot.vertices:
+        nearest = min(math.dist(actual, wanted) for wanted in expected)
+        assert nearest < 1e-6
+
+
+def test_negative_determinant_mesh_scale_reverses_import_winding(workspace) -> None:
+    _archive, plan, _manifest = workspace
+    head_mesh = plan.mesh_map["head_mesh"]
+    assert head_mesh.scale[0] * head_mesh.scale[1] * head_mesh.scale[2] < 0
+    inverse_ref = addon.quat_to_matrix(addon.quat_conjugate(head_mesh.ref_quat))
+
+    def transform(vertex):
+        shifted = (
+            vertex[0] - head_mesh.ref_pos[0],
+            vertex[1] - head_mesh.ref_pos[1],
+            vertex[2] - head_mesh.ref_pos[2],
+        )
+        rotated = (
+            inverse_ref[0][0] * shifted[0] + inverse_ref[0][1] * shifted[1] + inverse_ref[0][2] * shifted[2],
+            inverse_ref[1][0] * shifted[0] + inverse_ref[1][1] * shifted[1] + inverse_ref[1][2] * shifted[2],
+            inverse_ref[2][0] * shifted[0] + inverse_ref[2][1] * shifted[1] + inverse_ref[2][2] * shifted[2],
+        )
+        return (
+            rotated[0] * head_mesh.scale[0],
+            rotated[1] * head_mesh.scale[1],
+            rotated[2] * head_mesh.scale[2],
+        )
+
+    raw = TETRA_TRIANGLES[0]
+    expected = (transform(raw[0]), transform(raw[2]), transform(raw[1]))
+    for actual_vertex, expected_vertex in zip(head_mesh.triangles_local[0], expected):
+        assert actual_vertex == pytest.approx(expected_vertex, abs=1e-9)
+
+    positive_mesh = plan.mesh_map["shared_mesh"]
+    assert positive_mesh.scale[0] * positive_mesh.scale[1] * positive_mesh.scale[2] > 0
+    for actual_vertex, expected_vertex in zip(positive_mesh.triangles_local[0], TETRA_TRIANGLES[0]):
+        assert actual_vertex == pytest.approx(expected_vertex, abs=1e-9)
+
+
+def test_object_negative_determinant_reverses_export_winding(workspace) -> None:
+    _archive, plan, _manifest = workspace
+    raw = [vertex for triangle in TETRA_TRIANGLES for vertex in triangle]
+    reflected = [(-v[0], v[1], v[2]) for v in raw]
+    snapshot = addon.snapshot_from_local_vertices(
+        plan, "shared_a", reflected, flip_winding=True
+    )
+    result = addon.export_patch(
+        plan,
+        {"shared_a": snapshot},
+        allow_shared_mesh_replace=True,
+    )
+    decoded = addon.parse_stl_triangles(result.mesh_files["assets/shared.stl"])
+    expected_source = TETRA_TRIANGLES
+    assert len(decoded) == len(expected_source)
+    for actual_tri, source_tri in zip(decoded, expected_source):
+        reflected_tri = [(-v[0], v[1], v[2]) for v in source_tri]
+        expected_tri = (reflected_tri[0], reflected_tri[2], reflected_tri[1])
+        for actual_vertex, expected_vertex in zip(actual_tri, expected_tri):
+            assert actual_vertex == pytest.approx(expected_vertex, abs=1e-6)
+
+    # Without the object reflection flag the same vertices keep the original winding.
+    no_flip = addon.snapshot_from_local_vertices(plan, "shared_a", reflected)
+    result2 = addon.export_patch(
+        plan,
+        {"shared_a": no_flip},
+        allow_shared_mesh_replace=True,
+    )
+    decoded2 = addon.parse_stl_triangles(result2.mesh_files["assets/shared.stl"])
+    for actual_vertex, expected_vertex in zip(
+        decoded2[0], [(-v[0], v[1], v[2]) for v in TETRA_TRIANGLES[0]]
+    ):
+        assert actual_vertex == pytest.approx(expected_vertex, abs=1e-6)
+
+
+def test_body_transforms_are_validated(workspace) -> None:
+    import dataclasses
+
+    _archive, plan, _manifest = workspace
+    transforms = addon.original_body_transforms(plan)
+    addon.validate_body_transforms(plan, transforms)
+
+    moved = dict(transforms)
+    moved["head"] = dataclasses.replace(transforms["head"], pos=(0.1, 0.0, 0.2))
+    with pytest.raises(addon.AddonError, match="head.*moved"):
+        addon.validate_body_transforms(plan, moved)
+
+    rotated = dict(transforms)
+    rotated["base"] = dataclasses.replace(
+        transforms["base"], quat=(0.70710678, 0.0, 0.0, 0.70710678)
+    )
+    with pytest.raises(addon.AddonError, match="base.*rotated"):
+        addon.validate_body_transforms(plan, rotated)
+
+    scaled = dict(transforms)
+    scaled["base"] = dataclasses.replace(transforms["base"], scale=(2.0, 1.0, 1.0))
+    with pytest.raises(addon.AddonError, match="base.*scaled"):
+        addon.validate_body_transforms(plan, scaled)
+
+    missing = dict(transforms)
+    missing.pop("head")
+    with pytest.raises(addon.AddonError, match="head.*missing"):
+        addon.validate_body_transforms(plan, missing)
+
+    reparented = dict(transforms)
+    reparented["head"] = dataclasses.replace(transforms["head"], parent=None)
+    with pytest.raises(addon.AddonError, match="head.*parent changed"):
+        addon.validate_body_transforms(plan, reparented)
+
+    with pytest.raises(addon.AddonError, match="unknown body"):
+        addon.validate_body_transforms(
+            plan,
+            {**transforms, "ghost": addon.BodySnapshot("ghost", (0, 0, 0), (1, 0, 0, 0))},
+        )
 
 
 def test_no_edit_snapshot_yields_empty_patch_including_float_noise(workspace) -> None:
@@ -289,7 +405,7 @@ def test_no_edit_snapshot_yields_empty_patch_including_float_noise(workspace) ->
 
 
 def test_geometry_replace_rules_for_single_shared_named_and_shared_unnamed_meshes(workspace) -> None:
-    _archive, plan, _manifest = workspace
+    _archive, plan, manifest = workspace
 
     # Single-user named mesh -> plain replace op.
     single = addon.snapshot_from_local_vertices(
@@ -307,11 +423,15 @@ def test_geometry_replace_rules_for_single_shared_named_and_shared_unnamed_meshe
         for vertex, target in zip(tri, expected):
             assert vertex == pytest.approx(target, abs=1e-6)
 
-    # Named mesh shared by two named geoms -> exact geoms list.
+    # Named mesh shared by two named geoms: default refuses and names the other user.
     shared = addon.snapshot_from_local_vertices(
         plan, "shared_a", _scaled_local_vertices(plan, "shared_a", 2.0)
     )
-    result = addon.export_patch(plan, [shared])
+    with pytest.raises(addon.AddonError, match="shared by geoms shared_a, shared_b") as exc_info:
+        addon.export_patch(plan, [shared])
+    assert "shared_b" in str(exc_info.value)
+    # Explicit shared-mesh option -> exact geoms list.
+    result = addon.export_patch(plan, [shared], allow_shared_mesh_replace=True)
     assert result.spec["meshes"] == [
         {
             "action": "replace",
@@ -328,11 +448,33 @@ def test_geometry_replace_rules_for_single_shared_named_and_shared_unnamed_meshe
     assert mesh_files["assets/shared.stl"]
     assert stats["assets/shared.stl"]["triangles"] == 4
 
-    # Mesh shared with an unnamed geom -> all_users true.
+    # Even editing every user identically requires the explicit shared option.
+    shared_b = addon.snapshot_from_local_vertices(
+        plan, "shared_b", _scaled_local_vertices(plan, "shared_b", 2.0)
+    )
+    with pytest.raises(addon.AddonError, match="explicit shared-mesh replacement"):
+        addon.export_patch(plan, [shared, shared_b])
+    both = addon.export_patch(
+        plan, [shared, shared_b], allow_shared_mesh_replace=True
+    )
+    assert both.spec["meshes"][0]["geoms"] == ["shared_a", "shared_b"]
+
+    # Mesh shared with an unnamed geom: explicit shared + all_users options required.
     sole = addon.snapshot_from_local_vertices(
         plan, "sole_vis", _scaled_local_vertices(plan, "sole_vis", 0.5)
     )
-    result = addon.export_patch(plan, {"sole_vis": sole})
+    with pytest.raises(addon.AddonError, match="shared by geoms") as exc_info:
+        addon.export_patch(plan, {"sole_vis": sole})
+    unnamed = next(item for item in manifest["geoms"] if not item["patchable"] and item["type"] == "mesh")
+    assert unnamed["id"] in str(exc_info.value)
+    with pytest.raises(addon.AddonError, match="non-patchable geom"):
+        addon.export_patch(plan, {"sole_vis": sole}, allow_shared_mesh_replace=True)
+    result = addon.export_patch(
+        plan,
+        {"sole_vis": sole},
+        allow_shared_mesh_replace=True,
+        allow_all_users=True,
+    )
     assert result.spec["meshes"] == [
         {
             "action": "replace",
@@ -341,6 +483,27 @@ def test_geometry_replace_rules_for_single_shared_named_and_shared_unnamed_meshe
         }
     ]
     assert "geoms" not in result.spec["meshes"][0]
+
+    # Editing the non-patchable geom never emits all_users without explicit choice.
+    unnamed_local = _scaled_local_vertices(plan, unnamed["id"], 0.75)
+    unnamed_snapshot = addon.snapshot_from_local_vertices(plan, unnamed["id"], unnamed_local)
+    with pytest.raises(addon.AddonError, match="all_users"):
+        addon.export_patch(
+            plan,
+            {unnamed["id"]: unnamed_snapshot},
+            allow_shared_mesh_replace=True,
+        )
+    with pytest.raises(addon.AddonError):
+        addon.export_patch(plan, {unnamed["id"]: unnamed_snapshot})
+    allowed = addon.export_patch(
+        plan,
+        {unnamed["id"]: unnamed_snapshot},
+        allow_shared_mesh_replace=True,
+        allow_all_users=True,
+    )
+    assert allowed.spec["meshes"] == [
+        {"action": "replace", "source_path": "assets/sole.stl", "all_users": True}
+    ]
 
 
 def test_pose_only_change_emits_geom_update_without_replacing_mesh(workspace) -> None:
@@ -419,6 +582,37 @@ def test_protected_parts_patchability_and_validation_errors(workspace) -> None:
     )
     with pytest.raises(addon.AddonError, match="shared"):
         addon.export_patch(plan, [first, second])
+
+
+def test_unsupported_mesh_geoms_are_listed_without_profile(tmp_path: Path) -> None:
+    archive, plan, _manifest = _build_workspace(tmp_path, with_profile=False)
+    assert plan.profile is None
+    summary = addon.workspace_summary(plan)
+    assert summary["has_profile"] is False
+    assert summary["unsupported_mesh_geom_ids"] == []
+
+    contents = workspace_schema.read_workspace_zip(archive)
+    manifest = copy.deepcopy(contents.manifest)
+    mesh = next(item for item in manifest["meshes"] if item["id"] == "head_mesh")
+    old_path = mesh["source_path"]
+    new_path = "assets/head.obj"
+    mesh["source_path"] = new_path
+    mesh["workspace_path"] = "meshes/" + new_path
+    hashes = manifest["source"]["source_hashes"]
+    hashes[new_path] = hashes.pop(old_path)
+    files = dict(contents.files)
+    files["meshes/" + new_path] = files.pop("meshes/" + old_path)
+    modified = workspace_schema.WorkspaceContents(
+        workspace=contents.workspace,
+        manifest=manifest,
+        profile=None,
+        files=files,
+    )
+    plan_modified = addon.build_scene_plan(modified)
+    summary_modified = addon.workspace_summary(plan_modified)
+    assert plan_modified.profile is None
+    assert summary_modified["unsupported_mesh_geom_ids"] == ["head_shell"]
+    assert "head_shell" not in summary_modified["editable_geom_ids"]
 
 
 def test_patch_zip_layout_is_deterministic_and_parseable(workspace) -> None:

@@ -117,6 +117,9 @@ def _write_fake_bpy_modules(root: Path) -> None:
         "    @staticmethod\n"
         "    def StringProperty(**kwargs):\n"
         "        return kwargs\n"
+        "    @staticmethod\n"
+        "    def BoolProperty(**kwargs):\n"
+        "        return kwargs\n"
         "\n"
         "props = _Props()\n"
         "\n"
@@ -137,7 +140,44 @@ def _write_fake_bpy_modules(root: Path) -> None:
         "        return value\n"
         "\n"
         "path = _Path()\n"
-        "data = types\n",
+        "\n"
+        "class _Text:\n"
+        "    def __init__(self, name):\n"
+        "        self.name = name\n"
+        "        self._value = ''\n"
+        "        self.use_fake_user = False\n"
+        "    def write(self, value):\n"
+        "        self._value += value\n"
+        "    def clear(self):\n"
+        "        self._value = ''\n"
+        "    def as_string(self):\n"
+        "        return self._value\n"
+        "\n"
+        "class _Texts(dict):\n"
+        "    def new(self, name):\n"
+        "        item = _Text(name)\n"
+        "        self[name] = item\n"
+        "        return item\n"
+        "    def remove(self, item):\n"
+        "        self.pop(item.name, None)\n"
+        "\n"
+        "class _Data:\n"
+        "    def __init__(self):\n"
+        "        self.texts = _Texts()\n"
+        "\n"
+        "data = _Data()\n"
+        "current_context = None\n"
+        "\n"
+        "class _ObjectOps:\n"
+        "    @staticmethod\n"
+        "    def mode_set(mode='OBJECT'):\n"
+        "        if current_context is not None:\n"
+        "            current_context.mode = mode\n"
+        "\n"
+        "class _Ops:\n"
+        "    object = _ObjectOps()\n"
+        "\n"
+        "ops = _Ops()\n",
         encoding="utf-8",
     )
     (root / "mathutils.py").write_text(
@@ -169,18 +209,47 @@ def test_packaged_addon_imports_and_registers_with_stub_bpy(tmp_path: Path) -> N
                 archive.extractall(target)
             else:
                 archive.extractall(target_parent)
-        code = (
-            "import sys; "
-            f"sys.path[:0] = [{str(fake_root)!r}, {str(target_parent)!r}]; "
-            "import orbit_blender_workspace as pkg; "
-            "pkg.register(); "
-            "import bpy; "
-            "assert len(bpy.utils.registered) == 3; "
-            "assert hasattr(bpy.types.Scene, 'orbit_workspace_path'); "
-            "assert hasattr(bpy.types.Scene, 'orbit_patch_path'); "
-            "pkg.unregister(); "
-            "assert not hasattr(bpy.types.Scene, 'orbit_workspace_path'); "
-            "assert bpy.utils.registered == []"
+        code = "\n".join(
+            [
+                "import sys",
+                f"sys.path[:0] = [{str(fake_root)!r}, {str(target_parent)!r}]",
+                "import orbit_blender_workspace as pkg",
+                "pkg.register()",
+                "import bpy",
+                "assert len(bpy.utils.registered) == 3",
+                "assert hasattr(bpy.types.Scene, 'orbit_workspace_path')",
+                "assert hasattr(bpy.types.Scene, 'orbit_patch_path')",
+                "assert hasattr(bpy.types.Scene, 'orbit_allow_shared_mesh_replace')",
+                "assert hasattr(bpy.types.Scene, 'orbit_allow_all_users')",
+                "pkg.unregister()",
+                "assert not hasattr(bpy.types.Scene, 'orbit_workspace_path')",
+                "assert not hasattr(bpy.types.Scene, 'orbit_allow_all_users')",
+                "assert bpy.utils.registered == []",
+                "bs = pkg.orbit_addon.bpy_scene",
+                "bs.store_workspace_cache(b'PKTEST')",
+                "assert bs.load_cached_workspace() == b'PKTEST'",
+                "class Ctx:",
+                "    mode = 'EDIT_MESH'",
+                "ctx = Ctx()",
+                "bpy.current_context = ctx",
+                "bs.ensure_object_mode(ctx, 'export')",
+                "assert ctx.mode == 'OBJECT'",
+                "class BadObjectOps:",
+                "    @staticmethod",
+                "    def mode_set(mode='OBJECT'):",
+                "        raise RuntimeError('blocked')",
+                "class BadOps:",
+                "    object = BadObjectOps()",
+                "saved_ops = bpy.ops",
+                "bpy.ops = BadOps()",
+                "ctx.mode = 'EDIT_MESH'",
+                "try:",
+                "    bs.ensure_object_mode(ctx, 'export')",
+                "    raise AssertionError('expected refusal')",
+                "except Exception as exc:",
+                "    assert 'Edit Mode' in str(exc)",
+                "bpy.ops = saved_ops",
+            ]
         )
         subprocess.run([sys.executable, "-I", "-c", code], check=True, capture_output=True, text=True)
 

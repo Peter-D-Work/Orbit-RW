@@ -501,8 +501,13 @@ bundle directory; `original/` artifacts are never modified.
   non-world body (parent from `body.parent`) using `body.pos`/`body.quat`; mesh
   geoms load `workspace_path` raw bytes and apply the mesh vertex transform
   from §2.4 (`ref_pos`/`ref_quat`/`scale`, then geom `pos`/`quat`); units are
-  metres, quaternions `[w,x,y,z]`. Model Studio exposes Export to Blender,
-  Import patch (dry-run preview then confirm) and Download add-on. Installation,
-  usage, untrusted-input notes and the manual Blender acceptance checklist are
-  in [blender-addon.md](../product/blender-addon.md); the `bpy` layer has not
-  been executed in Blender during development.
+  metres, quaternions `[w,x,y,z]`. Negative-determinant mesh/object scale
+  reverses triangle winding so normals match the compiled mesh. Shared mesh
+  replacements require explicit user options (`geoms` / `all_users`); body
+  empties are locked and validated on export; Edit Mode is flushed/refused and
+  modifiers are refused; the workspace ZIP is cached in the `.blend`. Model
+  Studio exposes Export to Blender, Import patch (dry-run preview then confirm,
+  stale previews ignored) and Download add-on. Installation, usage,
+  untrusted-input notes and the manual Blender acceptance checklist are in
+  [blender-addon.md](../product/blender-addon.md); the `bpy` layer has not been
+  executed in Blender during development.

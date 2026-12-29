@@ -447,6 +447,12 @@ def build_scene_plan(contents: WorkspaceContents) -> ScenePlan:
                     raw_cache[source_path] = raw
             if raw is not None:
                 inverse_ref = quat_to_matrix(quat_conjugate(ref_quat))
+                # The linear mesh transform is diag(scale) @ R(ref_quat)^T; its
+                # determinant has the sign of the scale product. A negative
+                # determinant reflects geometry, so reverse triangle winding to
+                # keep normals matching MuJoCo's compiled mesh (MuJoCo also
+                # reverses faces for negative scale).
+                mesh_reflects = scale[0] * scale[1] * scale[2] < 0.0
                 transformed: list[Triangle] = []
                 for triangle in raw:
                     local_triangle: list[Vec3] = []
@@ -464,9 +470,14 @@ def build_scene_plan(contents: WorkspaceContents) -> ScenePlan:
                                 rotated[2] * scale[2],
                             )
                         )
-                    transformed.append(
-                        (local_triangle[0], local_triangle[1], local_triangle[2])
-                    )
+                    if mesh_reflects:
+                        transformed.append(
+                            (local_triangle[0], local_triangle[2], local_triangle[1])
+                        )
+                    else:
+                        transformed.append(
+                            (local_triangle[0], local_triangle[1], local_triangle[2])
+                        )
                 triangles_local = tuple(transformed)
         plan = MeshPlan(
             id=mesh_id,
@@ -569,6 +580,96 @@ def load_workspace_plan(archive: bytes) -> ScenePlan:
     return build_scene_plan(read_workspace_zip(archive))
 
 
+@dataclass(frozen=True)
+class BodySnapshot:
+    """Body-empty transform as currently found in the Blender scene."""
+
+    body_id: str
+    pos: Vec3
+    quat: Quat
+    scale: Vec3 = (1.0, 1.0, 1.0)
+    parent: str | None = None
+
+
+def original_body_transforms(plan: ScenePlan) -> dict[str, BodySnapshot]:
+    return {
+        body.id: BodySnapshot(
+            body_id=body.id,
+            pos=body.pos,
+            quat=normalize_quat(body.quat, f"body {body.id!r} quat"),
+            scale=(1.0, 1.0, 1.0),
+            parent=None if body.parent in (None, "world") else body.parent,
+        )
+        for body in plan.bodies
+    }
+
+
+def validate_body_transforms(
+    plan: ScenePlan,
+    transforms: Mapping[str, BodySnapshot] | Iterable[BodySnapshot],
+    *,
+    tolerance: float = DEFAULT_TOLERANCE,
+) -> None:
+    """Refuse exports when a body empty was moved, rotated or scaled.
+
+    The geometry-patch contract keeps body kinematics unchanged, so body frames
+    are read-only reference transforms taken from the workspace.
+    """
+    if not math.isfinite(tolerance) or tolerance < 0.0:
+        raise AddonError("tolerance must be a finite non-negative number")
+    mapping: dict[str, BodySnapshot] = {}
+    if isinstance(transforms, Mapping):
+        for key, value in transforms.items():
+            if not isinstance(key, str) or not isinstance(value, BodySnapshot):
+                raise AddonError("body transforms must map body id strings to BodySnapshot values")
+            if value.body_id != key:
+                raise AddonError(
+                    f"body transform key {key!r} does not match body_id {value.body_id!r}"
+                )
+            mapping[key] = value
+    else:
+        for value in transforms:
+            if not isinstance(value, BodySnapshot):
+                raise AddonError("body transform entries must be BodySnapshot values")
+            if value.body_id in mapping:
+                raise AddonError(f"duplicate body transform for {value.body_id!r}")
+            mapping[value.body_id] = value
+
+    plan_ids = {body.id for body in plan.bodies}
+    unknown = sorted(set(mapping) - plan_ids)
+    if unknown:
+        raise AddonError(
+            "body transform snapshot contains unknown body id(s): " + ", ".join(unknown)
+        )
+    problems: list[str] = []
+    for body in plan.bodies:
+        snap = mapping.get(body.id)
+        if snap is None:
+            problems.append(f"body {body.id!r} object is missing")
+            continue
+        pos = _vec3(snap.pos, f"body {body.id!r} pos")
+        quat = normalize_quat(snap.quat, f"body {body.id!r} quat")
+        scale = _vec3(snap.scale, f"body {body.id!r} scale")
+        expected_quat = normalize_quat(body.quat, f"body {body.id!r} quat")
+        expected_parent = None if body.parent in (None, "world") else body.parent
+        if snap.parent != expected_parent:
+            problems.append(
+                f"body {body.id!r} parent changed ({snap.parent!r} != {expected_parent!r})"
+            )
+        elif not _vec_close(pos, body.pos, tolerance):
+            problems.append(f"body {body.id!r} was moved")
+        elif not _quat_close(quat, expected_quat):
+            problems.append(f"body {body.id!r} was rotated")
+        elif not _vec_close(scale, (1.0, 1.0, 1.0), tolerance):
+            problems.append(f"body {body.id!r} was scaled")
+    if problems:
+        raise AddonError(
+            "body empties must stay at the workspace pose (kinematics are fixed and "
+            "body frames are locked). Reset these body objects or re-import the "
+            "workspace ZIP: " + "; ".join(problems)
+        )
+
+
 def workspace_summary(plan: ScenePlan) -> dict[str, Any]:
     """Summary displayed by the add-on panel (read from the workspace package)."""
     source = plan.manifest["source"]
@@ -613,7 +714,10 @@ class MeshSnapshot:
     ``pos``/``quat`` describe the object's geom pose in its owning body frame
     (``quat`` is ``wxyz``); ``vertices`` are the mesh vertices already expressed
     in the body frame (object scale/shear baked in); ``triangles`` index into
-    ``vertices``. ``deleted`` marks an explicitly removed geom.
+    ``vertices``. ``flip_winding`` is true when the object's linear transform
+    relative to the body frame has negative determinant (object negative scale),
+    so exported STL triangles must be reversed. ``deleted`` marks an explicitly
+    removed geom.
     """
 
     geom_id: str
@@ -622,6 +726,7 @@ class MeshSnapshot:
     vertices: tuple[Vec3, ...]
     triangles: tuple[tuple[int, int, int], ...]
     deleted: bool = False
+    flip_winding: bool = False
 
 
 @dataclass(frozen=True)
@@ -703,12 +808,17 @@ def snapshot_from_local_vertices(
     pos: Sequence[float] | None = None,
     quat: Sequence[float] | None = None,
     deleted: bool = False,
+    flip_winding: bool = False,
 ) -> MeshSnapshot:
     """Build a :class:`MeshSnapshot` from geom-local vertices and pose.
 
     Convenient for tests and for constructing an edit without Blender: the
-    local vertices are placed in the body frame with the (new) geom pose.
+    local vertices are placed in the body frame with the (new) geom pose. Set
+    ``flip_winding`` when the object transform that produced them has a negative
+    determinant (for example an object scale with an odd number of negative axes).
     """
+    if not isinstance(flip_winding, bool):
+        raise AddonError("flip_winding must be a boolean")
     if deleted:
         return MeshSnapshot(
             geom_id=geom_id,
@@ -747,10 +857,13 @@ def snapshot_from_local_vertices(
         vertices=tuple(body_vertices),
         triangles=tri_indices,
         deleted=False,
+        flip_winding=flip_winding,
     )
 
 
-def _sanitize_snapshot(snapshot: MeshSnapshot) -> tuple[Vec3, Quat, tuple[Vec3, ...], tuple[tuple[int, int, int], ...]]:
+def _sanitize_snapshot(
+    snapshot: MeshSnapshot,
+) -> tuple[Vec3, Quat, tuple[Vec3, ...], tuple[tuple[int, int, int], ...], bool]:
     pos = _vec3(snapshot.pos, f"geom {snapshot.geom_id!r} pos")
     quat = normalize_quat(snapshot.quat, f"geom {snapshot.geom_id!r} quat")
     vertices = tuple(_vec3(vertex, f"geom {snapshot.geom_id!r} vertex") for vertex in snapshot.vertices)
@@ -768,7 +881,9 @@ def _sanitize_snapshot(snapshot: MeshSnapshot) -> tuple[Vec3, Quat, tuple[Vec3, 
         triangles.append((corners[0], corners[1], corners[2]))
     if not vertices or not triangles:
         raise AddonError(f"geom {snapshot.geom_id!r} has no triangles")
-    return pos, quat, vertices, tuple(triangles)
+    if not isinstance(snapshot.flip_winding, bool):
+        raise AddonError(f"geom {snapshot.geom_id!r} flip_winding must be a boolean")
+    return pos, quat, vertices, tuple(triangles), snapshot.flip_winding
 
 
 def _triangles_close(
@@ -846,15 +961,27 @@ def export_patch(
     *,
     tolerance: float = DEFAULT_TOLERANCE,
     validate: bool = True,
+    allow_shared_mesh_replace: bool = False,
+    allow_all_users: bool = False,
 ) -> PatchExportResult:
     """Compare an edited snapshot with the workspace and build a patch package.
 
     With no edits the result is empty (no operations, no mesh files). The
     returned patch is validated locally with the shared ``orbit_blender.patch``
     code against the workspace manifest, profile and source hashes.
+
+    Shared mesh files are protected by default: replacing a file used by more
+    than one geom requires ``allow_shared_mesh_replace=True`` (emits ``geoms``
+    with every named user), and replacing a file used by an unnamed /
+    non-patchable geom additionally requires ``allow_all_users=True`` (emits
+    ``all_users: true``).
     """
     if not math.isfinite(tolerance) or tolerance < 0.0:
         raise AddonError("tolerance must be a finite non-negative number")
+    if not isinstance(allow_shared_mesh_replace, bool):
+        raise AddonError("allow_shared_mesh_replace must be a boolean")
+    if not isinstance(allow_all_users, bool):
+        raise AddonError("allow_all_users must be a boolean")
     snaps = _normalize_snapshot_input(snapshot)
     source = plan.manifest["source"]
 
@@ -877,14 +1004,15 @@ def export_patch(
             geom_ops.append({"action": "delete", "id": geom_id})
             continue
 
-        pos, quat, vertices, triangles = _sanitize_snapshot(snap)
+        pos, quat, vertices, triangles, flip_winding = _sanitize_snapshot(snap)
         pos_changed = not _vec_close(pos, original.pos, tolerance)
         quat_changed = not _quat_close(quat, original.quat)
         final_pos = pos if pos_changed else original.pos
         final_quat = canonicalize_quat(quat) if quat_changed else original.quat
 
         # Compare geometry in the geom-local frame so a pure object move/rotate
-        # does not look like a mesh edit.
+        # does not look like a mesh edit. A negative object determinant reflects
+        # the local geometry, so reverse triangle winding for export.
         original_local, original_local_triangles = _original_local_geometry(plan, geom)
         current_to_local = quat_to_matrix(quat_conjugate(quat))
         current_local: list[Vec3] = []
@@ -895,10 +1023,15 @@ def export_patch(
                 vertex[2] - pos[2],
             )
             current_local.append(_mat_vec(current_to_local, delta))
+        effective_triangles = (
+            tuple((a, c, b) for a, b, c in triangles)
+            if flip_winding
+            else triangles
+        )
         geometry_changed = not (
             len(current_local) == len(original_local)
-            and len(triangles) == len(original_local_triangles)
-            and triangles == original_local_triangles
+            and len(effective_triangles) == len(original_local_triangles)
+            and effective_triangles == original_local_triangles
             and all(
                 _vec_close(a, b, tolerance)
                 for a, b in zip(current_local, original_local)
@@ -922,7 +1055,7 @@ def export_patch(
                     local_vertices[b],
                     local_vertices[c],
                 )
-                for a, b, c in triangles
+                for a, b, c in effective_triangles
             )
             payload = encode_binary_stl(local_triangles)
             if geom.source_path is None:
@@ -958,11 +1091,32 @@ def export_patch(
                     "mesh edits identical"
                 )
         affected = plan.geoms_using_source_path(source_path)
+        affected_ids = sorted(geom.id for geom in affected)
+        non_patchable_ids = sorted(geom.id for geom in affected if not geom.patchable)
+        edited_ids = {entry[0] for entry in entries}
+        if len(affected) > 1 and not allow_shared_mesh_replace:
+            not_identically = [geom_id for geom_id in affected_ids if geom_id not in edited_ids]
+            detail = (
+                f"not edited identically: {', '.join(not_identically)}"
+                if not_identically
+                else "every user was edited, but replacing a shared mesh file must still be explicit"
+            )
+            raise AddonError(
+                f"mesh file {source_path!r} is shared by geoms {', '.join(affected_ids)}; "
+                f"replacing it changes every user ({detail}). Enable the explicit shared-mesh "
+                "replacement option to replace this file for all users."
+            )
+        if non_patchable_ids and not allow_all_users:
+            raise AddonError(
+                f"mesh file {source_path!r} is used by non-patchable geom(s) "
+                f"{', '.join(non_patchable_ids)}; replacing it would change them via "
+                "all_users. Enable the explicit all-users replacement option to proceed."
+            )
         op = {"action": "replace", "source_path": source_path}
-        if any(not geom.patchable for geom in affected):
+        if non_patchable_ids:
             op["all_users"] = True
         elif len(affected) > 1:
-            op["geoms"] = sorted(geom.id for geom in affected)
+            op["geoms"] = affected_ids
         mesh_ops.append(op)
         mesh_files[source_path] = first_payload
 
