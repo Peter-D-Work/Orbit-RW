@@ -67,7 +67,8 @@ _TOP_LEVEL_KEYS = {
     "geoms",
     "sites",
 }
-_MESH_REPLACE_KEYS = {"action", "source_path"}
+_MESH_REPLACE_KEYS = {"action", "source_path", "geoms"}
+_MESH_REPLACE_REQUIRED = {"action", "source_path"}
 _MESH_ADD_KEYS = {"action", "name", "source_path"}
 _GEOM_UPDATE_OPTIONAL = {
     "pos",
@@ -298,6 +299,11 @@ def validate_patch_against_manifest(
     site_records = {str(item["id"]): item for item in manifest.get("sites", []) if isinstance(item, dict)}
     body_records = {str(item["id"]): item for item in manifest.get("bodies", []) if isinstance(item, dict)}
 
+    named_geom_updates = {
+        str(item["id"])
+        for item in spec.get("geoms", [])
+        if isinstance(item, dict) and item.get("action") == "update"
+    }
     added_meshes: set[str] = set()
     for index, op in enumerate(spec["meshes"]):
         where = f"meshes[{index}]"
@@ -311,6 +317,38 @@ def validate_patch_against_manifest(
                     problems.append(
                         f"{where} targets protected mesh {record.get('id')!r} ({source_path!r})"
                     )
+            affected_ids = {
+                str(geom["id"])
+                for geom in geom_records.values()
+                if geom.get("mesh") in {str(item["id"]) for item in matches}
+            }
+            listed = op.get("geoms")
+            if listed is not None:
+                listed_set = set(listed)
+                missing = sorted(affected_ids - listed_set)
+                extra = sorted(listed_set - affected_ids)
+                if missing:
+                    problems.append(
+                        f"{where}.geoms omits affected geom(s): {', '.join(missing)}"
+                    )
+                if extra:
+                    problems.append(
+                        f"{where}.geoms names geom(s) not using this mesh: {', '.join(extra)}"
+                    )
+                for geom_id in listed:
+                    record = geom_records.get(geom_id)
+                    if record is not None and (
+                        not record.get("patchable") or record.get("name") != geom_id
+                    ):
+                        problems.append(
+                            f"{where}.geoms names non-patchable geom {geom_id!r}"
+                        )
+            elif len(affected_ids) > 1 and not affected_ids <= named_geom_updates:
+                problems.append(
+                    f"{where} replaces shared mesh file {source_path!r} used by multiple geoms "
+                    f"({', '.join(sorted(affected_ids))}); list all affected geoms in {where}.geoms "
+                    "or name them in geom updates"
+                )
         elif op["action"] == "add":
             name = op["name"]
             if source_path in file_set:
@@ -687,6 +725,7 @@ def apply_geometry_patch(
     output_files = dict(files)
     docs = _load_reachable_docs(output_files, root_mjcf=root_mjcf)
     root_doc = docs[root_mjcf]
+    default_attrs = _collect_default_attrs(docs)
     added_meshes: dict[str, dict[str, Any]] = {}
     added_geoms: dict[str, dict[str, Any]] = {}
     added_sites: dict[str, dict[str, Any]] = {}
@@ -768,7 +807,9 @@ def apply_geometry_patch(
         doc, element = _find_named_element(docs, "geom", geom_id)
         record = _manifest_element(manifest, "geoms", geom_id)
         before = _snapshot_attrs(element)
-        _apply_element_update(doc, element, op, record, kind="geom")
+        _apply_element_update(
+            docs, doc, element, op, record, kind="geom", default_attrs=default_attrs
+        )
         diff["changed"].append(
             {
                 "kind": "geom",
@@ -781,7 +822,15 @@ def apply_geometry_patch(
     for op in [item for item in spec["geoms"] if item["action"] == "add"]:
         name = op["name"]
         doc, body_elem = _find_named_element(docs, "body", op["body"])
-        attrs = _build_new_element_attrs(op, kind="geom")
+        class_override = _maybe_synthetic_class_for_add(
+            docs,
+            root_mjcf=root_mjcf,
+            manifest=manifest,
+            op=op,
+            kind="geom",
+            default_attrs=default_attrs,
+        )
+        attrs = _build_new_element_attrs(op, kind="geom", class_override=class_override)
         elem = ET.Element("geom", attrs)
         _insert_child(body_elem, elem, before_tags=("site", "camera", "body"))
         doc.dirty = True
@@ -809,7 +858,9 @@ def apply_geometry_patch(
         doc, element = _find_named_element(docs, "site", site_id)
         record = _manifest_element(manifest, "sites", site_id)
         before = _snapshot_attrs(element)
-        _apply_element_update(doc, element, op, record, kind="site")
+        _apply_element_update(
+            docs, doc, element, op, record, kind="site", default_attrs=default_attrs
+        )
         diff["changed"].append(
             {
                 "kind": "site",
@@ -822,7 +873,15 @@ def apply_geometry_patch(
     for op in [item for item in spec["sites"] if item["action"] == "add"]:
         name = op["name"]
         doc, body_elem = _find_named_element(docs, "body", op["body"])
-        attrs = _build_new_element_attrs(op, kind="site")
+        class_override = _maybe_synthetic_class_for_add(
+            docs,
+            root_mjcf=root_mjcf,
+            manifest=manifest,
+            op=op,
+            kind="site",
+            default_attrs=default_attrs,
+        )
+        attrs = _build_new_element_attrs(op, kind="site", class_override=class_override)
         elem = ET.Element("site", attrs)
         _insert_child(body_elem, elem, before_tags=("camera", "body"))
         doc.dirty = True
@@ -854,24 +913,65 @@ def apply_geometry_patch(
 
 
 def _apply_element_update(
+    docs: Mapping[str, _XmlDoc],
     doc: _XmlDoc,
     element: ET.Element,
     op: dict[str, Any],
     record: dict[str, Any],
     *,
     kind: str,
+    default_attrs: dict[str, dict[str, dict[str, str]]],
 ) -> None:
     element_type = str(op.get("type") or record.get("type") or "sphere")
-    has_fromto = "fromto" in element.attrib
-    pose_updated = "pos" in op or "quat" in op or ("size" in op and has_fromto)
+    pose_fields = ("pos", "quat", "size")
+    if any(field in op for field in pose_fields) and _has_frame_ancestor(doc, element):
+        raise PatchValidationError(
+            f"cannot rewrite pose/fromto/size of <{kind} name={record.get('id')!r}> inside <frame>; "
+            "flatten the frame into the parent body first"
+        )
+    has_explicit_fromto = "fromto" in element.attrib
+    inherited_fromto = _default_has_fromto(default_attrs, kind, str(record.get("mjcf_class") or "main"))
+    effective_fromto = has_explicit_fromto or inherited_fromto
+    pose_updated = (
+        "pos" in op or "quat" in op or ("size" in op and effective_fromto)
+    )
+    synth_class: str | None = None
     if pose_updated:
+        target_inherited_fromto = inherited_fromto
+        if "class" in op:
+            if op.get("class") is None:
+                if _default_has_fromto(default_attrs, kind, "main"):
+                    raise PatchValidationError(
+                        f"cannot remove class from <{kind} name={record.get('id')!r}>: "
+                        "global default class declares fromto"
+                    )
+                target_inherited_fromto = False
+            else:
+                requested_class = str(op["class"])
+                if _default_has_fromto(default_attrs, kind, requested_class):
+                    raise PatchValidationError(
+                        f"cannot combine class {requested_class!r} (which inherits fromto) "
+                        f"with a pose/size rewrite on <{kind} name={record.get('id')!r}>"
+                    )
+                target_inherited_fromto = False
+        if target_inherited_fromto:
+            new_class = _synthesize_class_without_fromto(
+                docs,
+                kind=kind,
+                element_id=str(record.get("id") or "element"),
+                class_name=str(record.get("mjcf_class") or "main"),
+                default_attrs=default_attrs,
+            )
+            synth_class = new_class
+            element.set("class", new_class)
+            doc.dirty = True
         pos = op.get("pos", record.get("pos", [0.0, 0.0, 0.0]))
         quat = op.get("quat", record.get("quat", [1.0, 0.0, 0.0, 0.0]))
         element.set("pos", _fmt_vec(pos))
         element.set("quat", _fmt_vec(_normalize_quat(quat)))
         for attr in _GEOM_ORIENTATION_ATTRS:
             element.attrib.pop(attr, None)
-        if has_fromto or "size" in op:
+        if effective_fromto or "size" in op:
             size = op.get("size", record.get("size", [0.0, 0.0, 0.0]))
             _set_size_attribute(element, element_type, size)
     elif "size" in op:
@@ -886,10 +986,11 @@ def _apply_element_update(
         else:
             element.set("material", str(op["material"]))
     if "class" in op and kind == "geom":
-        if op["class"] is None:
-            element.attrib.pop("class", None)
-        else:
-            element.set("class", str(op["class"]))
+        if synth_class is None:
+            if op["class"] is None:
+                element.attrib.pop("class", None)
+            else:
+                element.set("class", str(op["class"]))
     if "mesh" in op and kind == "geom":
         element.set("mesh", str(op["mesh"]))
     for attr in ("contype", "conaffinity", "group"):
@@ -900,7 +1001,9 @@ def _apply_element_update(
     doc.dirty = True
 
 
-def _build_new_element_attrs(op: dict[str, Any], *, kind: str) -> dict[str, str]:
+def _build_new_element_attrs(
+    op: dict[str, Any], *, kind: str, class_override: str | None = None
+) -> dict[str, str]:
     attrs: dict[str, str] = {"name": str(op["name"])}
     element_type = str(op.get("type") or "sphere")
     attrs["type"] = element_type
@@ -914,9 +1017,11 @@ def _build_new_element_attrs(op: dict[str, Any], *, kind: str) -> dict[str, str]
         attrs["size"] = _format_size(element_type, op["size"])
     if "rgba" in op:
         attrs["rgba"] = _fmt_vec(op["rgba"])
-    if "material" in op:
+    if "material" in op and op["material"] is not None:
         attrs["material"] = str(op["material"])
-    if "class" in op and kind == "geom":
+    if class_override is not None:
+        attrs["class"] = class_override
+    elif "class" in op and kind == "geom" and op["class"] is not None:
         attrs["class"] = str(op["class"])
     for attr in ("contype", "conaffinity", "group"):
         if attr in op and kind == "geom":
@@ -924,6 +1029,167 @@ def _build_new_element_attrs(op: dict[str, Any], *, kind: str) -> dict[str, str]
     if "group" in op and kind == "site":
         attrs["group"] = str(int(op["group"]))
     return attrs
+
+
+def _has_frame_ancestor(doc: _XmlDoc, element: ET.Element) -> bool:
+    parent = doc.parent_map.get(element)
+    while parent is not None:
+        if isinstance(parent.tag, str) and parent.tag == "frame":
+            return True
+        parent = doc.parent_map.get(parent)
+    return False
+
+
+def _collect_default_attrs(docs: Mapping[str, _XmlDoc]) -> dict[str, dict[str, dict[str, str]]]:
+    result: dict[str, dict[str, dict[str, str]]] = {"geom": {}, "site": {}}
+
+    def walk_default(
+        elem: ET.Element, inherited: dict[str, dict[str, str]]
+    ) -> None:
+        attrs = {kind: dict(values) for kind, values in inherited.items()}
+        for child in elem:
+            if isinstance(child.tag, str) and child.tag in ("geom", "site"):
+                for kind in ("geom", "site"):
+                    if kind not in attrs:
+                        attrs[kind] = {}
+                attrs[child.tag].update(child.attrib)
+        cls = elem.get("class")
+        if cls:
+            for kind, values in attrs.items():
+                result.setdefault(kind, {})[str(cls)] = dict(values)
+        else:
+            for kind, values in attrs.items():
+                result.setdefault(kind, {})["main"] = dict(values)
+        for child in elem:
+            if isinstance(child.tag, str) and child.tag == "default":
+                walk_default(child, attrs)
+
+    def traverse(node: ET.Element) -> None:
+        if not isinstance(node.tag, str):
+            return
+        if node.tag == "default":
+            walk_default(node, {"geom": {}, "site": {}})
+            return
+        for child in list(node):
+            traverse(child)
+
+    for doc in docs.values():
+        traverse(doc.root)
+    return result
+
+
+def _default_has_fromto(
+    default_attrs: dict[str, dict[str, dict[str, str]]], kind: str, class_name: str
+) -> bool:
+    attrs = default_attrs.get(kind, {}).get(class_name, {})
+    return "fromto" in attrs and str(attrs.get("fromto", "")).strip() != ""
+
+
+def _synthesize_class_without_fromto(
+    docs: Mapping[str, _XmlDoc],
+    *,
+    kind: str,
+    element_id: str,
+    class_name: str,
+    default_attrs: dict[str, dict[str, dict[str, str]]],
+) -> str:
+    if class_name == "main":
+        raise PatchValidationError(
+            f"<{kind} name={element_id!r}> inherits fromto from the global default class; "
+            "cannot rewrite its pose/size"
+        )
+    attrs = default_attrs.get(kind, {}).get(class_name)
+    if attrs is None:
+        raise PatchValidationError(
+            f"could not resolve default class {class_name!r} for <{kind} name={element_id!r}>"
+        )
+    if not _default_has_fromto(default_attrs, kind, class_name):
+        return class_name
+    root_default_doc, root_default = _find_or_create_root_default(docs)
+    existing_classes = set(default_attrs.get(kind, {}).keys())
+    for doc in docs.values():
+        for elem in doc.root.iter("default"):
+            cls = elem.get("class")
+            if cls:
+                existing_classes.add(str(cls))
+    stem = re.sub(r"[^A-Za-z0-9_]", "_", f"__orbit_patch_{kind}_{element_id}")[:160]
+    candidate = stem
+    suffix = 2
+    while candidate in existing_classes:
+        candidate = f"{stem}_{suffix}"
+        suffix += 1
+    class_attrs = {
+        key: value
+        for key, value in attrs.items()
+        if key != "fromto" and key != "class"
+    }
+    new_default = ET.Element("default", {"class": candidate})
+    geom_elem = ET.Element(kind, class_attrs)
+    _insert_child(new_default, geom_elem, before_tags=())
+    _insert_child(root_default, new_default, before_tags=())
+    root_default_doc.dirty = True
+    default_attrs.setdefault(kind, {})[candidate] = dict(class_attrs)
+    return candidate
+
+
+def _find_or_create_root_default(
+    docs: Mapping[str, _XmlDoc],
+) -> tuple[_XmlDoc, ET.Element]:
+    for doc in docs.values():
+        for elem in doc.root.iter("default"):
+            if not elem.get("class") and elem in doc.parent_map:
+                parent = doc.parent_map[elem]
+                # Top-level <default> holds named class children.
+                if isinstance(parent.tag, str) and parent.tag in ("mujoco", "mujocoinclude"):
+                    return doc, elem
+    # Fall back to the main model root and create a <default> block.
+    root_doc = next(iter(docs.values()))
+    for doc in docs.values():
+        if isinstance(doc.root.tag, str) and doc.root.tag == "mujoco":
+            root_doc = doc
+            break
+    default_elem = ET.Element("default")
+    asset = root_doc.root.find("asset")
+    worldbody = root_doc.root.find("worldbody")
+    anchor = asset if asset is not None else worldbody
+    if anchor is not None:
+        children = list(root_doc.root)
+        root_doc.root.insert(children.index(anchor), default_elem)
+    else:
+        root_doc.root.insert(0, default_elem)
+    root_doc.parent_map[default_elem] = root_doc.root
+    root_doc.dirty = True
+    return root_doc, default_elem
+
+
+def _maybe_synthetic_class_for_add(
+    docs: Mapping[str, _XmlDoc],
+    *,
+    root_mjcf: str,
+    manifest: dict[str, Any],
+    op: dict[str, Any],
+    kind: str,
+    default_attrs: dict[str, dict[str, dict[str, str]]],
+) -> str | None:
+    if not any(field in op for field in ("pos", "quat", "size")):
+        return None
+    class_name = str(op.get("class") or "main")
+    if not _default_has_fromto(default_attrs, kind, class_name):
+        return None
+    if class_name == "main":
+        raise PatchValidationError(
+            f"cannot add <{kind} name={op.get('name')!r}> with pose/size overriding "
+            "a global default class that declares fromto"
+        )
+    # Make sure the root default element belongs to reachable docs; ensure list order
+    # picks the main root doc deterministically.
+    return _synthesize_class_without_fromto(
+        docs,
+        kind=kind,
+        element_id=str(op.get("name") or "new"),
+        class_name=class_name,
+        default_attrs=default_attrs,
+    )
 
 
 def _set_size_attribute(element: ET.Element, element_type: str, size: list[float]) -> None:
@@ -972,17 +1238,28 @@ def _load_reachable_docs(files: Mapping[str, bytes], *, root_mjcf: str) -> dict[
         base_dir = PurePosixPath(path).parent.as_posix()
         if base_dir == ".":
             base_dir = ""
+        root_dir = PurePosixPath(root_mjcf).parent.as_posix()
+        if root_dir == ".":
+            root_dir = ""
         for elem in doc.root.iter("include"):
             ref = elem.get("file") or elem.get("href")
             if not ref:
                 raise PatchValidationError(f"<include> missing file attribute in {path}")
             try:
-                target = resolve_reference_path(base_dir, ref)
+                main_candidate = resolve_reference_path(root_dir, ref)
+                local_candidate = resolve_reference_path(base_dir, ref)
             except OrbitBlenderError as exc:
                 raise PatchValidationError(str(exc)) from exc
-            if target not in files:
+            # MuJoCo resolves nested includes relative to the main model
+            # directory first, then relative to the including file.
+            if main_candidate in files:
+                target = main_candidate
+            elif local_candidate in files:
+                target = local_candidate
+            else:
                 raise PatchValidationError(
-                    f"<include> target {target!r} is missing from the source bundle"
+                    f"<include> target {main_candidate!r} (or {local_candidate!r}) "
+                    f"is missing from the source bundle"
                 )
             if target not in docs and target not in pending:
                 pending.append(target)
@@ -1063,17 +1340,23 @@ def _find_mesh_elements(
 def _asset_dir(docs: Mapping[str, _XmlDoc], root_mjcf: str) -> str:
     root_doc = docs[root_mjcf]
     meshdir = ""
-    for compiler in root_doc.root.iter("compiler"):
-        value = (compiler.get("meshdir") or "").strip()
-        if value:
-            meshdir = value
+    for attr in ("meshdir", "assetdir"):
+        for compiler in root_doc.root.iter("compiler"):
+            value = (compiler.get(attr) or "").strip()
+            if value:
+                meshdir = value
+                break
+        if meshdir:
             break
     if not meshdir:
-        for doc in docs.values():
-            for compiler in doc.root.iter("compiler"):
-                value = (compiler.get("meshdir") or "").strip()
-                if value:
-                    meshdir = value
+        for attr in ("meshdir", "assetdir"):
+            for doc in docs.values():
+                for compiler in doc.root.iter("compiler"):
+                    value = (compiler.get(attr) or "").strip()
+                    if value:
+                        meshdir = value
+                        break
+                if meshdir:
                     break
             if meshdir:
                 break
@@ -1193,9 +1476,20 @@ def _validate_spec_meshes(raw: Any, problems: list[str]) -> list[dict[str, Any]]
             problems.append(f"{where} must be an object")
             continue
         action = item.get("action")
+        replace_geoms: list[str] | None = None
         if action == "replace":
-            _check_keys(item, where, _MESH_REPLACE_KEYS, required=_MESH_REPLACE_KEYS, problems=problems)
+            _check_keys(item, where, _MESH_REPLACE_KEYS, required=_MESH_REPLACE_REQUIRED, problems=problems)
             name = None
+            if "geoms" in item:
+                raw_geoms = item["geoms"]
+                if not isinstance(raw_geoms, list) or not all(
+                    isinstance(entry, str) and entry for entry in raw_geoms
+                ):
+                    problems.append(f"{where}.geoms must be a list of non-empty geom ids")
+                elif len(set(raw_geoms)) != len(raw_geoms):
+                    problems.append(f"{where}.geoms must not contain duplicates")
+                else:
+                    replace_geoms = list(raw_geoms)
         elif action == "add":
             _check_keys(item, where, _MESH_ADD_KEYS, required=_MESH_ADD_KEYS, problems=problems)
             name = item.get("name")
@@ -1227,6 +1521,8 @@ def _validate_spec_meshes(raw: Any, problems: list[str]) -> list[dict[str, Any]]
         entry: dict[str, Any] = {"action": action, "source_path": normalized_path or ""}
         if action == "add":
             entry["name"] = str(name) if isinstance(name, str) else ""
+        elif action == "replace" and replace_geoms is not None:
+            entry["geoms"] = replace_geoms
         result.append(entry)
     return result
 

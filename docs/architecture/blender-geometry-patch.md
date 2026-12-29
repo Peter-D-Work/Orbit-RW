@@ -118,19 +118,28 @@ with the reserved synthetic prefix `__orbit_unnamed_`.
 
 ### 2.1 `meshes[]`
 
-| Action | Exact keys | Meaning |
+| Action | Keys | Meaning |
 | --- | --- | --- |
-| `replace` | `action`, `source_path` | Replace an existing bundle mesh file (`source_path` must match at least one manifest `meshes[].source_path`) |
+| `replace` | `action`, `source_path`, optional `geoms` | Replace an existing bundle mesh file (`source_path` must match at least one manifest `meshes[].source_path`) |
 | `add` | `action`, `name`, `source_path` | Add a new named `<mesh>` and a new bundle file at `source_path` |
 
 * `source_path` is a canonical relative `.stl` path.
 * `replace` requires `meshes/<source_path>` in the package; all `<mesh>`
-  elements whose resolved `compiler meshdir` + `file` equals `source_path`
-  (including elements in `<include>` fragments) get `scale="1 1 1"` and have
-  `refpos`/`refquat` removed.
+  elements whose resolved `compiler meshdir`/`assetdir` + `file` equals
+  `source_path` (including elements in `<include>` fragments) get
+  `scale="1 1 1"` and have `refpos`/`refquat` removed.
+* **Shared mesh/file protection:** a replaced mesh file may be referenced by
+  multiple geoms. If more than one manifest geom uses it, `geoms` is required
+  and must list **every** affected manifest geom id (exact set; each must be
+  named/patchable). Missing or extra names are rejected. Without `geoms`, a
+  replacement is only allowed when the file is used by at most one geom (or
+  every affected geom is explicitly named by a geom update operation in the
+  same spec).
 * `add` requires a mesh name that does not collide with any existing manifest
-  mesh id/name, a `source_path` that does not already exist in the bundle and
-  lies under the root `<compiler meshdir>` (bundle root if unset), and inserts
+  mesh id/name or protected pattern, a `source_path` that does not already
+  exist in the bundle and lies under the root `<compiler meshdir>` or
+  `<compiler assetdir>` (bundle root if neither is set; `meshdir` wins when
+  both are present), and inserts
   `<mesh name="..." file="<path relative to meshdir>" scale="1 1 1"/>` into the
   root `<asset>` (creating `<asset>` if absent; inserted before `<worldbody>`).
 * Inline (no-file) meshes cannot be targeted because they have no
@@ -152,8 +161,9 @@ Field rules:
 
 * `pos`: 3 finite numbers (m, body frame); `quat`: non-zero 4-vector (`wxyz`);
   `size`: 3 numbers, non-negative, `size[0] > 0`; `rgba`: 4 numbers in `[0, 1]`;
-  `material`: non-empty string or `null` (removes the attribute on update);
-  `class`: non-empty string or `null` (removes the attribute on update);
+  `material`: non-empty string or `null` (removes the attribute on update;
+  on `add`, `null` omits the attribute instead of writing `"None"`);
+  `class`: non-empty string or `null` (same: removes on update, omits on add);
   `contype`, `conaffinity`, `group`: integers in `[0, 2^30 - 1]`.
 * `mesh` is only valid when `type == "mesh"` (required on add; on update the
   target must already be a mesh geom) and must reference an existing **named**
@@ -179,24 +189,37 @@ sites have no `mesh`/`contype`/`conaffinity`/`class`.
 
 ### 2.4 Pose rewriting and XML attribute removal
 
-When an `update` includes `pos` or `quat` (or `size` on an element that has
-`fromto`), the patch writes **both** `pos` and `quat`:
+When an `update` includes `pos` or `quat` (or `size` on an element with
+effective `fromto`), the patch writes **both** `pos` and `quat`:
 
 * provided `pos`/`quat` win; missing components fall back to the manifest's
   compiled declared values (`geoms[].pos/quat` or `sites[].pos/quat`);
 * `euler`, `axisangle`, `xyaxes`, `zaxis` and `fromto` are removed from the
   element (explicit `pos`/`quat` and `size` take over);
-* if `fromto` was present on a geom (or `size` is provided), the `size`
-  attribute is rewritten from the spec or, when omitted, from the manifest
-  compiled size. Capsule/cylinder write `[radius, half_length]`, sphere writes
-  `[radius]`, other types write all three values;
+* if effective `fromto` was present on a geom (or `size` is provided), the
+  `size` attribute is rewritten from the spec or, when omitted, from the
+  manifest compiled size. Capsule/cylinder write `[radius, half_length]`,
+  sphere writes `[radius]`, other types write all three values;
+* **`<frame>` ancestors:** pose/fromto/size updates on a geom or site nested
+  inside any `<frame>` are refused (`400 INVALID_GEOMETRY_PATCH`) rather than
+  writing frame-relative values; flatten the frame into the parent body first.
+  Non-pose updates (rgba/material/class/group) remain allowed;
+* **inherited `fromto`:** if the element's default class chain (including via a
+  body `childclass`) supplies `fromto`, the element alone cannot clear it. The
+  patcher synthesizes a unique `__orbit_patch_<kind>_<id>` default class that
+  copies the resolved default attributes minus `fromto`, switches the element
+  to that class, then writes the requested pose/size. If `fromto` comes from
+  the global (`main`) default class, the update is refused. Combining an
+  explicit `class` whose defaults contain `fromto` with a pose/size rewrite is
+  also refused;
 * default classes still apply for any attribute not explicitly given; when the
   element lives in an `<include>` fragment, that fragment file is edited.
 
 `update` without pose fields only touches the listed attributes. `add`
 elements are inserted into the target body in the file that owns that body
 (`<include>` fragments included), before the first `site`/`camera`/`body`
-(geom) or `camera`/`body` (site).
+(geom) or `camera`/`body` (site). `add` with `material: null`/`class: null`
+omits those attributes (no `"None"` attribute is written).
 
 ### 2.5 Diff object
 
@@ -234,19 +257,26 @@ Both dry-run and apply return:
    changing a geom away from a protected mesh, or deleting a geom that uses
    one. Profile parsing/validation failures are `422 INVALID_ROBOT_PROFILE`.
 4. **XML patch** (shared, in-memory copy): reachable XML files are rooted at
-   `root_mjcf` and follow `<include file/href>`; DTD/XML entities are rejected;
-   comments and untouched files are preserved.
+   `root_mjcf` and follow `<include file/href>`. Nested includes resolve like
+   MuJoCo: relative to the **main model directory** first, then relative to the
+   including file's directory; both the patch loader and package containment
+   validation follow this order. DTD/XML entities are rejected; comments and
+   untouched files are preserved.
 5. **Dangling reference check** (backend): deleting named geoms/sites is
    checked against:
    * the parent revision's inherited `ParameterOverride`s targeting that
      `geom`/`site` name;
-   * every `TaskRevision` in the model's project: `role_binding.target_sites`,
+   * every `TaskRevision` in the model's project **plus every task revision in
+     any project whose `role_binding.model_revision_id` equals the target
+     revision**: `role_binding.target_sites`,
      `scene.sensors.feet_contact.geom_names`,
      `scene.sensors.foot_height.site_names`, `scene.collisions.geom_names` and
      `collisions.overrides[].geom_names` (regex `re.match` like task
      validation), and builtin/plugin component params that reference
      `geom`/`site` names (e.g. `geom_names`, `site_names`,
-     `foot_site_names`, registry `ref_params`).
+     `foot_site_names`, registry `ref_params`). Body-name references (for
+     example `self_collision`/`angular_momentum` body names) are
+     never confused with geom names.
    Dry-run returns them in `dangling_references` and marks
    `validation_status: "invalid"`; apply is refused with
    `409 GEOMETRY_PATCH_CONFLICT` and the list in `error.details`.
@@ -261,13 +291,31 @@ Both dry-run and apply return:
      finite non-negative principal inertia not all zero satisfying the
      triangle inequality (`I1 + I2 >= I3` within tolerance), finite inertial
      frame and unit `iquat`; total mass is positive.
+   * **Protected parts on the compiled result:** for every `protected_parts`
+     mesh, its manifest record (`source_path`, `scale`, `ref_pos`, `ref_quat`,
+     name) must be unchanged, and each protected geom must keep the same
+     mesh/type/body; effective pose/size/contact/material/role fields may only
+     change when explicitly requested. This catches indirect changes made via
+     `class`/`childclass` default switches.
+   * **General compiled geometry guard:** every manifest element not named by
+     the spec (geoms, sites, meshes, body frames/tree, joints, materials,
+     cameras, including unnamed elements) must be identical to the parent; all
+     named additions/updates must match the request fields (`pos`, `quat`,
+     `size`, `mesh`, `material`, `rgba`, `contype`, `conaffinity`, `group`,
+     `type`, `class`, `body` and mesh `scale`/`ref_pos`/`ref_quat` reset). For
+     replaced meshes, affected geoms may only differ in `scale` (reset to
+     1 1 1) and the mesh AABB `size`; everything else must match.
    * **Profile collision rules**: when `robot_profile.json` exists, a preview
      manifest is built from the patched compiled model and
      `check_collision_rules` must report no violations.
    Failures reject apply with `422 GEOMETRY_PATCH_REJECTED` (details list);
    dry-run reports them in `compile`/`invariants`/`diagnostics`.
-7. **Apply**: `create_bundle_revision` writes the patched files into the new
-   revision's bundle (`revisions/<new_revision_id>/original/`), stores
+7. **Apply**: `create_bundle_revision` receives `require_latest_parent=True`.
+   It rechecks that the parent is still the latest revision both before
+   writing and immediately before inserting the new revision row; a concurrent
+   revision (or a unique revision-number conflict) discards any newly written
+   files and returns `409 STALE_GEOMETRY_PATCH`. Otherwise it stores the new
+   revision's bundle under `revisions/<new_revision_id>/original/`,
    `compiled.xml`, records audit/event `apply_geometry_patch` and returns the
    new revision. The original bundle is never written.
 
@@ -277,7 +325,8 @@ Both dry-run and apply return:
 `dangling_references`, `compile`, `invariants`, `validation_status`,
 `diagnostics`, `structure`, preview `files` hashes and `mesh_stats`. It writes
 no artifacts, no revision rows, no marker/compiled files and no audit rows
-(the write-audit middleware is suppressed for dry-run).
+(the write-audit middleware is suppressed for dry-run **including failed
+dry-run requests**, as soon as dry-run is identified from query/form/body).
 
 ---
 
@@ -302,7 +351,10 @@ no artifacts, no revision rows, no marker/compiled files and no audit rows
    * `dry_run` / `created_by` as above (form field or query parameter)
 3. **JSON** (no STL payloads): `{"spec": {…}, "dry_run": true, "created_by":
    "gui"}` or a bare spec object. Use for operations that do not reference
-   mesh files.
+   mesh files. Duplicate object keys (in the wrapper or spec), `NaN`/
+   `Infinity` and oversized bodies are rejected with 400/413. Corrupt,
+   truncated, unknown-compression or CRC-failing ZIP archives are also 400
+   `INVALID_GEOMETRY_PATCH`.
 
 ### Response (`200 OK`)
 
@@ -327,6 +379,8 @@ no artifacts, no revision rows, no marker/compiled files and no audit rows
     "kinematics_unchanged": true,
     "mass_inertia_valid": true,
     "profile_collision_rules_valid": true,
+    "protected_parts_valid": true,
+    "compiled_geometry_matches_request": true,
     "problems": []
   },
   "mesh_stats": {"assets/link.stl": {"triangles": 4, "bounds_min": [], "bounds_max": [], "size": []}},

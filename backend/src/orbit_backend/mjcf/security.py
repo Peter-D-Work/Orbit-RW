@@ -48,6 +48,7 @@ def collect_unsupported_features(files: dict[str, bytes]) -> list[str]:
 def assert_package_paths_contained(files: dict[str, bytes], *, root_mjcf: str) -> None:
     """Ensure every include/mesh/texture reference resolves inside the package map."""
     package_root = PurePosixPath(".")
+    main_dir = PurePosixPath(root_mjcf).parent
     for path, data in files.items():
         if not path.lower().endswith(".xml"):
             continue
@@ -63,12 +64,34 @@ def assert_package_paths_contained(files: dict[str, bytes], *, root_mjcf: str) -
                 if tag == "include":
                     raise InvalidMjcfPackage(f"<include> missing file attribute in {path}")
                 continue
+            if tag == "include":
+                # MuJoCo resolves nested includes relative to the main model
+                # directory first, then relative to the including file.
+                candidates: list[PurePosixPath] = []
+                errors: list[Exception] = []
+                for candidate_dir in (main_dir, base_dir):
+                    try:
+                        candidates.append(
+                            _resolve_within_package(candidate_dir, ref, package_root=package_root)
+                        )
+                    except InvalidArtifactPath as exc:
+                        errors.append(exc)
+                match = next(
+                    (item for item in candidates if item.as_posix() in files), None
+                )
+                if match is None:
+                    if not candidates and errors:
+                        raise errors[0]
+                    target = candidates[0] if candidates else PurePosixPath(ref)
+                    raise InvalidMjcfPackage(
+                        f"<include> target missing from package: {target.as_posix()}"
+                    )
+                continue
             resolved = _resolve_within_package(base_dir, ref, package_root=package_root)
             if resolved.as_posix() not in files:
                 # Mesh/texture may be missing until compile; still require path to stay in-package.
-                # Missing file is left to MuJoCo compile diagnostics. Presence is required for includes.
-                if tag == "include":
-                    raise InvalidMjcfPackage(f"<include> target missing from package: {resolved.as_posix()}")
+                # Missing file is left to MuJoCo compile diagnostics.
+                pass
 
 
 def _resolve_within_package(

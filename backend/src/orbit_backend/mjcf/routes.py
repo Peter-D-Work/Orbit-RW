@@ -181,7 +181,9 @@ class GeometryPatchInvariantsOut(BaseModel):
     compiled: bool = True
     kinematics_unchanged: bool
     mass_inertia_valid: bool
-    profile_collision_rules_valid: bool
+    profile_collision_rules_valid: bool = True
+    protected_parts_valid: bool = True
+    compiled_geometry_matches_request: bool = True
     problems: list[Any] = Field(default_factory=list)
 
 
@@ -578,6 +580,19 @@ def get_model_revision_file(
         return Response(content=data, media_type="application/octet-stream")
 
 
+def _json_no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def _json_reject_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON number {token}")
+
+
 def _parse_bool_flag(value: Any, *, name: str) -> bool:
     if value is None or value == "":
         return False
@@ -613,6 +628,8 @@ async def apply_geometry_patch_route(
     spec_bytes: bytes
     package_mesh_files: dict[str, bytes]
     dry_run = _parse_bool_flag(request.query_params.get("dry_run"), name="dry_run")
+    if dry_run:
+        request.state.audit_recorded = True
     created_by_raw: Any = "gui"
     content_type = (request.headers.get("content-type") or "").lower()
     if content_type.startswith("application/json"):
@@ -620,7 +637,11 @@ async def apply_geometry_patch_route(
         if len(body_bytes) > MAX_SPEC_BYTES * 2 + 1024:
             raise HTTPException(status_code=413, detail="JSON request body is too large")
         try:
-            payload = json.loads(body_bytes.decode("utf-8"))
+            payload = json.loads(
+                body_bytes.decode("utf-8"),
+                object_pairs_hook=_json_no_duplicate_keys,
+                parse_constant=_json_reject_constant,
+            )
         except Exception as exc:  # noqa: BLE001 - malformed client JSON
             raise HTTPException(status_code=400, detail="request body is not valid JSON") from exc
         if not isinstance(payload, dict):
@@ -631,6 +652,8 @@ async def apply_geometry_patch_route(
             spec_obj = payload["spec"]
         else:
             spec_obj = payload
+        if dry_run:
+            request.state.audit_recorded = True
         try:
             spec_text = json.dumps(spec_obj, allow_nan=False, separators=(",", ":"))
         except (TypeError, ValueError) as exc:
@@ -643,6 +666,8 @@ async def apply_geometry_patch_route(
         except Exception as exc:  # noqa: BLE001 - malformed multipart body
             raise HTTPException(status_code=400, detail="request must be multipart/form-data or JSON") from exc
         dry_run = dry_run or _parse_bool_flag(form.get("dry_run"), name="dry_run")
+        if dry_run:
+            request.state.audit_recorded = True
         created_by_raw = form.get("created_by", "gui")
         spec_value = form.get("spec")
         file_value = form.get("file")

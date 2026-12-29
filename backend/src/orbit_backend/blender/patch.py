@@ -103,7 +103,7 @@ def load_patch_zip(data: bytes) -> tuple[bytes, dict[str, bytes]]:
         raise InvalidGeometryPatch("patch archive is too large")
     try:
         archive = zipfile.ZipFile(io.BytesIO(bytes(data)))
-    except zipfile.BadZipFile as exc:
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, ValueError, OSError) as exc:
         raise InvalidGeometryPatch("patch upload is not a valid ZIP archive") from exc
     with archive:
         infos = [info for info in archive.infolist() if not info.is_dir()]
@@ -145,7 +145,10 @@ def load_patch_zip(data: bytes) -> tuple[bytes, dict[str, bytes]]:
                 raise InvalidGeometryPatch(
                     f"unexpected patch archive member {name!r}; only {PATCH_SPEC_FILENAME} and {PATCH_MESH_PREFIX} are allowed"
                 )
-            payload = archive.read(info)
+            try:
+                payload = archive.read(info)
+            except (zipfile.BadZipFile, zipfile.LargeZipFile, NotImplementedError, RuntimeError, OSError, ValueError) as exc:
+                raise InvalidGeometryPatch(f"corrupt or unsupported patch archive member {name!r}: {exc}") from exc
             total += len(payload)
             if total > MAX_PATCH_TOTAL_MESH_BYTES + MAX_SPEC_BYTES:
                 raise InvalidGeometryPatch("patch archive exceeds the uncompressed size limit")
@@ -328,6 +331,8 @@ def apply_revision_geometry_patch(
     invariant_problems: list[dict[str, Any]] = []
     mass_inertia_problems: list[dict[str, Any]] = []
     profile_violations: list[str] = []
+    protected_problems: list[dict[str, Any]] = []
+    request_match_problems: list[dict[str, Any]] = []
     if compile_error is None and patched_model is not None and patched_spec is not None:
         invariant_problems = _check_kinematic_invariants(before_model, patched_model)
         mass_inertia_problems = _check_mass_inertia(patched_model)
@@ -342,6 +347,12 @@ def apply_revision_geometry_patch(
             )
             if profile is not None:
                 profile_violations = profile_schema.check_collision_rules(profile, patched_manifest)
+                protected_problems = _check_protected_parts(
+                    manifest, patched_manifest, profile, spec
+                )
+            request_match_problems = _check_compiled_geometry_matches(
+                manifest, patched_manifest, spec
+            )
         except OrbitBlenderError as exc:
             compile_problems.append(
                 {
@@ -356,13 +367,26 @@ def apply_revision_geometry_patch(
         "kinematics_unchanged": not invariant_problems,
         "mass_inertia_valid": not mass_inertia_problems,
         "profile_collision_rules_valid": not profile_violations,
-        "problems": [*invariant_problems, *mass_inertia_problems, *profile_violations],
+        "protected_parts_valid": not protected_problems,
+        "compiled_geometry_matches_request": not request_match_problems,
+        "problems": [
+            *invariant_problems,
+            *mass_inertia_problems,
+            *profile_violations,
+            *protected_problems,
+            *request_match_problems,
+        ],
     }
     if compile_error is not None:
         invariants["compiled"] = False
     else:
         invariants["compiled"] = True
-    for problem in [*invariant_problems, *mass_inertia_problems]:
+    for problem in [
+        *invariant_problems,
+        *mass_inertia_problems,
+        *protected_problems,
+        *request_match_problems,
+    ]:
         diagnostics.append(problem)
     for violation in profile_violations:
         diagnostics.append(
@@ -396,6 +420,8 @@ def apply_revision_geometry_patch(
         or bool(invariant_problems)
         or bool(mass_inertia_problems)
         or bool(profile_violations)
+        or bool(protected_problems)
+        or bool(request_match_problems)
         or bool(compile_problems)
     )
     validation_status = (
@@ -447,6 +473,8 @@ def apply_revision_geometry_patch(
             )
         problems.extend(invariant_problems)
         problems.extend(mass_inertia_problems)
+        problems.extend(protected_problems)
+        problems.extend(request_match_problems)
         problems.extend(
             {"code": "profile_collision_rule_violation", "message": item, "target": "robot_profile.collision_rules"}
             for item in profile_violations
@@ -464,6 +492,7 @@ def apply_revision_geometry_patch(
             package=MjcfPackage(files=new_files, root_mjcf=root_mjcf),
             overrides=None,
             created_by=created_by,  # type: ignore[arg-type]
+            require_latest_parent=True,
         )
     except InvalidMjcfPackage as exc:
         raise GeometryPatchRejected(_sanitize(str(exc))) from exc
@@ -671,6 +700,477 @@ def _vec_close(left: Any, right: Any, length: int, tolerance: float) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Compiled-result guards (protected parts, request match, untouched elements)
+# ---------------------------------------------------------------------------
+
+
+def _check_protected_parts(
+    parent_manifest: dict[str, Any],
+    patched_manifest: dict[str, Any],
+    profile: dict[str, Any],
+    spec: dict[str, Any],
+) -> list[dict[str, Any]]:
+    protected_ids = profile_schema.protected_mesh_ids(profile, parent_manifest)
+    problems: list[dict[str, Any]] = []
+    if not protected_ids:
+        return problems
+
+    def add(message: str, target: str) -> None:
+        problems.append(
+            {
+                "level": "ERROR",
+                "code": "protected_part_changed",
+                "message": message,
+                "target": target,
+            }
+        )
+
+    parent_meshes = {str(item["id"]): item for item in parent_manifest.get("meshes", [])}
+    patched_meshes = {str(item["id"]): item for item in patched_manifest.get("meshes", [])}
+    for mesh_id in sorted(protected_ids):
+        old = parent_meshes.get(mesh_id)
+        new = patched_meshes.get(mesh_id)
+        if old is None:
+            continue
+        if new is None:
+            add(f"protected mesh {mesh_id!r} is missing after patch", f"meshes.{mesh_id}")
+            continue
+        for key in ("name", "source_path", "scale", "ref_pos", "ref_quat"):
+            if not _values_equal(old.get(key), new.get(key)):
+                add(
+                    f"protected mesh {mesh_id!r} changed {key} ({old.get(key)!r} -> {new.get(key)!r})",
+                    f"meshes.{mesh_id}.{key}",
+                )
+    protected_geom_ids = sorted(
+        str(item["id"])
+        for item in parent_manifest.get("geoms", [])
+        if isinstance(item, dict) and item.get("mesh") in protected_ids
+    )
+    parent_geoms = {str(item["id"]): item for item in parent_manifest.get("geoms", [])}
+    patched_geoms = {str(item["id"]): item for item in patched_manifest.get("geoms", [])}
+    explicit_fields: dict[str, set[str]] = {}
+    for op in spec.get("geoms", []):
+        if op.get("action") == "update":
+            explicit_fields.setdefault(str(op.get("id")), set()).update(
+                key for key in op if key not in ("action", "id")
+            )
+    for geom_id in protected_geom_ids:
+        old = parent_geoms.get(geom_id)
+        new = patched_geoms.get(geom_id)
+        if old is None:
+            continue
+        if new is None:
+            add(
+                f"protected geom {geom_id!r} (using a protected mesh) is missing after patch",
+                f"geoms.{geom_id}",
+            )
+            continue
+        for key in ("mesh", "type", "body"):
+            if new.get(key) != old.get(key):
+                add(
+                    f"protected geom {geom_id!r} changed {key} ({old.get(key)!r} -> {new.get(key)!r})",
+                    f"geoms.{geom_id}.{key}",
+                )
+        requested = explicit_fields.get(geom_id, set())
+        for key in (
+            "pos",
+            "quat",
+            "size",
+            "scale",
+            "rgba",
+            "material",
+            "group",
+            "contype",
+            "conaffinity",
+            "role",
+        ):
+            if key in requested:
+                continue
+            if not _values_equal(old.get(key), new.get(key)):
+                add(
+                    f"protected geom {geom_id!r} changed effective {key} without an explicit "
+                    f"request ({old.get(key)!r} -> {new.get(key)!r})",
+                    f"geoms.{geom_id}.{key}",
+                )
+    return problems
+
+
+def _check_compiled_geometry_matches(
+    parent_manifest: dict[str, Any],
+    patched_manifest: dict[str, Any],
+    spec: dict[str, Any],
+) -> list[dict[str, Any]]:
+    problems: list[dict[str, Any]] = []
+
+    def add(message: str, target: str) -> None:
+        problems.append(
+            {
+                "level": "ERROR",
+                "code": "compiled_geometry_mismatch",
+                "message": message,
+                "target": target,
+            }
+        )
+
+    parent_meshes = {str(item["id"]): item for item in parent_manifest.get("meshes", [])}
+    patched_meshes = {str(item["id"]): item for item in patched_manifest.get("meshes", [])}
+    replace_paths = {
+        op["source_path"] for op in spec.get("meshes", []) if op["action"] == "replace"
+    }
+    add_meshes = {
+        op["name"]: op for op in spec.get("meshes", []) if op["action"] == "add"
+    }
+    affected_mesh_ids = {
+        mesh_id
+        for mesh_id, item in parent_meshes.items()
+        if item.get("source_path") in replace_paths
+    }
+    for mesh_id, old in parent_meshes.items():
+        new = patched_meshes.get(mesh_id)
+        if new is None:
+            add(f"mesh {mesh_id!r} disappeared", f"meshes.{mesh_id}")
+            continue
+        if old.get("source_path") in replace_paths:
+            if new.get("source_path") != old.get("source_path") or new.get("name") != old.get("name"):
+                add(f"replaced mesh {mesh_id!r} changed identity", f"meshes.{mesh_id}")
+            if not _values_equal(new.get("scale"), [1.0, 1.0, 1.0]):
+                add(f"replaced mesh {mesh_id!r} scale was not reset to 1 1 1", f"meshes.{mesh_id}.scale")
+            if not _values_equal(new.get("ref_pos"), [0.0, 0.0, 0.0]):
+                add(f"replaced mesh {mesh_id!r} ref_pos was not reset", f"meshes.{mesh_id}.ref_pos")
+            if not _quat_equal(new.get("ref_quat"), [1.0, 0.0, 0.0, 0.0]):
+                add(f"replaced mesh {mesh_id!r} ref_quat was not reset", f"meshes.{mesh_id}.ref_quat")
+        elif not _values_equal(old, new):
+            add(f"mesh {mesh_id!r} changed without a mesh operation", f"meshes.{mesh_id}")
+    for name, op in add_meshes.items():
+        new = patched_meshes.get(name)
+        if new is None:
+            add(f"added mesh {name!r} is missing from the compiled result", f"meshes.{name}")
+            continue
+        if new.get("source_path") != op["source_path"]:
+            add(f"added mesh {name!r} source_path differs from request", f"meshes.{name}.source_path")
+        if not _values_equal(new.get("scale"), [1.0, 1.0, 1.0]) or not _values_equal(
+            new.get("ref_pos"), [0.0, 0.0, 0.0]
+        ) or not _quat_equal(new.get("ref_quat"), [1.0, 0.0, 0.0, 0.0]):
+            add(f"added mesh {name!r} transform differs from requested metric mesh", f"meshes.{name}")
+    for mesh_id in sorted(set(patched_meshes) - set(parent_meshes) - set(add_meshes)):
+        add(f"unexpected mesh {mesh_id!r} appeared in compiled result", f"meshes.{mesh_id}")
+
+    _check_untouched_records(
+        parent_manifest, patched_manifest, "materials", add, ignore_fields=()
+    )
+    _check_untouched_records(
+        parent_manifest, patched_manifest, "cameras", add, ignore_fields=()
+    )
+    _check_untouched_records(
+        parent_manifest, patched_manifest, "joints", add, ignore_fields=()
+    )
+
+    # Bodies: geometry changes may legitimately update derived body inertia,
+    # but body frames/tree/class/patchability are immutable.
+    parent_bodies = {str(item["id"]): item for item in parent_manifest.get("bodies", [])}
+    patched_bodies = {str(item["id"]): item for item in patched_manifest.get("bodies", [])}
+    if set(parent_bodies) != set(patched_bodies):
+        add("body id set changed", "bodies")
+    for body_id, old in parent_bodies.items():
+        new = patched_bodies.get(body_id)
+        if new is None:
+            continue
+        old_cmp = {key: value for key, value in old.items() if key != "inertial"}
+        new_cmp = {key: value for key, value in new.items() if key != "inertial"}
+        if not _values_equal(old_cmp, new_cmp):
+            add(f"body {body_id!r} changed outside the patch request", f"bodies.{body_id}")
+
+    # Geoms
+    parent_geoms = {str(item["id"]): item for item in parent_manifest.get("geoms", [])}
+    patched_geoms = {str(item["id"]): item for item in patched_manifest.get("geoms", [])}
+    delete_geoms = {op["id"] for op in spec.get("geoms", []) if op["action"] == "delete"}
+    update_geoms = {
+        op["id"]: op for op in spec.get("geoms", []) if op["action"] == "update"
+    }
+    add_geoms = {
+        op["name"]: op for op in spec.get("geoms", []) if op["action"] == "add"
+    }
+    affected_geoms = {
+        geom_id
+        for geom_id, item in parent_geoms.items()
+        if item.get("mesh") in affected_mesh_ids
+    }
+    for geom_id, old in parent_geoms.items():
+        target = f"geoms.{geom_id}"
+        if geom_id in delete_geoms:
+            if geom_id in patched_geoms:
+                add(f"deleted geom {geom_id!r} is still present in compiled result", target)
+            continue
+        new = patched_geoms.get(geom_id)
+        if new is None:
+            add(f"geom {geom_id!r} disappeared without being named in the patch", target)
+            continue
+        if geom_id in update_geoms:
+            for problem in _verify_geom_request(new, update_geoms[geom_id], old, patched_manifest):
+                add(problem, target)
+        elif geom_id in affected_geoms:
+            old_cmp = {key: value for key, value in old.items() if key not in ("scale", "size")}
+            new_cmp = {key: value for key, value in new.items() if key not in ("scale", "size")}
+            if not _values_equal(old_cmp, new_cmp):
+                add(f"geom {geom_id!r} changed outside the replaced mesh scale reset", target)
+            if not _values_equal(new.get("scale"), [1.0, 1.0, 1.0]):
+                add(f"geom {geom_id!r} scale was not reset after mesh replacement", target)
+        elif not _values_equal(old, new):
+            add(f"geom {geom_id!r} changed without being named in the patch", target)
+    for name, op in add_geoms.items():
+        target = f"geoms.{name}"
+        new = patched_geoms.get(name)
+        if new is None:
+            add(f"added geom {name!r} is missing from compiled result", target)
+            continue
+        for problem in _verify_geom_add(new, op, patched_manifest):
+            add(problem, target)
+    for geom_id in sorted(set(patched_geoms) - set(parent_geoms) - set(add_geoms)):
+        add(f"unexpected geom {geom_id!r} appeared in compiled result", f"geoms.{geom_id}")
+
+    # Sites
+    parent_sites = {str(item["id"]): item for item in parent_manifest.get("sites", [])}
+    patched_sites = {str(item["id"]): item for item in patched_manifest.get("sites", [])}
+    delete_sites = {op["id"] for op in spec.get("sites", []) if op["action"] == "delete"}
+    update_sites = {op["id"]: op for op in spec.get("sites", []) if op["action"] == "update"}
+    add_sites = {op["name"]: op for op in spec.get("sites", []) if op["action"] == "add"}
+    for site_id, old in parent_sites.items():
+        target = f"sites.{site_id}"
+        if site_id in delete_sites:
+            if site_id in patched_sites:
+                add(f"deleted site {site_id!r} is still present in compiled result", target)
+            continue
+        new = patched_sites.get(site_id)
+        if new is None:
+            add(f"site {site_id!r} disappeared without being named in the patch", target)
+            continue
+        if site_id in update_sites:
+            for problem in _verify_site_request(new, update_sites[site_id], patched_manifest):
+                add(problem, target)
+        elif not _values_equal(old, new):
+            add(f"site {site_id!r} changed without being named in the patch", target)
+    for name, op in add_sites.items():
+        target = f"sites.{name}"
+        new = patched_sites.get(name)
+        if new is None:
+            add(f"added site {name!r} is missing from compiled result", target)
+            continue
+        for problem in _verify_site_add(new, op, patched_manifest):
+            add(problem, target)
+    for site_id in sorted(set(patched_sites) - set(parent_sites) - set(add_sites)):
+        add(f"unexpected site {site_id!r} appeared in compiled result", f"sites.{site_id}")
+    return problems
+
+
+def _check_untouched_records(
+    parent_manifest: dict[str, Any],
+    patched_manifest: dict[str, Any],
+    key: str,
+    add: Any,
+    *,
+    ignore_fields: tuple[str, ...],
+) -> None:
+    parent_map = {
+        str(item.get("id", index)): item
+        for index, item in enumerate(parent_manifest.get(key, []))
+        if isinstance(item, dict)
+    }
+    patched_map = {
+        str(item.get("id", index)): item
+        for index, item in enumerate(patched_manifest.get(key, []))
+        if isinstance(item, dict)
+    }
+    if set(parent_map) != set(patched_map):
+        add(f"{key} id set changed without a patch operation", key)
+        return
+    for item_id, old in parent_map.items():
+        new = patched_map[item_id]
+        old_cmp = {k: v for k, v in old.items() if k not in ignore_fields}
+        new_cmp = {k: v for k, v in new.items() if k not in ignore_fields}
+        if not _values_equal(old_cmp, new_cmp):
+            add(f"{key}.{item_id} changed without a patch operation", f"{key}.{item_id}")
+
+
+def _verify_geom_request(
+    new: dict[str, Any],
+    op: dict[str, Any],
+    old: dict[str, Any],
+    manifest: dict[str, Any],
+) -> list[str]:
+    problems: list[str] = []
+    elem_type = str(new.get("type") or old.get("type") or "")
+    if "pos" in op and not _vec_equal(new.get("pos"), op["pos"], 3):
+        problems.append(f"compiled pos {new.get('pos')} differs from requested {op['pos']}")
+    if "quat" in op and not _quat_equal(new.get("quat"), op["quat"]):
+        problems.append(f"compiled quat {new.get('quat')} differs from requested {op['quat']}")
+    if "size" in op:
+        if elem_type == "mesh":
+            problems.append("size cannot be updated on a mesh geom")
+        elif not _size_equal(elem_type, new.get("size"), op["size"]):
+            problems.append(f"compiled size {new.get('size')} differs from requested {op['size']}")
+    if "mesh" in op and new.get("mesh") != op["mesh"]:
+        problems.append(f"compiled mesh {new.get('mesh')!r} differs from requested {op['mesh']!r}")
+    if "material" in op:
+        expected = _material_id_for(manifest, op["material"])
+        if new.get("material") != expected:
+            problems.append(
+                f"compiled material {new.get('material')!r} differs from requested {expected!r}"
+            )
+    if "rgba" in op and op.get("material") is None:
+        if not _vec_equal(new.get("rgba"), op["rgba"], 4):
+            problems.append(f"compiled rgba {new.get('rgba')} differs from requested {op['rgba']}")
+    for key in ("contype", "conaffinity", "group"):
+        if key in op and int(new.get(key, -1)) != int(op[key]):
+            problems.append(f"compiled {key} {new.get(key)!r} differs from requested {op[key]!r}")
+    if "class" in op and op["class"] is not None:
+        if new.get("mjcf_class") != op["class"]:
+            problems.append(
+                f"compiled class {new.get('mjcf_class')!r} differs from requested {op['class']!r}"
+            )
+    return problems
+
+
+def _verify_geom_add(
+    new: dict[str, Any], op: dict[str, Any], manifest: dict[str, Any]
+) -> list[str]:
+    problems: list[str] = []
+    if new.get("id") != op["name"] or new.get("name") != op["name"]:
+        problems.append(f"added geom id/name mismatch: {new.get('id')!r}")
+    if new.get("body") != op["body"]:
+        problems.append(f"added geom body {new.get('body')!r} differs from requested {op['body']!r}")
+    if new.get("type") != op["type"]:
+        problems.append(f"added geom type {new.get('type')!r} differs from requested {op['type']!r}")
+    problems.extend(_verify_geom_request(new, op, new, manifest))
+    return problems
+
+
+def _verify_site_request(
+    new: dict[str, Any], op: dict[str, Any], manifest: dict[str, Any]
+) -> list[str]:
+    problems: list[str] = []
+    if "type" in op and new.get("type") != op["type"]:
+        problems.append(f"compiled site type {new.get('type')!r} differs from requested {op['type']!r}")
+    if "pos" in op and not _vec_equal(new.get("pos"), op["pos"], 3):
+        problems.append(f"compiled site pos {new.get('pos')} differs from requested {op['pos']}")
+    if "quat" in op and not _quat_equal(new.get("quat"), op["quat"]):
+        problems.append(f"compiled site quat {new.get('quat')} differs from requested {op['quat']}")
+    if "size" in op and not _size_equal(str(new.get("type") or "sphere"), new.get("size"), op["size"]):
+        problems.append(f"compiled site size {new.get('size')} differs from requested {op['size']}")
+    if "material" in op:
+        expected = _material_id_for(manifest, op["material"])
+        if new.get("material") != expected:
+            problems.append(
+                f"compiled site material {new.get('material')!r} differs from requested {expected!r}"
+            )
+    if "rgba" in op and op.get("material") is None:
+        if not _vec_equal(new.get("rgba"), op["rgba"], 4):
+            problems.append(f"compiled site rgba {new.get('rgba')} differs from requested {op['rgba']}")
+    if "group" in op and int(new.get("group", -1)) != int(op["group"]):
+        problems.append(f"compiled site group {new.get('group')!r} differs from requested {op['group']!r}")
+    if "class" in op and op["class"] is not None and new.get("mjcf_class") != op["class"]:
+        problems.append(
+            f"compiled site class {new.get('mjcf_class')!r} differs from requested {op['class']!r}"
+        )
+    return problems
+
+
+def _verify_site_add(
+    new: dict[str, Any], op: dict[str, Any], manifest: dict[str, Any]
+) -> list[str]:
+    problems: list[str] = []
+    if new.get("id") != op["name"] or new.get("name") != op["name"]:
+        problems.append(f"added site id/name mismatch: {new.get('id')!r}")
+    if new.get("body") != op["body"]:
+        problems.append(f"added site body {new.get('body')!r} differs from requested {op['body']!r}")
+    if new.get("type") != op["type"]:
+        problems.append(f"added site type {new.get('type')!r} differs from requested {op['type']!r}")
+    problems.extend(_verify_site_request(new, op, manifest))
+    return problems
+
+
+def _material_id_for(manifest: dict[str, Any], reference: Any) -> str | None:
+    if reference is None:
+        return None
+    for material in manifest.get("materials", []):
+        if not isinstance(material, dict):
+            continue
+        if material.get("id") == reference or material.get("name") == reference:
+            return str(material.get("id"))
+    return str(reference)
+
+
+def _size_equal(element_type: str, actual: Any, requested: Any) -> bool:
+    if not isinstance(actual, list) or not isinstance(requested, list):
+        return False
+    if element_type == "sphere":
+        dims = 1
+    elif element_type in ("capsule", "cylinder"):
+        dims = 2
+    else:
+        dims = 3
+    if len(actual) < dims or len(requested) < dims:
+        return False
+    return all(_float_equal(actual[index], requested[index]) for index in range(dims))
+
+
+def _vec_equal(actual: Any, requested: Any, length: int) -> bool:
+    if not isinstance(actual, list) or not isinstance(requested, list):
+        return False
+    if len(actual) < length or len(requested) < length:
+        return False
+    return all(_float_equal(actual[index], requested[index]) for index in range(length))
+
+
+def _quat_equal(actual: Any, requested: Any) -> bool:
+    if not isinstance(actual, list) or not isinstance(requested, list):
+        return False
+    if len(actual) != 4 or len(requested) != 4:
+        return False
+    try:
+        a = [float(value) for value in actual]
+        b = [float(value) for value in requested]
+    except (TypeError, ValueError):
+        return False
+    na = math.sqrt(sum(value * value for value in a))
+    nb = math.sqrt(sum(value * value for value in b))
+    if na < 1e-12 or nb < 1e-12:
+        return False
+    a = [value / na for value in a]
+    b = [value / nb for value in b]
+    if sum(a[i] * b[i] for i in range(4)) < 0:
+        b = [-value for value in b]
+    return all(_float_equal(a[i], b[i]) for i in range(4))
+
+
+def _float_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, bool) or isinstance(right, bool):
+        return left is right
+    if not isinstance(left, (int, float)) or not isinstance(right, (int, float)):
+        return left == right
+    a = float(left)
+    b = float(right)
+    if not math.isfinite(a) or not math.isfinite(b):
+        return False
+    return abs(a - b) <= max(1e-5, 1e-5 * max(abs(a), abs(b)))
+
+
+def _values_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, bool) or isinstance(right, bool):
+        return left is right
+    if isinstance(left, (int, float)) or isinstance(right, (int, float)):
+        return _float_equal(left, right)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _values_equal(a, b) for a, b in zip(left, right)
+        )
+    if isinstance(left, dict) and isinstance(right, dict):
+        return set(left) == set(right) and all(
+            _values_equal(left[key], right[key]) for key in left
+        )
+    return left == right
+
+
+# ---------------------------------------------------------------------------
 # Dangling name references in overrides and task revisions
 # ---------------------------------------------------------------------------
 
@@ -708,10 +1208,24 @@ def _collect_dangling_references(
                     "target": f"overrides.{override.target_type}.{override.target_name}",
                 }
             )
-    tasks = Repository(session, TaskDefinition).find(project_id=robot.project_id, limit=10_000)
-    for task in sorted(tasks, key=lambda item: item.id):
-        revisions = Repository(session, TaskRevision).find(task_id=task.id, limit=10_000)
+    all_tasks = sorted(
+        Repository(session, TaskDefinition).find(limit=100_000),
+        key=lambda item: item.id,
+    )
+    for task in all_tasks:
+        revisions = Repository(session, TaskRevision).find(task_id=task.id, limit=100_000)
         for task_revision in sorted(revisions, key=lambda item: (item.revision_number, item.id)):
+            binding = task_revision.role_binding
+            binding_dict = (
+                binding.model_dump()
+                if hasattr(binding, "model_dump")
+                else binding if isinstance(binding, dict) else {}
+            )
+            bound_revision = binding_dict.get("model_revision_id")
+            # Scan every task in the model's project plus tasks in any project
+            # explicitly bound to this revision.
+            if task.project_id != robot.project_id and bound_revision != revision.id:
+                continue
             references.extend(
                 _task_dangling_references(
                     task=task,
@@ -765,12 +1279,8 @@ def _task_dangling_references(
             for name in foot_height.get("site_names") or []:
                 if isinstance(name, str) and name in deleted_sites:
                     record("site", name, "scene.sensors.foot_height.site_names")
-        for sensor_key in ("self_collision", "angular_momentum"):
-            sensor = sensors.get(sensor_key) or {}
-            if isinstance(sensor, dict):
-                name = sensor.get("body_name")
-                if isinstance(name, str) and name in deleted_geoms:
-                    record("geom", name, f"scene.sensors.{sensor_key}.body_name")
+        # self_collision/angular_momentum body_name references are body names,
+        # not geom names; bodies are never deleted by a geometry patch.
     collisions = scene_dict.get("collisions") or {}
     if isinstance(collisions, dict):
         patterns = list(collisions.get("geom_names") or [])

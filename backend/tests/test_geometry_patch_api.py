@@ -23,7 +23,13 @@ from orbit_backend.domain import AuditLog, ModelRevision, Project, TaskDefinitio
 from orbit_backend.mjcf.package import MjcfPackage
 from orbit_backend.mjcf.service import ModelImportService
 from orbit_backend.tasks.binding import TaskRoleBinding
-from orbit_backend.tasks.scene import SceneFootHeight, SceneSensors, TaskScene
+from orbit_backend.tasks.scene import (
+    SceneAngularMomentum,
+    SceneFootHeight,
+    SceneSelfCollision,
+    SceneSensors,
+    TaskScene,
+)
 from orbit_blender import workspace as workspace_schema
 
 FIXTURES = Path(__file__).parent / "fixtures" / "mjcf"
@@ -637,3 +643,793 @@ def test_compiled_invariant_checkers_detect_body_joint_and_inertia_mutations() -
       <inertial pos="0 0 0" mass="-1" diaginertia="0.02 0.02 0.02"/>
     </body></worldbody></mujoco>"""
     assert _check_mass_inertia(mujoco.MjModel.from_xml_string(zero_mass))
+
+
+# ---------------------------------------------------------------------------
+# Helpers for compiled-geometry regression checks
+# ---------------------------------------------------------------------------
+
+
+def _compile_model(client: TestClient, model_id: str, revision_id: str) -> Any:
+    factory = client.app.state.session_factory
+    store = client.app.state.artifact_store
+    with session_scope(factory) as session:
+        return ModelImportService(session, store).compile_for_simulation(
+            model_id=model_id, revision_id=revision_id
+        )
+
+
+def _rotate_quat(quat: list[float], vec: list[float]) -> list[float]:
+    w, x, y, z = quat
+    norm = math.sqrt(w * w + x * x + y * y + z * z)
+    w, x, y, z = w / norm, x / norm, y / norm, z / norm
+    vx, vy, vz = vec
+    # R(q) @ v for wxyz quaternion.
+    return [
+        (1 - 2 * (y * y + z * z)) * vx + 2 * (x * y - z * w) * vy + 2 * (x * z + y * w) * vz,
+        2 * (x * y + z * w) * vx + (1 - 2 * (x * x + z * z)) * vy + 2 * (y * z - x * w) * vz,
+        2 * (x * z - y * w) * vx + 2 * (y * z + x * w) * vy + (1 - 2 * (x * x + y * y)) * vz,
+    ]
+
+
+def _compiled_geom(model: Any, name: str) -> dict[str, Any]:
+    gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name)
+    assert gid >= 0, f"geom {name!r} missing from compiled model"
+    body_id = int(model.geom_bodyid[gid])
+    return {
+        "id": gid,
+        "pos": [float(v) for v in model.geom_pos[gid]],
+        "quat": [float(v) for v in model.geom_quat[gid]],
+        "size": [float(v) for v in model.geom_size[gid]],
+        "body": mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, body_id),
+        "dataid": int(model.geom_dataid[gid]),
+    }
+
+
+def _compiled_site(model: Any, name: str) -> dict[str, Any]:
+    sid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, name)
+    assert sid >= 0, f"site {name!r} missing from compiled model"
+    return {
+        "pos": [float(v) for v in model.site_pos[sid]],
+        "quat": [float(v) for v in model.site_quat[sid]],
+        "size": [float(v) for v in model.site_size[sid]],
+    }
+
+
+def _compiled_mesh_body_points(model: Any, geom_name: str) -> list[list[float]]:
+    geom = _compiled_geom(model, geom_name)
+    mesh_id = geom["dataid"]
+    adr = int(model.mesh_vertadr[mesh_id])
+    num = int(model.mesh_vertnum[mesh_id])
+    points: list[list[float]] = []
+    for row in range(adr, adr + num):
+        local = [float(model.mesh_vert[row][axis]) for axis in range(3)]
+        rotated = _rotate_quat(geom["quat"], local)
+        points.append([geom["pos"][axis] + rotated[axis] for axis in range(3)])
+    return sorted(points, key=lambda item: tuple(round(value, 4) for value in item))
+
+
+def _expected_body_points(
+    raw_vertices: list[tuple[float, float, float]],
+    pos: list[float],
+    quat: list[float],
+) -> list[list[float]]:
+    points = []
+    for vertex in raw_vertices:
+        rotated = _rotate_quat(quat, list(vertex))
+        points.append([pos[axis] + rotated[axis] for axis in range(3)])
+    return sorted(points, key=lambda item: tuple(round(value, 4) for value in item))
+
+
+def _assert_points_close(actual: list[list[float]], expected: list[list[float]]) -> None:
+    assert len(actual) == len(expected)
+    for left, right in zip(actual, expected):
+        for axis in range(3):
+            assert left[axis] == pytest.approx(right[axis], abs=2e-5)
+
+
+TETRA_POINTS = sorted({vertex for tri in (
+    ((0.0, 0.0, 0.0), (0.02, 0.0, 0.0), (0.0, 0.02, 0.0)),
+    ((0.0, 0.0, 0.0), (0.0, 0.02, 0.0), (0.0, 0.0, 0.02)),
+    ((0.0, 0.0, 0.0), (0.0, 0.0, 0.02), (0.02, 0.0, 0.0)),
+    ((0.02, 0.0, 0.0), (0.0, 0.0, 0.02), (0.0, 0.02, 0.0)),
+) for vertex in tri})
+
+
+def _custom_bundle(client: TestClient, project_id: str, files: dict[str, bytes], *, profile: dict[str, Any] | None = None) -> tuple[str, str, dict[str, Any]]:
+    payload = dict(files)
+    if profile is not None:
+        payload["robot_profile.json"] = json.dumps(profile).encode("utf-8")
+    return _import_bundle(client, project_id, files=payload)
+
+
+# ---------------------------------------------------------------------------
+# Review regression tests (items 1-14)
+# ---------------------------------------------------------------------------
+
+
+def test_review_01_frame_pose_size_updates_are_refused_without_changes(
+    client: TestClient, project_id: str
+) -> None:
+    xml = """<mujoco model="frame-test">
+  <worldbody>
+    <body name="base">
+      <inertial pos="0 0 0" mass="1.0" diaginertia="0.02 0.02 0.02"/>
+      <geom name="base_col" type="box" size="0.1 0.1 0.1"/>
+      <frame pos="0 0 0.2" euler="0 0 90">
+        <geom name="framed_box" type="box" size="0.05 0.05 0.05" pos="0 0 0.1"/>
+        <site name="framed_site" pos="0 0 0.1" size="0.01"/>
+      </frame>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+    model_id, revision_id, _ = _custom_bundle(client, project_id, {"robot.xml": xml.encode()})
+    manifest = _get_manifest(client, model_id, revision_id)
+    parent_model = _compile_model(client, model_id, revision_id)
+    before_geom = _compiled_geom(parent_model, "framed_box")
+    before_site = _compiled_site(parent_model, "framed_site")
+
+    geom_spec = _spec(
+        manifest,
+        geoms=[{"action": "update", "id": "framed_box", "pos": [0.01, 0.0, 0.1], "quat": [1, 0, 0, 0]}],
+    )
+    for dry_run in (True, False):
+        response = _post_patch(client, model_id, revision_id, geom_spec, dry_run=dry_run)
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "INVALID_GEOMETRY_PATCH"
+    site_spec = _spec(
+        manifest,
+        sites=[{"action": "update", "id": "framed_site", "pos": [0.01, 0.0, 0.1], "quat": [1, 0, 0, 0]}],
+    )
+    response = _post_patch(client, model_id, revision_id, site_spec, dry_run=True)
+    assert response.status_code == 400
+
+    after_model = _compile_model(client, model_id, revision_id)
+    assert _compiled_geom(after_model, "framed_box") == pytest.approx(before_geom)
+    assert _compiled_site(after_model, "framed_site") == pytest.approx(before_site)
+
+
+def test_review_02_nested_includes_resolve_main_model_dir_first(
+    client: TestClient, project_id: str
+) -> None:
+    files = {
+        "robot.xml": (
+            '<mujoco model="nested"><worldbody>'
+            '<include file="parts/a.xml"/><include file="parts/d.xml"/>'
+            "</worldbody></mujoco>"
+        ).encode(),
+        "parts/a.xml": b'<mujocoinclude><include file="b.xml"/></mujocoinclude>',
+        "b.xml": (
+            '<mujocoinclude><body name="main_child">'
+            '<inertial pos="0 0 0" mass="1.0" diaginertia="0.02 0.02 0.02"/>'
+            '<geom name="main_geom" type="box" size="0.04 0.04 0.04" pos="0 0 0.02"/>'
+            "</body></mujocoinclude>"
+        ).encode(),
+        "parts/b.xml": (
+            '<mujocoinclude><body name="wrong_child">'
+            '<inertial pos="0 0 0" mass="1.0" diaginertia="0.02 0.02 0.02"/>'
+            '<geom name="wrong_geom" type="box" size="0.04 0.04 0.04"/>'
+            "</body></mujocoinclude>"
+        ).encode(),
+        "parts/d.xml": b'<mujocoinclude><include file="c.xml"/></mujocoinclude>',
+        "parts/c.xml": (
+            '<mujocoinclude><body name="sub_child">'
+            '<inertial pos="0 0 0" mass="1.0" diaginertia="0.02 0.02 0.02"/>'
+            '<geom name="sub_geom" type="box" size="0.03 0.03 0.03" pos="0 0 0.08"/>'
+            "</body></mujocoinclude>"
+        ).encode(),
+    }
+    model_id, revision_id, _ = _custom_bundle(client, project_id, files)
+    manifest = _get_manifest(client, model_id, revision_id)
+    body_ids = {item["id"] for item in manifest["bodies"]}
+    assert {"main_child", "sub_child"} <= body_ids
+    assert "wrong_child" not in body_ids
+
+    spec = _spec(
+        manifest,
+        geoms=[
+            {"action": "update", "id": "main_geom", "pos": [0.0, 0.0, 0.03], "quat": [1, 0, 0, 0]},
+            {"action": "update", "id": "sub_geom", "pos": [0.01, 0.0, 0.08], "quat": [1, 0, 0, 0]},
+        ],
+    )
+    response = _post_patch(client, model_id, revision_id, spec)
+    assert response.status_code == 200, response.text
+    new_revision_id = response.json()["new_revision_id"]
+    new_model = _compile_model(client, model_id, new_revision_id)
+    main_geom = _compiled_geom(new_model, "main_geom")
+    sub_geom = _compiled_geom(new_model, "sub_geom")
+    assert main_geom["pos"] == pytest.approx([0.0, 0.0, 0.03], abs=1e-6)
+    assert main_geom["quat"] == pytest.approx([1.0, 0.0, 0.0, 0.0], abs=1e-6)
+    assert sub_geom["pos"] == pytest.approx([0.01, 0.0, 0.08], abs=1e-6)
+    assert sub_geom["quat"] == pytest.approx([1.0, 0.0, 0.0, 0.0], abs=1e-6)
+
+    def _read_file(rev: str, path: str) -> bytes:
+        r = client.get(f"/api/v1/models/{model_id}/revisions/{rev}/files", params={"path": path})
+        assert r.status_code == 200, r.text
+        return r.content
+
+    assert b'pos="0 0 0.03"' in _read_file(new_revision_id, "b.xml")
+    assert b'pos="0.01 0 0.08"' in _read_file(new_revision_id, "parts/c.xml")
+    assert _read_file(new_revision_id, "parts/b.xml") == files["parts/b.xml"]
+    parent_model = _compile_model(client, model_id, revision_id)
+    assert _compiled_geom(parent_model, "main_geom")["pos"] == pytest.approx([0.0, 0.0, 0.02], abs=1e-6)
+    assert _compiled_geom(parent_model, "sub_geom")["pos"] == pytest.approx([0.0, 0.0, 0.08], abs=1e-6)
+
+
+def test_review_03_shared_mesh_replace_requires_naming_all_geoms(
+    client: TestClient, project_id: str
+) -> None:
+    xml = """<mujoco model="shared-mesh">
+  <compiler meshdir="assets"/>
+  <asset>
+    <mesh name="link_mesh" file="link.stl" scale="0.001 0.001 0.001"/>
+  </asset>
+  <worldbody>
+    <body name="base">
+      <inertial pos="0 0 0" mass="1.0" diaginertia="0.02 0.02 0.02"/>
+      <geom name="vis_a" type="mesh" mesh="link_mesh" pos="0 0 0" contype="0" conaffinity="0"/>
+      <geom name="vis_b" type="mesh" mesh="link_mesh" pos="0.1 0 0" contype="0" conaffinity="0"/>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+    files = {"robot.xml": xml.encode(), "assets/link.stl": LINK_STL}
+    model_id, revision_id, _ = _custom_bundle(client, project_id, files)
+    manifest = _get_manifest(client, model_id, revision_id)
+    parent_model = _compile_model(client, model_id, revision_id)
+
+    base_replace = _spec(manifest, meshes=[{"action": "replace", "source_path": "assets/link.stl"}])
+    response = _post_patch(
+        client, model_id, revision_id, base_replace,
+        meshes={"assets/link.stl": TETRA_STL}, dry_run=True,
+    )
+    assert response.status_code == 400
+    assert "multiple geoms" in response.json()["error"]["message"]
+
+    partial = _spec(
+        manifest,
+        meshes=[{"action": "replace", "source_path": "assets/link.stl", "geoms": ["vis_a"]}],
+    )
+    response = _post_patch(
+        client, model_id, revision_id, partial, meshes={"assets/link.stl": TETRA_STL}, dry_run=True
+    )
+    assert response.status_code == 400
+    assert "omits affected geom" in response.json()["error"]["message"]
+
+    named = _spec(
+        manifest,
+        meshes=[
+            {
+                "action": "replace",
+                "source_path": "assets/link.stl",
+                "geoms": ["vis_a", "vis_b"],
+            }
+        ],
+    )
+    applied = _post_patch(
+        client, model_id, revision_id, named, meshes={"assets/link.stl": TETRA_STL}
+    )
+    assert applied.status_code == 200, applied.text
+    new_revision_id = applied.json()["new_revision_id"]
+    new_manifest = _get_manifest(client, model_id, new_revision_id)
+    assert new_manifest["source"]["source_hashes"]["assets/link.stl"] == hashlib.sha256(TETRA_STL).hexdigest()
+    new_model = _compile_model(client, model_id, new_revision_id)
+    for name, pos in (("vis_a", [0.0, 0.0, 0.0]), ("vis_b", [0.1, 0.0, 0.0])):
+        actual = _compiled_mesh_body_points(new_model, name)
+        expected = _expected_body_points(TETRA_POINTS, pos, [1.0, 0.0, 0.0, 0.0])
+        _assert_points_close(actual, expected)
+    parent_after = _compile_model(client, model_id, revision_id)
+    assert _compiled_geom(parent_after, "vis_a")["size"] == pytest.approx(
+        _compiled_geom(parent_model, "vis_a")["size"]
+    )
+
+
+def test_review_04_protected_parts_hold_against_class_and_childclass_changes(
+    client: TestClient, project_id: str
+) -> None:
+    xml = """<mujoco model="protected-class">
+  <compiler meshdir="assets"/>
+  <default>
+    <geom contype="0" conaffinity="0"/>
+    <default class="prot_mesh"><geom type="mesh" mesh="link_mesh"/></default>
+    <default class="alt_mesh"><geom type="mesh" mesh="other_mesh"/></default>
+    <default class="alt_same_mesh"><geom type="mesh" mesh="link_mesh" contype="1" conaffinity="1"/></default>
+    <default class="plain"><geom type="box" size="0.05 0.05 0.05" contype="1" conaffinity="1"/></default>
+  </default>
+  <asset>
+    <mesh name="link_mesh" file="link.stl"/>
+    <mesh name="other_mesh" file="other.stl"/>
+  </asset>
+  <worldbody>
+    <body name="prot_body" childclass="prot_mesh">
+      <inertial pos="0 0 0" mass="1.0" diaginertia="0.02 0.02 0.02"/>
+      <geom name="prot_vis" pos="0 0 0.05"/>
+    </body>
+    <body name="other_body" pos="0 0 0.2">
+      <inertial pos="0 0 0" mass="1.0" diaginertia="0.02 0.02 0.02"/>
+      <geom name="box_geom" class="plain"/>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+    files = {
+        "robot.xml": xml.encode(),
+        "assets/link.stl": LINK_STL,
+        "assets/other.stl": LINK_STL,
+    }
+    profile = {
+        "schema_version": "1.0",
+        "protected_parts": ["link_mesh"],
+        "variants": [{"id": "main", "root": "robot.xml"}],
+    }
+    model_id, revision_id, _ = _custom_bundle(client, project_id, files, profile=profile)
+    manifest = _get_manifest(client, model_id, revision_id)
+    parent_model = _compile_model(client, model_id, revision_id)
+    parent_dataid = _compiled_geom(parent_model, "prot_vis")["dataid"]
+    parent_mesh_name = mujoco.mj_id2name(parent_model, mujoco.mjtObj.mjOBJ_MESH, parent_dataid)
+    assert parent_mesh_name == "link_mesh"
+
+    spec = _spec(manifest, geoms=[{"action": "update", "id": "prot_vis", "class": "alt_mesh"}])
+    dry = _post_patch(client, model_id, revision_id, spec, dry_run=True)
+    assert dry.status_code == 200, dry.text
+    body = dry.json()
+    assert body["invariants"]["protected_parts_valid"] is False
+    assert body["validation_status"] == "invalid"
+    rejected = _post_patch(client, model_id, revision_id, spec)
+    assert rejected.status_code == 422
+    assert rejected.json()["error"]["code"] == "GEOMETRY_PATCH_REJECTED"
+    parent_after = _compile_model(client, model_id, revision_id)
+    assert _compiled_geom(parent_after, "prot_vis")["dataid"] == parent_dataid
+
+    # Switching class to another class that reuses the white-listed mesh name but
+    # changes effective collision flags is also rejected by the compiled check.
+    same_mesh_spec = _spec(
+        manifest, geoms=[{"action": "update", "id": "prot_vis", "class": "alt_same_mesh"}]
+    )
+    dry_same = _post_patch(client, model_id, revision_id, same_mesh_spec, dry_run=True)
+    assert dry_same.status_code == 200, dry_same.text
+    assert dry_same.json()["invariants"]["protected_parts_valid"] is False
+    rejected_same = _post_patch(client, model_id, revision_id, same_mesh_spec)
+    assert rejected_same.status_code == 422
+
+
+def test_review_05_fromto_inherited_from_default_class_is_rewritten_correctly(
+    client: TestClient, project_id: str
+) -> None:
+    xml = """<mujoco model="inherited-fromto">
+  <default>
+    <geom contype="1" conaffinity="1"/>
+    <default class="ft"><geom type="capsule" fromto="0 0 0 0 0 0.2" size="0.03"/></default>
+  </default>
+  <worldbody>
+    <body name="base">
+      <inertial pos="0 0 0" mass="2.0" diaginertia="0.02 0.02 0.02"/>
+      <geom name="ft_col" class="ft"/>
+      <geom name="ft_col2" class="ft"/>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+    model_id, revision_id, _ = _custom_bundle(client, project_id, {"robot.xml": xml.encode()})
+    manifest = _get_manifest(client, model_id, revision_id)
+    spec = _spec(
+        manifest,
+        geoms=[
+            {
+                "action": "update",
+                "id": "ft_col",
+                "pos": [0.02, 0.0, 0.1],
+                "quat": [1.0, 0.0, 0.0, 0.0],
+                "size": [0.04, 0.15, 0.0],
+            },
+            {"action": "update", "id": "ft_col2", "size": [0.02, 0.12, 0.0]},
+        ],
+    )
+    applied = _post_patch(client, model_id, revision_id, spec)
+    assert applied.status_code == 200, applied.text
+    new_revision_id = applied.json()["new_revision_id"]
+    model = _compile_model(client, model_id, new_revision_id)
+    ft = _compiled_geom(model, "ft_col")
+    assert ft["pos"] == pytest.approx([0.02, 0.0, 0.1], abs=1e-6)
+    assert ft["quat"] == pytest.approx([1.0, 0.0, 0.0, 0.0], abs=1e-6)
+    assert ft["size"][:2] == pytest.approx([0.04, 0.15], abs=1e-6)
+    ft2 = _compiled_geom(model, "ft_col2")
+    assert ft2["pos"] == pytest.approx([0.0, 0.0, 0.1], abs=1e-6)
+    assert abs(abs(ft2["quat"][0]) - 1.0) < 1e-6 or abs(abs(ft2["quat"][1]) - 1.0) < 1e-6
+    assert ft2["size"][:2] == pytest.approx([0.02, 0.12], abs=1e-6)
+    xml_new = client.get(
+        f"/api/v1/models/{model_id}/revisions/{new_revision_id}/files",
+        params={"path": "robot.xml"},
+    ).content.decode("utf-8")
+    geom_lines = [line for line in xml_new.splitlines() if 'name="ft_col' in line]
+    assert len(geom_lines) == 2
+    assert all("fromto=" not in line for line in geom_lines)
+    assert any('class="__orbit_patch_' in line for line in geom_lines)
+    parent_model = _compile_model(client, model_id, revision_id)
+    assert _compiled_geom(parent_model, "ft_col")["size"][:2] == pytest.approx([0.03, 0.1], abs=1e-6)
+
+
+def test_review_06_general_compiled_guard_detects_unrequested_and_mismatched_changes(
+    client: TestClient, project_id: str
+) -> None:
+    import copy
+
+    from orbit_backend.blender.patch import _check_compiled_geometry_matches
+
+    model_id, revision_id, _ = _import_bundle(client, project_id)
+    manifest = _get_manifest(client, model_id, revision_id)
+    spec = _spec(
+        manifest,
+        geoms=[{"action": "update", "id": "link1_col", "pos": [0.0, 0.0, 0.12], "quat": [1, 0, 0, 0]}],
+    )
+    patched = copy.deepcopy(manifest)
+    for geom in patched["geoms"]:
+        if geom["id"] == "link1_col":
+            geom["pos"] = [0.0, 0.0, 0.12]
+            geom["quat"] = [1.0, 0.0, 0.0, 0.0]
+    assert _check_compiled_geometry_matches(manifest, patched, spec) == []
+
+    unrequested = copy.deepcopy(patched)
+    for geom in unrequested["geoms"]:
+        if geom["id"] == "base_col":
+            geom["pos"] = [0.01, 0.0, 0.0]
+    problems = _check_compiled_geometry_matches(manifest, unrequested, spec)
+    assert any("base_col" in item["message"] for item in problems)
+
+    mismatched = copy.deepcopy(patched)
+    for geom in mismatched["geoms"]:
+        if geom["id"] == "link1_col":
+            geom["pos"] = [0.0, 0.0, 0.99]
+    problems = _check_compiled_geometry_matches(manifest, mismatched, spec)
+    assert any(
+        item["target"] == "geoms.link1_col" and "differs" in item["message"]
+        for item in problems
+    )
+
+
+def test_review_07_latest_revision_is_rechecked_at_child_creation(
+    client: TestClient, project_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model_id, revision_id, _ = _import_bundle(client, project_id)
+    manifest = _get_manifest(client, model_id, revision_id)
+    spec = _spec(
+        manifest,
+        geoms=[{"action": "update", "id": "link1_col", "pos": [0.0, 0.0, 0.12], "quat": [1, 0, 0, 0]}],
+    )
+    factory = client.app.state.session_factory
+    store = client.app.state.artifact_store
+    store_before = _snapshot_dir(store.root)
+    original = ModelImportService.create_bundle_revision
+    raced = {"done": False}
+
+    def racing_create(self, **kwargs):  # type: ignore[no-untyped-def]
+        if not raced["done"]:
+            raced["done"] = True
+            with session_scope(factory) as session:
+                Repository(session, ModelRevision).add(
+                    ModelRevision(
+                        model_id=model_id,
+                        revision_number=2,
+                        parent_revision_id=revision_id,
+                        content_sha256="a" * 64,
+                        created_by="gui",
+                    )
+                )
+        return original(self, **kwargs)
+
+    monkeypatch.setattr(ModelImportService, "create_bundle_revision", racing_create)
+    response = _post_patch(client, model_id, revision_id, spec)
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "STALE_GEOMETRY_PATCH"
+    assert raced["done"] is True
+    assert _snapshot_dir(store.root) == store_before
+    with session_scope(factory) as session:
+        revisions = Repository(session, ModelRevision).find(model_id=model_id, limit=10)
+        assert sorted(item.revision_number for item in revisions) == [1, 2]
+
+
+def test_review_08_bad_and_corrupt_zip_returns_400(client: TestClient, project_id: str) -> None:
+    model_id, revision_id, _ = _import_bundle(client, project_id)
+    manifest = _get_manifest(client, model_id, revision_id)
+    spec = _spec(
+        manifest,
+        meshes=[{"action": "replace", "source_path": "assets/link.stl"}],
+    )
+    good = _zip_bytes(
+        {"replacement_spec.json": json.dumps(spec).encode(), "meshes/assets/link.stl": TETRA_STL},
+        compression=zipfile.ZIP_STORED,
+    )
+    response = client.post(
+        f"/api/v1/models/{model_id}/revisions/{revision_id}/geometry-patch",
+        data={"dry_run": "true"},
+        files={"file": ("patch.zip", b"not a zip at all", "application/zip")},
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "INVALID_GEOMETRY_PATCH"
+    truncated = good[: len(good) // 2]
+    response = client.post(
+        f"/api/v1/models/{model_id}/revisions/{revision_id}/geometry-patch",
+        data={"dry_run": "true"},
+        files={"file": ("patch.zip", truncated, "application/zip")},
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "INVALID_GEOMETRY_PATCH"
+    corrupt = bytearray(good)
+    index = corrupt.find(TETRA_STL[:64])
+    assert index >= 0
+    corrupt[index + 20] ^= 0xFF
+    response = client.post(
+        f"/api/v1/models/{model_id}/revisions/{revision_id}/geometry-patch",
+        data={"dry_run": "true"},
+        files={"file": ("patch.zip", bytes(corrupt), "application/zip")},
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "INVALID_GEOMETRY_PATCH"
+
+
+def test_review_09_compiler_assetdir_is_honoured(client: TestClient, project_id: str) -> None:
+    xml = """<mujoco model="assetdir-test">
+  <compiler assetdir="assets"/>
+  <asset>
+    <mesh name="link_mesh" file="link.stl"/>
+  </asset>
+  <worldbody>
+    <body name="base">
+      <inertial pos="0 0 0" mass="1.0" diaginertia="0.02 0.02 0.02"/>
+      <geom name="base_vis" type="mesh" mesh="link_mesh" pos="0.05 0 0" contype="0" conaffinity="0"/>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+    files = {"robot.xml": xml.encode(), "assets/link.stl": LINK_STL}
+    model_id, revision_id, _ = _custom_bundle(client, project_id, files)
+    manifest = _get_manifest(client, model_id, revision_id)
+    spec = _spec(
+        manifest,
+        meshes=[
+            {"action": "replace", "source_path": "assets/link.stl"},
+            {"action": "add", "name": "new_mesh", "source_path": "assets/new_mesh.stl"},
+        ],
+        geoms=[
+            {
+                "action": "add",
+                "name": "new_vis",
+                "body": "base",
+                "type": "mesh",
+                "mesh": "new_mesh",
+                "pos": [0.0, 0.0, 0.02],
+            }
+        ],
+    )
+    response = _post_patch(
+        client,
+        model_id,
+        revision_id,
+        spec,
+        meshes={"assets/link.stl": TETRA_STL, "assets/new_mesh.stl": TETRA_STL},
+    )
+    assert response.status_code == 200, response.text
+    new_revision_id = response.json()["new_revision_id"]
+    xml_new = client.get(
+        f"/api/v1/models/{model_id}/revisions/{new_revision_id}/files",
+        params={"path": "robot.xml"},
+    ).content.decode("utf-8")
+    assert '<mesh name="new_mesh" file="new_mesh.stl" scale="1 1 1"' in xml_new
+    new_manifest = _get_manifest(client, model_id, new_revision_id)
+    meshes = {item["id"]: item for item in new_manifest["meshes"]}
+    assert meshes["new_mesh"]["source_path"] == "assets/new_mesh.stl"
+    assert meshes["link_mesh"]["scale"] == [1.0, 1.0, 1.0]
+    model = _compile_model(client, model_id, new_revision_id)
+    _assert_points_close(
+        _compiled_mesh_body_points(model, "base_vis"),
+        _expected_body_points(TETRA_POINTS, [0.05, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]),
+    )
+    _assert_points_close(
+        _compiled_mesh_body_points(model, "new_vis"),
+        _expected_body_points(TETRA_POINTS, [0.0, 0.0, 0.02], [1.0, 0.0, 0.0, 0.0]),
+    )
+
+
+def test_review_10_body_vs_geom_name_in_dangling_scan(
+    client: TestClient, project_id: str
+) -> None:
+    xml = """<mujoco model="name-clash">
+  <worldbody>
+    <body name="torso">
+      <inertial pos="0 0 0" mass="1.0" diaginertia="0.02 0.02 0.02"/>
+      <geom name="torso" type="box" size="0.05 0.05 0.05"/>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+    model_id, revision_id, _ = _custom_bundle(client, project_id, {"robot.xml": xml.encode()})
+    manifest = _get_manifest(client, model_id, revision_id)
+    factory = client.app.state.session_factory
+    with session_scope(factory) as session:
+        task = Repository(session, TaskDefinition).add(
+            TaskDefinition(project_id=project_id, name="body-refs")
+        )
+        Repository(session, TaskRevision).add(
+            TaskRevision(
+                task_id=task.id,
+                revision_number=1,
+                control_dt=0.02,
+                decimation=4,
+                scene=TaskScene(
+                    sensors=SceneSensors(
+                        self_collision=SceneSelfCollision(body_name="torso"),
+                        angular_momentum=SceneAngularMomentum(body_name="torso"),
+                    )
+                ),
+                content_sha256="c" * 64,
+            )
+        )
+    spec = _spec(manifest, geoms=[{"action": "delete", "id": "torso"}])
+    dry = _post_patch(client, model_id, revision_id, spec, dry_run=True)
+    assert dry.status_code == 200, dry.text
+    assert dry.json()["dangling_references"] == []
+    applied = _post_patch(client, model_id, revision_id, spec)
+    assert applied.status_code == 200, applied.text
+    new_model = _compile_model(client, model_id, applied.json()["new_revision_id"])
+    assert mujoco.mj_name2id(new_model, mujoco.mjtObj.mjOBJ_BODY, "torso") >= 0
+    assert mujoco.mj_name2id(new_model, mujoco.mjtObj.mjOBJ_GEOM, "torso") == -1
+
+
+def test_review_11_null_material_and_class_on_add(client: TestClient, project_id: str) -> None:
+    model_id, revision_id, _ = _import_bundle(client, project_id)
+    manifest = _get_manifest(client, model_id, revision_id)
+    spec = _spec(
+        manifest,
+        geoms=[
+            {
+                "action": "add",
+                "name": "null_geom",
+                "body": "base",
+                "type": "box",
+                "pos": [0.01, 0.0, 0.0],
+                "size": [0.02, 0.02, 0.02],
+                "material": None,
+                "class": None,
+            }
+        ],
+        sites=[
+            {
+                "action": "add",
+                "name": "null_site",
+                "body": "base",
+                "type": "sphere",
+                "pos": [0.0, 0.02, 0.0],
+                "size": [0.01, 0.0, 0.0],
+                "material": None,
+            }
+        ],
+    )
+    applied = _post_patch(client, model_id, revision_id, spec)
+    assert applied.status_code == 200, applied.text
+    new_revision_id = applied.json()["new_revision_id"]
+    xml_new = client.get(
+        f"/api/v1/models/{model_id}/revisions/{new_revision_id}/files",
+        params={"path": "robot.xml"},
+    ).content.decode("utf-8")
+    assert 'material="None"' not in xml_new and 'class="None"' not in xml_new
+    new_manifest = _get_manifest(client, model_id, new_revision_id)
+    geoms = {item["id"]: item for item in new_manifest["geoms"]}
+    sites = {item["id"]: item for item in new_manifest["sites"]}
+    assert geoms["null_geom"]["material"] is None
+    assert sites["null_site"]["material"] is None
+    model = _compile_model(client, model_id, new_revision_id)
+    geom = _compiled_geom(model, "null_geom")
+    assert geom["pos"] == pytest.approx([0.01, 0.0, 0.0], abs=1e-6)
+    assert geom["size"] == pytest.approx([0.02, 0.02, 0.02], abs=1e-6)
+    site = _compiled_site(model, "null_site")
+    assert site["pos"] == pytest.approx([0.0, 0.02, 0.0], abs=1e-6)
+
+
+def test_review_12_duplicate_keys_in_json_endpoint_rejected(
+    client: TestClient, project_id: str
+) -> None:
+    model_id, revision_id, _ = _import_bundle(client, project_id)
+    manifest = _get_manifest(client, model_id, revision_id)
+    spec = _spec(manifest, geoms=[{"action": "delete", "id": "base_self"}])
+    body_text = json.dumps(spec)
+    duplicate = body_text[:-1] + ',"revision_id":' + json.dumps(spec["revision_id"]) + "}"
+    response = client.post(
+        f"/api/v1/models/{model_id}/revisions/{revision_id}/geometry-patch",
+        content=duplicate.encode("utf-8"),
+        headers={"content-type": "application/json"},
+    )
+    assert response.status_code == 400
+    assert "JSON" in response.json()["error"]["message"]
+    revisions = client.get(f"/api/v1/models/{model_id}/revisions").json()
+    assert len(revisions) == 1
+
+
+def test_review_13_failed_dry_run_writes_no_audit_row(
+    client: TestClient, project_id: str
+) -> None:
+    model_id, revision_id, _ = _import_bundle(client, project_id)
+    manifest = _get_manifest(client, model_id, revision_id)
+    factory = client.app.state.session_factory
+    with session_scope(factory) as session:
+        before_audits = len(Repository(session, AuditLog).find(limit=10_000))
+
+    bad_target = _spec(
+        manifest,
+        geoms=[{"action": "delete", "id": "__orbit_unnamed_geom_3"}],
+    )
+    responses = []
+    responses.append(_post_patch(client, model_id, revision_id, bad_target, dry_run=True))
+    stale = _spec(manifest, geoms=[{"action": "delete", "id": "base_self"}])
+    stale["revision_id"] = "mrev_stale"
+    responses.append(_post_patch(client, model_id, revision_id, stale, dry_run=True))
+    responses.append(
+        client.post(
+            f"/api/v1/models/{model_id}/revisions/{revision_id}/geometry-patch",
+            data={"dry_run": "true"},
+            files=[
+                ("spec", ("replacement_spec.json", json.dumps(_spec(manifest, meshes=[{"action": "replace", "source_path": "assets/link.stl"}])).encode(), "application/json")),
+                ("meshes", ("meshes/../evil.stl", TETRA_STL, "application/octet-stream")),
+            ],
+        )
+    )
+    responses.append(
+        client.post(
+            f"/api/v1/models/{model_id}/revisions/{revision_id}/geometry-patch",
+            params={"dry_run": "true"},
+            content=b'{"spec": {"schema_version": "1.0"',
+            headers={"content-type": "application/json"},
+        )
+    )
+    assert all(response.status_code >= 400 for response in responses)
+    with session_scope(factory) as session:
+        after_audits = len(Repository(session, AuditLog).find(limit=10_000))
+    assert after_audits == before_audits
+
+
+def test_review_14_tasks_in_other_projects_bound_to_revision_are_scanned(
+    client: TestClient, project_id: str
+) -> None:
+    model_id, revision_id, _ = _import_bundle(client, project_id)
+    manifest = _get_manifest(client, model_id, revision_id)
+    factory = client.app.state.session_factory
+    with session_scope(factory) as session:
+        other = Repository(session, Project).add(Project(name="other-project"))
+        bound_task = Repository(session, TaskDefinition).add(
+            TaskDefinition(project_id=other.id, name="bound")
+        )
+        Repository(session, TaskRevision).add(
+            TaskRevision(
+                task_id=bound_task.id,
+                revision_number=1,
+                control_dt=0.02,
+                decimation=4,
+                role_binding=TaskRoleBinding(model_revision_id=revision_id, target_sites=["ee"]),
+                scene=TaskScene(
+                    sensors=SceneSensors(foot_height=SceneFootHeight(site_names=["ee"]))
+                ),
+                content_sha256="d" * 64,
+            )
+        )
+        unbound_task = Repository(session, TaskDefinition).add(
+            TaskDefinition(project_id=other.id, name="unbound")
+        )
+        Repository(session, TaskRevision).add(
+            TaskRevision(
+                task_id=unbound_task.id,
+                revision_number=1,
+                control_dt=0.02,
+                decimation=4,
+                role_binding=TaskRoleBinding(target_sites=["ee"]),
+                content_sha256="e" * 64,
+            )
+        )
+    spec = _spec(manifest, sites=[{"action": "delete", "id": "ee"}])
+    dry = _post_patch(client, model_id, revision_id, spec, dry_run=True)
+    assert dry.status_code == 200, dry.text
+    refs = dry.json()["dangling_references"]
+    assert any(item["task_id"] == bound_task.id and item["name"] == "ee" for item in refs)
+    assert all(item["task_id"] != unbound_task.id for item in refs)
+    applied = _post_patch(client, model_id, revision_id, spec)
+    assert applied.status_code == 409
+    assert applied.json()["error"]["code"] == "GEOMETRY_PATCH_CONFLICT"
