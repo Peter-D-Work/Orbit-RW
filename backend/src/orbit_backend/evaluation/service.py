@@ -608,7 +608,10 @@ class EvaluationService:
         model_assets_dir: Path | None = None
         robot = Repository(self._session, RobotModel).get(model_rev.model_id)
         if robot is not None:
-            model_assets_dir = revision_assets_dir(self._store, self._session, robot, model_rev)
+            try:
+                model_assets_dir = revision_assets_dir(self._store, self._session, robot, model_rev)
+            except InvalidMjcfPackage as exc:
+                raise EvaluationConfigError(str(exc)) from exc
         weight_artifact: Artifact = target["weight_artifact"]
         weight_path = self._store.resolve(weight_artifact.relative_path)
         return {
@@ -867,7 +870,10 @@ class EvaluationService:
         model_assets_dir: Path | None = None
         robot = Repository(self._session, RobotModel).get(model_rev.model_id)
         if robot is not None:
-            model_assets_dir = revision_assets_dir(self._store, self._session, robot, model_rev)
+            try:
+                model_assets_dir = revision_assets_dir(self._store, self._session, robot, model_rev)
+            except InvalidMjcfPackage as exc:
+                raise EvaluationConfigError(str(exc)) from exc
         # Prefer the frozen run snapshot so eval/export rebuild the trained network.
         algorithm = run.spec_snapshot.get("algorithm")
         if algorithm is None:

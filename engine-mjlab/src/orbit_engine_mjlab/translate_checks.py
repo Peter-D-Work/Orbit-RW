@@ -796,20 +796,44 @@ def resolve_mjcf_assets_dir(
     # otherwise external meshes/textures remain under models/<model_id>/original/.
     if compiled_mjcf_path.parent.parent.name != "revisions":
         return None
-    candidates = (
-        compiled_mjcf_path.parent / "original",
-        compiled_mjcf_path.parent.parent.parent / "original",
-    )
-    for candidate in candidates:
-        if candidate.is_symlink() or not candidate.is_dir():
-            continue
-        resolved = candidate.resolve()
+    revision_dir = compiled_mjcf_path.parent
+    revisions_root = revision_dir.parent
+    revision_local = revision_dir / "original"
+    if not revision_local.is_symlink() and revision_local.is_dir():
+        resolved = revision_local.resolve()
         try:
             resolved.relative_to(workspace_resolved)
         except ValueError:
-            continue
+            return None
         return resolved
-    return None
+
+    # A revision without its own original/ may have inherited a bundle stored under a
+    # sibling revision directory. Never silently fall back to the base model original/.
+    try:
+        siblings = list(revisions_root.iterdir())
+    except OSError:
+        siblings = []
+    if any(
+        sibling != revision_dir
+        and not sibling.is_symlink()
+        and (sibling / "original").is_dir()
+        for sibling in siblings
+    ):
+        raise SpecRejected(
+            "PATH_ESCAPE",
+            "revision inherits a source bundle; model_assets_dir is required",
+            str(compiled_mjcf_path),
+        )
+
+    candidate = revisions_root.parent / "original"
+    if candidate.is_symlink() or not candidate.is_dir():
+        return None
+    resolved = candidate.resolve()
+    try:
+        resolved.relative_to(workspace_resolved)
+    except ValueError:
+        return None
+    return resolved
 
 
 def collect_mjcf_assets(

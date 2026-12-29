@@ -4,19 +4,30 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 from pathlib import Path
 
+import pytest
 from alembic import command
+from alembic.autogenerate import compare_metadata
+from alembic.migration import MigrationContext
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 
-from orbit_backend.db.engine import session_scope
+from orbit_backend.db.engine import make_engine, session_scope
 from orbit_backend.db.migrate import alembic_config
 from orbit_backend.db.repository import Repository
+from orbit_backend.db.schema import metadata
 from orbit_backend.domain import ModelRevision, Project, RobotModel
 from orbit_backend.ids import new_id
+from orbit_backend.mjcf.errors import InvalidMjcfPackage
 from orbit_backend.mjcf.package import MjcfPackage
-from orbit_backend.mjcf.service import ModelImportService, revision_assets_dir
+from orbit_backend.mjcf.service import (
+    ModelImportService,
+    resolve_source_bundle,
+    revision_assets_dir,
+)
+from orbit_backend.training.errors import TrainingConfigError
 from orbit_backend.training.service import ExperimentService
 
 FIXTURES = Path(__file__).parent / "fixtures" / "mjcf"
@@ -93,7 +104,7 @@ def test_migration_0012_is_additive_and_preserves_content_sha256(tmp_path: Path)
     url = f"sqlite:///{db_path}"
     config = alembic_config(url)
     command.upgrade(config, "0011")
-    engine = create_engine(url)
+    engine = make_engine(url)
     legacy_sha = hashlib.sha256(b"legacy-revision").hexdigest()
     with engine.begin() as conn:
         conn.execute(
@@ -133,10 +144,83 @@ def test_migration_0012_is_additive_and_preserves_content_sha256(tmp_path: Path)
             ),
             {"sha": legacy_sha},
         )
+        conn.execute(
+            text(
+                """
+                INSERT INTO task_definitions (id, project_id, name, created_at, updated_at)
+                VALUES ('tsk_legacy', 'prj_legacy', 'walk', '2026-12-20 00:00:00.000000',
+                        '2026-12-20 00:00:00.000000')
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                INSERT INTO simulation_backends (id, display_name, requires_gpu, default_gl)
+                VALUES ('mujoco_cpu', 'MuJoCo CPU', 0, 'egl')
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                INSERT INTO algorithm_profiles (id, algorithm, hyperparameters)
+                VALUES ('ppo_default', 'ppo', '{}')
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                INSERT INTO task_revisions (
+                    id, task_id, revision_number, parent_revision_id, control_dt,
+                    decimation, commands, observations, actions, rewards, terminations,
+                    events, randomization, curriculum, observation_contracts,
+                    observation_mappings, action_contracts, scene, role_binding,
+                    content_sha256, created_at
+                ) VALUES (
+                    'trev_legacy', 'tsk_legacy', 1, NULL, 0.02, 4, '[]', '[]', '[]',
+                    '[]', '[]', '[]', '[]', '[]', '[]', '[]', '[]', '{}', '{}', :sha,
+                    '2026-12-20 00:00:00.000000'
+                )
+                """
+            ),
+            {"sha": "b" * 64},
+        )
+        conn.execute(
+            text(
+                """
+                INSERT INTO experiment_specs (
+                    id, project_id, name, model_revision_id, task_revision_id,
+                    backend_id, algorithm_profile_id, num_envs, max_iterations,
+                    save_interval, seed
+                ) VALUES (
+                    'exp_legacy', 'prj_legacy', 'exp', 'mrev_legacy', 'trev_legacy',
+                    'mujoco_cpu', 'ppo_default', 64, 5, 5, 0
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                INSERT INTO evaluation_protocols (
+                    id, project_id, name, model_revision_id, task_revision_id, seeds,
+                    scenes, num_episodes, max_steps, metrics, regression_thresholds,
+                    pass_criteria, content_sha256, created_at
+                ) VALUES (
+                    'epr_legacy', 'prj_legacy', 'proto', 'mrev_legacy', 'trev_legacy',
+                    '[0]', '[]', 1, 1, '[]', '{}', NULL, :sha,
+                    '2026-12-20 00:00:00.000000'
+                )
+                """
+            ),
+            {"sha": "c" * 64},
+        )
     engine.dispose()
 
     command.upgrade(config, "head")
-    engine = create_engine(url)
+    engine = make_engine(url)
     try:
         with engine.connect() as conn:
             row = conn.execute(
@@ -145,8 +229,27 @@ def test_migration_0012_is_additive_and_preserves_content_sha256(tmp_path: Path)
                     "FROM model_revisions WHERE id = 'mrev_legacy'"
                 )
             ).one()
-        assert row[0] == legacy_sha
-        assert row[1] is None
+            assert row[0] == legacy_sha
+            assert row[1] is None
+            assert conn.execute(text("SELECT count(*) FROM experiment_specs")).scalar() == 1
+            assert conn.execute(text("SELECT count(*) FROM evaluation_protocols")).scalar() == 1
+            assert conn.execute(text("PRAGMA foreign_key_check")).all() == []
+            assert compare_metadata(MigrationContext.configure(conn), metadata) == []
+    finally:
+        engine.dispose()
+
+    command.downgrade(config, "0011")
+    engine = make_engine(url)
+    try:
+        with engine.connect() as conn:
+            columns = {
+                row[1]
+                for row in conn.execute(text("PRAGMA table_info(model_revisions)")).all()
+            }
+            assert "source_bundle_artifact_id" not in columns
+            assert conn.execute(text("SELECT count(*) FROM experiment_specs")).scalar() == 1
+            assert conn.execute(text("SELECT count(*) FROM evaluation_protocols")).scalar() == 1
+            assert conn.execute(text("PRAGMA foreign_key_check")).all() == []
     finally:
         engine.dispose()
 
@@ -297,6 +400,21 @@ def test_bundle_revision_resolves_compile_scene_files_sim_and_services(client: T
         item for item in override_loaded["structure"]["joints"] if item["name"] == "shoulder"
     )
     assert shoulder["damping"] == 0.5
+    with session_scope(factory) as session:
+        robot = Repository(session, RobotModel).get(model_id)
+        override_rev = Repository(session, ModelRevision).get(override["revision_id"])
+        assert robot is not None and override_rev is not None
+        inherited_dir = revision_assets_dir(store, session, robot, override_rev)
+        assert inherited_dir is not None
+        assert inherited_dir == bundle_dir
+        assert inherited_dir != base_dir
+        service = ExperimentService(
+            session,
+            settings=client.app.state.settings,
+            artifact_store=store,
+            orchestrator=None,  # type: ignore[arg-type]
+        )
+        assert service._resolve_model_assets_dir(override_rev) == bundle_dir  # noqa: SLF001
 
     # Rollback to the bundle revision uses the target's source bundle.
     rolled = client.post(
@@ -311,6 +429,55 @@ def test_bundle_revision_resolves_compile_scene_files_sim_and_services(client: T
     ).json()
     rolled_geom = next(item for item in rolled_scene["geoms"] if item["name"] == "base_col")
     assert rolled_geom["size"] == [0.1, 0.1, 0.05]
+    with session_scope(factory) as session:
+        robot = Repository(session, RobotModel).get(model_id)
+        rolled_rev = Repository(session, ModelRevision).get(rolled_body["revision_id"])
+        assert robot is not None and rolled_rev is not None
+        assert revision_assets_dir(store, session, robot, rolled_rev) == bundle_dir
+
+
+def test_missing_source_bundle_fails_loudly(client: TestClient) -> None:
+    project_id = _create_project(client)
+    model_id, base_revision_id = _import_arm(client, project_id)
+    factory = client.app.state.session_factory
+    store = client.app.state.artifact_store
+    package = MjcfPackage(files={"robot.xml": BUNDLE_XML.encode("utf-8")}, root_mjcf="robot.xml")
+    with session_scope(factory) as session:
+        result = ModelImportService(session, store).create_bundle_revision(
+            model_id=model_id,
+            parent_revision_id=base_revision_id,
+            package=package,
+        )
+        bundle_revision_id = result.revision.id
+
+    with session_scope(factory) as session:
+        robot = Repository(session, RobotModel).get(model_id)
+        revision = Repository(session, ModelRevision).get(bundle_revision_id)
+        assert robot is not None and revision is not None
+        missing_artifact_rev = revision.model_copy(
+            update={"source_bundle_artifact_id": new_id("art")}
+        )
+        with pytest.raises(InvalidMjcfPackage):
+            resolve_source_bundle(session, robot, missing_artifact_rev)
+
+    bundle_dir = store.resolve(
+        f"{project_id}/models/{model_id}/revisions/{bundle_revision_id}/original"
+    )
+    shutil.rmtree(bundle_dir)
+    with session_scope(factory) as session:
+        robot = Repository(session, RobotModel).get(model_id)
+        revision = Repository(session, ModelRevision).get(bundle_revision_id)
+        assert robot is not None and revision is not None
+        with pytest.raises(InvalidMjcfPackage):
+            revision_assets_dir(store, session, robot, revision)
+        service = ExperimentService(
+            session,
+            settings=client.app.state.settings,
+            artifact_store=store,
+            orchestrator=None,  # type: ignore[arg-type]
+        )
+        with pytest.raises(TrainingConfigError):
+            service._resolve_model_assets_dir(revision)  # noqa: SLF001
 
 
 def test_bundle_revision_compile_failure_leaves_no_files_or_rows(client: TestClient) -> None:

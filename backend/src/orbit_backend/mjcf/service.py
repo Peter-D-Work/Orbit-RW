@@ -706,8 +706,6 @@ class ModelImportService:
             raise LookupError(revision_id)
         bundle = resolve_source_bundle(self._session, robot, revision)
         if bundle is None:
-            if revision.source_bundle_artifact_id is not None:
-                raise InvalidMjcfPackage("revision source bundle artifact is missing")
             if robot.base_asset_bundle_id is None:
                 raise InvalidMjcfPackage("model has no base MJCF artifact")
             raise InvalidMjcfPackage("base MJCF artifact is missing")
@@ -722,17 +720,28 @@ def resolve_source_bundle(
     bundle_id = revision.source_bundle_artifact_id or robot.base_asset_bundle_id
     if bundle_id is None:
         return None
-    return Repository(session, Artifact).get(bundle_id)
+    bundle = Repository(session, Artifact).get(bundle_id)
+    if bundle is None and revision.source_bundle_artifact_id is not None:
+        raise InvalidMjcfPackage(f"revision source bundle artifact is missing: {bundle_id}")
+    return bundle
 
 
 def revision_assets_dir(
     store: ArtifactStore, session: Session, robot: RobotModel, revision: ModelRevision
 ) -> Path | None:
-    """Directory holding external meshes/textures for a revision's source bundle."""
+    """Directory holding external meshes/textures for a revision's source bundle.
+
+    A revision with ``source_bundle_artifact_id`` must resolve to its own (possibly
+    inherited) bundle directory; a missing bundle raises instead of silently falling
+    back to the robot model's base ``original/`` directory.
+    """
     bundle = resolve_source_bundle(session, robot, revision)
     if bundle is None:
         return None
     bundle_path = store.resolve(bundle.relative_path)
+    if revision.source_bundle_artifact_id is not None:
+        if not bundle_path.is_file() or not bundle_path.parent.is_dir():
+            raise InvalidMjcfPackage(f"revision source bundle is missing: {bundle.relative_path}")
     return bundle_path.parent if bundle_path.parent.is_dir() else None
 
 

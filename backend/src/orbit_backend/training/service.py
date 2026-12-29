@@ -1271,7 +1271,10 @@ class ExperimentService:
         robot = Repository(self._session, RobotModel).get(model_rev.model_id)
         if robot is None:
             return None
-        return revision_assets_dir(self._store, self._session, robot, model_rev)
+        try:
+            return revision_assets_dir(self._store, self._session, robot, model_rev)
+        except InvalidMjcfPackage as exc:
+            raise TrainingConfigError(str(exc)) from exc
 
     def _run_output_dir(self, project_id: str, experiment_id: str, run_id: str) -> Path:
         return (
