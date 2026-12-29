@@ -580,6 +580,66 @@ def get_model_revision_file(
         return Response(content=data, media_type="application/octet-stream")
 
 
+GEOMETRY_PATCH_BODY_LIMIT = MAX_PATCH_TOTAL_MESH_BYTES + MAX_SPEC_BYTES + 1024 * 1024
+GEOMETRY_PATCH_JSON_LIMIT = MAX_SPEC_BYTES * 2 + 1024
+
+
+class _BodyTooLarge(Exception):
+    pass
+
+
+async def _read_stream_capped(stream: Any, limit: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in stream:
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > limit:
+            raise _BodyTooLarge()
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _read_form_capped(request: Request, limit: int) -> Any:
+    cached = getattr(request, "_body", None)
+    if cached is not None and len(cached) > limit:
+        raise _BodyTooLarge()
+    original_receive = request._receive  # noqa: SLF001
+    total = 0
+
+    async def capped_receive() -> dict[str, Any]:
+        nonlocal total
+        message = await original_receive()
+        if message.get("type") == "http.request":
+            chunk = message.get("body") or b""
+            total += len(chunk)
+            if total > limit:
+                raise _BodyTooLarge()
+        return message
+
+    request._receive = capped_receive  # noqa: SLF001
+    try:
+        return await request.form()
+    finally:
+        request._receive = original_receive  # noqa: SLF001
+
+
+def _content_length(request: Request, *, limit: int, label: str) -> int | None:
+    header = request.headers.get("content-length")
+    if header is None:
+        return None
+    try:
+        length = int(header)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="invalid Content-Length header") from exc
+    if length < 0:
+        raise HTTPException(status_code=400, detail="invalid Content-Length header")
+    if length > limit:
+        raise HTTPException(status_code=413, detail=f"{label} exceeds {limit} bytes")
+    return length
+
+
 def _json_no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
@@ -607,10 +667,17 @@ def _parse_bool_flag(value: Any, *, name: str) -> bool:
 
 
 async def _read_upload_bytes(upload: Any, *, limit: int, label: str) -> bytes:
-    data = await upload.read(limit + 1)
-    if len(data) > limit:
-        raise HTTPException(status_code=413, detail=f"{label} exceeds {limit} bytes")
-    return data
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(min(65536, limit + 1 - total))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(status_code=413, detail=f"{label} exceeds {limit} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 @router.post(
@@ -633,9 +700,14 @@ async def apply_geometry_patch_route(
     created_by_raw: Any = "gui"
     content_type = (request.headers.get("content-type") or "").lower()
     if content_type.startswith("application/json"):
-        body_bytes = await request.body()
-        if len(body_bytes) > MAX_SPEC_BYTES * 2 + 1024:
-            raise HTTPException(status_code=413, detail="JSON request body is too large")
+        _content_length(request, limit=GEOMETRY_PATCH_JSON_LIMIT, label="JSON request body")
+        try:
+            body_bytes = await _read_stream_capped(request.stream(), GEOMETRY_PATCH_JSON_LIMIT)
+        except _BodyTooLarge as exc:
+            raise HTTPException(
+                status_code=413,
+                detail=f"JSON request body exceeds {GEOMETRY_PATCH_JSON_LIMIT} bytes",
+            ) from exc
         try:
             payload = json.loads(
                 body_bytes.decode("utf-8"),
@@ -661,8 +733,14 @@ async def apply_geometry_patch_route(
         spec_bytes = spec_text.encode("utf-8")
         package_mesh_files = {}
     else:
+        _content_length(request, limit=GEOMETRY_PATCH_BODY_LIMIT, label="request body")
         try:
-            form = await request.form()
+            form = await _read_form_capped(request, GEOMETRY_PATCH_BODY_LIMIT)
+        except _BodyTooLarge as exc:
+            raise HTTPException(
+                status_code=413,
+                detail=f"request body exceeds {GEOMETRY_PATCH_BODY_LIMIT} bytes",
+            ) from exc
         except Exception as exc:  # noqa: BLE001 - malformed multipart body
             raise HTTPException(status_code=400, detail="request must be multipart/form-data or JSON") from exc
         dry_run = dry_run or _parse_bool_flag(form.get("dry_run"), name="dry_run")
@@ -681,7 +759,7 @@ async def apply_geometry_patch_route(
                 raise HTTPException(status_code=400, detail="use either a patch ZIP 'file' or 'spec'+'meshes'")
             archive_bytes = await _read_upload_bytes(
                 file_value,
-                limit=MAX_PATCH_TOTAL_MESH_BYTES + MAX_SPEC_BYTES + 1024 * 1024,
+                limit=GEOMETRY_PATCH_BODY_LIMIT,
                 label="patch archive",
             )
             filename = (file_value.filename or "").replace("\\", "/").lower()

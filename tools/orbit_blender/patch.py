@@ -29,7 +29,7 @@ from .errors import (
 )
 from .manifest import GEOM_TYPES, UNNAMED_ID_PREFIX, validate_manifest
 from .paths import normalize_relative_path, resolve_reference_path
-from .profile import is_protected_mesh
+from .profile import is_protected_mesh, validate_profile
 
 PATCH_SPEC_FILENAME = "replacement_spec.json"
 PATCH_MESH_PREFIX = "meshes/"
@@ -410,6 +410,8 @@ def validate_patch_against_manifest(
                 problems.append(f"{where}.mesh may only be updated on a mesh geom")
             if mesh_name not in added_meshes and mesh_name not in mesh_names:
                 problems.append(f"{where}.mesh references unknown or unnamed mesh {mesh_name!r}")
+        if action == "update" and "size" in op and record.get("type") == "mesh":
+            problems.append(f"{where}.size is not allowed for mesh geoms; the mesh file defines its extents")
 
     existing_site_ids = set(site_records)
     existing_site_names = {str(item["name"]) for item in site_records.values() if item.get("name")}
@@ -699,6 +701,8 @@ class _XmlDoc:
     ends_with_newline: bool
     dirty: bool = False
     parent_map: dict[ET.Element, ET.Element] = field(default_factory=dict)
+    under_frame: bool = False
+    include_edges: list[tuple[ET.Element, str]] = field(default_factory=list)
 
 
 def apply_geometry_patch(
@@ -895,11 +899,21 @@ def apply_geometry_patch(
             }
         )
 
+    _remove_empty_includes(docs, root_mjcf=root_mjcf, output_files=output_files)
+    if profile is not None:
+        try:
+            validate_profile(profile, available_files=set(output_files.keys()))
+        except OrbitBlenderError as exc:
+            raise PatchValidationError(
+                "robot_profile.json references a file removed by patch cleanup",
+                problems=exc.problems or [str(exc)],
+            ) from exc
     changed_files: list[str] = []
     for path, doc in docs.items():
-        if doc.dirty:
-            output_files[path] = _serialize_doc(doc)
-            changed_files.append(path)
+        if not doc.dirty:
+            continue
+        output_files[path] = _serialize_doc(doc)
+        changed_files.append(path)
     for source_path in mesh_bytes:
         if source_path not in changed_files:
             changed_files.append(source_path)
@@ -924,7 +938,7 @@ def _apply_element_update(
 ) -> None:
     element_type = str(op.get("type") or record.get("type") or "sphere")
     pose_fields = ("pos", "quat", "size")
-    if any(field in op for field in pose_fields) and _has_frame_ancestor(doc, element):
+    if any(field in op for field in pose_fields) and _element_under_frame(doc, element):
         raise PatchValidationError(
             f"cannot rewrite pose/fromto/size of <{kind} name={record.get('id')!r}> inside <frame>; "
             "flatten the frame into the parent body first"
@@ -935,6 +949,13 @@ def _apply_element_update(
     pose_updated = (
         "pos" in op or "quat" in op or ("size" in op and effective_fromto)
     )
+    if pose_updated and _default_has_fromto(default_attrs, kind, "main"):
+        _hoist_and_clear_main_fromto(docs, kind, default_attrs)
+        has_explicit_fromto = "fromto" in element.attrib
+        inherited_fromto = _default_has_fromto(
+            default_attrs, kind, str(record.get("mjcf_class") or _element_class_name(doc, element))
+        )
+        effective_fromto = has_explicit_fromto or inherited_fromto
     synth_class: str | None = None
     if pose_updated:
         target_inherited_fromto = inherited_fromto
@@ -1040,42 +1061,134 @@ def _has_frame_ancestor(doc: _XmlDoc, element: ET.Element) -> bool:
     return False
 
 
-def _collect_default_attrs(docs: Mapping[str, _XmlDoc]) -> dict[str, dict[str, dict[str, str]]]:
-    result: dict[str, dict[str, dict[str, str]]] = {"geom": {}, "site": {}}
+def _element_under_frame(doc: _XmlDoc, element: ET.Element) -> bool:
+    """True when the element is inside a frame, including frames in parent docs.
 
-    def walk_default(
-        elem: ET.Element, inherited: dict[str, dict[str, str]]
-    ) -> None:
-        attrs = {kind: dict(values) for kind, values in inherited.items()}
+    An included document is marked ``under_frame`` when its ``<include>`` site
+    is nested inside a ``<frame>`` in any including document (recursively).
+    """
+    return bool(getattr(doc, "under_frame", False)) or _has_frame_ancestor(doc, element)
+
+
+def _is_top_level_default(doc: _XmlDoc, elem: ET.Element) -> bool:
+    if not isinstance(elem.tag, str) or elem.tag != "default":
+        return False
+    parent = doc.parent_map.get(elem)
+    if parent is None:
+        return True
+    return not (isinstance(parent.tag, str) and parent.tag == "default")
+
+
+def _collect_default_attrs(docs: Mapping[str, _XmlDoc]) -> dict[str, dict[str, dict[str, str]]]:
+    """Merge all top-level <default> blocks and named class chains like MuJoCo."""
+    main: dict[str, dict[str, str]] = {"geom": {}, "site": {}}
+
+    def merge_direct(elem: ET.Element, attrs: dict[str, dict[str, str]]) -> None:
         for child in elem:
             if isinstance(child.tag, str) and child.tag in ("geom", "site"):
-                for kind in ("geom", "site"):
-                    if kind not in attrs:
-                        attrs[kind] = {}
-                attrs[child.tag].update(child.attrib)
-        cls = elem.get("class")
-        if cls:
-            for kind, values in attrs.items():
-                result.setdefault(kind, {})[str(cls)] = dict(values)
-        else:
-            for kind, values in attrs.items():
-                result.setdefault(kind, {})["main"] = dict(values)
+                attrs.setdefault(child.tag, {}).update(child.attrib)
+
+    top_blocks: list[ET.Element] = []
+    for doc in docs.values():
+        for elem in doc.root.iter("default"):
+            if _is_top_level_default(doc, elem):
+                top_blocks.append(elem)
+    # MuJoCo merges attributes from all unnamed top-level <default> blocks.
+    for block in top_blocks:
+        if not block.get("class"):
+            merge_direct(block, main)
+
+    result: dict[str, dict[str, dict[str, str]]] = {
+        "geom": {"main": dict(main["geom"])},
+        "site": {"main": dict(main["site"])},
+    }
+
+    def process_named(elem: ET.Element, base: dict[str, dict[str, str]]) -> None:
+        class_name = elem.get("class")
+        attrs = {kind: dict(values) for kind, values in base.items()}
+        merge_direct(elem, attrs)
+        if class_name:
+            for kind in ("geom", "site"):
+                result.setdefault(kind, {})[str(class_name)] = dict(attrs.get(kind, {}))
         for child in elem:
             if isinstance(child.tag, str) and child.tag == "default":
-                walk_default(child, attrs)
+                if child.get("class"):
+                    process_named(child, attrs)
+                else:
+                    process_named(child, attrs)
 
-    def traverse(node: ET.Element) -> None:
-        if not isinstance(node.tag, str):
-            return
-        if node.tag == "default":
-            walk_default(node, {"geom": {}, "site": {}})
-            return
-        for child in list(node):
-            traverse(child)
-
-    for doc in docs.values():
-        traverse(doc.root)
+    for block in top_blocks:
+        if block.get("class"):
+            process_named(block, main)
+        else:
+            for child in block:
+                if isinstance(child.tag, str) and child.tag == "default":
+                    if child.get("class"):
+                        process_named(child, main)
+                    else:
+                        process_named(child, main)
     return result
+
+
+def _main_default_attr_elements(
+    docs: Mapping[str, _XmlDoc], kind: str
+) -> list[tuple[_XmlDoc, ET.Element]]:
+    result: list[tuple[_XmlDoc, ET.Element]] = []
+    for doc in docs.values():
+        for elem in doc.root.iter("default"):
+            if not _is_top_level_default(doc, elem) or elem.get("class"):
+                continue
+            for child in elem:
+                if isinstance(child.tag, str) and child.tag == kind and "fromto" in child.attrib:
+                    result.append((doc, child))
+    return result
+
+
+def _element_class_name(doc: _XmlDoc, element: ET.Element) -> str:
+    explicit = (element.get("class") or "").strip()
+    if explicit:
+        return explicit
+    parent = doc.parent_map.get(element)
+    while parent is not None:
+        childclass = (parent.get("childclass") or "").strip()
+        if childclass:
+            return childclass
+        parent = doc.parent_map.get(parent)
+    return "main"
+
+
+def _hoist_and_clear_main_fromto(
+    docs: Mapping[str, _XmlDoc],
+    kind: str,
+    default_attrs: dict[str, dict[str, dict[str, str]]],
+) -> None:
+    """Remove fromto from anonymous main defaults while preserving other geoms.
+
+    MuJoCo applies top-level main default ``fromto`` to every geom/site using
+    that default (directly or through named classes) and it cannot be unset on
+    a single element. We pin the inherited ``fromto`` explicitly on every
+    existing element that relies on it, then remove ``fromto`` from the main
+    default blocks, and rebuild the default registry.
+    """
+    main_attrs = default_attrs.get(kind, {}).get("main", {})
+    main_fromto = str(main_attrs.get("fromto", "")).strip()
+    if not main_fromto:
+        return
+    for doc in docs.values():
+        for elem in doc.root.iter(kind):
+            if "fromto" in elem.attrib:
+                continue
+            cls = _element_class_name(doc, elem)
+            cls_attrs = default_attrs.get(kind, {}).get(cls, {})
+            if "fromto" in cls_attrs and str(cls_attrs.get("fromto", "")).strip():
+                elem.set("fromto", str(cls_attrs["fromto"]))
+                doc.dirty = True
+    for doc, attr_elem in _main_default_attr_elements(docs, kind):
+        attr_elem.attrib.pop("fromto", None)
+        doc.dirty = True
+    fresh = _collect_default_attrs(docs)
+    default_attrs.clear()
+    default_attrs.update(fresh)
 
 
 def _default_has_fromto(
@@ -1173,6 +1286,8 @@ def _maybe_synthetic_class_for_add(
 ) -> str | None:
     if not any(field in op for field in ("pos", "quat", "size")):
         return None
+    if _default_has_fromto(default_attrs, kind, "main"):
+        _hoist_and_clear_main_fromto(docs, kind, default_attrs)
     class_name = str(op.get("class") or "main")
     if not _default_has_fromto(default_attrs, kind, class_name):
         return None
@@ -1220,6 +1335,9 @@ def _load_reachable_docs(files: Mapping[str, bytes], *, root_mjcf: str) -> dict[
     docs: dict[str, _XmlDoc] = {}
     pending = [root_mjcf]
     seen_refs: set[str] = set()
+    root_dir = PurePosixPath(root_mjcf).parent.as_posix()
+    if root_dir == ".":
+        root_dir = ""
     while pending:
         path = pending.pop(0)
         if path in seen_refs:
@@ -1238,31 +1356,59 @@ def _load_reachable_docs(files: Mapping[str, bytes], *, root_mjcf: str) -> dict[
         base_dir = PurePosixPath(path).parent.as_posix()
         if base_dir == ".":
             base_dir = ""
-        root_dir = PurePosixPath(root_mjcf).parent.as_posix()
-        if root_dir == ".":
-            root_dir = ""
         for elem in doc.root.iter("include"):
             ref = elem.get("file") or elem.get("href")
             if not ref:
                 raise PatchValidationError(f"<include> missing file attribute in {path}")
+            main_candidate: str | None = None
+            local_candidate: str | None = None
+            errors: list[OrbitBlenderError] = []
             try:
                 main_candidate = resolve_reference_path(root_dir, ref)
+            except OrbitBlenderError as exc:
+                errors.append(exc)
+            try:
                 local_candidate = resolve_reference_path(base_dir, ref)
             except OrbitBlenderError as exc:
-                raise PatchValidationError(str(exc)) from exc
+                errors.append(exc)
             # MuJoCo resolves nested includes relative to the main model
-            # directory first, then relative to the including file.
-            if main_candidate in files:
+            # directory first, then relative to the including file (so
+            # ``../`` references can still be valid from a subdirectory).
+            if main_candidate is not None and main_candidate in files:
                 target = main_candidate
-            elif local_candidate in files:
+            elif local_candidate is not None and local_candidate in files:
                 target = local_candidate
             else:
+                if main_candidate is None and local_candidate is None and errors:
+                    raise PatchValidationError(str(errors[0]))
                 raise PatchValidationError(
                     f"<include> target {main_candidate!r} (or {local_candidate!r}) "
                     f"is missing from the source bundle"
                 )
+            doc.include_edges.append((elem, target))
             if target not in docs and target not in pending:
                 pending.append(target)
+    # Propagate frame wrapping through include edges: an include site inside a
+    # frame (or an already frame-wrapped document) puts the included content
+    # under that frame in the expanded model.
+    queue = [root_mjcf]
+    visited: set[str] = set()
+    while queue:
+        path = queue.pop(0)
+        if path in visited:
+            continue
+        visited.add(path)
+        doc = docs[path]
+        for include_elem, target in doc.include_edges:
+            wrapped = doc.under_frame or _has_frame_ancestor(doc, include_elem)
+            child = docs.get(target)
+            if child is not None and wrapped and not child.under_frame:
+                child.under_frame = True
+                if target in visited:
+                    visited.discard(target)
+                    queue.append(target)
+            if target not in visited:
+                queue.append(target)
     return docs
 
 
@@ -1299,6 +1445,49 @@ def _serialize_doc(doc: _XmlDoc) -> bytes:
     if doc.ends_with_newline and not body.endswith("\n"):
         body += "\n"
     return body.encode("utf-8")
+
+
+def _remove_empty_includes(
+    docs: dict[str, _XmlDoc],
+    *,
+    root_mjcf: str,
+    output_files: dict[str, bytes],
+) -> None:
+    """Remove includes whose fragment no longer has any XML element content.
+
+    MuJoCo rejects an empty include file. If deletions leave an included
+    fragment with no element children (comments/PIs only), detach its
+    ``<include>`` sites and drop the file from the new bundle; repeat for
+    nested includes that become empty in turn.
+    """
+    changed = True
+    while changed:
+        changed = False
+        for path in list(docs):
+            if path == root_mjcf:
+                continue
+            doc = docs[path]
+            has_element_child = any(
+                isinstance(child.tag, str)
+                for child in list(doc.root)
+            )
+            if has_element_child:
+                continue
+            # Detach every include edge pointing at this empty fragment.
+            for owner in docs.values():
+                remaining: list[tuple[ET.Element, str]] = []
+                for include_elem, target in owner.include_edges:
+                    if target != path:
+                        remaining.append((include_elem, target))
+                        continue
+                    parent = owner.parent_map.get(include_elem)
+                    if parent is not None:
+                        parent.remove(include_elem)
+                        owner.dirty = True
+                    changed = True
+                owner.include_edges = remaining
+            docs.pop(path, None)
+            output_files.pop(path, None)
 
 
 def _find_named_element(
@@ -1577,6 +1766,8 @@ def _validate_spec_geoms(raw: Any, problems: list[str]) -> list[dict[str, Any]]:
             _validate_geom_fields(item, where, entry, problems)
             if geom_type == "mesh" and not _is_nonempty_str(item.get("mesh")):
                 problems.append(f"{where}.mesh is required when type is 'mesh'")
+            if geom_type == "mesh" and "size" in item:
+                problems.append(f"{where}.size is not allowed for mesh geoms; the mesh file defines its extents")
             if geom_type != "mesh" and "mesh" in item and item.get("mesh") is not None:
                 problems.append(f"{where}.mesh is only valid when type is 'mesh'")
             result.append(entry)
@@ -1609,6 +1800,10 @@ def _validate_geom_fields(
         if value is not None and not _is_name_like(value):
             problems.append(f"{where}.material must be a non-empty string or null")
         entry["material"] = value
+        if "rgba" in item and value is not None:
+            problems.append(
+                f"{where} cannot combine rgba with material; set material or rgba separately"
+            )
     if "mesh" in item:
         value = item["mesh"]
         if not _is_name_like(value):
@@ -1717,6 +1912,10 @@ def _validate_site_fields(
         if value is not None and not _is_name_like(value):
             problems.append(f"{where}.material must be a non-empty string or null")
         entry["material"] = value
+        if "rgba" in item and value is not None:
+            problems.append(
+                f"{where} cannot combine rgba with material; set material or rgba separately"
+            )
     if "group" in item:
         value = item["group"]
         if not _is_int(value) or value < 0 or value > MAX_MASK_INT:

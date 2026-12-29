@@ -60,6 +60,15 @@ meshes/<source_path>           one metric-local STL per mesh operation
 | STL vertex coordinate magnitude | 1000 m |
 | Operations per kind (`meshes`/`geoms`/`sites`) | 256 |
 | ZIP compression ratio / member count | 100:1 / 65 (`spec` + 64 meshes) |
+| Whole request body (`multipart`/ZIP) | 66 MiB (`64 MiB meshes + 1 MiB spec + 1 MiB overhead`) |
+| Whole JSON request body | 2 MiB + 1 KiB |
+
+Transport limits are enforced **while reading**: both the write-audit middleware
+(for `/geometry-patch`) and the route check `Content-Length` up front and then
+accumulate the streamed body chunk-by-chunk with a running cap, stopping as
+soon as the cap is crossed (no full-body buffering first; multipart form
+parsing is wrapped with the same capped receive, upload reads are chunked and
+capped, and JSON bodies use a capped stream read).
 
 JSON hardening: UTF-8 only; duplicate object keys rejected; `NaN`, `Infinity`
 and `-Infinity` rejected; integers/numbers beyond `2^53` rejected; deeply
@@ -160,7 +169,11 @@ including `__orbit_unnamed_geom_*`) is refused.
 Field rules:
 
 * `pos`: 3 finite numbers (m, body frame); `quat`: non-zero 4-vector (`wxyz`);
-  `size`: 3 numbers, non-negative, `size[0] > 0`; `rgba`: 4 numbers in `[0, 1]`;
+  `size`: 3 numbers, non-negative, `size[0] > 0`; **`size` is refused on mesh
+  geoms** (add or update: the mesh file defines its extents) with a clear
+  validation error; `rgba`: 4 numbers in `[0, 1]`, and **`rgba` cannot be
+  combined with a non-null `material`** in the same geom/site op (use one or
+  the other; both are refused at spec validation); 
   `material`: non-empty string or `null` (removes the attribute on update;
   on `add`, `null` omits the attribute instead of writing `"None"`);
   `class`: non-empty string or `null` (same: removes on update, omits on add);
@@ -200,18 +213,27 @@ effective `fromto`), the patch writes **both** `pos` and `quat`:
   `size` attribute is rewritten from the spec or, when omitted, from the
   manifest compiled size. Capsule/cylinder write `[radius, half_length]`,
   sphere writes `[radius]`, other types write all three values;
-* **`<frame>` ancestors:** pose/fromto/size updates on a geom or site nested
-  inside any `<frame>` are refused (`400 INVALID_GEOMETRY_PATCH`) rather than
-  writing frame-relative values; flatten the frame into the parent body first.
-  Non-pose updates (rgba/material/class/group) remain allowed;
+* **`<frame>` ancestors in the expanded model:** pose/fromto/size updates on
+  a geom or site nested inside any `<frame>` — including a frame in a parent
+  document wrapping an `<include>` whose content is edited, or a frame in an
+  already frame-wrapped included document — are refused
+  (`400 INVALID_GEOMETRY_PATCH`) rather than writing frame-relative values;
+  flatten the frame into the parent body first. Frame wrapping is propagated
+  through include edges when reachable XML is loaded. Non-pose updates
+  (rgba/material/class/group) remain allowed;
 * **inherited `fromto`:** if the element's default class chain (including via a
   body `childclass`) supplies `fromto`, the element alone cannot clear it. The
   patcher synthesizes a unique `__orbit_patch_<kind>_<id>` default class that
   copies the resolved default attributes minus `fromto`, switches the element
-  to that class, then writes the requested pose/size. If `fromto` comes from
-  the global (`main`) default class, the update is refused. Combining an
-  explicit `class` whose defaults contain `fromto` with a pose/size rewrite is
-  also refused;
+  to that class, then writes the requested pose/size. Multiple top-level
+  `<default>` blocks are merged like MuJoCo, and named classes inherit the
+  merged main defaults. If effective `fromto` comes from the anonymous main
+  default (directly or through named classes), the patcher pins the inherited
+  `fromto` explicitly on all other elements that rely on it, removes `fromto`
+  from all main default blocks, rebuilds the default registry, and then
+  proceeds with the requested rewrite; this preserves every untouched geom.
+  Combining an explicit `class` whose defaults explicitly contain `fromto`
+  with a pose/size rewrite is refused;
 * default classes still apply for any attribute not explicitly given; when the
   element lives in an `<include>` fragment, that fragment file is edited.
 
@@ -259,9 +281,14 @@ Both dry-run and apply return:
 4. **XML patch** (shared, in-memory copy): reachable XML files are rooted at
    `root_mjcf` and follow `<include file/href>`. Nested includes resolve like
    MuJoCo: relative to the **main model directory** first, then relative to the
-   including file's directory; both the patch loader and package containment
-   validation follow this order. DTD/XML entities are rejected; comments and
-   untouched files are preserved.
+   including file's directory (candidates are resolved independently, so
+   `../` references valid from the including file's directory still work);
+   both the patch loader and package containment validation follow this order.
+   DTD/XML entities are rejected; comments and untouched files are preserved.
+   If deletions leave an included fragment with no element children (comments
+   or PIs only), its `<include>` element(s) are detached, the empty file is
+   removed from the new bundle, and nested fragments that become empty are
+   cleaned up in turn, because MuJoCo rejects empty include files.
 5. **Dangling reference check** (backend): deleting named geoms/sites is
    checked against:
    * the parent revision's inherited `ParameterOverride`s targeting that
@@ -299,10 +326,15 @@ Both dry-run and apply return:
      `class`/`childclass` default switches.
    * **General compiled geometry guard:** every manifest element not named by
      the spec (geoms, sites, meshes, body frames/tree, joints, materials,
-     cameras, including unnamed elements) must be identical to the parent; all
-     named additions/updates must match the request fields (`pos`, `quat`,
-     `size`, `mesh`, `material`, `rgba`, `contype`, `conaffinity`, `group`,
-     `type`, `class`, `body` and mesh `scale`/`ref_pos`/`ref_quat` reset). For
+     cameras) must be identical to the parent. Unnamed elements are matched by
+     **content** rather than their index-based `__orbit_unnamed_*` ids, so
+     adding/deleting a named sibling that shifts synthetic ids does not reject
+     a valid edit. Every named element touched by the spec is checked against
+     the request fields (`pos`, `quat`, `size`, `mesh`, `material`, `rgba`,
+     `contype`, `conaffinity`, `group`, `type`, `class`, `body` and mesh
+     `scale`/`ref_pos`/`ref_quat` reset), and **all unrequested geometry fields
+     (`pos`, `quat`, `size`) must equal the parent** (this guard alone catches
+     frame-relative rewrites even if frame detection were disabled). For
      replaced meshes, affected geoms may only differ in `scale` (reset to
      1 1 1) and the mesh AABB `size`; everything else must match.
    * **Profile collision rules**: when `robot_profile.json` exists, a preview

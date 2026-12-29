@@ -1433,3 +1433,371 @@ def test_review_14_tasks_in_other_projects_bound_to_revision_are_scanned(
     applied = _post_patch(client, model_id, revision_id, spec)
     assert applied.status_code == 409
     assert applied.json()["error"]["code"] == "GEOMETRY_PATCH_CONFLICT"
+
+
+# ---------------------------------------------------------------------------
+# Second re-review regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_rereview_01_frame_around_include_refused_and_guard_catches_without_frame_detection(
+    client: TestClient, project_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = """<mujoco model="frame-include">
+  <worldbody>
+    <body name="base">
+      <inertial pos="0 0 0" mass="1.0" diaginertia="0.02 0.02 0.02"/>
+      <frame pos="0 0 0.2" euler="0 0 90">
+        <include file="parts.xml"/>
+      </frame>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+    parts = """<mujocoinclude>
+  <geom name="included_box" type="box" size="0.05 0.05 0.05" pos="0 0 0.1"/>
+</mujocoinclude>
+"""
+    files = {"robot.xml": root.encode(), "parts.xml": parts.encode()}
+    model_id, revision_id, _ = _custom_bundle(client, project_id, files)
+    manifest = _get_manifest(client, model_id, revision_id)
+    parent_model = _compile_model(client, model_id, revision_id)
+    before = _compiled_geom(parent_model, "included_box")
+    spec = _spec(
+        manifest,
+        geoms=[
+            {
+                "action": "update",
+                "id": "included_box",
+                "quat": [math.cos(math.pi / 4), 0.0, 0.0, math.sin(math.pi / 4)],
+            }
+        ],
+    )
+    for dry_run in (True, False):
+        response = _post_patch(client, model_id, revision_id, spec, dry_run=dry_run)
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["code"] == "INVALID_GEOMETRY_PATCH"
+
+    from orbit_blender import patch as shared_patch
+
+    monkeypatch.setattr(shared_patch, "_element_under_frame", lambda doc, element: False)
+    dry = _post_patch(client, model_id, revision_id, spec, dry_run=True)
+    assert dry.status_code == 200, dry.text
+    body = dry.json()
+    assert body["validation_status"] == "invalid"
+    assert body["invariants"]["compiled_geometry_matches_request"] is False
+    assert any("unrequested pos changed" in item["message"] for item in body["invariants"]["problems"])
+    applied = _post_patch(client, model_id, revision_id, spec)
+    assert applied.status_code == 422
+    assert applied.json()["error"]["code"] == "GEOMETRY_PATCH_REJECTED"
+    after_model = _compile_model(client, model_id, revision_id)
+    assert _compiled_geom(after_model, "included_box")["pos"] == pytest.approx(before["pos"])
+    assert len(client.get(f"/api/v1/models/{model_id}/revisions").json()) == 1
+
+
+def test_rereview_02_guard_matches_unnamed_elements_by_content_after_index_shift(
+    client: TestClient, project_id: str
+) -> None:
+    xml = """<mujoco model="unnamed-shift">
+  <worldbody>
+    <body name="base">
+      <inertial pos="0 0 0" mass="1.0" diaginertia="0.02 0.02 0.02"/>
+      <geom name="left_col" type="box" size="0.04 0.04 0.04" pos="-0.1 0 0"/>
+      <geom type="box" size="0.03 0.03 0.03" pos="0 0 0"/>
+      <geom name="right_col" type="box" size="0.04 0.04 0.04" pos="0.1 0 0"/>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+    model_id, revision_id, _ = _custom_bundle(client, project_id, {"robot.xml": xml.encode()})
+    manifest = _get_manifest(client, model_id, revision_id)
+    parent_unnamed = [item for item in manifest["geoms"] if not item["patchable"]]
+    assert len(parent_unnamed) == 1
+    spec = _spec(manifest, geoms=[{"action": "delete", "id": "left_col"}])
+    dry = _post_patch(client, model_id, revision_id, spec, dry_run=True)
+    assert dry.status_code == 200, dry.text
+    assert dry.json()["validation_status"] == "valid"
+    assert dry.json()["invariants"]["compiled_geometry_matches_request"] is True
+    applied = _post_patch(client, model_id, revision_id, spec)
+    assert applied.status_code == 200, applied.text
+    new_revision_id = applied.json()["new_revision_id"]
+    new_manifest = _get_manifest(client, model_id, new_revision_id)
+    new_unnamed = [item for item in new_manifest["geoms"] if not item["patchable"]]
+    assert len(new_unnamed) == 1
+    stripped_old = {k: v for k, v in parent_unnamed[0].items() if k != "id"}
+    stripped_new = {k: v for k, v in new_unnamed[0].items() if k != "id"}
+    assert stripped_new == stripped_old
+    model = _compile_model(client, model_id, new_revision_id)
+    assert mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "left_col") == -1
+    assert mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "right_col") >= 0
+    positions = [[float(v) for v in model.geom_pos[i]] for i in range(int(model.ngeom))]
+    sizes = [[float(v) for v in model.geom_size[i]] for i in range(int(model.ngeom))]
+    assert any(
+        pos == pytest.approx([0.0, 0.0, 0.0]) and size == pytest.approx([0.03, 0.03, 0.03])
+        for pos, size in zip(positions, sizes)
+    )
+
+
+def test_rereview_03_streaming_limits_stop_at_cap(
+    client: TestClient, project_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    import orbit_backend.agent.audit as audit_mod
+    import orbit_backend.mjcf.routes as routes_mod
+
+    async def run_helper(helper: Any, error_type: type[Exception]) -> int:
+        pulled = 0
+
+        async def generator():
+            nonlocal pulled
+            for chunk in (b"abcd", b"efgh", b"ijkl"):
+                pulled += 1
+                yield chunk
+
+        with pytest.raises(error_type):
+            await helper(generator(), 5)
+        return pulled
+
+    assert asyncio.run(run_helper(audit_mod.read_stream_capped, audit_mod.BodyTooLargeError)) == 2
+    assert asyncio.run(run_helper(routes_mod._read_stream_capped, routes_mod._BodyTooLarge)) == 2
+
+    model_id, revision_id, _ = _import_bundle(client, project_id)
+    manifest = _get_manifest(client, model_id, revision_id)
+    spec = _spec(manifest, geoms=[{"action": "delete", "id": "base_self"}])
+    spec_bytes = json.dumps(spec).encode()
+    url = f"/api/v1/models/{model_id}/revisions/{revision_id}/geometry-patch"
+
+    # Audit middleware cap stops before the route (content-length + streamed cap).
+    monkeypatch.setattr(audit_mod, "GEOMETRY_PATCH_BODY_LIMIT", 128)
+    monkeypatch.setattr(audit_mod, "GEOMETRY_PATCH_JSON_LIMIT", 64)
+    monkeypatch.setattr(routes_mod, "GEOMETRY_PATCH_BODY_LIMIT", 10_000_000)
+    monkeypatch.setattr(routes_mod, "GEOMETRY_PATCH_JSON_LIMIT", 10_000_000)
+    response = client.post(url, content=spec_bytes, headers={"content-type": "application/json"})
+    assert response.status_code == 413
+    assert response.json()["error"]["code"] == "REQUEST_TOO_LARGE"
+
+    # Route cap stops on its own when the middleware lets the body through.
+    monkeypatch.setattr(audit_mod, "GEOMETRY_PATCH_BODY_LIMIT", 10_000_000)
+    monkeypatch.setattr(audit_mod, "GEOMETRY_PATCH_JSON_LIMIT", 10_000_000)
+    monkeypatch.setattr(routes_mod, "GEOMETRY_PATCH_BODY_LIMIT", 64)
+    monkeypatch.setattr(routes_mod, "GEOMETRY_PATCH_JSON_LIMIT", 64)
+    response = client.post(url, content=spec_bytes, headers={"content-type": "application/json"})
+    assert response.status_code == 413
+    with session_scope(client.app.state.session_factory) as session:
+        assert len(Repository(session, ModelRevision).find(model_id=model_id, limit=10)) == 1
+
+
+def test_rereview_04_parent_dir_include_falls_back_to_including_file_dir(
+    client: TestClient, project_id: str
+) -> None:
+    files = {
+        "robot.xml": (
+            '<mujoco model="dotdot-include"><worldbody>'
+            '<include file="parts/a.xml"/></worldbody></mujoco>'
+        ).encode(),
+        "parts/a.xml": b'<mujocoinclude><include file="../shared.xml"/></mujocoinclude>',
+        "shared.xml": (
+            '<mujocoinclude><body name="shared_body">'
+            '<inertial pos="0 0 0" mass="1.0" diaginertia="0.02 0.02 0.02"/>'
+            '<geom name="shared_geom" type="box" size="0.05 0.05 0.05" pos="0 0 0.05"/>'
+            "</body></mujocoinclude>"
+        ).encode(),
+    }
+    model_id, revision_id, _ = _custom_bundle(client, project_id, files)
+    manifest = _get_manifest(client, model_id, revision_id)
+    assert "shared_geom" in {item["id"] for item in manifest["geoms"]}
+    spec = _spec(
+        manifest,
+        geoms=[{"action": "update", "id": "shared_geom", "pos": [0.01, 0.0, 0.06], "quat": [1, 0, 0, 0]}],
+    )
+    response = _post_patch(client, model_id, revision_id, spec)
+    assert response.status_code == 200, response.text
+    new_revision_id = response.json()["new_revision_id"]
+    new_model = _compile_model(client, model_id, new_revision_id)
+    geom = _compiled_geom(new_model, "shared_geom")
+    assert geom["pos"] == pytest.approx([0.01, 0.0, 0.06], abs=1e-6)
+    assert geom["quat"] == pytest.approx([1.0, 0.0, 0.0, 0.0], abs=1e-6)
+    patched_shared = client.get(
+        f"/api/v1/models/{model_id}/revisions/{new_revision_id}/files",
+        params={"path": "shared.xml"},
+    ).content
+    assert b'pos="0.01 0 0.06"' in patched_shared
+    parent_model = _compile_model(client, model_id, revision_id)
+    assert _compiled_geom(parent_model, "shared_geom")["pos"] == pytest.approx([0.0, 0.0, 0.05], abs=1e-6)
+
+
+def test_rereview_05_main_default_fromto_through_named_classes_and_multiple_default_blocks(
+    client: TestClient, project_id: str
+) -> None:
+    xml = """<mujoco model="main-fromto">
+  <default>
+    <geom type="capsule" fromto="0 0 0 0 0 0.2" size="0.03"/>
+  </default>
+  <default>
+    <geom contype="1" conaffinity="1"/>
+    <default class="ft"><geom size="0.035"/></default>
+  </default>
+  <worldbody>
+    <body name="base">
+      <inertial pos="0 0 0" mass="2.0" diaginertia="0.02 0.02 0.02"/>
+      <geom name="main_keep"/>
+      <geom name="named_keep" class="ft"/>
+      <geom name="named_edit" class="ft"/>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+    model_id, revision_id, _ = _custom_bundle(client, project_id, {"robot.xml": xml.encode()})
+    manifest = _get_manifest(client, model_id, revision_id)
+    parent_model = _compile_model(client, model_id, revision_id)
+    before_main = _compiled_geom(parent_model, "main_keep")
+    before_named = _compiled_geom(parent_model, "named_keep")
+    assert before_main["size"][:2] == pytest.approx([0.03, 0.1], abs=1e-6)
+    assert before_named["size"][:2] == pytest.approx([0.035, 0.1], abs=1e-6)
+    spec = _spec(
+        manifest,
+        geoms=[
+            {
+                "action": "update",
+                "id": "named_edit",
+                "pos": [0.02, 0.0, 0.1],
+                "quat": [1.0, 0.0, 0.0, 0.0],
+                "size": [0.04, 0.15, 0.0],
+            }
+        ],
+    )
+    response = _post_patch(client, model_id, revision_id, spec)
+    assert response.status_code == 200, response.text
+    new_revision_id = response.json()["new_revision_id"]
+    model = _compile_model(client, model_id, new_revision_id)
+    edited = _compiled_geom(model, "named_edit")
+    assert edited["pos"] == pytest.approx([0.02, 0.0, 0.1], abs=1e-6)
+    assert edited["quat"] == pytest.approx([1.0, 0.0, 0.0, 0.0], abs=1e-6)
+    assert edited["size"][:2] == pytest.approx([0.04, 0.15], abs=1e-6)
+    after_main = _compiled_geom(model, "main_keep")
+    after_named = _compiled_geom(model, "named_keep")
+    for before, after in ((before_main, after_main), (before_named, after_named)):
+        assert after["pos"] == pytest.approx(before["pos"], abs=1e-6)
+        assert after["quat"] == pytest.approx(before["quat"], abs=1e-6)
+        assert after["size"] == pytest.approx(before["size"], abs=1e-6)
+
+
+def test_rereview_06_deleting_last_include_element_removes_empty_include(
+    client: TestClient, project_id: str
+) -> None:
+    root = """<mujoco model="empty-include">
+  <worldbody>
+    <body name="base">
+      <inertial pos="0 0 0" mass="1.0" diaginertia="0.02 0.02 0.02"/>
+      <include file="parts.xml"/>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+    parts = """<mujocoinclude>
+  <!-- comment only after deletion -->
+  <geom name="only_geom" type="box" size="0.05 0.05 0.05"/>
+</mujocoinclude>
+"""
+    files = {"robot.xml": root.encode(), "parts.xml": parts.encode()}
+    model_id, revision_id, _ = _custom_bundle(client, project_id, files)
+    manifest = _get_manifest(client, model_id, revision_id)
+    spec = _spec(manifest, geoms=[{"action": "delete", "id": "only_geom"}])
+    response = _post_patch(client, model_id, revision_id, spec)
+    assert response.status_code == 200, response.text
+    new_revision_id = response.json()["new_revision_id"]
+    workspace = client.get(
+        f"/api/v1/models/{model_id}/revisions/{new_revision_id}/blender-workspace"
+    )
+    assert workspace.status_code == 200, workspace.text
+    new_manifest = workspace_schema.read_workspace_zip(workspace.content).manifest
+    assert "only_geom" not in {item["id"] for item in new_manifest["geoms"]}
+    assert "parts.xml" not in new_manifest["source"]["source_hashes"]
+    root_xml = client.get(
+        f"/api/v1/models/{model_id}/revisions/{new_revision_id}/files",
+        params={"path": "robot.xml"},
+    ).content.decode("utf-8")
+    assert "<include" not in root_xml
+    removed = client.get(
+        f"/api/v1/models/{model_id}/revisions/{new_revision_id}/files",
+        params={"path": "parts.xml"},
+    )
+    assert removed.status_code == 404
+    model = _compile_model(client, model_id, new_revision_id)
+    assert mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "only_geom") == -1
+    assert mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "base") >= 0
+    parent_parts = client.get(
+        f"/api/v1/models/{model_id}/revisions/{revision_id}/files",
+        params={"path": "parts.xml"},
+    )
+    assert parent_parts.status_code == 200 and parent_parts.content == parts.encode()
+
+
+def test_rereview_07_mesh_size_and_rgba_with_material_rejected_at_spec_validation(
+    client: TestClient, project_id: str
+) -> None:
+    model_id, revision_id, _ = _import_bundle(client, project_id)
+    manifest = _get_manifest(client, model_id, revision_id)
+
+    mesh_size_add = _spec(
+        manifest,
+        geoms=[
+            {
+                "action": "add",
+                "name": "bad_mesh_geom",
+                "body": "base",
+                "type": "mesh",
+                "mesh": "link_mesh",
+                "size": [0.02, 0.02, 0.02],
+            }
+        ],
+    )
+    response = _post_patch(client, model_id, revision_id, mesh_size_add, dry_run=True)
+    assert response.status_code == 400
+    assert "size is not allowed for mesh geoms" in response.json()["error"]["message"]
+
+    mesh_size_update = _spec(
+        manifest,
+        geoms=[{"action": "update", "id": "base_vis", "size": [0.02, 0.02, 0.02]}],
+    )
+    response = _post_patch(client, model_id, revision_id, mesh_size_update, dry_run=True)
+    assert response.status_code == 400
+    assert "size is not allowed for mesh geoms" in response.json()["error"]["message"]
+
+    rgba_material = _spec(
+        manifest,
+        geoms=[
+            {
+                "action": "add",
+                "name": "bad_color",
+                "body": "base",
+                "type": "box",
+                "size": [0.02, 0.02, 0.02],
+                "material": "grey",
+                "rgba": [1.0, 0.0, 0.0, 1.0],
+            }
+        ],
+    )
+    response = _post_patch(client, model_id, revision_id, rgba_material, dry_run=False)
+    assert response.status_code == 400
+    assert "cannot combine rgba with material" in response.json()["error"]["message"]
+
+    site_rgba_material = _spec(
+        manifest,
+        sites=[
+            {
+                "action": "add",
+                "name": "bad_site_color",
+                "body": "base",
+                "pos": [0.0, 0.0, 0.0],
+                "material": "grey",
+                "rgba": [0.0, 1.0, 0.0, 1.0],
+            }
+        ],
+    )
+    response = _post_patch(client, model_id, revision_id, site_rgba_material, dry_run=True)
+    assert response.status_code == 400
+    assert "cannot combine rgba with material" in response.json()["error"]["message"]
+    with session_scope(client.app.state.session_factory) as session:
+        assert len(Repository(session, ModelRevision).find(model_id=model_id, limit=10)) == 1

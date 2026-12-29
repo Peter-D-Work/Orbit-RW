@@ -19,6 +19,8 @@ from orbit_backend.domain import AuditLog, CreatedBy
 
 VALID_ACTORS = frozenset({"gui", "cli", "mcp"})
 WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+GEOMETRY_PATCH_BODY_LIMIT = 64 * 1024 * 1024 + 1024 * 1024 + 1024 * 1024
+GEOMETRY_PATCH_JSON_LIMIT = 1024 * 1024 * 2 + 1024
 
 # Read-only POST endpoints (comparisons / pure validation queries) do not mutate state.
 _READ_ONLY_POST_SUFFIXES = (
@@ -87,6 +89,23 @@ def record_audit(
     return entry
 
 
+class BodyTooLargeError(Exception):
+    """Raised when a streamed request body crosses the configured cap."""
+
+
+async def read_stream_capped(stream: Any, limit: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in stream:
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > limit:
+            raise BodyTooLargeError()
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def _is_audited_write(method: str, path: str) -> bool:
     if method.upper() not in WRITE_METHODS:
         return False
@@ -108,8 +127,46 @@ def install_audit_middleware(app: FastAPI) -> None:
         if not _is_audited_write(request.method, request.url.path):
             return await call_next(request)
 
-        body_bytes = await request.body()
-        # Preserve body stream for downstream route handlers.
+        is_geometry_patch = request.method.upper() == "POST" and request.url.path.endswith(
+            "/geometry-patch"
+        )
+        if is_geometry_patch:
+            from orbit_backend.security import error_response
+
+            content_type = (request.headers.get("content-type") or "").lower()
+            limit = (
+                GEOMETRY_PATCH_JSON_LIMIT
+                if content_type.startswith("application/json")
+                else GEOMETRY_PATCH_BODY_LIMIT
+            )
+            content_length_header = request.headers.get("content-length")
+            if content_length_header is not None:
+                try:
+                    content_length = int(content_length_header)
+                except ValueError:
+                    return error_response(400, "BAD_REQUEST", "invalid Content-Length header")
+                if content_length > limit:
+                    return error_response(
+                        413,
+                        "REQUEST_TOO_LARGE",
+                        f"request body exceeds {limit} bytes",
+                    )
+            # Stream-accumulate with a running cap so oversized/chunked bodies are
+            # rejected as soon as they cross the limit instead of being buffered.
+            try:
+                body_bytes = await read_stream_capped(request.stream(), limit)
+            except BodyTooLargeError:
+                return error_response(
+                    413,
+                    "REQUEST_TOO_LARGE",
+                    f"request body exceeds {limit} bytes",
+                )
+            except Exception:
+                return error_response(400, "BAD_REQUEST", "failed to read request body")
+        else:
+            body_bytes = await request.body()
+        # Preserve body stream/cache for downstream route handlers.
+        request._body = body_bytes  # noqa: SLF001
         async def _receive() -> dict[str, Any]:
             return {"type": "http.request", "body": body_bytes, "more_body": False}
 

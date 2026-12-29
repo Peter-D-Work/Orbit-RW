@@ -812,8 +812,13 @@ def _check_compiled_geometry_matches(
             }
         )
 
-    parent_meshes = {str(item["id"]): item for item in parent_manifest.get("meshes", [])}
-    patched_meshes = {str(item["id"]): item for item in patched_manifest.get("meshes", [])}
+    # --- Meshes -----------------------------------------------------------
+    parent_meshes, parent_unnamed_meshes = _split_named_unnamed(
+        parent_manifest.get("meshes", [])
+    )
+    patched_meshes, patched_unnamed_meshes = _split_named_unnamed(
+        patched_manifest.get("meshes", [])
+    )
     replace_paths = {
         op["source_path"] for op in spec.get("meshes", []) if op["action"] == "replace"
     }
@@ -821,9 +826,9 @@ def _check_compiled_geometry_matches(
         op["name"]: op for op in spec.get("meshes", []) if op["action"] == "add"
     }
     affected_mesh_ids = {
-        mesh_id
-        for mesh_id, item in parent_meshes.items()
-        if item.get("source_path") in replace_paths
+        str(item["id"])
+        for item in parent_manifest.get("meshes", [])
+        if isinstance(item, dict) and item.get("source_path") in replace_paths
     }
     for mesh_id, old in parent_meshes.items():
         new = patched_meshes.get(mesh_id)
@@ -854,6 +859,26 @@ def _check_compiled_geometry_matches(
             add(f"added mesh {name!r} transform differs from requested metric mesh", f"meshes.{name}")
     for mesh_id in sorted(set(patched_meshes) - set(parent_meshes) - set(add_meshes)):
         add(f"unexpected mesh {mesh_id!r} appeared in compiled result", f"meshes.{mesh_id}")
+    if len(parent_unnamed_meshes) != len(patched_unnamed_meshes):
+        add("unnamed mesh count changed without a mesh operation", "meshes")
+    else:
+        for index, (old, new) in enumerate(zip(parent_unnamed_meshes, patched_unnamed_meshes)):
+            if old.get("source_path") in replace_paths:
+                if (
+                    new.get("source_path") != old.get("source_path")
+                    or not _values_equal(new.get("scale"), [1.0, 1.0, 1.0])
+                    or not _values_equal(new.get("ref_pos"), [0.0, 0.0, 0.0])
+                    or not _quat_equal(new.get("ref_quat"), [1.0, 0.0, 0.0, 0.0])
+                ):
+                    add(
+                        f"unnamed mesh #{index} replacement transform mismatch",
+                        f"meshes.unnamed.{index}",
+                    )
+            elif not _values_equal(old, new):
+                add(
+                    f"unnamed mesh #{index} changed without a mesh operation",
+                    f"meshes.unnamed.{index}",
+                )
 
     _check_untouched_records(
         parent_manifest, patched_manifest, "materials", add, ignore_fields=()
@@ -865,8 +890,7 @@ def _check_compiled_geometry_matches(
         parent_manifest, patched_manifest, "joints", add, ignore_fields=()
     )
 
-    # Bodies: geometry changes may legitimately update derived body inertia,
-    # but body frames/tree/class/patchability are immutable.
+    # --- Bodies -----------------------------------------------------------
     parent_bodies = {str(item["id"]): item for item in parent_manifest.get("bodies", [])}
     patched_bodies = {str(item["id"]): item for item in patched_manifest.get("bodies", [])}
     if set(parent_bodies) != set(patched_bodies):
@@ -880,9 +904,13 @@ def _check_compiled_geometry_matches(
         if not _values_equal(old_cmp, new_cmp):
             add(f"body {body_id!r} changed outside the patch request", f"bodies.{body_id}")
 
-    # Geoms
-    parent_geoms = {str(item["id"]): item for item in parent_manifest.get("geoms", [])}
-    patched_geoms = {str(item["id"]): item for item in patched_manifest.get("geoms", [])}
+    # --- Geoms (unnamed elements matched by content, not index-based ids) --
+    parent_geoms, parent_unnamed_geoms = _split_named_unnamed(
+        parent_manifest.get("geoms", [])
+    )
+    patched_geoms, patched_unnamed_geoms = _split_named_unnamed(
+        patched_manifest.get("geoms", [])
+    )
     delete_geoms = {op["id"] for op in spec.get("geoms", []) if op["action"] == "delete"}
     update_geoms = {
         op["id"]: op for op in spec.get("geoms", []) if op["action"] == "update"
@@ -895,6 +923,15 @@ def _check_compiled_geometry_matches(
         for geom_id, item in parent_geoms.items()
         if item.get("mesh") in affected_mesh_ids
     }
+    if len(parent_unnamed_geoms) != len(patched_unnamed_geoms):
+        add("unnamed geom count changed without being named in the patch", "geoms")
+    else:
+        for index, (old, new) in enumerate(zip(parent_unnamed_geoms, patched_unnamed_geoms)):
+            if not _values_equal(old, new):
+                add(
+                    f"unnamed geom #{index} changed without being named in the patch",
+                    f"geoms.unnamed.{index}",
+                )
     for geom_id, old in parent_geoms.items():
         target = f"geoms.{geom_id}"
         if geom_id in delete_geoms:
@@ -928,12 +965,25 @@ def _check_compiled_geometry_matches(
     for geom_id in sorted(set(patched_geoms) - set(parent_geoms) - set(add_geoms)):
         add(f"unexpected geom {geom_id!r} appeared in compiled result", f"geoms.{geom_id}")
 
-    # Sites
-    parent_sites = {str(item["id"]): item for item in parent_manifest.get("sites", [])}
-    patched_sites = {str(item["id"]): item for item in patched_manifest.get("sites", [])}
+    # --- Sites (unnamed elements matched by content) ----------------------
+    parent_sites, parent_unnamed_sites = _split_named_unnamed(
+        parent_manifest.get("sites", [])
+    )
+    patched_sites, patched_unnamed_sites = _split_named_unnamed(
+        patched_manifest.get("sites", [])
+    )
     delete_sites = {op["id"] for op in spec.get("sites", []) if op["action"] == "delete"}
     update_sites = {op["id"]: op for op in spec.get("sites", []) if op["action"] == "update"}
     add_sites = {op["name"]: op for op in spec.get("sites", []) if op["action"] == "add"}
+    if len(parent_unnamed_sites) != len(patched_unnamed_sites):
+        add("unnamed site count changed without being named in the patch", "sites")
+    else:
+        for index, (old, new) in enumerate(zip(parent_unnamed_sites, patched_unnamed_sites)):
+            if not _values_equal(old, new):
+                add(
+                    f"unnamed site #{index} changed without being named in the patch",
+                    f"sites.unnamed.{index}",
+                )
     for site_id, old in parent_sites.items():
         target = f"sites.{site_id}"
         if site_id in delete_sites:
@@ -945,7 +995,9 @@ def _check_compiled_geometry_matches(
             add(f"site {site_id!r} disappeared without being named in the patch", target)
             continue
         if site_id in update_sites:
-            for problem in _verify_site_request(new, update_sites[site_id], patched_manifest):
+            for problem in _verify_site_request(
+                new, update_sites[site_id], patched_manifest, old
+            ):
                 add(problem, target)
         elif not _values_equal(old, new):
             add(f"site {site_id!r} changed without being named in the patch", target)
@@ -962,6 +1014,30 @@ def _check_compiled_geometry_matches(
     return problems
 
 
+def _is_unnamed_id(value: Any) -> bool:
+    return isinstance(value, str) and value.startswith("__orbit_unnamed_")
+
+
+def _split_named_unnamed(
+    records: list[dict[str, Any]],
+    *,
+    ignore_fields: tuple[str, ...] = (),
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    named: dict[str, dict[str, Any]] = {}
+    unnamed: list[dict[str, Any]] = []
+    for index, item in enumerate(records):
+        if not isinstance(item, dict):
+            continue
+        item_id = str(item.get("id", index))
+        if _is_unnamed_id(item_id):
+            unnamed.append(
+                {k: v for k, v in item.items() if k not in ignore_fields and k != "id"}
+            )
+        else:
+            named[item_id] = item
+    return named, unnamed
+
+
 def _check_untouched_records(
     parent_manifest: dict[str, Any],
     patched_manifest: dict[str, Any],
@@ -970,25 +1046,35 @@ def _check_untouched_records(
     *,
     ignore_fields: tuple[str, ...],
 ) -> None:
-    parent_map = {
-        str(item.get("id", index)): item
-        for index, item in enumerate(parent_manifest.get(key, []))
-        if isinstance(item, dict)
-    }
-    patched_map = {
-        str(item.get("id", index)): item
-        for index, item in enumerate(patched_manifest.get(key, []))
-        if isinstance(item, dict)
-    }
+    # Match unnamed elements by content: their synthetic ids are index-based
+    # and shift when a named sibling is added or deleted.
+    parent_map, parent_unnamed = _split_named_unnamed(
+        parent_manifest.get(key, []), ignore_fields=ignore_fields
+    )
+    patched_map, patched_unnamed = _split_named_unnamed(
+        patched_manifest.get(key, []), ignore_fields=ignore_fields
+    )
     if set(parent_map) != set(patched_map):
         add(f"{key} id set changed without a patch operation", key)
-        return
     for item_id, old in parent_map.items():
-        new = patched_map[item_id]
+        new = patched_map.get(item_id)
+        if new is None:
+            continue
         old_cmp = {k: v for k, v in old.items() if k not in ignore_fields}
         new_cmp = {k: v for k, v in new.items() if k not in ignore_fields}
         if not _values_equal(old_cmp, new_cmp):
             add(f"{key}.{item_id} changed without a patch operation", f"{key}.{item_id}")
+    if len(parent_unnamed) != len(patched_unnamed):
+        add(f"unnamed {key} count changed without a patch operation", key)
+    else:
+        for index, (old, new) in enumerate(zip(parent_unnamed, patched_unnamed)):
+            old_cmp = {k: v for k, v in old.items() if k not in ignore_fields}
+            new_cmp = {k: v for k, v in new.items() if k not in ignore_fields}
+            if not _values_equal(old_cmp, new_cmp):
+                add(
+                    f"unnamed {key} #{index} changed without a patch operation",
+                    f"{key}.unnamed.{index}",
+                )
 
 
 def _verify_geom_request(
@@ -999,15 +1085,26 @@ def _verify_geom_request(
 ) -> list[str]:
     problems: list[str] = []
     elem_type = str(new.get("type") or old.get("type") or "")
-    if "pos" in op and not _vec_equal(new.get("pos"), op["pos"], 3):
-        problems.append(f"compiled pos {new.get('pos')} differs from requested {op['pos']}")
-    if "quat" in op and not _quat_equal(new.get("quat"), op["quat"]):
-        problems.append(f"compiled quat {new.get('quat')} differs from requested {op['quat']}")
+    if "pos" in op:
+        if not _vec_equal(new.get("pos"), op["pos"], 3):
+            problems.append(f"compiled pos {new.get('pos')} differs from requested {op['pos']}")
+    elif not _vec_equal(new.get("pos"), old.get("pos"), 3):
+        problems.append(f"unrequested pos changed ({old.get('pos')} -> {new.get('pos')})")
+    if "quat" in op:
+        if not _quat_equal(new.get("quat"), op["quat"]):
+            problems.append(f"compiled quat {new.get('quat')} differs from requested {op['quat']}")
+    elif not _quat_equal(new.get("quat"), old.get("quat")):
+        problems.append(f"unrequested quat changed ({old.get('quat')} -> {new.get('quat')})")
     if "size" in op:
         if elem_type == "mesh":
             problems.append("size cannot be updated on a mesh geom")
         elif not _size_equal(elem_type, new.get("size"), op["size"]):
             problems.append(f"compiled size {new.get('size')} differs from requested {op['size']}")
+    elif elem_type == "mesh" or old.get("type") == "mesh":
+        if not _values_equal(old.get("size"), new.get("size")):
+            problems.append(f"unrequested size changed ({old.get('size')} -> {new.get('size')})")
+    elif not _size_equal(elem_type, new.get("size"), old.get("size")):
+        problems.append(f"unrequested size changed ({old.get('size')} -> {new.get('size')})")
     if "mesh" in op and new.get("mesh") != op["mesh"]:
         problems.append(f"compiled mesh {new.get('mesh')!r} differs from requested {op['mesh']!r}")
     if "material" in op:
@@ -1045,17 +1142,30 @@ def _verify_geom_add(
 
 
 def _verify_site_request(
-    new: dict[str, Any], op: dict[str, Any], manifest: dict[str, Any]
+    new: dict[str, Any],
+    op: dict[str, Any],
+    manifest: dict[str, Any],
+    old: dict[str, Any],
 ) -> list[str]:
     problems: list[str] = []
     if "type" in op and new.get("type") != op["type"]:
         problems.append(f"compiled site type {new.get('type')!r} differs from requested {op['type']!r}")
-    if "pos" in op and not _vec_equal(new.get("pos"), op["pos"], 3):
-        problems.append(f"compiled site pos {new.get('pos')} differs from requested {op['pos']}")
-    if "quat" in op and not _quat_equal(new.get("quat"), op["quat"]):
-        problems.append(f"compiled site quat {new.get('quat')} differs from requested {op['quat']}")
-    if "size" in op and not _size_equal(str(new.get("type") or "sphere"), new.get("size"), op["size"]):
-        problems.append(f"compiled site size {new.get('size')} differs from requested {op['size']}")
+    if "pos" in op:
+        if not _vec_equal(new.get("pos"), op["pos"], 3):
+            problems.append(f"compiled site pos {new.get('pos')} differs from requested {op['pos']}")
+    elif not _vec_equal(new.get("pos"), old.get("pos"), 3):
+        problems.append(f"unrequested site pos changed ({old.get('pos')} -> {new.get('pos')})")
+    if "quat" in op:
+        if not _quat_equal(new.get("quat"), op["quat"]):
+            problems.append(f"compiled site quat {new.get('quat')} differs from requested {op['quat']}")
+    elif not _quat_equal(new.get("quat"), old.get("quat")):
+        problems.append(f"unrequested site quat changed ({old.get('quat')} -> {new.get('quat')})")
+    elem_type = str(new.get("type") or old.get("type") or "sphere")
+    if "size" in op:
+        if not _size_equal(elem_type, new.get("size"), op["size"]):
+            problems.append(f"compiled site size {new.get('size')} differs from requested {op['size']}")
+    elif not _size_equal(elem_type, new.get("size"), old.get("size")):
+        problems.append(f"unrequested site size changed ({old.get('size')} -> {new.get('size')})")
     if "material" in op:
         expected = _material_id_for(manifest, op["material"])
         if new.get("material") != expected:
@@ -1084,7 +1194,7 @@ def _verify_site_add(
         problems.append(f"added site body {new.get('body')!r} differs from requested {op['body']!r}")
     if new.get("type") != op["type"]:
         problems.append(f"added site type {new.get('type')!r} differs from requested {op['type']!r}")
-    problems.extend(_verify_site_request(new, op, manifest))
+    problems.extend(_verify_site_request(new, op, manifest, new))
     return problems
 
 
