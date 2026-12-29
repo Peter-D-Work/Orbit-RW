@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from orbit_backend.domain import TaskComponentRef, TaskRevision
 from orbit_backend.mjcf.structure import Diagnostic
+from orbit_backend.tasks.observation_params import check_observation_contracts, foot_dim
 from orbit_backend.tasks.action_clip import ActionClipError, parse_action_clip, resolve_action_clip
 from orbit_backend.tasks.finite import safe_float
 from orbit_backend.tasks.joint_pos import (
@@ -275,6 +276,7 @@ def validate_task_against_model(
                 resolved_refs,
                 catalog=catalog,
                 vector_command_dims=vector_command_dims,
+                sensors=_scene_sensors(task),
                 target=target,
                 diagnostics=diagnostics,
             )
@@ -1932,6 +1934,11 @@ def _resolve_and_check_refs(
     return resolved
 
 
+def _scene_sensors(task: TaskRevision) -> Any:
+    scene = task.scene if isinstance(task.scene, dict) else task.scene.model_dump()
+    return scene.get("sensors")
+
+
 def _compute_dim(
     component: BuiltinComponent,
     params: dict[str, Any],
@@ -1939,9 +1946,12 @@ def _compute_dim(
     *,
     catalog: _ModelCatalog | None = None,
     vector_command_dims: dict[str, int] | None = None,
+    sensors: Any = None,
     target: str = "",
     diagnostics: list[ValidationItem] | None = None,
 ) -> int | None:
+    if component.dim_mode == "sensor":
+        return foot_dim(component.component_type, sensors)
     if component.component_type == "uniform_vector":
         raw_dim = params.get("dimension")
         if (
@@ -2035,6 +2045,15 @@ def _validate_heterogeneous_observations(
         list(task.observation_mappings),
         diagnostics=diagnostics,
     )
+    problem = check_observation_contracts(
+        [item.model_dump(mode="json") for item in contracts], sensors=_scene_sensors(task)
+    )
+    if problem is not None:
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR", code="invalid_observation_corruption", message=problem[1], target=problem[0]
+            )
+        )
     try:
         check_normalization_independence(contracts)
     except Exception as exc:  # ObservationContractError
@@ -2105,6 +2124,7 @@ def _validate_heterogeneous_observations(
                 resolved_refs,
                 catalog=catalog,
                 vector_command_dims=vector_command_dims,
+                sensors=_scene_sensors(task),
                 target=target,
                 diagnostics=diagnostics,
             )

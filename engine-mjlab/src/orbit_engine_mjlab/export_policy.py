@@ -37,6 +37,7 @@ from orbit_engine_mjlab.deployment_adapter import (
 )
 from orbit_engine_mjlab.dr_params import nominal_evaluation_task
 from orbit_engine_mjlab.observation_contracts import student_input_contract
+from orbit_engine_mjlab.observation_params import PRIVILEGED_ROLES, export_contract, export_field
 from orbit_engine_mjlab.ppo_config import strip_ppo_training_hyperparameters
 from orbit_engine_mjlab.smoke_spec import SmokeSpec, SpecRejected, ensure_within_root, load_smoke_spec
 from orbit_engine_mjlab.translate_checks import canonical_home_value
@@ -147,9 +148,30 @@ def _task_contract(task_revision: dict[str, Any]) -> dict[str, Any]:
     }
     for section in sections:
         contract[section] = task_revision.get(section) or []
+    # ORW-80: the exported contract carries no privileged (critic) inputs and no training-only
+    # noise, delay or mounting-error params.
+    contracts = task_revision.get("observation_contracts") or []
+    privileged = {
+        str(item.get("contract_id") or "")
+        for item in contracts
+        if isinstance(item, dict) and item.get("role") in PRIVILEGED_ROLES
+    }
     student = student_input_contract(task_revision)
-    contract["observation_contracts"] = task_revision.get("observation_contracts") or []
-    contract["observation_mappings"] = task_revision.get("observation_mappings") or []
+    student["fields"] = [export_field(item) for item in student.get("fields") or []]
+    contract["observations"] = [export_field(item) for item in contract["observations"]]
+    contract["observation_contracts"] = [
+        {**item, "fields": [export_field(field) for field in item.get("fields") or []]}
+        for item in contracts
+        if isinstance(item, dict) and item.get("role") not in PRIVILEGED_ROLES
+    ]
+    contract["observation_mappings"] = [
+        item
+        for item in task_revision.get("observation_mappings") or []
+        if not (
+            isinstance(item, dict)
+            and {item.get("source_contract_id"), item.get("target_contract_id")} & privileged
+        )
+    ]
     contract["action_contracts"] = task_revision.get("action_contracts") or []
     contract["observation_input"] = student
     contract["observations"] = list(student.get("fields") or contract["observations"])
@@ -212,7 +234,7 @@ def _export_manifest(
     consistency: dict[str, Any],
 ) -> dict[str, Any]:
     """Assemble ``manifest.json``; ``env`` is only read for relative joint_pos terms."""
-    observation_contract = student_input_contract(task_revision)
+    observation_contract = export_contract(student_input_contract(task_revision))
     task_contract = _task_contract(task_revision)
     semantics = None
     if "joint_pos_semantics" in observation_contract:

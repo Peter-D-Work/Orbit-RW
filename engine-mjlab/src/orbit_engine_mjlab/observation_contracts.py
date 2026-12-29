@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from orbit_engine_mjlab.observation_params import check_observation_contracts
 from orbit_engine_mjlab.smoke_spec import SpecRejected
 from orbit_engine_mjlab.translate_checks import (
     joint_pos_semantics,
@@ -30,6 +31,12 @@ _DEFAULT_UNITS: dict[str, str] = {
     "vector_commands": "1",
     "contact": "1",
     "sensor_reading": "sensor",
+    "imu_ang_vel": "rad/s",
+    "imu_projected_gravity": "1",
+    "foot_height": "m",
+    "foot_air_time": "s",
+    "foot_contact": "1",
+    "foot_contact_forces": "1",
 }
 _DEFAULT_FRAMES: dict[str, str] = {
     "base_lin_vel": "body",
@@ -42,6 +49,12 @@ _DEFAULT_FRAMES: dict[str, str] = {
     "vector_commands": "command",
     "contact": "body",
     "sensor_reading": "sensor",
+    "imu_ang_vel": "body",
+    "imu_projected_gravity": "body",
+    "foot_height": "world",
+    "foot_air_time": "body",
+    "foot_contact": "body",
+    "foot_contact_forces": "world",
 }
 
 
@@ -158,6 +171,12 @@ def validate_observation_bundle(task_revision: dict[str, Any]) -> list[dict[str,
     contracts = resolve_observation_contracts(task_revision)
     if not contracts:
         raise SpecRejected("UNKNOWN_COMPONENT", "observations must not be empty", "observations")
+    scene = task_revision.get("scene")
+    problem = check_observation_contracts(
+        contracts, sensors=scene.get("sensors") if isinstance(scene, dict) else None
+    )
+    if problem is not None:
+        raise SpecRejected("UNSUPPORTED_BY_ENGINE", problem[1], problem[0])
     command_types: dict[str, str] = {}
     vector_command_dims: dict[str, int] = {}
     for cmd in task_revision.get("commands") or []:

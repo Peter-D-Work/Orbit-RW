@@ -238,12 +238,18 @@ class SceneRandomization(DomainModel):
     # Evaluation and export run without ORW-83 domain randomization unless this is true
     # (see tasks.dr_params.nominal_evaluation_task). Training always applies it.
     domain_randomization: StrictBool | None = None
+    # ORW-80: evaluation and export (first) and distillation teachers (second) read clean
+    # observations unless these are true (see tasks.observation_params).
+    observation_corruption: StrictBool | None = None
+    teacher_observation_corruption: StrictBool | None = None
 
     @model_serializer(mode="wrap")
     def _omit_unset_flag(self, handler: SerializerFunctionWrapHandler) -> Any:
         data = handler(self)
-        if isinstance(data, dict) and data.get("domain_randomization") is None:
-            data.pop("domain_randomization", None)
+        if isinstance(data, dict):
+            for flag in ("domain_randomization", "observation_corruption", "teacher_observation_corruption"):
+                if data.get(flag) is None:
+                    data.pop(flag, None)
         return data
 
     @field_validator("friction_range", "gravity_z_range", "robot_xy_range")

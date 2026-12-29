@@ -15,6 +15,7 @@ from typing import Any
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
+from orbit_backend.tasks.observation_params import semantic_params, semantic_type, sensor_mismatch
 from orbit_backend.db.repository import Repository
 from orbit_backend.domain import (
     ActionContract,
@@ -784,8 +785,8 @@ def _check_mapped_field_semantics(
             f"field declaration missing for mapped pair teacher {teacher_field!r} -> student {student_field!r}",
             target,
         )
-    student_type = str(student_decl.get("component_type") or "")
-    teacher_type = str(teacher_decl.get("component_type") or "")
+    student_type = semantic_type(str(student_decl.get("component_type") or ""))
+    teacher_type = semantic_type(str(teacher_decl.get("component_type") or ""))
     if student_type != teacher_type:
         return _reject(
             "WARM_START_TEACHER_INCOMPATIBLE",
@@ -795,8 +796,8 @@ def _check_mapped_field_semantics(
             ),
             target,
         )
-    student_params = _canonical_params(student_decl.get("params") or {})
-    teacher_params = _canonical_params(teacher_decl.get("params") or {})
+    student_params = _canonical_params(semantic_params(student_decl.get("params")))
+    teacher_params = _canonical_params(semantic_params(teacher_decl.get("params")))
     if student_params != teacher_params:
         return _reject(
             "WARM_START_TEACHER_INCOMPATIBLE",
@@ -804,6 +805,14 @@ def _check_mapped_field_semantics(
                 f"mapped fields have incompatible params: teacher {teacher_field!r} "
                 f"{teacher_params!r} vs student {student_field!r} {student_params!r}"
             ),
+            target,
+        )
+    problem = sensor_mismatch(teacher_decl, student_decl)
+    if problem is not None:
+        return _reject(
+            "WARM_START_TEACHER_INCOMPATIBLE",
+            f"student field {student_field!r} lacks the sensor error teacher {teacher_field!r} "
+            f"was trained with: {problem}",
             target,
         )
     if student_type == "joint_pos":
@@ -993,11 +1002,11 @@ def _check_warm_start_fold_contracts(
     artifact_fields = _field_declarations(teacher_obs)
     for name, task_field in _field_declarations(task_teacher_payload).items():
         artifact_field = artifact_fields.get(name) or {}
-        if str(artifact_field.get("component_type") or "") != str(
-            task_field.get("component_type") or ""
-        ) or _canonical_params(artifact_field.get("params") or {}) != _canonical_params(
-            task_field.get("params") or {}
-        ):
+        if semantic_type(str(artifact_field.get("component_type") or "")) != semantic_type(
+            str(task_field.get("component_type") or "")
+        ) or _canonical_params(semantic_params(artifact_field.get("params"))) != _canonical_params(
+            semantic_params(task_field.get("params"))
+        ) or sensor_mismatch(artifact_field, task_field) is not None:
             return (
                 _reject(
                     "WARM_START_TEACHER_INCOMPATIBLE",

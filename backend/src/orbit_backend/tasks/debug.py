@@ -18,6 +18,7 @@ import numpy as np
 
 from orbit_backend.domain import TaskComponentRef, TaskRevision
 from orbit_backend.ids import new_id
+from orbit_backend.tasks.observation_params import IMU_COMPONENTS
 from orbit_backend.tasks.binding import TaskRoleBinding, is_binding_empty
 from orbit_backend.tasks.joint_pos import (
     JointPosParamError,
@@ -365,7 +366,8 @@ class TaskDebugSession:
 
     def _observation_values(self, component: TaskComponentRef, actions: list[float]) -> list[float]:
         assert self._data is not None
-        ctype = component.component_type
+        # The debug view shows clean values; the IMU mounting error is a training input.
+        ctype = IMU_COMPONENTS.get(component.component_type, component.component_type)
         raw_scale = component.params.get("scale")
         scale = 1.0 if raw_scale is None else float(raw_scale)
         if ctype == "base_lin_vel":
