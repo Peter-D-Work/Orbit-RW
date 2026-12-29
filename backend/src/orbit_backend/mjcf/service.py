@@ -9,6 +9,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import mujoco
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from orbit_backend.blender.builder import (
@@ -26,7 +27,7 @@ from orbit_backend.domain import (
     RobotModel,
 )
 from orbit_backend.ids import new_id
-from orbit_backend.mjcf.errors import InvalidMjcfPackage
+from orbit_backend.mjcf.errors import InvalidMjcfPackage, StaleGeometryPatch
 from orbit_backend.mjcf.overrides import (
     OverrideError,
     apply_overrides,
@@ -291,6 +292,29 @@ class ModelImportService:
             compile_error=outcome.compile_error,
         )
 
+    def apply_geometry_patch(
+        self,
+        *,
+        model_id: str,
+        revision_id: str,
+        spec_bytes: bytes,
+        package_mesh_files: dict[str, bytes],
+        dry_run: bool = False,
+        created_by: CreatedBy = "gui",
+    ) -> Any:
+        """Apply a Blender replacement_spec + metric STL package (ORW-76)."""
+        from orbit_backend.blender.patch import apply_revision_geometry_patch
+
+        return apply_revision_geometry_patch(
+            self,
+            model_id=model_id,
+            revision_id=revision_id,
+            spec_bytes=spec_bytes,
+            package_mesh_files=package_mesh_files,
+            dry_run=dry_run,
+            created_by=created_by,
+        )
+
     def list_revisions(self, *, model_id: str) -> list[ModelRevision]:
         robot = Repository(self._session, RobotModel).get(model_id)
         if robot is None:
@@ -306,6 +330,7 @@ class ModelImportService:
         package: MjcfPackage,
         overrides: list[ParameterOverride] | None = None,
         created_by: CreatedBy = "gui",
+        require_latest_parent: bool = False,
     ) -> ImportResult:
         """Create a revision that carries its own source MJCF/asset bundle (ORW-74).
 
@@ -316,6 +341,21 @@ class ModelImportService:
         robot, parent, _parent_bundle, _parent_prefix, _parent_root = self._load_revision_context(
             model_id=model_id, revision_id=parent_revision_id
         )
+
+        def _assert_parent_still_latest() -> None:
+            if not require_latest_parent:
+                return
+            latest = max(
+                self.list_revisions(model_id=model_id),
+                key=lambda item: (item.revision_number, item.id),
+            )
+            if latest.id != parent.id:
+                raise StaleGeometryPatch(
+                    f"revision {parent.id!r} is no longer the latest revision "
+                    f"(current latest is {latest.id!r}, revision {latest.revision_number})"
+                )
+
+        _assert_parent_still_latest()
         package = load_directory(package.files, root_mjcf=package.root_mjcf)
         unsupported = _validate_package(package)
         cumulative = merge_overrides(list(parent.overrides), list(overrides or []))
@@ -378,6 +418,7 @@ class ModelImportService:
                 owner_id=revision_id,
             )
             Repository(self._session, Artifact).add(compiled_row)
+            _assert_parent_still_latest()
             next_number = max(
                 (item.revision_number for item in self.list_revisions(model_id=model_id)),
                 default=0,
@@ -395,7 +436,14 @@ class ModelImportService:
                 content_sha256=compiled_stored.sha256,
                 created_by=created_by,
             )
-            Repository(self._session, ModelRevision).add(revision)
+            try:
+                Repository(self._session, ModelRevision).add(revision)
+            except IntegrityError as exc:
+                if require_latest_parent:
+                    raise StaleGeometryPatch(
+                        f"concurrent revision creation made {parent.id!r} stale"
+                    ) from exc
+                raise
         except Exception:
             for path in written_paths:
                 self._store.discard(path)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any, Literal
 
 from fastapi import APIRouter, Body, File, Form, HTTPException, Query, Request, UploadFile
@@ -13,6 +14,12 @@ from orbit_backend.agent.audit import record_audit, resolve_actor
 from orbit_backend.db.engine import session_scope
 from orbit_backend.domain import BackendId, CreatedBy, ParameterOverride, ParameterTargetType
 from orbit_backend.mjcf.service import CompileFailed, ImportResult, ModelImportService, SceneResult
+from orbit_backend.blender.patch import collect_upload_meshes, load_patch_zip
+from orbit_blender.patch import (
+    MAX_PATCH_MESH_BYTES,
+    MAX_PATCH_TOTAL_MESH_BYTES,
+    MAX_SPEC_BYTES,
+)
 from orbit_backend.storage.artifacts import ArtifactStore
 
 router = APIRouter(tags=["models"])
@@ -158,6 +165,48 @@ class ModelSceneOut(BaseModel):
     original_prefix: str
     bodies: list[SceneBodyOut]
     geoms: list[SceneGeomOut]
+
+
+class GeometryPatchCompileOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ok: bool
+    error: str | None = None
+    diagnostics: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class GeometryPatchInvariantsOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    compiled: bool = True
+    kinematics_unchanged: bool
+    mass_inertia_valid: bool
+    profile_collision_rules_valid: bool = True
+    protected_parts_valid: bool = True
+    compiled_geometry_matches_request: bool = True
+    problems: list[Any] = Field(default_factory=list)
+
+
+class GeometryPatchOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model_id: str
+    revision_id: str
+    new_revision_id: str | None = None
+    new_revision_number: int | None = None
+    dry_run: bool
+    validation_status: Literal["pending", "valid", "invalid"]
+    diagnostics: list[dict[str, Any]] = Field(default_factory=list)
+    structure: dict[str, Any] = Field(default_factory=dict)
+    files: list[FileMetaOut] = Field(default_factory=list)
+    content_sha256: str | None = None
+    diff: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
+    changed_files: list[str] = Field(default_factory=list)
+    dangling_references: list[dict[str, Any]] = Field(default_factory=list)
+    compile: GeometryPatchCompileOut
+    invariants: GeometryPatchInvariantsOut
+    mesh_stats: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list)
 
 
 @router.post("/api/v1/projects/{project_id}/models", status_code=201, response_model=ModelRevisionOut)
@@ -529,6 +578,297 @@ def get_model_revision_file(
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=f"file not found: {path}") from exc
         return Response(content=data, media_type="application/octet-stream")
+
+
+GEOMETRY_PATCH_BODY_LIMIT = MAX_PATCH_TOTAL_MESH_BYTES + MAX_SPEC_BYTES + 1024 * 1024
+GEOMETRY_PATCH_JSON_LIMIT = MAX_SPEC_BYTES * 2 + 1024
+
+
+class _BodyTooLarge(Exception):
+    pass
+
+
+async def _read_stream_capped(stream: Any, limit: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in stream:
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > limit:
+            raise _BodyTooLarge()
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _read_form_capped(request: Request, limit: int) -> Any:
+    cached = getattr(request, "_body", None)
+    if cached is not None and len(cached) > limit:
+        raise _BodyTooLarge()
+    original_receive = request._receive  # noqa: SLF001
+    total = 0
+
+    async def capped_receive() -> dict[str, Any]:
+        nonlocal total
+        message = await original_receive()
+        if message.get("type") == "http.request":
+            chunk = message.get("body") or b""
+            total += len(chunk)
+            if total > limit:
+                raise _BodyTooLarge()
+        return message
+
+    request._receive = capped_receive  # noqa: SLF001
+    try:
+        return await request.form()
+    finally:
+        request._receive = original_receive  # noqa: SLF001
+
+
+def _content_length(request: Request, *, limit: int, label: str) -> int | None:
+    header = request.headers.get("content-length")
+    if header is None:
+        return None
+    try:
+        length = int(header)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="invalid Content-Length header") from exc
+    if length < 0:
+        raise HTTPException(status_code=400, detail="invalid Content-Length header")
+    if length > limit:
+        raise HTTPException(status_code=413, detail=f"{label} exceeds {limit} bytes")
+    return length
+
+
+def _json_no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def _json_reject_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON number {token}")
+
+
+def _parse_bool_flag(value: Any, *, name: str) -> bool:
+    if value is None or value == "":
+        return False
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    raise HTTPException(status_code=422, detail=f"{name} must be a boolean")
+
+
+async def _read_upload_bytes(upload: Any, *, limit: int, label: str) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(min(65536, limit + 1 - total))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(status_code=413, detail=f"{label} exceeds {limit} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+@router.post(
+    "/api/v1/models/{model_id}/revisions/{revision_id}/geometry-patch",
+    response_model=GeometryPatchOut,
+)
+async def apply_geometry_patch_route(
+    model_id: str,
+    revision_id: str,
+    request: Request,
+) -> GeometryPatchOut:
+    """Apply a Blender replacement_spec + metric STL package as a new revision."""
+    from starlette.datastructures import UploadFile as StarletteUploadFile
+
+    spec_bytes: bytes
+    package_mesh_files: dict[str, bytes]
+    dry_run = _parse_bool_flag(request.query_params.get("dry_run"), name="dry_run")
+    if dry_run:
+        request.state.audit_recorded = True
+    created_by_raw: Any = "gui"
+    content_type = (request.headers.get("content-type") or "").lower()
+    if content_type.startswith("application/json"):
+        _content_length(request, limit=GEOMETRY_PATCH_JSON_LIMIT, label="JSON request body")
+        try:
+            body_bytes = await _read_stream_capped(request.stream(), GEOMETRY_PATCH_JSON_LIMIT)
+        except _BodyTooLarge as exc:
+            raise HTTPException(
+                status_code=413,
+                detail=f"JSON request body exceeds {GEOMETRY_PATCH_JSON_LIMIT} bytes",
+            ) from exc
+        try:
+            payload = json.loads(
+                body_bytes.decode("utf-8"),
+                object_pairs_hook=_json_no_duplicate_keys,
+                parse_constant=_json_reject_constant,
+            )
+        except Exception as exc:  # noqa: BLE001 - malformed client JSON
+            raise HTTPException(status_code=400, detail="request body is not valid JSON") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="JSON body must be an object")
+        if "spec" in payload and isinstance(payload.get("spec"), dict):
+            dry_run = dry_run or _parse_bool_flag(payload.get("dry_run"), name="dry_run")
+            created_by_raw = payload.get("created_by", "gui")
+            spec_obj = payload["spec"]
+        else:
+            spec_obj = payload
+        if dry_run:
+            request.state.audit_recorded = True
+        try:
+            spec_text = json.dumps(spec_obj, allow_nan=False, separators=(",", ":"))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="spec is not valid JSON") from exc
+        spec_bytes = spec_text.encode("utf-8")
+        package_mesh_files = {}
+    else:
+        _content_length(request, limit=GEOMETRY_PATCH_BODY_LIMIT, label="request body")
+        try:
+            form = await _read_form_capped(request, GEOMETRY_PATCH_BODY_LIMIT)
+        except _BodyTooLarge as exc:
+            raise HTTPException(
+                status_code=413,
+                detail=f"request body exceeds {GEOMETRY_PATCH_BODY_LIMIT} bytes",
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - malformed multipart body
+            raise HTTPException(status_code=400, detail="request must be multipart/form-data or JSON") from exc
+        dry_run = dry_run or _parse_bool_flag(form.get("dry_run"), name="dry_run")
+        if dry_run:
+            request.state.audit_recorded = True
+        created_by_raw = form.get("created_by", "gui")
+        spec_value = form.get("spec")
+        file_value = form.get("file")
+        mesh_values = list(form.getlist("meshes")) if hasattr(form, "getlist") else []
+        if spec_value is not None and file_value is not None:
+            raise HTTPException(status_code=400, detail="provide either 'spec' or 'file', not both")
+        if file_value is not None:
+            if not isinstance(file_value, StarletteUploadFile):
+                raise HTTPException(status_code=400, detail="'file' must be an uploaded file")
+            if mesh_values:
+                raise HTTPException(status_code=400, detail="use either a patch ZIP 'file' or 'spec'+'meshes'")
+            archive_bytes = await _read_upload_bytes(
+                file_value,
+                limit=GEOMETRY_PATCH_BODY_LIMIT,
+                label="patch archive",
+            )
+            filename = (file_value.filename or "").replace("\\", "/").lower()
+            if filename.endswith(".json"):
+                spec_bytes = archive_bytes
+                package_mesh_files = {}
+            else:
+                spec_bytes, package_mesh_files = load_patch_zip(archive_bytes)
+        elif spec_value is not None:
+            if not isinstance(spec_value, StarletteUploadFile):
+                raise HTTPException(status_code=400, detail="'spec' must be an uploaded replacement_spec.json")
+            spec_bytes = await _read_upload_bytes(spec_value, limit=MAX_SPEC_BYTES, label=spec_value.filename or "spec")
+            uploads: list[tuple[str, bytes]] = []
+            for mesh_value in mesh_values:
+                if not isinstance(mesh_value, StarletteUploadFile):
+                    raise HTTPException(status_code=400, detail="'meshes' entries must be uploaded files")
+                mesh_bytes = await _read_upload_bytes(
+                    mesh_value, limit=MAX_PATCH_MESH_BYTES, label=mesh_value.filename or "mesh"
+                )
+                uploads.append((mesh_value.filename or "", mesh_bytes))
+            package_mesh_files = collect_upload_meshes(uploads)
+        else:
+            raise HTTPException(status_code=400, detail="multipart field 'spec' or 'file' is required")
+
+    if dry_run:
+        # Dry-run must have zero side effects (including no fallback AuditLog row).
+        request.state.audit_recorded = True
+    if created_by_raw not in ("gui", "cli", "mcp"):
+        raise HTTPException(status_code=422, detail="created_by must be one of gui, cli, mcp")
+    actor = resolve_actor(request, fallback=created_by_raw)
+    store: ArtifactStore = request.app.state.artifact_store
+    bus = getattr(request.app.state, "event_bus", None)
+    with session_scope(request.app.state.session_factory) as session:
+        service = ModelImportService(session, store)
+        try:
+            result = service.apply_geometry_patch(
+                model_id=model_id,
+                revision_id=revision_id,
+                spec_bytes=spec_bytes,
+                package_mesh_files=package_mesh_files,
+                dry_run=dry_run,
+                created_by=actor,
+            )
+        except LookupError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail=f"model revision not found: {model_id}/{revision_id}",
+            ) from exc
+        if not dry_run:
+            assert result.new_revision is not None
+            record_audit(
+                session,
+                actor=actor,
+                tool="apply_geometry_patch",
+                request_payload={
+                    "model_id": model_id,
+                    "revision_id": revision_id,
+                    "changed_files": result.changed_files,
+                    "diff": result.diff,
+                },
+                diff_summary={
+                    "model_id": model_id,
+                    "parent_revision_id": revision_id,
+                    "revision_id": result.new_revision.id,
+                    "diff": result.diff,
+                },
+                status="ok",
+                event_bus=bus,
+                request=request,
+            )
+            if bus is not None:
+                bus.publish(
+                    "model.updated",
+                    {
+                        "project_id": result.model.project_id,
+                        "model_id": model_id,
+                        "revision_id": result.new_revision.id,
+                        "parent_revision_id": revision_id,
+                        "actor": actor,
+                        "action": "apply_geometry_patch",
+                        "diff": result.diff,
+                    },
+                )
+        return GeometryPatchOut(
+            model_id=result.model.id,
+            revision_id=result.parent_revision.id,
+            new_revision_id=result.new_revision.id if result.new_revision is not None else None,
+            new_revision_number=(
+                result.new_revision.revision_number if result.new_revision is not None else None
+            ),
+            dry_run=result.dry_run,
+            validation_status=result.validation_status,  # type: ignore[arg-type]
+            diagnostics=result.diagnostics,
+            structure=result.structure,
+            files=[
+                FileMetaOut(
+                    relative_path=item.relative_path, sha256=item.sha256, size_bytes=item.size_bytes
+                )
+                for item in result.files
+            ],
+            content_sha256=result.content_sha256,
+            diff=result.diff,
+            changed_files=result.changed_files,
+            dangling_references=result.dangling_references,
+            compile=GeometryPatchCompileOut.model_validate(result.compile_info),
+            invariants=GeometryPatchInvariantsOut.model_validate(result.invariants),
+            mesh_stats=result.mesh_stats,
+            warnings=list(result.warnings),
+        )
 
 
 def _to_response(result: ImportResult, *, dry_run: bool = False) -> ModelRevisionOut:
