@@ -927,7 +927,28 @@ def _check_compiled_geometry_matches(
         add("unnamed geom count changed without being named in the patch", "geoms")
     else:
         for index, (old, new) in enumerate(zip(parent_unnamed_geoms, patched_unnamed_geoms)):
-            if not _values_equal(old, new):
+            if old.get("mesh") in affected_mesh_ids:
+                old_cmp = {
+                    key: value
+                    for key, value in old.items()
+                    if key not in ("scale", "size")
+                }
+                new_cmp = {
+                    key: value
+                    for key, value in new.items()
+                    if key not in ("scale", "size")
+                }
+                if not _values_equal(old_cmp, new_cmp):
+                    add(
+                        f"unnamed geom #{index} changed outside the replaced mesh scale/AABB reset",
+                        f"geoms.unnamed.{index}",
+                    )
+                if not _values_equal(new.get("scale"), [1.0, 1.0, 1.0]):
+                    add(
+                        f"unnamed geom #{index} scale was not reset after mesh replacement",
+                        f"geoms.unnamed.{index}",
+                    )
+            elif not _values_equal(old, new):
                 add(
                     f"unnamed geom #{index} changed without being named in the patch",
                     f"geoms.unnamed.{index}",
@@ -943,7 +964,15 @@ def _check_compiled_geometry_matches(
             add(f"geom {geom_id!r} disappeared without being named in the patch", target)
             continue
         if geom_id in update_geoms:
-            for problem in _verify_geom_request(new, update_geoms[geom_id], old, patched_manifest):
+            op = update_geoms[geom_id]
+            allow_size_change = (
+                "class" in op
+                or geom_id in affected_geoms
+                or old.get("mesh") in affected_mesh_ids
+            )
+            for problem in _verify_geom_request(
+                new, op, old, patched_manifest, allow_size_change=allow_size_change
+            ):
                 add(problem, target)
         elif geom_id in affected_geoms:
             old_cmp = {key: value for key, value in old.items() if key not in ("scale", "size")}
@@ -1082,6 +1111,8 @@ def _verify_geom_request(
     op: dict[str, Any],
     old: dict[str, Any],
     manifest: dict[str, Any],
+    *,
+    allow_size_change: bool = False,
 ) -> list[str]:
     problems: list[str] = []
     elem_type = str(new.get("type") or old.get("type") or "")
@@ -1100,11 +1131,12 @@ def _verify_geom_request(
             problems.append("size cannot be updated on a mesh geom")
         elif not _size_equal(elem_type, new.get("size"), op["size"]):
             problems.append(f"compiled size {new.get('size')} differs from requested {op['size']}")
-    elif elem_type == "mesh" or old.get("type") == "mesh":
-        if not _values_equal(old.get("size"), new.get("size")):
+    elif not allow_size_change:
+        if elem_type == "mesh" or old.get("type") == "mesh":
+            if not _values_equal(old.get("size"), new.get("size")):
+                problems.append(f"unrequested size changed ({old.get('size')} -> {new.get('size')})")
+        elif not _size_equal(elem_type, new.get("size"), old.get("size")):
             problems.append(f"unrequested size changed ({old.get('size')} -> {new.get('size')})")
-    elif not _size_equal(elem_type, new.get("size"), old.get("size")):
-        problems.append(f"unrequested size changed ({old.get('size')} -> {new.get('size')})")
     if "mesh" in op and new.get("mesh") != op["mesh"]:
         problems.append(f"compiled mesh {new.get('mesh')!r} differs from requested {op['mesh']!r}")
     if "material" in op:

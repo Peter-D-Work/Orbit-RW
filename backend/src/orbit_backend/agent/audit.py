@@ -127,7 +127,8 @@ def install_audit_middleware(app: FastAPI) -> None:
         if not _is_audited_write(request.method, request.url.path):
             return await call_next(request)
 
-        is_geometry_patch = request.method.upper() == "POST" and request.url.path.endswith(
+        normalized_path = request.url.path.rstrip("/").lower()
+        is_geometry_patch = request.method.upper() == "POST" and normalized_path.endswith(
             "/geometry-patch"
         )
         if is_geometry_patch:

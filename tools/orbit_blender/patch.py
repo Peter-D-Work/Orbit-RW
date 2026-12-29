@@ -67,7 +67,7 @@ _TOP_LEVEL_KEYS = {
     "geoms",
     "sites",
 }
-_MESH_REPLACE_KEYS = {"action", "source_path", "geoms"}
+_MESH_REPLACE_KEYS = {"action", "source_path", "geoms", "all_users"}
 _MESH_REPLACE_REQUIRED = {"action", "source_path"}
 _MESH_ADD_KEYS = {"action", "name", "source_path"}
 _GEOM_UPDATE_OPTIONAL = {
@@ -317,13 +317,30 @@ def validate_patch_against_manifest(
                     problems.append(
                         f"{where} targets protected mesh {record.get('id')!r} ({source_path!r})"
                     )
-            affected_ids = {
-                str(geom["id"])
+            affected_records = [
+                geom
                 for geom in geom_records.values()
                 if geom.get("mesh") in {str(item["id"]) for item in matches}
-            }
+            ]
+            affected_ids = {str(geom["id"]) for geom in affected_records}
+            affected_unnamed = sorted(
+                str(geom["id"])
+                for geom in affected_records
+                if not geom.get("patchable")
+                or str(geom["id"]).startswith("__orbit_unnamed_")
+            )
             listed = op.get("geoms")
-            if listed is not None:
+            all_users = bool(op.get("all_users"))
+            if all_users:
+                if listed is not None:
+                    problems.append(f"{where} cannot combine all_users=true with geoms")
+            elif affected_unnamed:
+                problems.append(
+                    f"{where} replaces mesh file {source_path!r} used by unnamed geom(s) "
+                    f"({', '.join(affected_unnamed)}); set {where}.all_users=true to "
+                    "intentionally change every geom using this file"
+                )
+            elif listed is not None:
                 listed_set = set(listed)
                 missing = sorted(affected_ids - listed_set)
                 extra = sorted(listed_set - affected_ids)
@@ -346,8 +363,8 @@ def validate_patch_against_manifest(
             elif len(affected_ids) > 1 and not affected_ids <= named_geom_updates:
                 problems.append(
                     f"{where} replaces shared mesh file {source_path!r} used by multiple geoms "
-                    f"({', '.join(sorted(affected_ids))}); list all affected geoms in {where}.geoms "
-                    "or name them in geom updates"
+                    f"({', '.join(sorted(affected_ids))}); list all affected geoms in {where}.geoms, "
+                    "name them in geom updates, or set all_users=true"
                 )
         elif op["action"] == "add":
             name = op["name"]
@@ -899,7 +916,9 @@ def apply_geometry_patch(
             }
         )
 
-    _remove_empty_includes(docs, root_mjcf=root_mjcf, output_files=output_files)
+    removed_includes = _remove_empty_includes(
+        docs, root_mjcf=root_mjcf, output_files=output_files
+    )
     if profile is not None:
         try:
             validate_profile(profile, available_files=set(output_files.keys()))
@@ -917,6 +936,9 @@ def apply_geometry_patch(
     for source_path in mesh_bytes:
         if source_path not in changed_files:
             changed_files.append(source_path)
+    for removed_path in removed_includes:
+        if removed_path not in changed_files:
+            changed_files.append(removed_path)
     changed_files.sort()
     return AppliedGeometryPatch(
         files=output_files,
@@ -944,18 +966,12 @@ def _apply_element_update(
             "flatten the frame into the parent body first"
         )
     has_explicit_fromto = "fromto" in element.attrib
-    inherited_fromto = _default_has_fromto(default_attrs, kind, str(record.get("mjcf_class") or "main"))
+    current_class = str(record.get("mjcf_class") or _element_class_name(doc, element))
+    inherited_fromto = _default_has_fromto(default_attrs, kind, current_class)
     effective_fromto = has_explicit_fromto or inherited_fromto
     pose_updated = (
         "pos" in op or "quat" in op or ("size" in op and effective_fromto)
     )
-    if pose_updated and _default_has_fromto(default_attrs, kind, "main"):
-        _hoist_and_clear_main_fromto(docs, kind, default_attrs)
-        has_explicit_fromto = "fromto" in element.attrib
-        inherited_fromto = _default_has_fromto(
-            default_attrs, kind, str(record.get("mjcf_class") or _element_class_name(doc, element))
-        )
-        effective_fromto = has_explicit_fromto or inherited_fromto
     synth_class: str | None = None
     if pose_updated:
         target_inherited_fromto = inherited_fromto
@@ -964,23 +980,39 @@ def _apply_element_update(
                 if _default_has_fromto(default_attrs, kind, "main"):
                     raise PatchValidationError(
                         f"cannot remove class from <{kind} name={record.get('id')!r}>: "
-                        "global default class declares fromto"
+                        "the main default class declares fromto; make fromto explicit on "
+                        f"the <{kind}> element before rewriting pose/size"
                     )
                 target_inherited_fromto = False
             else:
                 requested_class = str(op["class"])
                 if _default_has_fromto(default_attrs, kind, requested_class):
+                    if requested_class == "main" or not _named_class_has_explicit_fromto(
+                        docs, kind, requested_class
+                    ):
+                        raise PatchValidationError(
+                            f"<{kind} name={record.get('id')!r}> would inherit fromto from the "
+                            "main default class; make fromto explicit on the element before "
+                            "rewriting pose/size"
+                        )
                     raise PatchValidationError(
                         f"cannot combine class {requested_class!r} (which inherits fromto) "
                         f"with a pose/size rewrite on <{kind} name={record.get('id')!r}>"
                     )
                 target_inherited_fromto = False
         if target_inherited_fromto:
+            if current_class == "main" or not _named_class_has_explicit_fromto(
+                docs, kind, current_class
+            ):
+                raise PatchValidationError(
+                    f"<{kind} name={record.get('id')!r}> inherits fromto from the main default "
+                    f"class; make fromto explicit on the <{kind}> element before rewriting pose/size"
+                )
             new_class = _synthesize_class_without_fromto(
                 docs,
                 kind=kind,
                 element_id=str(record.get("id") or "element"),
-                class_name=str(record.get("mjcf_class") or "main"),
+                class_name=current_class,
                 default_attrs=default_attrs,
             )
             synth_class = new_class
@@ -1130,20 +1162,6 @@ def _collect_default_attrs(docs: Mapping[str, _XmlDoc]) -> dict[str, dict[str, d
     return result
 
 
-def _main_default_attr_elements(
-    docs: Mapping[str, _XmlDoc], kind: str
-) -> list[tuple[_XmlDoc, ET.Element]]:
-    result: list[tuple[_XmlDoc, ET.Element]] = []
-    for doc in docs.values():
-        for elem in doc.root.iter("default"):
-            if not _is_top_level_default(doc, elem) or elem.get("class"):
-                continue
-            for child in elem:
-                if isinstance(child.tag, str) and child.tag == kind and "fromto" in child.attrib:
-                    result.append((doc, child))
-    return result
-
-
 def _element_class_name(doc: _XmlDoc, element: ET.Element) -> str:
     explicit = (element.get("class") or "").strip()
     if explicit:
@@ -1157,45 +1175,58 @@ def _element_class_name(doc: _XmlDoc, element: ET.Element) -> str:
     return "main"
 
 
-def _hoist_and_clear_main_fromto(
-    docs: Mapping[str, _XmlDoc],
-    kind: str,
-    default_attrs: dict[str, dict[str, dict[str, str]]],
-) -> None:
-    """Remove fromto from anonymous main defaults while preserving other geoms.
-
-    MuJoCo applies top-level main default ``fromto`` to every geom/site using
-    that default (directly or through named classes) and it cannot be unset on
-    a single element. We pin the inherited ``fromto`` explicitly on every
-    existing element that relies on it, then remove ``fromto`` from the main
-    default blocks, and rebuild the default registry.
-    """
-    main_attrs = default_attrs.get(kind, {}).get("main", {})
-    main_fromto = str(main_attrs.get("fromto", "")).strip()
-    if not main_fromto:
-        return
-    for doc in docs.values():
-        for elem in doc.root.iter(kind):
-            if "fromto" in elem.attrib:
-                continue
-            cls = _element_class_name(doc, elem)
-            cls_attrs = default_attrs.get(kind, {}).get(cls, {})
-            if "fromto" in cls_attrs and str(cls_attrs.get("fromto", "")).strip():
-                elem.set("fromto", str(cls_attrs["fromto"]))
-                doc.dirty = True
-    for doc, attr_elem in _main_default_attr_elements(docs, kind):
-        attr_elem.attrib.pop("fromto", None)
-        doc.dirty = True
-    fresh = _collect_default_attrs(docs)
-    default_attrs.clear()
-    default_attrs.update(fresh)
-
-
 def _default_has_fromto(
     default_attrs: dict[str, dict[str, dict[str, str]]], kind: str, class_name: str
 ) -> bool:
     attrs = default_attrs.get(kind, {}).get(class_name, {})
     return "fromto" in attrs and str(attrs.get("fromto", "")).strip() != ""
+
+
+def _named_class_has_explicit_fromto(
+    docs: Mapping[str, _XmlDoc], kind: str, class_name: str
+) -> bool:
+    """True when a named default class chain explicitly declares ``fromto``."""
+    if class_name == "main":
+        return False
+    graph: dict[str, tuple[str | None, bool]] = {}
+
+    def walk_named(elem: ET.Element, parent_name: str | None) -> None:
+        cls = elem.get("class")
+        if cls is None:
+            return
+        direct = any(
+            isinstance(child.tag, str)
+            and child.tag == kind
+            and bool((child.get("fromto") or "").strip())
+            for child in elem
+        )
+        graph[str(cls)] = (parent_name, direct)
+        for child in elem:
+            if isinstance(child.tag, str) and child.tag == "default":
+                walk_named(child, str(cls))
+
+    for doc in docs.values():
+        for block in doc.root.iter("default"):
+            if not _is_top_level_default(doc, block):
+                continue
+            if block.get("class"):
+                walk_named(block, None)
+            else:
+                for child in block:
+                    if isinstance(child.tag, str) and child.tag == "default":
+                        walk_named(child, None)
+    current: str | None = class_name
+    seen: set[str] = set()
+    while current and current != "main" and current not in seen:
+        seen.add(current)
+        entry = graph.get(current)
+        if entry is None:
+            return False
+        parent, direct = entry
+        if direct:
+            return True
+        current = parent
+    return False
 
 
 def _synthesize_class_without_fromto(
@@ -1208,8 +1239,8 @@ def _synthesize_class_without_fromto(
 ) -> str:
     if class_name == "main":
         raise PatchValidationError(
-            f"<{kind} name={element_id!r}> inherits fromto from the global default class; "
-            "cannot rewrite its pose/size"
+            f"<{kind} name={element_id!r}> inherits fromto from the main default class; "
+            f"make fromto explicit on the <{kind}> element before rewriting pose/size"
         )
     attrs = default_attrs.get(kind, {}).get(class_name)
     if attrs is None:
@@ -1218,7 +1249,18 @@ def _synthesize_class_without_fromto(
         )
     if not _default_has_fromto(default_attrs, kind, class_name):
         return class_name
-    root_default_doc, root_default = _find_or_create_root_default(docs)
+    if not _named_class_has_explicit_fromto(docs, kind, class_name):
+        raise PatchValidationError(
+            f"<{kind} name={element_id!r}> inherits fromto from the main default class; "
+            f"make fromto explicit on the <{kind}> element before rewriting pose/size"
+        )
+    root_doc = None
+    for doc in docs.values():
+        if isinstance(doc.root.tag, str) and doc.root.tag == "mujoco":
+            root_doc = doc
+            break
+    if root_doc is None:
+        root_doc = next(iter(docs.values()))
     existing_classes = set(default_attrs.get(kind, {}).keys())
     for doc in docs.values():
         for elem in doc.root.iter("default"):
@@ -1236,43 +1278,27 @@ def _synthesize_class_without_fromto(
         for key, value in attrs.items()
         if key != "fromto" and key != "class"
     }
+    # Add a brand-new top-level <default> block; never mutate existing default
+    # blocks or their classes.
+    block = ET.Element("default")
     new_default = ET.Element("default", {"class": candidate})
     geom_elem = ET.Element(kind, class_attrs)
     _insert_child(new_default, geom_elem, before_tags=())
-    _insert_child(root_default, new_default, before_tags=())
-    root_default_doc.dirty = True
-    default_attrs.setdefault(kind, {})[candidate] = dict(class_attrs)
-    return candidate
-
-
-def _find_or_create_root_default(
-    docs: Mapping[str, _XmlDoc],
-) -> tuple[_XmlDoc, ET.Element]:
-    for doc in docs.values():
-        for elem in doc.root.iter("default"):
-            if not elem.get("class") and elem in doc.parent_map:
-                parent = doc.parent_map[elem]
-                # Top-level <default> holds named class children.
-                if isinstance(parent.tag, str) and parent.tag in ("mujoco", "mujocoinclude"):
-                    return doc, elem
-    # Fall back to the main model root and create a <default> block.
-    root_doc = next(iter(docs.values()))
-    for doc in docs.values():
-        if isinstance(doc.root.tag, str) and doc.root.tag == "mujoco":
-            root_doc = doc
-            break
-    default_elem = ET.Element("default")
+    _insert_child(block, new_default, before_tags=())
     asset = root_doc.root.find("asset")
     worldbody = root_doc.root.find("worldbody")
     anchor = asset if asset is not None else worldbody
     if anchor is not None:
         children = list(root_doc.root)
-        root_doc.root.insert(children.index(anchor), default_elem)
+        root_doc.root.insert(children.index(anchor), block)
     else:
-        root_doc.root.insert(0, default_elem)
-    root_doc.parent_map[default_elem] = root_doc.root
+        root_doc.root.append(block)
+    root_doc.parent_map[block] = root_doc.root
+    root_doc.parent_map[new_default] = block
+    root_doc.parent_map[geom_elem] = new_default
     root_doc.dirty = True
-    return root_doc, default_elem
+    default_attrs.setdefault(kind, {})[candidate] = dict(class_attrs)
+    return candidate
 
 
 def _maybe_synthetic_class_for_add(
@@ -1286,18 +1312,15 @@ def _maybe_synthetic_class_for_add(
 ) -> str | None:
     if not any(field in op for field in ("pos", "quat", "size")):
         return None
-    if _default_has_fromto(default_attrs, kind, "main"):
-        _hoist_and_clear_main_fromto(docs, kind, default_attrs)
     class_name = str(op.get("class") or "main")
     if not _default_has_fromto(default_attrs, kind, class_name):
         return None
-    if class_name == "main":
+    if class_name == "main" or not _named_class_has_explicit_fromto(docs, kind, class_name):
         raise PatchValidationError(
-            f"cannot add <{kind} name={op.get('name')!r}> with pose/size overriding "
-            "a global default class that declares fromto"
+            f"cannot add <{kind} name={op.get('name')!r}> with pose/size while the main "
+            "default class declares fromto; make fromto explicit on the element or use "
+            "a named default class that declares it"
         )
-    # Make sure the root default element belongs to reachable docs; ensure list order
-    # picks the main root doc deterministically.
     return _synthesize_class_without_fromto(
         docs,
         kind=kind,
@@ -1452,7 +1475,7 @@ def _remove_empty_includes(
     *,
     root_mjcf: str,
     output_files: dict[str, bytes],
-) -> None:
+) -> list[str]:
     """Remove includes whose fragment no longer has any XML element content.
 
     MuJoCo rejects an empty include file. If deletions leave an included
@@ -1461,6 +1484,7 @@ def _remove_empty_includes(
     nested includes that become empty in turn.
     """
     changed = True
+    removed: list[str] = []
     while changed:
         changed = False
         for path in list(docs):
@@ -1488,6 +1512,8 @@ def _remove_empty_includes(
                 owner.include_edges = remaining
             docs.pop(path, None)
             output_files.pop(path, None)
+            removed.append(path)
+    return removed
 
 
 def _find_named_element(
@@ -1666,6 +1692,7 @@ def _validate_spec_meshes(raw: Any, problems: list[str]) -> list[dict[str, Any]]
             continue
         action = item.get("action")
         replace_geoms: list[str] | None = None
+        replace_all_users: bool | None = None
         if action == "replace":
             _check_keys(item, where, _MESH_REPLACE_KEYS, required=_MESH_REPLACE_REQUIRED, problems=problems)
             name = None
@@ -1679,6 +1706,14 @@ def _validate_spec_meshes(raw: Any, problems: list[str]) -> list[dict[str, Any]]
                     problems.append(f"{where}.geoms must not contain duplicates")
                 else:
                     replace_geoms = list(raw_geoms)
+            if "all_users" in item:
+                raw_all = item["all_users"]
+                if not isinstance(raw_all, bool):
+                    problems.append(f"{where}.all_users must be a boolean")
+                else:
+                    replace_all_users = raw_all
+            if replace_all_users is True and replace_geoms is not None:
+                problems.append(f"{where} cannot combine all_users=true with geoms")
         elif action == "add":
             _check_keys(item, where, _MESH_ADD_KEYS, required=_MESH_ADD_KEYS, problems=problems)
             name = item.get("name")
@@ -1710,8 +1745,11 @@ def _validate_spec_meshes(raw: Any, problems: list[str]) -> list[dict[str, Any]]
         entry: dict[str, Any] = {"action": action, "source_path": normalized_path or ""}
         if action == "add":
             entry["name"] = str(name) if isinstance(name, str) else ""
-        elif action == "replace" and replace_geoms is not None:
-            entry["geoms"] = replace_geoms
+        elif action == "replace":
+            if replace_geoms is not None:
+                entry["geoms"] = replace_geoms
+            if replace_all_users is not None:
+                entry["all_users"] = replace_all_users
         result.append(entry)
     return result
 

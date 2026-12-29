@@ -64,11 +64,12 @@ meshes/<source_path>           one metric-local STL per mesh operation
 | Whole JSON request body | 2 MiB + 1 KiB |
 
 Transport limits are enforced **while reading**: both the write-audit middleware
-(for `/geometry-patch`) and the route check `Content-Length` up front and then
-accumulate the streamed body chunk-by-chunk with a running cap, stopping as
-soon as the cap is crossed (no full-body buffering first; multipart form
-parsing is wrapped with the same capped receive, upload reads are chunked and
-capped, and JSON bodies use a capped stream read).
+and the route check `Content-Length` up front and then accumulate the streamed
+body chunk-by-chunk with a running cap, stopping as soon as the cap is crossed
+(no full-body buffering first; multipart form parsing is wrapped with the same
+capped receive, upload reads are chunked and capped, and JSON bodies use a
+capped stream read). The middleware recognizes the route independently of path
+spelling (trailing slashes such as `.../geometry-patch/` are capped too).
 
 JSON hardening: UTF-8 only; duplicate object keys rejected; `NaN`, `Infinity`
 and `-Infinity` rejected; integers/numbers beyond `2^53` rejected; deeply
@@ -129,7 +130,7 @@ with the reserved synthetic prefix `__orbit_unnamed_`.
 
 | Action | Keys | Meaning |
 | --- | --- | --- |
-| `replace` | `action`, `source_path`, optional `geoms` | Replace an existing bundle mesh file (`source_path` must match at least one manifest `meshes[].source_path`) |
+| `replace` | `action`, `source_path`, optional `geoms` or `all_users` | Replace an existing bundle mesh file (`source_path` must match at least one manifest `meshes[].source_path`) |
 | `add` | `action`, `name`, `source_path` | Add a new named `<mesh>` and a new bundle file at `source_path` |
 
 * `source_path` is a canonical relative `.stl` path.
@@ -138,12 +139,20 @@ with the reserved synthetic prefix `__orbit_unnamed_`.
   `source_path` (including elements in `<include>` fragments) get
   `scale="1 1 1"` and have `refpos`/`refquat` removed.
 * **Shared mesh/file protection:** a replaced mesh file may be referenced by
-  multiple geoms. If more than one manifest geom uses it, `geoms` is required
-  and must list **every** affected manifest geom id (exact set; each must be
-  named/patchable). Missing or extra names are rejected. Without `geoms`, a
-  replacement is only allowed when the file is used by at most one geom (or
-  every affected geom is explicitly named by a geom update operation in the
-  same spec).
+  multiple geoms. If more than one named manifest geom uses it, `geoms` must
+  list **every** affected manifest geom id (exact set, each named/patchable),
+  or every affected geom may be explicitly named by a geom update operation in
+  the same spec; otherwise the replacement is only allowed when the file is
+  used by at most one geom. Missing or extra names are rejected.
+* **Unnamed users / explicit opt-in (`all_users`):** when any geom using the
+  file is unnamed (`patchable: false`, e.g. unnamed visual geoms sharing a mesh
+  with named collision geoms), naming is impossible; the mesh replace **must**
+  set `"all_users": true`, meaning every geom using that file is intentionally
+  changed. `all_users` is a boolean and cannot be combined with `geoms`. The
+  compiled guard then allows exactly the mesh `scale` reset to `1 1 1` and the
+  mesh AABB `size` change for every named and unnamed geom using the file;
+  every other field must remain identical. The Blender add-on should emit
+  `all_users: true` when replacing a mesh file shared with unnamed geoms.
 * `add` requires a mesh name that does not collide with any existing manifest
   mesh id/name or protected pattern, a `source_path` that does not already
   exist in the bundle and lies under the root `<compiler meshdir>` or
@@ -221,19 +230,19 @@ effective `fromto`), the patch writes **both** `pos` and `quat`:
   flatten the frame into the parent body first. Frame wrapping is propagated
   through include edges when reachable XML is loaded. Non-pose updates
   (rgba/material/class/group) remain allowed;
-* **inherited `fromto`:** if the element's default class chain (including via a
-  body `childclass`) supplies `fromto`, the element alone cannot clear it. The
-  patcher synthesizes a unique `__orbit_patch_<kind>_<id>` default class that
-  copies the resolved default attributes minus `fromto`, switches the element
-  to that class, then writes the requested pose/size. Multiple top-level
-  `<default>` blocks are merged like MuJoCo, and named classes inherit the
-  merged main defaults. If effective `fromto` comes from the anonymous main
-  default (directly or through named classes), the patcher pins the inherited
-  `fromto` explicitly on all other elements that rely on it, removes `fromto`
-  from all main default blocks, rebuilds the default registry, and then
-  proceeds with the requested rewrite; this preserves every untouched geom.
-  Combining an explicit `class` whose defaults explicitly contain `fromto`
-  with a pose/size rewrite is refused;
+* **inherited `fromto`:** multiple top-level `<default>` blocks are merged
+  like MuJoCo, and named classes inherit the merged main defaults. Existing
+  default blocks are never edited. If effective `fromto` comes from the
+  anonymous main default (directly or through named classes), any pose/size
+  rewrite is **refused** (`400 INVALID_GEOMETRY_PATCH`) with a message telling
+  the user to make `fromto` explicit on the element (or move it to a named
+  class) first. If a **named** default class explicitly declares `fromto`, the
+  patcher appends a brand-new top-level `<default>` block containing a unique
+  `__orbit_patch_<kind>_<id>` class (copied resolved attributes minus
+  `fromto`), switches the element to that class, and writes the requested
+  pose/size; existing default blocks are left untouched. Combining an explicit
+  `class` whose defaults explicitly contain `fromto` with a pose/size rewrite
+  is refused;
 * default classes still apply for any attribute not explicitly given; when the
   element lives in an `<include>` fragment, that fragment file is edited.
 
@@ -287,8 +296,9 @@ Both dry-run and apply return:
    DTD/XML entities are rejected; comments and untouched files are preserved.
    If deletions leave an included fragment with no element children (comments
    or PIs only), its `<include>` element(s) are detached, the empty file is
-   removed from the new bundle, and nested fragments that become empty are
-   cleaned up in turn, because MuJoCo rejects empty include files.
+   removed from the new bundle and listed in `changed_files`, and nested
+   fragments that become empty are cleaned up in turn, because MuJoCo rejects
+   empty include files.
 5. **Dangling reference check** (backend): deleting named geoms/sites is
    checked against:
    * the parent revision's inherited `ParameterOverride`s targeting that
@@ -334,9 +344,11 @@ Both dry-run and apply return:
      `contype`, `conaffinity`, `group`, `type`, `class`, `body` and mesh
      `scale`/`ref_pos`/`ref_quat` reset), and **all unrequested geometry fields
      (`pos`, `quat`, `size`) must equal the parent** (this guard alone catches
-     frame-relative rewrites even if frame detection were disabled). For
-     replaced meshes, affected geoms may only differ in `scale` (reset to
-     1 1 1) and the mesh AABB `size`; everything else must match.
+     frame-relative rewrites even if frame detection were disabled). Size
+     changes implied by the request are allowed: a `class` update may change
+     effective default `size`, and a mesh replace may change the AABB `size`
+     (and reset `scale` to 1 1 1) of every affected geom, including unnamed
+     users under `all_users: true`; all other fields must match parent.
    * **Profile collision rules**: when `robot_profile.json` exists, a preview
      manifest is built from the patched compiled model and
      `check_collision_rules` must report no violations.
