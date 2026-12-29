@@ -20,6 +20,7 @@ from orbit_backend import __version__
 from orbit_backend.agent.audit import install_audit_middleware
 from orbit_backend.agent.events import EventBus
 from orbit_backend.agent.routes import router as agent_router
+from orbit_backend.blender.routes import router as blender_router
 from orbit_backend.api import router
 from orbit_backend.config import ConfigError, Settings
 from orbit_backend.db.engine import make_engine, make_session_factory, session_scope
@@ -112,6 +113,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(policy_router)
     app.include_router(teachers_router)
     app.include_router(agent_router)
+    app.include_router(blender_router)
     app.add_exception_handler(ArtifactError, _artifact_error_handler)
     app.add_exception_handler(MjcfImportError, _mjcf_import_error_handler)
     app.add_exception_handler(SimulationError, _simulation_error_handler)
