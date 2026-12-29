@@ -11,6 +11,9 @@ Environment variables:
   (used with ``uv run`` when ``ORBIT_ENGINE_PYTHON`` is unset).
 - ``ORBIT_ENGINE_CHECK_TIMEOUT_S``: subprocess timeout for engine env_check
   (default 90).
+- ``ORBIT_FRONTEND_DIR``: optional path to a built frontend directory (Vite
+  ``dist/``). When set, the backend serves its static files and SPA fallback
+  from the same origin. When unset (default) no frontend files are served.
 """
 
 from __future__ import annotations
@@ -50,6 +53,7 @@ class Settings:
     engine_python: Path | None = None
     engine_root: Path | None = None
     engine_check_timeout_s: float = DEFAULT_ENGINE_CHECK_TIMEOUT_S
+    frontend_dir: Path | None = None
 
     def __post_init__(self) -> None:
         if not is_loopback(self.bind_host):
@@ -98,6 +102,7 @@ class Settings:
         engine_python_raw = (source.get("ORBIT_ENGINE_PYTHON") or "").strip()
         engine_root_raw = (source.get("ORBIT_ENGINE_ROOT") or "").strip()
         timeout_raw = (source.get("ORBIT_ENGINE_CHECK_TIMEOUT_S") or "").strip()
+        frontend_dir_raw = (source.get("ORBIT_FRONTEND_DIR") or "").strip()
         timeout = DEFAULT_ENGINE_CHECK_TIMEOUT_S
         if timeout_raw:
             try:
@@ -117,4 +122,5 @@ class Settings:
             ),
             engine_root=Path(engine_root_raw).expanduser().resolve() if engine_root_raw else None,
             engine_check_timeout_s=timeout,
+            frontend_dir=Path(frontend_dir_raw).expanduser().resolve() if frontend_dir_raw else None,
         )
