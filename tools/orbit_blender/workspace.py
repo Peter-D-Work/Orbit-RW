@@ -16,6 +16,7 @@ import hashlib
 import io
 import json
 import zipfile
+import zlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -212,7 +213,11 @@ def read_workspace_zip(archive: bytes) -> WorkspaceContents:
         )
     try:
         workspace_doc = json.loads(files[WORKSPACE_METADATA_PATH].decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except RecursionError as exc:
+        raise WorkspaceValidationError(
+            f"{WORKSPACE_METADATA_PATH} is nested too deeply"
+        ) from exc
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         raise WorkspaceValidationError(f"{WORKSPACE_METADATA_PATH} is not valid JSON") from exc
     problems: list[str] = []
     _validate_workspace_document(workspace_doc, problems)
@@ -251,7 +256,9 @@ def read_workspace_zip(archive: bytes) -> WorkspaceContents:
         raise WorkspaceValidationError("scene_manifest.json sha256 does not match workspace metadata")
     try:
         manifest = json.loads(manifest_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except RecursionError as exc:
+        raise WorkspaceValidationError("scene_manifest.json is nested too deeply") from exc
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         raise WorkspaceValidationError("scene_manifest.json is not valid JSON") from exc
     try:
         validate_manifest(manifest)
@@ -306,12 +313,33 @@ def _encode_zip(members: Mapping[str, bytes]) -> bytes:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for path in sorted(members):
+            payload = members[path]
             info = zipfile.ZipInfo(path, date_time=_ZIP_TIMESTAMP)
-            info.compress_type = zipfile.ZIP_DEFLATED
+            info.compress_type = (
+                zipfile.ZIP_DEFLATED
+                if _compression_ratio_within_limit(payload)
+                else zipfile.ZIP_STORED
+            )
             info.create_system = 3
             info.external_attr = 0o100644 << 16
-            archive.writestr(info, members[path])
+            archive.writestr(info, payload)
     return buffer.getvalue()
+
+
+def _compression_ratio_within_limit(payload: bytes) -> bool:
+    """Only deflate members when the stored ratio stays well under the reader limit.
+
+    The workspace writer must never emit an archive its own reader rejects; highly
+    compressible meshes (e.g. zero-filled blocks) are stored uncompressed instead.
+    """
+    if not payload:
+        return True
+    compressor = zlib.compressobj(zlib.Z_DEFAULT_COMPRESSION, zlib.DEFLATED, -15)
+    compressed = compressor.compress(payload) + compressor.flush()
+    if not compressed:
+        return False
+    # Use half the reader's threshold so zipfile's own encoder stays safely below 100:1.
+    return len(payload) / len(compressed) <= MAX_COMPRESSION_RATIO / 2
 
 
 def _extract_members(archive: bytes) -> dict[str, bytes]:
@@ -393,7 +421,7 @@ def _validate_workspace_document(doc: Any, problems: list[str]) -> None:
     for key in ("project_id", "model_id", "model_name", "revision_id"):
         if not isinstance(doc[key], str) or not doc[key]:
             problems.append(f"workspace.{key} must be a non-empty string")
-    if not isinstance(doc["revision_number"], int) or isinstance(doc["revision_number"], bool) or doc["revision_number"] < 1:
+    if not _is_safe_int(doc["revision_number"]) or doc["revision_number"] < 1:
         problems.append("workspace.revision_number must be an integer >= 1")
     parent = doc["parent_revision_id"]
     if parent is not None and (not isinstance(parent, str) or not parent):
@@ -445,7 +473,7 @@ def _check_meta_object(value: Any, where: str, keys: set[str], problems: list[st
             _check_hex(value[key], f"{where}.{key}", problems)
         elif key == "size_bytes":
             size = value[key]
-            if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+            if not _is_safe_int(size) or size < 0:
                 problems.append(f"{where}.size_bytes must be a non-negative integer")
         elif key in ("path", "source_path"):
             _check_relpath(value[key], f"{where}.{key}", problems)
@@ -478,3 +506,14 @@ def _check_source_hashes(value: Any, problems: list[str]) -> None:
     for path, digest in value.items():
         _check_relpath(path, "workspace.source_hashes path", problems)
         _check_hex(digest, f"workspace.source_hashes[{path!r}]", problems)
+
+
+_MAX_SAFE_INT = 1 << 53
+
+
+def _is_safe_int(value: Any) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and -_MAX_SAFE_INT <= value <= _MAX_SAFE_INT
+    )

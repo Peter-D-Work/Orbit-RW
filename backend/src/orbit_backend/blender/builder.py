@@ -9,6 +9,7 @@ carry one, per ORW-74).
 from __future__ import annotations
 
 import hashlib
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -23,6 +24,7 @@ from orbit_blender import profile as profile_schema  # noqa: E402
 from orbit_blender import workspace as workspace_schema  # noqa: E402
 from orbit_blender.errors import OrbitBlenderError  # noqa: E402
 from orbit_blender.mjcf import build_scene_manifest  # noqa: E402
+from orbit_blender.paths import canonicalize_compiled_xml  # noqa: E402
 
 from orbit_backend.domain import Artifact, ModelRevision, RobotModel  # noqa: E402
 from orbit_backend.mjcf.errors import (  # noqa: E402
@@ -30,6 +32,14 @@ from orbit_backend.mjcf.errors import (  # noqa: E402
     WorkspaceUnavailable,
 )
 from orbit_backend.storage.artifacts import ArtifactStore  # noqa: E402
+
+
+_TEMP_PATH_PATTERN = re.compile(r"/[^\s\"'<>]*orbit-mjcf-[A-Za-z0-9_-]+/?")
+
+
+def _sanitize_message(message: str) -> str:
+    """Never leak backend temp extraction paths in API error messages."""
+    return _TEMP_PATH_PATTERN.sub("", message)
 
 
 @dataclass(frozen=True)
@@ -63,8 +73,10 @@ def build_revision_workspace(
         or compiled_xml is None
     ):
         raise WorkspaceUnavailable(
-            "revision cannot be exported to a Blender workspace: "
-            f"{compile_error or 'revision did not compile'}"
+            _sanitize_message(
+                "revision cannot be exported to a Blender workspace: "
+                f"{compile_error or 'revision did not compile'}"
+            )
         )
 
     files = _collect_bundle_files(store, original_prefix)
@@ -87,14 +99,19 @@ def build_revision_workspace(
         try:
             profile_schema.load_profile(profile_bytes, available_files=set(files))
         except OrbitBlenderError as exc:
-            raise InvalidRobotProfile(f"{profile_rel}: {exc}") from exc
+            raise InvalidRobotProfile(_sanitize_message(f"{profile_rel}: {exc}")) from exc
         profile_ref = {
             "path": manifest_schema.PROFILE_WORKSPACE_PATH,
             "source_path": profile_rel,
             "sha256": source_hashes[profile_rel],
         }
 
-    compiled_sha256 = hashlib.sha256(compiled_xml.encode("utf-8")).hexdigest()
+    canonical_xml = canonicalize_compiled_xml(
+        compiled_xml,
+        modelfiledir=str(getattr(spec, "modelfiledir", "") or ""),
+        root_mjcf=root_mjcf,
+    )
+    compiled_sha256 = hashlib.sha256(canonical_xml.encode("utf-8")).hexdigest()
     source = {
         "project_id": model.project_id,
         "model_id": model.id,
@@ -119,7 +136,7 @@ def build_revision_workspace(
             manifest=manifest, source_files=files, profile_bytes=profile_bytes
         )
     except OrbitBlenderError as exc:
-        raise WorkspaceUnavailable(str(exc)) from exc
+        raise WorkspaceUnavailable(_sanitize_message(str(exc))) from exc
 
     return BlenderWorkspaceResult(
         model=model,

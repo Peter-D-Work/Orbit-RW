@@ -24,6 +24,7 @@ INERTIA_UNIT = "kg*m^2"
 QUATERNION_ORDER = "wxyz"
 PROFILE_WORKSPACE_PATH = "robot_profile.json"
 MESH_WORKSPACE_PREFIX = "meshes/"
+UNNAMED_ID_PREFIX = "__orbit_unnamed_"
 
 GEOM_ROLES = ("visual", "collision", "self_collision_only")
 GEOM_TYPES = (
@@ -90,8 +91,8 @@ _COUNT_KEYS = {
     "materials",
 }
 _MATERIAL_KEYS = {"id", "name", "rgba"}
-_MESH_KEYS = {"id", "name", "source_path", "workspace_path", "scale"}
-_BODY_KEYS = {"id", "name", "parent", "pos", "quat", "mjcf_class", "inertial"}
+_MESH_KEYS = {"id", "name", "source_path", "workspace_path", "scale", "ref_pos", "ref_quat"}
+_BODY_KEYS = {"id", "name", "parent", "pos", "quat", "mjcf_class", "inertial", "patchable"}
 _INERTIAL_KEYS = {"pos", "quat", "mass", "inertia", "explicit"}
 _JOINT_KEYS = {
     "id",
@@ -105,6 +106,7 @@ _JOINT_KEYS = {
     "ref",
     "damping",
     "mjcf_class",
+    "patchable",
 }
 _GEOM_KEYS = {
     "id",
@@ -123,6 +125,7 @@ _GEOM_KEYS = {
     "contype",
     "conaffinity",
     "mjcf_class",
+    "patchable",
 }
 _SITE_KEYS = {
     "id",
@@ -135,8 +138,9 @@ _SITE_KEYS = {
     "rgba",
     "material",
     "group",
+    "patchable",
 }
-_CAMERA_KEYS = {"id", "name", "body", "pos", "quat", "fovy", "mode", "target_body"}
+_CAMERA_KEYS = {"id", "name", "body", "pos", "quat", "fovy", "mode", "target_body", "patchable"}
 
 
 def classify_geom_role(contype: int, conaffinity: int) -> str:
@@ -212,7 +216,9 @@ def validate_manifest(manifest: Any) -> None:
     for index, item in enumerate(meshes):
         where = f"meshes[{index}]"
         _check_optional_str(item, "name", where, problems)
-        _check_vec(item, "scale", 3, where, problems, positive=True)
+        _check_vec(item, "scale", 3, where, problems, nonzero=True)
+        _check_vec(item, "ref_pos", 3, where, problems)
+        _check_quat(item, where, problems, key="ref_quat")
         source_path = item.get("source_path")
         workspace_path = item.get("workspace_path")
         if source_path is None:
@@ -248,6 +254,7 @@ def validate_manifest(manifest: Any) -> None:
             _check_number(item["ref"], f"{where}.ref", problems)
         _check_number(item["damping"] if "damping" in item else None, f"{where}.damping", problems)
         _check_optional_str(item, "mjcf_class", where, problems)
+        _check_identity(item, where, problems)
 
     geoms = _validate_list(manifest, "geoms", _GEOM_KEYS, problems)
     _collect_ids(geoms, "geoms", problems)
@@ -261,11 +268,12 @@ def validate_manifest(manifest: Any) -> None:
         _check_vec(item, "pos", 3, where, problems)
         _check_quat(item, where, problems)
         _check_vec(item, "rgba", 4, where, problems)
-        _check_vec(item, "scale", 3, where, problems, positive=True)
+        _check_vec(item, "scale", 3, where, problems, nonzero=True)
         _check_nonneg_int(item, "group", where, problems)
         _check_nonneg_int(item, "contype", where, problems)
         _check_nonneg_int(item, "conaffinity", where, problems)
         _check_optional_str(item, "mjcf_class", where, problems)
+        _check_identity(item, where, problems)
         material = item.get("material")
         if material is not None and material not in material_ids:
             problems.append(f"{where}.material references unknown material {material!r}")
@@ -290,6 +298,7 @@ def validate_manifest(manifest: Any) -> None:
         _check_vec(item, "size", 3, where, problems)
         _check_vec(item, "rgba", 4, where, problems)
         _check_nonneg_int(item, "group", where, problems)
+        _check_identity(item, where, problems)
         material = item.get("material")
         if material is not None and material not in material_ids:
             problems.append(f"{where}.material references unknown material {material!r}")
@@ -304,6 +313,7 @@ def validate_manifest(manifest: Any) -> None:
         _check_quat(item, where, problems)
         _check_number(item["fovy"] if "fovy" in item else None, f"{where}.fovy", problems)
         _check_enum(item, "mode", CAMERA_MODES, where, problems)
+        _check_identity(item, where, problems)
         target = item.get("target_body")
         if target is not None and target not in body_ids:
             problems.append(f"{where}.target_body references unknown body {target!r}")
@@ -411,6 +421,7 @@ def _validate_bodies(bodies: list[dict[str, Any]], body_ids: set[str], problems:
         _check_vec(item, "pos", 3, where, problems)
         _check_quat(item, where, problems)
         _check_optional_str(item, "mjcf_class", where, problems)
+        _check_identity(item, where, problems, named_unpatchable=("world",))
         inertial = item.get("inertial")
         if item.get("id") == "world":
             continue
@@ -523,7 +534,7 @@ def _check_vec(
     where: str,
     problems: list[str],
     *,
-    positive: bool = False,
+    nonzero: bool = False,
 ) -> None:
     value = obj.get(key)
     if not isinstance(value, list) or len(value) != length:
@@ -532,17 +543,19 @@ def _check_vec(
     if not all(_is_number(item) for item in value):
         problems.append(f"{where}.{key} must contain only finite numbers")
         return
-    if positive and any(item <= 0 for item in value):
-        problems.append(f"{where}.{key} components must be > 0")
+    if nonzero and any(item == 0 for item in value):
+        problems.append(f"{where}.{key} components must be non-zero")
 
 
-def _check_quat(obj: dict[str, Any], where: str, problems: list[str]) -> None:
-    _check_vec(obj, "quat", 4, where, problems)
-    value = obj.get("quat")
+def _check_quat(
+    obj: dict[str, Any], where: str, problems: list[str], *, key: str = "quat"
+) -> None:
+    _check_vec(obj, key, 4, where, problems)
+    value = obj.get(key)
     if isinstance(value, list) and len(value) == 4 and all(_is_number(v) for v in value):
         norm = math.sqrt(sum(float(v) * float(v) for v in value))
         if norm < 1e-9:
-            problems.append(f"{where}.quat must be a non-zero quaternion")
+            problems.append(f"{where}.{key} must be a non-zero quaternion")
 
 
 def _check_number(value: Any, where: str, problems: list[str]) -> None:
@@ -585,12 +598,52 @@ def _expect_equal(value: Any, expected: str, where: str, problems: list[str]) ->
         problems.append(f"{where} must be {expected!r}; got {value!r}")
 
 
+_MAX_SAFE_INT = 1 << 53
+
+
 def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, ValueError):
+        return False
 
 
 def _is_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and -_MAX_SAFE_INT <= value <= _MAX_SAFE_INT
+    )
+
+
+def _check_identity(
+    obj: dict[str, Any],
+    where: str,
+    problems: list[str],
+    *,
+    named_unpatchable: tuple[str, ...] = (),
+) -> None:
+    element_id = obj.get("id")
+    name = obj.get("name")
+    patchable = obj.get("patchable")
+    if not isinstance(patchable, bool):
+        problems.append(f"{where}.patchable must be a boolean")
+        return
+    if name is None:
+        if not isinstance(element_id, str) or not element_id.startswith(UNNAMED_ID_PREFIX):
+            problems.append(
+                f"{where}.id must start with {UNNAMED_ID_PREFIX!r} when name is null"
+            )
+        if patchable:
+            problems.append(f"{where}.patchable must be false for unnamed elements")
+    else:
+        if isinstance(element_id, str) and element_id != name:
+            problems.append(f"{where}.id must equal name ({name!r}) for named elements")
+        expected = element_id not in named_unpatchable
+        if patchable is not expected:
+            problems.append(f"{where}.patchable must be {expected} for {element_id!r}")
 
 
 def _is_nonempty_str(value: Any) -> bool:

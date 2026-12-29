@@ -79,3 +79,63 @@ def is_safe_relative_path(raw: str) -> bool:
     except OrbitBlenderError:
         return False
     return True
+
+
+def bundle_temp_root(modelfiledir: str, root_mjcf: str) -> str:
+    """Recover the materialized source-bundle root from ``MjSpec.modelfiledir``.
+
+    ``modelfiledir`` is the directory containing the root MJCF inside the
+    backend's temporary extraction directory. Walking up by the depth of the
+    bundle-relative root MJCF directory yields the temp directory that mirrors
+    the bundle root, so absolute paths MuJoCo resolves for included fragments
+    (and for compiled XML serialization) can be mapped back to bundle-relative
+    POSIX paths without leaking server temp paths.
+    """
+    raw = str(modelfiledir or "").replace("\\", "/").strip()
+    if not raw:
+        return ""
+    model_dir = PurePosixPath(raw)
+    root_parent = PurePosixPath(str(root_mjcf).replace("\\", "/")).parent
+    depth = len([part for part in root_parent.parts if part not in ("", ".")])
+    for _ in range(depth):
+        model_dir = model_dir.parent
+    return model_dir.as_posix().rstrip("/")
+
+
+def canonicalize_compiled_xml(xml: str, *, modelfiledir: str, root_mjcf: str) -> str:
+    """Strip the temporary extraction prefix from compiled XML paths.
+
+    MuJoCo writes absolute paths (under the materialized temp directory) into
+    ``spec.to_xml()`` for meshes declared in included fragments. Replacing the
+    temp root with the bundle root keeps compiled XML and its sha256
+    deterministic across exports.
+    """
+    temp_root = bundle_temp_root(modelfiledir, root_mjcf)
+    if not temp_root:
+        return xml
+    return xml.replace(f"{temp_root}/", "")
+
+
+def resolve_absolute_bundle_path(raw_path: str, *, modelfiledir: str, root_mjcf: str) -> str:
+    """Map an absolute path resolved by MuJoCo back to a bundle-relative path.
+
+    Error messages never include ``raw_path`` so a temporary extraction path
+    cannot leak to API clients.
+    """
+    normalized = str(raw_path or "").replace("\\", "/")
+    candidate = PurePosixPath(normalized)
+    if not candidate.is_absolute():
+        raise OrbitBlenderError("mesh path must be absolute or bundle-relative")
+    temp_root = bundle_temp_root(modelfiledir, root_mjcf)
+    if not temp_root:
+        raise OrbitBlenderError("absolute mesh paths are not allowed in the source bundle")
+    try:
+        relative = candidate.relative_to(PurePosixPath(temp_root))
+    except ValueError as exc:
+        raise OrbitBlenderError("mesh path resolves outside the source bundle") from exc
+    if not relative.parts:
+        raise OrbitBlenderError("mesh path resolves to an empty path")
+    try:
+        return normalize_relative_path(relative.as_posix(), what="mesh source_path")
+    except OrbitBlenderError as exc:
+        raise OrbitBlenderError("mesh path resolves outside the source bundle") from exc

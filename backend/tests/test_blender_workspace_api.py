@@ -80,9 +80,9 @@ def project_id(client: TestClient) -> str:
         return project.id
 
 
-def _zip(files: dict[str, bytes]) -> bytes:
+def _zip(files: dict[str, bytes], *, compression: int = zipfile.ZIP_DEFLATED) -> bytes:
     buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+    with zipfile.ZipFile(buffer, "w", compression) as archive:
         for path, payload in sorted(files.items()):
             archive.writestr(path, payload)
     return buffer.getvalue()
@@ -261,6 +261,8 @@ def test_workspace_bundle_revision_resolves_own_assets_profile_and_override(
             "source_path": "assets/link.stl",
             "workspace_path": "meshes/assets/link.stl",
             "scale": [0.001, 0.001, 0.001],
+            "ref_pos": [0.0, 0.0, 0.0],
+            "ref_quat": [1.0, 0.0, 0.0, 0.0],
         }
     ]
     bodies = {item["id"]: item for item in manifest["bodies"]}
@@ -391,3 +393,112 @@ def test_workspace_errors_invalid_profile_compile_fail_and_missing(
     wrong_pair = _get_workspace(client, model_id, "mrev_00000000000000000000000000")
     assert wrong_pair.status_code == 404
     assert "error" in wrong_pair.json()
+
+
+INCLUDE_ROOT_XML = """<mujoco model="include-arm">
+  <include file="sub/parts.xml"/>
+</mujoco>
+"""
+
+INCLUDE_PARTS_XML = """<mujocoinclude>
+  <asset>
+    <mesh name="local_mesh" file="local.stl" scale="0.001 0.001 0.001"/>
+  </asset>
+  <worldbody>
+    <body name="base">
+      <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01"/>
+      <geom name="base_vis" type="mesh" mesh="local_mesh"/>
+      <geom name="base_col" type="box" size="0.1 0.1 0.1" contype="1" conaffinity="1"/>
+    </body>
+  </worldbody>
+</mujocoinclude>
+"""
+
+
+def test_workspace_include_subdirectory_mesh_is_bundle_relative_and_deterministic(
+    client: TestClient, project_id: str
+) -> None:
+    files = {
+        "robot.xml": INCLUDE_ROOT_XML.encode("utf-8"),
+        "sub/parts.xml": INCLUDE_PARTS_XML.encode("utf-8"),
+        "sub/local.stl": LINK_STL,
+    }
+    imported = _post_model(
+        client, project_id, filename="include_mesh.zip", data=_zip(files), name="include-mesh"
+    )
+    assert imported.status_code == 201, imported.text
+    body = imported.json()
+    assert body["validation_status"] == "valid", body
+    model_id = body["model_id"]
+    revision_id = body["revision_id"]
+
+    response = _get_workspace(client, model_id, revision_id)
+    assert response.status_code == 200, response.text
+    contents = workspace_schema.read_workspace_zip(response.content)
+    manifest = contents.manifest
+    assert manifest["meshes"] == [
+        {
+            "id": "local_mesh",
+            "name": "local_mesh",
+            "source_path": "sub/local.stl",
+            "workspace_path": "meshes/sub/local.stl",
+            "scale": [0.001, 0.001, 0.001],
+            "ref_pos": [0.0, 0.0, 0.0],
+            "ref_quat": [1.0, 0.0, 0.0, 0.0],
+        }
+    ]
+    assert set(contents.workspace["source_hashes"]) == {
+        "robot.xml",
+        "sub/parts.xml",
+        "sub/local.stl",
+    }
+    assert contents.files["meshes/sub/local.stl"] == LINK_STL
+    for payload in (
+        contents.files["scene_manifest.json"],
+        contents.files["workspace.json"],
+    ):
+        assert b"orbit-mjcf" not in payload
+        assert b"/tmp/" not in payload
+    assert len(manifest["source"]["compiled_mjcf_sha256"]) == 64
+
+    compiled = client.get(
+        f"/api/v1/models/{model_id}/revisions/{revision_id}/files",
+        params={"path": "compiled.xml"},
+    )
+    assert compiled.status_code == 200, compiled.text
+    assert b"orbit-mjcf" not in compiled.content
+    assert b"/tmp/" not in compiled.content
+    assert b"sub/local.stl" in compiled.content
+
+    second = _get_workspace(client, model_id, revision_id)
+    assert second.status_code == 200
+    assert second.content == response.content, "compiled hash and ZIP must be deterministic"
+
+
+@pytest.mark.parametrize(
+    "profile_bytes",
+    [
+        b'{"schema_version":"1.0","hardware_mass_kg":{"servo":' + b"9" * 5000 + b"}}",
+        b"[" * 20000 + b"]" * 20000,
+        b'{"schema_version":"1.0","materials":{"pla":{"density_kg_m3":' + b"9" * 400 + b"}}}",
+    ],
+)
+def test_workspace_invalid_profile_numbers_and_nesting_return_422(
+    client: TestClient, project_id: str, profile_bytes: bytes
+) -> None:
+    files = _bundle_files(None)
+    files["robot_profile.json"] = profile_bytes
+    imported = _post_model(
+        client,
+        project_id,
+        filename="bad_profile.zip",
+        data=_zip(files, compression=zipfile.ZIP_STORED),
+        name="bad-profile-2",
+    )
+    assert imported.status_code == 201, imported.text
+    body = imported.json()
+    response = _get_workspace(client, body["model_id"], body["revision_id"])
+    assert response.status_code == 422, response.text
+    error = response.json()["error"]
+    assert error["code"] == "INVALID_ROBOT_PROFILE"
+    assert "orbit-mjcf" not in error["message"]

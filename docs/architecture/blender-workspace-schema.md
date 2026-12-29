@@ -52,14 +52,23 @@ endpoint lives in `backend/src/orbit_backend/mjcf/routes.py`.
   compiled mesh recentring frame (`mesh_pos`/`mesh_quat`) is removed, because
   the workspace ships the raw mesh file and the mesh `scale` is applied by the
   consumer.
-* **Ids**: every manifest element has a unique `id` string and a `name`
-  string-or-`null` (the MJCF `name`, `null` when unnamed). When the MJCF
-  element is named, `id == name`. Unnamed elements get a deterministic
-  synthetic id `__<kind>_<index>` (e.g. `__geom_3`, `__joint_0`, using the
-  zero-based `MjSpec` index), with `__2`, `__3`, … appended only if that id
-  is already used. All cross-references use `id`, never `name`. A geom's
-  `mjcf_class` is the resolved default-class name (e.g. `main`, `visual`,
-  `collision`, `self_collision_only`) and is informational.
+* **Ids and patchability**: every element has a unique `id`, a `name`
+  (the MJCF `name` or `null` when unnamed), and — for bodies, joints, geoms,
+  sites and cameras — a boolean `patchable`. `id == name` holds **if and only
+  if** the element is named (`name != null`). Named elements are
+  `patchable: true` except the world body (`id: "world"`, `name: "world"`,
+  `parent: null`, `patchable: false`). Unnamed elements have `name: null`,
+  `patchable: false` (explicitly **not** patchable by XML name for PET-187),
+  and a manifest-local synthetic id `__orbit_unnamed_<kind>_<index>` (e.g.
+  `__orbit_unnamed_geom_3`, using the zero-based `MjSpec` declaration index
+  after `<include>` expansion). The allocator reserves every MJCF name in the
+  same kind, so a synthetic id never collides with a named element; a `_2`,
+  `_3`, … suffix is appended only if a synthetic id itself collides. All
+  cross-references use `id`, never `name`. PET-187 must refuse patches that
+  target any element with `patchable: false` (the world body is immutable and
+  unnamed elements cannot be addressed safely in XML). A geom's `mjcf_class`
+  is the resolved default-class name (e.g. `main`, `visual`, `collision`,
+  `self_collision_only`) and is informational.
 * **Strict objects**: every object has exactly the listed keys. Unknown keys
   fail validation (`extra="forbid"` semantics) so typos are caught in tests,
   the backend, and the add-on.
@@ -113,7 +122,13 @@ from which `root_mjcf` is resolved, i.e. `original/` for the base bundle or
 `revisions/<rev>/original/` for a revision bundle), not to the workspace ZIP.
 `compiled_mjcf_sha256` is the digest of the compiled XML actually exported, not
 necessarily of a file in `source_hashes` (overrides exist only in the compiled
-XML).
+XML). Before hashing (and before storing/returning `compiled.xml`), absolute
+paths under MuJoCo's temporary extraction directory are rewritten back to
+bundle-relative paths, so `compiled_mjcf_sha256` is deterministic across
+exports and temporary server paths never appear in manifests, compiled XML or
+API error messages. Mesh paths resolved absolutely by MuJoCo (for example
+meshes declared in an `<include>` fragment inside a subdirectory) are mapped
+back to bundle-relative `source_path` values the same way.
 
 **Staleness rule for PET-187**: an incoming geometry patch must carry the
 workspace's `revision_id` plus `source_hashes` (or root/content hashes). The
@@ -150,9 +165,31 @@ Taken from `<asset><material>` definitions (resolved defaults).
 | `name` | string \| null | MJCF mesh name (MuJoCo auto-names unnamed meshes from the file stem) |
 | `source_path` | relative path \| null | Bundle-relative path resolved from `compiler meshdir` + mesh `file` (canonical POSIX, contained in the bundle); `null` for inline (no-file) meshes |
 | `workspace_path` | relative path \| null | Workspace ZIP path; always `"meshes/" + source_path` when `source_path` is set, else `null` |
-| `scale` | `[sx,sy,sz]` numbers > 0 | Uniform/per-axis mesh scale from the MJCF `<mesh scale=...>` (default `[1,1,1]`) |
+| `scale` | `[sx,sy,sz]` numbers ≠ 0 | Per-axis mesh scale from the MJCF `<mesh scale=...>` (default `[1,1,1]`); negative components mirror the mesh |
+| `ref_pos` | `[x,y,z]` numbers | Mesh reference position from `<mesh refpos=...>` (m, default `[0,0,0]`) |
+| `ref_quat` | `[w,x,y,z]` numbers (unit, non-zero) | Mesh reference orientation from `<mesh refquat=...>` (default identity) |
 
 `source_path` must be a key in `source.source_hashes`.
+
+**Mesh vertex transform.** For a raw mesh-file vertex `v` (in the file's own
+units) referenced by a mesh geom, the exact body-frame position matching the
+compiled MuJoCo model is:
+
+```
+p_body = geom.pos
+       + R(geom.quat) @ ( scale ⊙ R(mesh.ref_quat)^T @ (v - mesh.ref_pos) )
+```
+
+where `R(q)` is the rotation matrix of a `wxyz` quaternion, `R(ref_quat)^T`
+is rotation by the conjugate quaternion, and `⊙` is component-wise
+multiplication by `mesh.scale`. Consumers must apply `ref_pos`/`ref_quat`
+subtraction/rotation before component-wise scaling; omitting them produces
+wrong geometry whenever the mesh declares `refpos`/`refquat`. The manifest's
+geom `pos`/`quat` is the declared geom pose (MuJoCo's compiled mesh
+recentring/orientation frame already removed), so the formula above with the
+mesh fields reproduces compiled `MjModel` vertex positions (verified against
+`MjModel.geom_xpos`/`geom_xmat`/`mesh_vert` in tests, including non-uniform
+and negative scales).
 
 ### 2.5 `bodies[]`
 
@@ -165,6 +202,7 @@ Taken from `<asset><material>` definitions (resolved defaults).
 | `quat` | `[w,x,y,z]` numbers | Body orientation in parent frame (compiled, unit) |
 | `mjcf_class` | string \| null | Resolved default class name |
 | `inertial` | object \| null | Effective inertia for non-world bodies; `null` for `"world"` |
+| `patchable` | boolean | `false` for the world body and unnamed bodies; `true` for named non-world bodies (`id == name`) |
 
 `inertial` object (exact keys):
 
@@ -194,6 +232,7 @@ rejected.
 | `ref` | number \| null | Reference position (`qpos0`) for `hinge`/`slide`; `null` for `ball`/`free` |
 | `damping` | number | First-DOF damping (compiled `dof_damping` at `jnt_dofadr`) |
 | `mjcf_class` | string \| null | Resolved default class name |
+| `patchable` | boolean | `true` when the joint is named (`id == name`); `false` for unnamed joints |
 
 ### 2.7 `geoms[]`
 
@@ -215,6 +254,7 @@ rejected.
 | `contype` | int ≥ 0 | Compiled `geom_contype` bitmask |
 | `conaffinity` | int ≥ 0 | Compiled `geom_conaffinity` bitmask |
 | `mjcf_class` | string \| null | Resolved default class name |
+| `patchable` | boolean | `true` when the geom is named (`id == name`); `false` for unnamed geoms (`id` starts with `__orbit_unnamed_geom_`) |
 
 **Role classification** (`classify_geom_role(contype, conaffinity)`, computed
 from compiled masks):
@@ -242,6 +282,7 @@ from compiled masks):
 | `rgba` | `[r,g,b,a]` | Effective colour: the referenced material's `rgba` when `material` is non-null, otherwise the compiled `site_rgba` |
 | `material` | material id \| null | Referenced material id |
 | `group` | int ≥ 0 | Compiled `site_group` |
+| `patchable` | boolean | `true` when named (`id == name`); `false` when unnamed |
 
 ### 2.9 `cameras[]`
 
@@ -255,6 +296,7 @@ from compiled masks):
 | `fovy` | number > 0 | Vertical field of view in degrees (compiled `cam_fovy`) |
 | `mode` | enum | `fixed`, `track`, `trackcom`, `targetbody`, `targetbodycom` (MuJoCo `cam_mode` 0–4) |
 | `target_body` | body id \| null | Target body when `mode` is a target mode, else `null` (compiled `cam_targetbodyid`) |
+| `patchable` | boolean | `true` when named (`id == name`); `false` when unnamed |
 
 ### 2.10 Validation
 
@@ -264,9 +306,11 @@ schema/kind/units, missing/unknown keys, duplicate ids, dangling references
 (`body`, `body.parent`, `joint.body`, `geom.body`, `geom.mesh`,
 `geom.material`, `site.body/material`, `camera.body/target_body`), wrong mesh
 workspace path (`"meshes/" + source_path`), mesh source path missing from
-`source_hashes`, root hash mismatch, non-finite numbers, bad quaternions
-(zero norm), bad counts, or body-tree cycles. `build_scene_manifest` always
-runs this validation before returning.
+`source_hashes`, root hash mismatch, non-finite numbers, out-of-range integers
+(beyond `2^53`), bad quaternions (zero norm), zero mesh/geom scale components,
+bad counts, body-tree cycles, `id != name` on named elements, synthetic ids on
+named elements, or `patchable` inconsistent with `name`/world. `build_scene_manifest`
+always runs this validation before returning.
 
 ---
 
@@ -309,6 +353,13 @@ Variant object (`variants[]`):
 | --- | --- | --- |
 | `id` | string matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` | Unique variant id |
 | `root` | canonical bundle-relative path | Alternative root MJCF path; must exist in the revision's source bundle when validated during workspace export |
+
+Parsing is hardened: invalid UTF-8/JSON, duplicate JSON object keys, deeply
+nested JSON (`RecursionError`), integer literals beyond Python's JSON digit
+limit, and integers beyond the safe numeric range are all reported as
+`ProfileValidationError` (HTTP 422 `INVALID_ROBOT_PROFILE`), never a server
+error. Numeric values must be finite and convertible to float; collision rule
+counts are capped at 1,000,000.
 
 Helpers in `orbit_blender.profile`:
 
@@ -366,7 +417,11 @@ Exact keys:
 
 * The ZIP is **byte-deterministic** for the same revision state: members are
   written sorted by path, with fixed timestamp `1980-01-01 00:00:00`, Unix
-  permissions `0644`, DEFLATE compression, and deterministic JSON.
+  permissions `0644`, and deterministic JSON. Members are DEFLATE-compressed
+  only when the compressed ratio stays safely ≤ 50:1; highly compressible
+  members (for example zero-filled meshes) are stored uncompressed
+  (`ZIP_STORED`, ratio 1:1) so the writer never emits an archive its own
+  reader rejects with the 100:1 compression-ratio guard.
 * `orbit_blender.workspace.read_workspace_zip(data)` returns
   `WorkspaceContents(workspace, manifest, profile, files)` after verifying:
   member paths are canonical relative POSIX paths, no duplicate paths, no
@@ -412,7 +467,8 @@ bundle directory; `original/` artifacts are never modified.
   `code` is `NOT_FOUND`).
 * **422 `INVALID_ROBOT_PROFILE`** — the revision bundle has a
   `robot_profile.json` that fails parsing/validation (message contains the
-  specific problems, including missing variant roots).
+  specific problems, including missing variant roots, deeply nested JSON, or
+  out-of-range numbers).
 * **422 `BLENDER_WORKSPACE_UNAVAILABLE`** — the revision does not compile,
   the source bundle directory is missing/empty, or manifest/workspace
   assembly fails (e.g. a referenced mesh file is absent or path-escaping).
@@ -423,14 +479,16 @@ bundle directory; `original/` artifacts are never modified.
 
 * **PET-187 (geometry patch)**: read the workspace with
   `read_workspace_zip`; use `manifest.source.revision_id` and the source
-  hashes for staleness checks; match incoming replacement meshes against
-  `mesh.source_path` (bundle-relative, for XML patching) and write metric STL
-  geometry described by geom `pos`/`quat`/`scale` in body frames; evaluate
+  hashes for staleness checks; refuse patches targeting elements where
+  `patchable` is `false` (unnamed elements and `world`); match incoming
+  replacement meshes against `mesh.source_path` (bundle-relative, for XML
+  patching) and write metric STL geometry described by geom
+  `pos`/`quat`/`scale` (plus `ref_pos`/`ref_quat`) in body frames; evaluate
   `profile.check_collision_rules` / `protected_mesh_ids` when a profile is
   present and fall back to generic validation when it is absent.
 * **PET-188 (Blender add-on)**: vendor the pure modules (`manifest`, `profile`,
   `workspace`, `paths`, `errors`) — do not import `orbit_blender.mjcf`.
   Build one Empty per non-world body (parent from `body.parent`) using
   `body.pos`/`body.quat`; mesh geoms load `workspace_path` raw bytes and apply
-  `scale` then the geom's declared `pos`/`quat`; units are metres, quaternions
-  `[w,x,y,z]`.
+  the mesh vertex transform from §2.4 (`ref_pos`/`ref_quat`/`scale`, then
+  geom `pos`/`quat`); units are metres, quaternions `[w,x,y,z]`.

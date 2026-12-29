@@ -11,7 +11,11 @@ from typing import Any
 import mujoco
 from sqlalchemy.orm import Session
 
-from orbit_backend.blender.builder import BlenderWorkspaceResult, build_revision_workspace
+from orbit_backend.blender.builder import (
+    BlenderWorkspaceResult,
+    build_revision_workspace,
+    canonicalize_compiled_xml,
+)
 from orbit_backend.db.repository import Repository
 from orbit_backend.domain import (
     Artifact,
@@ -874,10 +878,11 @@ def _compile_archived_root(
         mjcf_path = tmp_root / root_mjcf
         if not mjcf_path.is_file():
             return None, f"root MJCF missing after archive: {root_mjcf}", None, None
+        tmp_prefix = str(tmp_root.resolve())
         try:
             spec = mujoco.MjSpec.from_file(str(mjcf_path))
         except Exception as exc:  # noqa: BLE001 - MuJoCo raises varied native errors
-            return None, str(exc), None, None
+            return None, _sanitize_temp_path(str(exc), tmp_prefix), None, None
         try:
             if overrides:
                 apply_overrides(spec, overrides)
@@ -885,9 +890,21 @@ def _compile_archived_root(
             raise
         try:
             model = spec.compile()
-            return spec, None, spec.to_xml(), model
+            canonical_xml = canonicalize_compiled_xml(
+                spec.to_xml(),
+                modelfiledir=str(getattr(spec, "modelfiledir", "") or tmp_prefix),
+                root_mjcf=root_mjcf,
+            )
+            return spec, None, canonical_xml, model
         except Exception as exc:  # noqa: BLE001
-            return spec, str(exc), None, None
+            return spec, _sanitize_temp_path(str(exc), tmp_prefix), None, None
+
+
+def _sanitize_temp_path(message: str, tmp_prefix: str) -> str:
+    prefix = tmp_prefix.rstrip("/")
+    if not prefix:
+        return message
+    return message.replace(prefix + "/", "").replace(prefix, "")
 
 
 def _split_original_root(bundle_relative_path: str) -> tuple[str, str]:

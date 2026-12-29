@@ -29,11 +29,12 @@ from .manifest import (
     MASS_UNIT,
     MESH_WORKSPACE_PREFIX,
     QUATERNION_ORDER,
+    UNNAMED_ID_PREFIX,
     classify_geom_role,
     manifest_counts,
     validate_manifest,
 )
-from .paths import resolve_reference_path
+from .paths import resolve_absolute_bundle_path, resolve_reference_path
 
 _GEOM_TYPE_NAMES = {
     int(mujoco.mjtGeom.mjGEOM_PLANE): "plane",
@@ -63,21 +64,45 @@ _IDENTITY_QUAT = [1.0, 0.0, 0.0, 0.0]
 
 
 class _IdAllocator:
-    """Allocate unique manifest ids: the MJCF name when available, else synthetic."""
+    """Allocate unique manifest ids: MJCF name when named, synthetic otherwise.
 
-    def __init__(self, kind: str) -> None:
+    Named elements always keep ``id == name`` (MJCF forbids duplicate names per
+    object type). Unnamed elements get a manifest-local synthetic id with the
+    ``__orbit_unnamed_`` prefix and are explicitly marked ``patchable: false``.
+    """
+
+    def __init__(self, kind: str, reserved: set[str] | None = None) -> None:
         self._kind = kind
+        self._reserved = set(reserved or ())
         self._used: set[str] = set()
 
     def allocate(self, name: str | None, index: int) -> str:
-        base = name or f"__{self._kind}_{index}"
+        if name:
+            if name in self._used:
+                raise ManifestValidationError(
+                    f"duplicate {self._kind} name {name!r} in MJCF spec"
+                )
+            self._used.add(name)
+            return name
+        base = f"{UNNAMED_ID_PREFIX}{self._kind}_{index}"
         candidate = base
         suffix = 2
-        while candidate in self._used:
-            candidate = f"{base}__{suffix}"
+        while candidate in self._used or candidate in self._reserved:
+            candidate = f"{base}_{suffix}"
             suffix += 1
         self._used.add(candidate)
         return candidate
+
+
+def _reserved_names(items: Any) -> set[str]:
+    return {item.name for item in items if getattr(item, "name", "")}
+
+
+def _is_absolute_ref(raw: str) -> bool:
+    value = raw.replace("\\", "/")
+    if value.startswith("/"):
+        return True
+    return len(value) >= 2 and value[0].isalpha() and value[1] == ":"
 
 
 def build_scene_manifest(
@@ -89,7 +114,10 @@ def build_scene_manifest(
 ) -> dict[str, Any]:
     """Return a validated scene manifest v2 dict for a compiled revision."""
     materials, material_lookup, material_rgba = _build_materials(spec)
-    meshes, mesh_by_name = _build_meshes(spec, root_mjcf=root_mjcf)
+    modelfiledir = str(getattr(spec, "modelfiledir", "") or "")
+    meshes, mesh_by_name = _build_meshes(
+        spec, root_mjcf=root_mjcf, modelfiledir=modelfiledir
+    )
 
     bodies, compiled_to_body_id = _build_bodies(spec, model)
     joints = _build_joints(spec, model, compiled_to_body_id)
@@ -137,7 +165,7 @@ def build_scene_manifest(
 def _build_materials(
     spec: mujoco.MjSpec,
 ) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, list[float]]]:
-    allocator = _IdAllocator("material")
+    allocator = _IdAllocator("material", _reserved_names(spec.materials))
     materials: list[dict[str, Any]] = []
     lookup: dict[str, str] = {}
     rgba_by_id: dict[str, list[float]] = {}
@@ -160,18 +188,23 @@ def _build_materials(
 
 
 def _build_meshes(
-    spec: mujoco.MjSpec, *, root_mjcf: str
+    spec: mujoco.MjSpec, *, root_mjcf: str, modelfiledir: str
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     root_dir = PurePosixPath(root_mjcf).parent.as_posix()
     if root_dir == ".":
         root_dir = ""
     meshdir = (getattr(spec, "meshdir", "") or "").strip()
     if meshdir and meshdir != ".":
-        asset_dir = resolve_reference_path(root_dir, meshdir)
+        if _is_absolute_ref(meshdir):
+            asset_dir = resolve_absolute_bundle_path(
+                meshdir, modelfiledir=modelfiledir, root_mjcf=root_mjcf
+            )
+        else:
+            asset_dir = resolve_reference_path(root_dir, meshdir)
     else:
         asset_dir = root_dir
 
-    allocator = _IdAllocator("mesh")
+    allocator = _IdAllocator("mesh", _reserved_names(spec.meshes))
     meshes: list[dict[str, Any]] = []
     by_name: dict[str, dict[str, Any]] = {}
     for index, mesh in enumerate(spec.meshes):
@@ -179,7 +212,12 @@ def _build_meshes(
         mesh_id = allocator.allocate(name, index)
         file_attr = (mesh.file or "").strip()
         if file_attr:
-            source_path: str | None = resolve_reference_path(asset_dir, file_attr)
+            if _is_absolute_ref(file_attr):
+                source_path: str | None = resolve_absolute_bundle_path(
+                    file_attr, modelfiledir=modelfiledir, root_mjcf=root_mjcf
+                )
+            else:
+                source_path = resolve_reference_path(asset_dir, file_attr)
             workspace_path: str | None = f"{MESH_WORKSPACE_PREFIX}{source_path}"
         else:
             source_path = None
@@ -190,6 +228,8 @@ def _build_meshes(
             "source_path": source_path,
             "workspace_path": workspace_path,
             "scale": _vec3(mesh.scale),
+            "ref_pos": _vec3(mesh.refpos),
+            "ref_quat": _quat_normalize(_vec4(mesh.refquat)),
         }
         meshes.append(record)
         for key in (mesh_id, name):
@@ -201,7 +241,7 @@ def _build_meshes(
 def _build_bodies(
     spec: mujoco.MjSpec, model: mujoco.MjModel
 ) -> tuple[list[dict[str, Any]], dict[int, str]]:
-    allocator = _IdAllocator("body")
+    allocator = _IdAllocator("body", _reserved_names(spec.bodies))
     name_to_id = _model_name_map(model, mujoco.mjtObj.mjOBJ_BODY, int(model.nbody))
     raw: list[tuple[Any, int, str, str | None]] = []
     compiled_to_manifest: dict[int, str] = {}
@@ -252,6 +292,7 @@ def _build_bodies(
                 "quat": quat,
                 "mjcf_class": _class_name(body),
                 "inertial": inertial,
+                "patchable": compiled_index != 0 and name is not None,
             }
         )
     return bodies, compiled_to_manifest
@@ -262,7 +303,7 @@ def _build_joints(
     model: mujoco.MjModel,
     compiled_to_body_id: dict[int, str],
 ) -> list[dict[str, Any]]:
-    allocator = _IdAllocator("joint")
+    allocator = _IdAllocator("joint", _reserved_names(spec.joints))
     name_to_id = _model_name_map(model, mujoco.mjtObj.mjOBJ_JOINT, int(model.njnt))
     joints: list[dict[str, Any]] = []
     for index, joint in enumerate(spec.joints):
@@ -302,6 +343,7 @@ def _build_joints(
                 "ref": ref,
                 "damping": damping,
                 "mjcf_class": _class_name(joint),
+                "patchable": name is not None,
             }
         )
     return joints
@@ -316,7 +358,7 @@ def _build_geoms(
     material_lookup: dict[str, str],
     material_rgba: dict[str, list[float]],
 ) -> list[dict[str, Any]]:
-    allocator = _IdAllocator("geom")
+    allocator = _IdAllocator("geom", _reserved_names(spec.geoms))
     name_to_id = _model_name_map(model, mujoco.mjtObj.mjOBJ_GEOM, int(model.ngeom))
     geoms: list[dict[str, Any]] = []
     for index, geom in enumerate(spec.geoms):
@@ -395,6 +437,7 @@ def _build_geoms(
                 "contype": contype,
                 "conaffinity": conaffinity,
                 "mjcf_class": _class_name(geom),
+                "patchable": name is not None,
             }
         )
     return geoms
@@ -407,7 +450,7 @@ def _build_sites(
     material_lookup: dict[str, str],
     material_rgba: dict[str, list[float]],
 ) -> list[dict[str, Any]]:
-    allocator = _IdAllocator("site")
+    allocator = _IdAllocator("site", _reserved_names(spec.sites))
     name_to_id = _model_name_map(model, mujoco.mjtObj.mjOBJ_SITE, int(model.nsite))
     sites: list[dict[str, Any]] = []
     for index, site in enumerate(spec.sites):
@@ -460,6 +503,7 @@ def _build_sites(
                 "rgba": rgba,
                 "material": material,
                 "group": group,
+                "patchable": name is not None,
             }
         )
     return sites
@@ -470,7 +514,7 @@ def _build_cameras(
     model: mujoco.MjModel,
     compiled_to_body_id: dict[int, str],
 ) -> list[dict[str, Any]]:
-    allocator = _IdAllocator("camera")
+    allocator = _IdAllocator("camera", _reserved_names(spec.cameras))
     name_to_id = _model_name_map(model, mujoco.mjtObj.mjOBJ_CAMERA, int(model.ncam))
     cameras: list[dict[str, Any]] = []
     for index, camera in enumerate(spec.cameras):
@@ -511,6 +555,7 @@ def _build_cameras(
                 "fovy": float(model.cam_fovy[compiled_index]),
                 "mode": mode,
                 "target_body": target_body,
+                "patchable": name is not None,
             }
         )
     return cameras

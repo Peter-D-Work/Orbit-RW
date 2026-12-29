@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import math
+import struct
 import subprocess
 import sys
 import zipfile
@@ -25,10 +26,12 @@ from orbit_blender import profile as profile_schema
 from orbit_blender import workspace as workspace_schema
 from orbit_blender.errors import (
     ManifestValidationError,
+    OrbitBlenderError,
     ProfileValidationError,
     WorkspaceValidationError,
 )
 from orbit_blender.mjcf import build_scene_manifest
+from orbit_blender.paths import canonicalize_compiled_xml, resolve_absolute_bundle_path
 
 FIXTURES = Path(__file__).parent / "fixtures" / "mjcf"
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -170,6 +173,9 @@ def test_manifest_v2_extracts_include_defaults_and_compiled_values(tmp_path: Pat
     assert list(bodies) == ["world", "base", "arm2", "tip_body", "derived"]
     assert bodies["world"]["parent"] is None
     assert bodies["world"]["inertial"] is None
+    assert bodies["world"]["patchable"] is False
+    assert bodies["base"]["patchable"] is True
+    assert bodies["base"]["id"] == bodies["base"]["name"]
     assert bodies["base"]["parent"] == "world"
     assert bodies["arm2"]["parent"] == "base"
     assert bodies["tip_body"]["parent"] == "arm2"
@@ -199,6 +205,7 @@ def test_manifest_v2_extracts_include_defaults_and_compiled_values(tmp_path: Pat
     assert joints["j1"]["ref"] == pytest.approx(0.2)
     assert joints["j1"]["damping"] == pytest.approx(0.3)
     assert joints["j1"]["mjcf_class"] == "main"
+    assert joints["j1"]["patchable"] is True
     assert joints["j2"]["body"] == "tip_body"
     assert joints["j2"]["type"] == "slide"
     assert joints["j2"]["range"] == pytest.approx([-0.5, 0.5])
@@ -215,6 +222,7 @@ def test_manifest_v2_extracts_include_defaults_and_compiled_values(tmp_path: Pat
     assert geoms["base_vis"]["quat"] == pytest.approx([1.0, 0.0, 0.0, 0.0], abs=1e-6)
     assert geoms["base_vis"]["rgba"] == pytest.approx([0.2, 0.3, 0.4, 1.0])
     assert geoms["base_vis"]["mjcf_class"] == "main"
+    assert geoms["base_vis"]["patchable"] is True
     assert geoms["base_coll"]["role"] == "collision"
     assert geoms["base_coll"]["contype"] == 1
     assert geoms["base_coll"]["conaffinity"] == 1
@@ -240,6 +248,8 @@ def test_manifest_v2_extracts_include_defaults_and_compiled_values(tmp_path: Pat
             "source_path": "assets/link.stl",
             "workspace_path": "meshes/assets/link.stl",
             "scale": pytest.approx([0.001, 0.002, 0.003]),
+            "ref_pos": pytest.approx([0.0, 0.0, 0.0]),
+            "ref_quat": pytest.approx([1.0, 0.0, 0.0, 0.0]),
         }
     ]
 
@@ -250,6 +260,7 @@ def test_manifest_v2_extracts_include_defaults_and_compiled_values(tmp_path: Pat
         [math.cos(HALF_PI / 2), 0.0, 0.0, math.sin(HALF_PI / 2)], abs=1e-9
     )
     assert sites["tip"]["type"] == "sphere"
+    assert sites["tip"]["patchable"] is True
 
     cameras = {item["id"]: item for item in manifest["cameras"]}
     assert cameras["cam2"]["body"] == "arm2"
@@ -259,6 +270,7 @@ def test_manifest_v2_extracts_include_defaults_and_compiled_values(tmp_path: Pat
     assert cameras["cam2"]["fovy"] == pytest.approx(60.0)
     assert cameras["cam2"]["mode"] == "fixed"
     assert cameras["cam_track"]["mode"] == "trackcom"
+    assert cameras["cam2"]["patchable"] is True
 
     assert manifest["counts"] == {
         "bodies": 5,
@@ -557,3 +569,366 @@ def test_core_pure_modules_do_not_import_mujoco_or_backend() -> None:
         capture_output=True,
         text=True,
     )
+
+
+def _quat_rotate(quat: list[float], vector: list[float]) -> list[float]:
+    """Rotate a 3-vector by a wxyz quaternion (pure test-side helper)."""
+    w, x, y, z = quat
+    vx, vy, vz = vector
+    tx = 2.0 * (y * vz - z * vy)
+    ty = 2.0 * (z * vx - x * vz)
+    tz = 2.0 * (x * vy - y * vx)
+    return [
+        vx + w * tx + (y * tz - z * ty),
+        vy + w * ty + (z * tx - x * tz),
+        vz + w * tz + (x * ty - y * tx),
+    ]
+
+
+def _quat_conj(quat: list[float]) -> list[float]:
+    return [quat[0], -quat[1], -quat[2], -quat[3]]
+
+
+def _make_tetra_stl() -> bytes:
+    v0 = (0.0, 0.0, 0.0)
+    v1 = (1.0, 0.0, 0.0)
+    v2 = (0.0, 2.0, 0.0)
+    v3 = (0.0, 0.0, 3.0)
+    tris = [(v0, v1, v2), (v0, v1, v3), (v0, v2, v3), (v1, v2, v3)]
+    payload = bytearray(b"orbit-tetra".ljust(80, b"\0"))
+    payload += struct.pack("<I", len(tris))
+    for a, b, c in tris:
+        payload += struct.pack("<12fH", 0, 0, 0, *a, *b, *c, 0)
+    return bytes(payload)
+
+
+def test_unnamed_elements_are_marked_not_patchable(tmp_path: Path) -> None:
+    xml = """<mujoco model="unnamed">
+      <worldbody>
+        <body name="root">
+          <inertial pos="0 0 0" mass="1" diaginertia="0.1 0.1 0.1"/>
+          <joint name="named_joint" type="hinge" axis="0 0 1"/>
+          <geom name="named_geom" type="box" size="0.1 0.1 0.1" contype="1" conaffinity="1"/>
+          <body>
+            <joint type="hinge" axis="0 1 0"/>
+            <geom type="sphere" size="0.05" contype="0" conaffinity="0"/>
+          </body>
+        </body>
+      </worldbody>
+    </mujoco>"""
+    (tmp_path / "robot.xml").write_text(xml, encoding="utf-8")
+    files = {"robot.xml": (tmp_path / "robot.xml").read_bytes()}
+    spec = mujoco.MjSpec.from_file(str(tmp_path / "robot.xml"))
+    model = spec.compile()
+    source = _source_document(files, profile=False)
+    manifest = build_scene_manifest(spec, model, source=source, root_mjcf="robot.xml")
+
+    bodies = {item["id"]: item for item in manifest["bodies"]}
+    unnamed_body = next(item for item in manifest["bodies"] if item["name"] is None)
+    assert unnamed_body["id"].startswith(manifest_schema.UNNAMED_ID_PREFIX + "body_")
+    assert unnamed_body["patchable"] is False
+    assert bodies["root"]["id"] == "root"
+    assert bodies["root"]["patchable"] is True
+    assert bodies["world"]["id"] == "world"
+    assert bodies["world"]["patchable"] is False
+
+    unnamed_joint = next(item for item in manifest["joints"] if item["name"] is None)
+    assert unnamed_joint["id"].startswith(manifest_schema.UNNAMED_ID_PREFIX + "joint_")
+    assert unnamed_joint["patchable"] is False
+    named_joint = next(item for item in manifest["joints"] if item["name"] == "named_joint")
+    assert named_joint["id"] == named_joint["name"]
+    assert named_joint["patchable"] is True
+
+    unnamed_geom = next(item for item in manifest["geoms"] if item["name"] is None)
+    assert unnamed_geom["id"].startswith(manifest_schema.UNNAMED_ID_PREFIX + "geom_")
+    assert unnamed_geom["patchable"] is False
+    assert unnamed_geom["body"] == unnamed_body["id"]
+    named_geom = next(item for item in manifest["geoms"] if item["name"] == "named_geom")
+    assert named_geom["id"] == named_geom["name"]
+    assert named_geom["patchable"] is True
+
+    broken = copy.deepcopy(manifest)
+    broken_unnamed = next(item for item in broken["geoms"] if item["name"] is None)
+    broken_unnamed["patchable"] = True
+    with pytest.raises(ManifestValidationError, match="patchable"):
+        manifest_schema.validate_manifest(broken)
+
+    broken = copy.deepcopy(manifest)
+    broken_named = next(item for item in broken["geoms"] if item["name"] == "named_geom")
+    broken_named["id"] = "renamed"
+    with pytest.raises(ManifestValidationError, match="id must equal name"):
+        manifest_schema.validate_manifest(broken)
+
+    broken = copy.deepcopy(manifest)
+    broken_unnamed = next(item for item in broken["geoms"] if item["name"] is None)
+    broken_unnamed["id"] = "geom_1"
+    with pytest.raises(ManifestValidationError, match="__orbit_unnamed_"):
+        manifest_schema.validate_manifest(broken)
+
+
+@pytest.mark.parametrize(
+    ("scale", "refpos", "refquat"),
+    [
+        ("0.5 -1 2", None, None),
+        ("-0.5 1 -2", "0.1 0.2 -0.3", "0.92387953 0.38268343 0 0"),
+    ],
+)
+def test_mesh_scale_and_ref_transform_match_compiled_model(
+    tmp_path: Path,
+    scale: str,
+    refpos: str | None,
+    refquat: str | None,
+) -> None:
+    (tmp_path / "tetra.stl").write_bytes(_make_tetra_stl())
+    attrs = f'scale="{scale}"'
+    if refpos is not None:
+        attrs += f' refpos="{refpos}"'
+    if refquat is not None:
+        attrs += f' refquat="{refquat}"'
+    xml = f"""<mujoco model="refmesh">
+      <compiler angle="radian"/>
+      <asset>
+        <mesh name="tetra" file="tetra.stl" {attrs}/>
+      </asset>
+      <worldbody>
+        <body name="b" pos="0.4 -0.2 0.3" euler="0.2 -0.1 0.5">
+          <inertial pos="0 0 0" mass="1" diaginertia="0.1 0.1 0.1"/>
+          <geom name="g" type="mesh" mesh="tetra" pos="0.05 -0.02 0.01" quat="0.96592583 0 0.25881905 0"/>
+        </body>
+      </worldbody>
+    </mujoco>"""
+    (tmp_path / "robot.xml").write_text(xml, encoding="utf-8")
+    files = {
+        "robot.xml": (tmp_path / "robot.xml").read_bytes(),
+        "tetra.stl": (tmp_path / "tetra.stl").read_bytes(),
+    }
+    spec = mujoco.MjSpec.from_file(str(tmp_path / "robot.xml"))
+    model = spec.compile()
+    source = _source_document(files, profile=False)
+    manifest = build_scene_manifest(spec, model, source=source, root_mjcf="robot.xml")
+
+    mesh = manifest["meshes"][0]
+    assert mesh["scale"] == pytest.approx([float(v) for v in scale.split()])
+    assert mesh["ref_pos"] == pytest.approx(
+        [float(v) for v in (refpos or "0 0 0").split()]
+    )
+    expected_refquat = [float(v) for v in (refquat or "1 0 0 0").split()]
+    norm = math.sqrt(sum(v * v for v in expected_refquat))
+    assert mesh["ref_quat"] == pytest.approx([v / norm for v in expected_refquat])
+
+    body = next(item for item in manifest["bodies"] if item["id"] == "b")
+    geom = next(item for item in manifest["geoms"] if item["id"] == "g")
+    raw_vertices = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 2.0, 0.0],
+        [0.0, 0.0, 3.0],
+    ]
+    inverse_ref = _quat_conj(mesh["ref_quat"])
+    predicted_world = []
+    for raw in raw_vertices:
+        shifted = [raw[i] - mesh["ref_pos"][i] for i in range(3)]
+        rotated = _quat_rotate(inverse_ref, shifted)
+        scaled = [rotated[i] * mesh["scale"][i] for i in range(3)]
+        in_body = [
+            geom["pos"][i] + _quat_rotate(geom["quat"], scaled)[i] for i in range(3)
+        ]
+        predicted_world.append(
+            [body["pos"][i] + _quat_rotate(body["quat"], in_body)[i] for i in range(3)]
+        )
+
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    compiled_world = [
+        list(data.geom_xpos[0] + data.geom_xmat[0].reshape(3, 3) @ vertex)
+        for vertex in model.mesh_vert
+    ]
+    for predicted in predicted_world:
+        nearest = min(
+            math.dist(predicted, compiled)
+            for compiled in compiled_world
+        )
+        assert nearest < 1e-4, f"manifest mesh transform diverges from compiled model: {nearest}"
+
+    broken = copy.deepcopy(manifest)
+    broken["meshes"][0]["scale"] = [1.0, 0.0, 1.0]
+    with pytest.raises(ManifestValidationError, match="non-zero"):
+        manifest_schema.validate_manifest(broken)
+
+
+INCLUDE_ROOT_XML = """<mujoco model="include-arm">
+  <include file="sub/parts.xml"/>
+</mujoco>
+"""
+
+INCLUDE_PARTS_XML = """<mujocoinclude>
+  <asset>
+    <mesh name="local_mesh" file="local.stl" scale="0.001 0.001 0.001"/>
+  </asset>
+  <worldbody>
+    <body name="base">
+      <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01"/>
+      <geom name="base_vis" type="mesh" mesh="local_mesh"/>
+      <geom name="base_col" type="box" size="0.1 0.1 0.1" contype="1" conaffinity="1"/>
+    </body>
+  </worldbody>
+</mujocoinclude>
+"""
+
+
+def test_include_subdirectory_mesh_maps_to_bundle_relative_and_no_temp_leak(
+    tmp_path: Path,
+) -> None:
+    link = (FIXTURES / "mesh_bundle" / "assets" / "link.stl").read_bytes()
+    manifests = []
+    canonical_xmls = []
+    for subdir in ("a", "b"):
+        root = tmp_path / subdir
+        (root / "sub").mkdir(parents=True)
+        (root / "robot.xml").write_text(INCLUDE_ROOT_XML, encoding="utf-8")
+        (root / "sub" / "parts.xml").write_text(INCLUDE_PARTS_XML, encoding="utf-8")
+        (root / "sub" / "local.stl").write_bytes(link)
+        files = {
+            path.relative_to(root).as_posix(): path.read_bytes()
+            for path in sorted(root.rglob("*"))
+            if path.is_file()
+        }
+        spec = mujoco.MjSpec.from_file(str(root / "robot.xml"))
+        model = spec.compile()
+        source = _source_document(files, profile=False)
+        manifest = build_scene_manifest(spec, model, source=source, root_mjcf="robot.xml")
+        manifests.append((manifest, files))
+        assert manifest["meshes"][0]["source_path"] == "sub/local.stl"
+        assert manifest["meshes"][0]["workspace_path"] == "meshes/sub/local.stl"
+        canonical_xmls.append(
+            canonicalize_compiled_xml(
+                spec.to_xml(),
+                modelfiledir=str(spec.modelfiledir),
+                root_mjcf="robot.xml",
+            )
+        )
+
+    assert canonical_xmls[0] == canonical_xmls[1]
+    assert "sub/local.stl" in canonical_xmls[0]
+    for manifest, files in manifests:
+        rendered = json.dumps(manifest)
+        assert "orbit-mjcf" not in rendered
+        assert tmp_path.as_posix() not in rendered
+        archive, workspace_doc = workspace_schema.build_workspace_zip(
+            manifest=manifest, source_files=files
+        )
+        contents = workspace_schema.read_workspace_zip(archive)
+        assert contents.files["meshes/sub/local.stl"] == link
+        for payload in (
+            contents.files["workspace.json"],
+            contents.files["scene_manifest.json"],
+        ):
+            assert b"orbit-mjcf" not in payload
+            assert str(tmp_path).encode() not in payload
+        assert workspace_doc["source_hashes"]["sub/local.stl"] == hashlib.sha256(link).hexdigest()
+
+    with pytest.raises(OrbitBlenderError) as excinfo:
+        resolve_absolute_bundle_path(
+            "/etc/passwd", modelfiledir="/tmp/secret-orbit-probe/", root_mjcf="robot.xml"
+        )
+    assert "/etc/passwd" not in str(excinfo.value)
+    assert "/tmp/secret-orbit-probe" not in str(excinfo.value)
+
+
+def test_workspace_writer_avoids_reader_rejected_compression(tmp_path: Path) -> None:
+    manifest, files, _spec, _model = _build_fixture_manifest(tmp_path)
+    zero_bytes = b"\0" * 300_000
+    zero_sha = hashlib.sha256(zero_bytes).hexdigest()
+    manifest = copy.deepcopy(manifest)
+    manifest["source"]["source_hashes"]["assets/zeros.stl"] = zero_sha
+    manifest["meshes"].append(
+        {
+            "id": "zeros",
+            "name": "zeros",
+            "source_path": "assets/zeros.stl",
+            "workspace_path": "meshes/assets/zeros.stl",
+            "scale": [1.0, 1.0, 1.0],
+            "ref_pos": [0.0, 0.0, 0.0],
+            "ref_quat": [1.0, 0.0, 0.0, 0.0],
+        }
+    )
+    manifest["counts"]["meshes"] += 1
+    files = dict(files)
+    files["assets/zeros.stl"] = zero_bytes
+    archive, _doc = workspace_schema.build_workspace_zip(
+        manifest=manifest,
+        source_files=files,
+        profile_bytes=files["robot_profile.json"],
+    )
+    contents = workspace_schema.read_workspace_zip(archive)
+    assert contents.files["meshes/assets/zeros.stl"] == zero_bytes
+    with zipfile.ZipFile(io.BytesIO(archive)) as zf:
+        info = zf.getinfo("meshes/assets/zeros.stl")
+        assert info.compress_type == zipfile.ZIP_STORED
+
+
+def test_huge_integers_and_deep_json_raise_validation_errors(tmp_path: Path) -> None:
+    huge_text = b'{"schema_version":"1.0","hardware_mass_kg":{"a":' + b"9" * 5000 + b"}}"
+    with pytest.raises(ProfileValidationError):
+        profile_schema.parse_profile_bytes(huge_text)
+    deep_text = b"[" * 20_000 + b"]" * 20_000
+    with pytest.raises(ProfileValidationError, match="nested too deeply"):
+        profile_schema.parse_profile_bytes(deep_text)
+    with pytest.raises(ProfileValidationError, match="density_kg_m3"):
+        profile_schema.validate_profile(
+            {"materials": {"pla": {"density_kg_m3": 10**400}}}
+        )
+    with pytest.raises(ProfileValidationError, match="exactly"):
+        profile_schema.validate_profile(
+            {"collision_rules": [{"body": "base", "exactly": 10**400}]}
+        )
+
+    manifest, files, _spec, _model = _build_fixture_manifest(tmp_path)
+    broken = copy.deepcopy(manifest)
+    broken["bodies"][1]["pos"][0] = 10**400
+    with pytest.raises(ManifestValidationError, match="finite numbers"):
+        manifest_schema.validate_manifest(broken)
+    broken = copy.deepcopy(manifest)
+    broken["counts"]["bodies"] = 10**400
+    with pytest.raises(ManifestValidationError, match="counts.bodies"):
+        manifest_schema.validate_manifest(broken)
+
+    # Deeply nested JSON inside a workspace archive must be a validation error.
+    archive, doc = workspace_schema.build_workspace_zip(
+        manifest=manifest,
+        source_files=files,
+        profile_bytes=files["robot_profile.json"],
+    )
+    with zipfile.ZipFile(io.BytesIO(archive)) as zf:
+        members = {info.filename: zf.read(info) for info in zf.infolist()}
+    with zipfile.ZipFile(io.BytesIO(archive)) as zf:
+        assert json.loads(zf.read("workspace.json")) == doc
+    members["workspace.json"] = deep_text
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as zf:
+        for name, payload in members.items():
+            zf.writestr(name, payload)
+    with pytest.raises(WorkspaceValidationError, match="nested too deeply"):
+        workspace_schema.read_workspace_zip(buffer.getvalue())
+
+    # And a deeply nested embedded manifest is rejected after hash verification.
+    deep_manifest = deep_text
+    members = {name: payload for name, payload in members.items() if name != "workspace.json"}
+    members["scene_manifest.json"] = deep_manifest
+    updated_doc = copy.deepcopy(doc)
+    updated_doc["manifest"] = {
+        "path": "scene_manifest.json",
+        "sha256": hashlib.sha256(deep_manifest).hexdigest(),
+        "size_bytes": len(deep_manifest),
+    }
+    for entry in updated_doc["entries"]:
+        if entry["path"] == "scene_manifest.json":
+            entry["sha256"] = hashlib.sha256(deep_manifest).hexdigest()
+            entry["size_bytes"] = len(deep_manifest)
+    members["workspace.json"] = json.dumps(updated_doc).encode("utf-8")
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as zf:
+        for name, payload in members.items():
+            zf.writestr(name, payload)
+    with pytest.raises(WorkspaceValidationError, match="nested too deeply"):
+        workspace_schema.read_workspace_zip(buffer.getvalue())

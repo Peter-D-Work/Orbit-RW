@@ -45,7 +45,9 @@ def parse_profile_bytes(data: bytes) -> Any:
         return json.loads(text, object_pairs_hook=_no_duplicate_keys)
     except OrbitBlenderError:
         raise
-    except json.JSONDecodeError as exc:
+    except RecursionError as exc:
+        raise ProfileValidationError("robot_profile.json is nested too deeply") from exc
+    except (json.JSONDecodeError, ValueError) as exc:
         raise ProfileValidationError(f"robot_profile.json is not valid JSON: {exc}") from exc
 
 
@@ -217,8 +219,8 @@ def _validate_collision_rules(raw: Any, problems: list[str]) -> list[dict[str, A
             if key not in item:
                 continue
             value = item[key]
-            if not _is_int(value) or value < 0:
-                problems.append(f"{where}.{key} must be a non-negative integer")
+            if not _is_int(value) or value < 0 or value > _MAX_COUNT:
+                problems.append(f"{where}.{key} must be a non-negative integer <= {_MAX_COUNT}")
             else:
                 normalized[key] = value
         if (
@@ -334,14 +336,22 @@ def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+_MAX_COUNT = 1_000_000
+_MAX_SAFE_INT = 1 << 53
+
+
 def _is_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and -_MAX_SAFE_INT <= value <= _MAX_SAFE_INT
+    )
 
 
 def _is_positive_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and value > 0
-    )
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value)) and value > 0
+    except (OverflowError, ValueError):
+        return False
