@@ -11,6 +11,7 @@ from typing import Any
 import mujoco
 from sqlalchemy.orm import Session
 
+from orbit_backend.blender.builder import BlenderWorkspaceResult, build_revision_workspace
 from orbit_backend.db.repository import Repository
 from orbit_backend.domain import (
     Artifact,
@@ -258,6 +259,32 @@ class ModelImportService:
             project_id=robot.project_id,
             original_prefix=original_prefix,
             scene=scene,
+        )
+
+    def build_blender_workspace(
+        self, *, model_id: str, revision_id: str
+    ) -> BlenderWorkspaceResult:
+        """Build the Blender workspace ZIP for this revision's compiled model."""
+        robot, revision, bundle, original_prefix, root_mjcf = self._load_revision_context(
+            model_id=model_id, revision_id=revision_id
+        )
+        outcome = self._compile_revision(
+            original_prefix=original_prefix,
+            root_mjcf=root_mjcf,
+            overrides=list(revision.overrides),
+            unsupported_xml_paths=[],
+        )
+        return build_revision_workspace(
+            model=robot,
+            revision=revision,
+            bundle=bundle,
+            original_prefix=original_prefix,
+            root_mjcf=root_mjcf,
+            store=self._store,
+            spec=outcome.spec,
+            compiled_model=outcome.model,
+            compiled_xml=outcome.compiled_xml,
+            compile_error=outcome.compile_error,
         )
 
     def list_revisions(self, *, model_id: str) -> list[ModelRevision]:

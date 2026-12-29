@@ -34,3 +34,4 @@ packages = ["src/orbit_backend"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["src", "../tools"]
