@@ -52,6 +52,47 @@ class TurnInPlaceVelocityCommandCfg(UniformVelocityCommandCfg):
         return TurnInPlaceVelocityCommand(self, env)
 
 
+class FixedTwistCommand(UniformVelocityCommand):
+    """Evaluation-only velocity command pinned to one body-frame twist.
+
+    Resampling, heading control, standing/world/forward fractions and turn-in-place
+    logic are bypassed, so the command stays fixed for every step regardless of
+    curriculum updates or timer expiry.
+    """
+
+    cfg: "FixedTwistCommandCfg"
+
+    def __init__(self, cfg: "FixedTwistCommandCfg", env: Any) -> None:
+        super().__init__(cfg, env)
+        self._fixed = torch.tensor(
+            cfg.fixed_velocity, device=self.device, dtype=self.vel_command_b.dtype
+        )
+        self._apply_fixed(slice(None))
+
+    def _apply_fixed(self, env_ids: Any) -> None:
+        self.vel_command_b[env_ids] = self._fixed
+        self.vel_command_w[env_ids] = self._fixed
+        self.is_standing_env[env_ids] = False
+        self.is_heading_env[env_ids] = False
+        self.is_world_env[env_ids] = False
+        self.is_forward_env[env_ids] = False
+        self.heading_error[env_ids] = 0.0
+
+    def _resample_command(self, env_ids: torch.Tensor) -> None:
+        self._apply_fixed(env_ids)
+
+    def _update_command(self) -> None:
+        self._apply_fixed(slice(None))
+
+
+@dataclass(kw_only=True)
+class FixedTwistCommandCfg(UniformVelocityCommandCfg):
+    fixed_velocity: tuple[float, float, float] = (0.0, 0.0, 0.0)
+
+    def build(self, env: Any) -> FixedTwistCommand:
+        return FixedTwistCommand(self, env)
+
+
 class reward_weight_stage_curriculum:
     """Set a reward weight from ``[{iteration, value}]`` stages."""
 

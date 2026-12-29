@@ -435,8 +435,16 @@ class EvaluationProtocol(ImmutableDomainModel):
     metrics: list[EvaluationProtocolMetric] = Field(min_length=2)
     regression_thresholds: dict[str, float]
     pass_criteria: list[EvaluationProtocolPassCriterion] | None = None
+    twist_override: dict[str, Any] | None = None
     content_sha256: Sha256
     created_at: datetime = Field(default_factory=utcnow)
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_optional_sections(self, handler: Any) -> Any:
+        data = handler(self)
+        if isinstance(data, dict) and data.get("twist_override") is None:
+            data.pop("twist_override", None)
+        return data
 
 
 class Evaluation(DomainModel):

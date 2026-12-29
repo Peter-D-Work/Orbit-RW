@@ -20,6 +20,7 @@ from orbit_backend.domain import (
     TaskRevision,
 )
 from orbit_backend.evaluation.errors import EvaluationConfigError
+from orbit_backend.evaluation.twist import validate_twist_override
 from orbit_backend.tasks.dr_params import nominal_evaluation_task
 from orbit_backend.tasks.joint_pos import (
     JointPosParamError,
@@ -76,6 +77,8 @@ def protocol_content_sha256(payload: dict[str, Any]) -> str:
         "regression_thresholds": payload["regression_thresholds"],
         "pass_criteria": payload.get("pass_criteria"),
     }
+    if payload.get("twist_override") is not None:
+        body["twist_override"] = payload["twist_override"]
     return hashlib.sha256(_canonical_json(body).encode("utf-8")).hexdigest()
 
 
@@ -415,6 +418,11 @@ def validate_protocol_payload(
                 )
             pass_criteria.append(criterion.model_dump(mode="json"))
 
+    try:
+        twist_override = validate_twist_override(payload.get("twist_override"), task=task)
+    except ValueError as exc:
+        raise EvaluationConfigError(str(exc)) from exc
+
     body = {
         "name": name,
         "model_revision_id": model_revision_id,
@@ -427,6 +435,8 @@ def validate_protocol_payload(
         "regression_thresholds": thresholds,
         "pass_criteria": pass_criteria,
     }
+    if twist_override is not None:
+        body["twist_override"] = twist_override
     body["content_sha256"] = protocol_content_sha256(body)
     return body
 

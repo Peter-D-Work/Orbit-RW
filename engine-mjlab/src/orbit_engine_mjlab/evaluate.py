@@ -22,6 +22,11 @@ import numpy as np
 
 from orbit_engine_mjlab.observation_params import export_contract
 from orbit_engine_mjlab.dr_params import nominal_evaluation_task
+from orbit_engine_mjlab.eval_twist import (
+    command_record_targets,
+    pin_twist_command,
+    validate_twist_override,
+)
 from orbit_engine_mjlab.eval_metrics import (
     aggregate_cells,
     compute_cell_metrics,
@@ -367,6 +372,33 @@ def _eval_obs_groups(group_name: str) -> dict[str, tuple[str, ...]]:
     return {"actor": (group_name,), "critic": (group_name,)}
 
 
+def _resolve_twist_override(raw: dict[str, Any], task_revision: dict[str, Any]) -> Any:
+    try:
+        return validate_twist_override(raw.get("twist_override"), task=task_revision)
+    except ValueError as exc:
+        raise SpecRejected("UNSUPPORTED_BY_ENGINE", str(exc), "twist_override") from exc
+
+
+def _sample_commands(raw_env: Any, targets: dict[str, str]) -> dict[str, np.ndarray]:
+    manager = getattr(raw_env, "command_manager", None)
+    if manager is None or not targets:
+        return {}
+    sampled: dict[str, np.ndarray] = {}
+    for key, command_name in targets.items():
+        try:
+            command = manager.get_command(command_name)
+        except Exception:
+            continue
+        if command is None:
+            continue
+        if hasattr(command, "detach"):
+            values = command[0].detach().cpu().numpy()
+        else:
+            values = np.asarray(command[0])
+        sampled[key] = np.asarray(values, dtype=np.float32).reshape(-1)
+    return sampled
+
+
 def _is_policy_artifact_target(raw: dict[str, Any]) -> bool:
     target = raw.get("target")
     return isinstance(target, dict) and target.get("kind") == "policy_artifact"
@@ -516,6 +548,7 @@ def _field_values_from_obs(raw_env: Any, *, group_name: str, field_name: str) ->
 
 
 def run_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -> dict[str, Any]:
+    _resolve_twist_override(raw, smoke.task_revision)
     protocol = raw.get("protocol")
     if isinstance(protocol, dict) and protocol:
         return _run_protocol_evaluation(smoke=smoke, raw=raw, output_dir=output_dir)
@@ -645,6 +678,8 @@ def _run_protocol_evaluation(*, smoke: SmokeSpec, raw: dict[str, Any], output_di
         "protocol_result": protocol_result,
         "seeds": seeds,
     }
+    if isinstance(raw.get("twist_override"), dict):
+        summary["twist_override"] = last_summary.get("twist_override", raw["twist_override"])
     if reused_cells:
         summary["resumed"] = {"reused_cells": reused_cells, "computed_cells": computed_cells}
     _atomic_write_json(output_dir / "summary.json", summary)
@@ -685,10 +720,17 @@ def _run_single_evaluation(
     checkpoint = ensure_within_root(checkpoint, smoke.output_dir, field_name="checkpoint_path")
     policy_id, contract, group_name = _resolve_eval_contract(smoke, raw)
 
+    nominal_task = nominal_evaluation_task(smoke.task_revision)
+    twist_override = _resolve_twist_override(raw, smoke.task_revision)
+    record_targets = command_record_targets(nominal_task)
+
     def _make_env(render_mode: str | None) -> Any:
-        env_cfg = build_env_cfg(
-            replace(smoke, task_revision=nominal_evaluation_task(smoke.task_revision))
-        )
+        env_cfg = build_env_cfg(replace(smoke, task_revision=nominal_task))
+        if twist_override is not None:
+            try:
+                pin_twist_command(env_cfg, nominal_task, twist_override)
+            except ValueError as exc:
+                raise SpecRejected("UNSUPPORTED_BY_ENGINE", str(exc), "twist_override") from exc
         env_cfg.seed = seed
         env_cfg.scene.num_envs = 1
         env_cfg.viewer.width = 640
@@ -783,6 +825,7 @@ def _run_single_evaluation(
         terminated_flags: list[bool] = []
         field_values: dict[str, list[float]] = {}
         reward_term_steps: dict[str, list[float]] = {}
+        command_rows: dict[str, list[np.ndarray]] = {key: [] for key in record_targets}
         needed_fields = [
             item
             for item in (protocol_metrics or [])
@@ -798,8 +841,13 @@ def _run_single_evaluation(
                 episode_terminated = False
                 for _ in range(max_steps):
                     started = time.monotonic()
+                    command_sample = _sample_commands(raw_env, record_targets)
                     actions = policy(obs)
                     obs, reward, dones, extras = env.step(actions)
+                    for key in record_targets:
+                        value = command_sample.get(key)
+                        if value is not None:
+                            command_rows[key].append(value)
                     measured = _scalar(reward)
                     reward_total += measured
                     episode_return += measured
@@ -891,18 +939,21 @@ def _run_single_evaluation(
             "the evaluation ran without video"
         )
     traj_path = output_dir / "trajectory.npz"
-    np.savez_compressed(
-        traj_path,
-        joint_pos=np.stack(joint_pos_rows) if joint_pos_rows else np.zeros((0, 0), np.float32),
-        joint_vel=np.stack(joint_vel_rows) if joint_vel_rows else np.zeros((0, 0), np.float32),
-        imu=np.stack(imu_rows) if imu_rows else np.zeros((0, 0), np.float32),
-        contact=np.stack(contact_rows) if contact_rows else np.zeros((0, 0), np.float32),
-        reward_terms=np.stack(reward_rows) if reward_rows else np.zeros((0, 0), np.float32),
-        body_pos=np.stack(body_pos_rows) if body_pos_rows else np.zeros((0, 0, 3), np.float32),
-        body_quat=np.stack(body_quat_rows) if body_quat_rows else np.zeros((0, 0, 4), np.float32),
-        body_names=np.asarray(body_names),
-        dt=np.asarray([float(getattr(raw_env, "step_dt", 0.02))], dtype=np.float32),
-    )
+    trajectory_arrays: dict[str, Any] = {
+        "joint_pos": np.stack(joint_pos_rows) if joint_pos_rows else np.zeros((0, 0), np.float32),
+        "joint_vel": np.stack(joint_vel_rows) if joint_vel_rows else np.zeros((0, 0), np.float32),
+        "imu": np.stack(imu_rows) if imu_rows else np.zeros((0, 0), np.float32),
+        "contact": np.stack(contact_rows) if contact_rows else np.zeros((0, 0), np.float32),
+        "reward_terms": np.stack(reward_rows) if reward_rows else np.zeros((0, 0), np.float32),
+        "body_pos": np.stack(body_pos_rows) if body_pos_rows else np.zeros((0, 0, 3), np.float32),
+        "body_quat": np.stack(body_quat_rows) if body_quat_rows else np.zeros((0, 0, 4), np.float32),
+        "body_names": np.asarray(body_names),
+        "dt": np.asarray([float(getattr(raw_env, "step_dt", 0.02))], dtype=np.float32),
+    }
+    for key, rows in command_rows.items():
+        if rows:
+            trajectory_arrays[key] = np.stack(rows)
+    np.savez_compressed(traj_path, **trajectory_arrays)
 
     videos = sorted((output_dir / "videos").rglob("*.mp4")) if (output_dir / "videos").is_dir() else []
     video_out = output_dir / "rollout.mp4"
@@ -933,6 +984,8 @@ def _run_single_evaluation(
     }
     if video_skipped_reason:
         summary["video_skipped_reason"] = video_skipped_reason
+    if twist_override is not None:
+        summary["twist_override"] = twist_override
     if collect_protocol:
         summary["cell_metrics"] = compute_cell_metrics(
             protocol_metrics or [],

@@ -233,6 +233,7 @@ evaluation_protocols = Table(
     Column("metrics", JSON, nullable=False),
     Column("regression_thresholds", JSON, nullable=False),
     Column("pass_criteria", JSON, nullable=True),
+    Column("twist_override", JSON, nullable=True),
     Column("content_sha256", String(64), nullable=False),
     _ts("created_at"),
 )

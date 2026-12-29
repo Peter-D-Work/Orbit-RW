@@ -25,7 +25,16 @@ import {
   startExport,
 } from "./api";
 import { TrajectoryReplay } from "./TrajectoryReplay";
-import type { CheckpointRow, Evaluation, EvaluationDetail, EvaluationProtocol, PolicyExport, ProtocolRegression } from "./types";
+import type {
+  CheckpointRow,
+  Evaluation,
+  EvaluationDetail,
+  EvaluationProtocol,
+  PolicyExport,
+  ProtocolRegression,
+  TwistOverride,
+  TwistOverrideInput,
+} from "./types";
 
 type Props = {
   projectId: string;
@@ -45,9 +54,85 @@ type TrajectoryPayload = {
     reward_terms: number[];
     body_pos: number[][];
     body_quat: number[][];
+    twist?: number[];
+    head_pose?: number[];
+    body_pose?: number[];
   }>;
   num_frames: number;
 };
+
+type TwistPresetChoice = "none" | "straight" | "turn_in_place" | "custom";
+
+function twistOverridePayload(
+  preset: TwistPresetChoice,
+  vx: number,
+  vy: number,
+  wz: number,
+): TwistOverrideInput | undefined {
+  if (preset === "none") return undefined;
+  if (preset === "custom") return { vx, vy, wz };
+  return { preset };
+}
+
+function formatTwistOverride(override: TwistOverride): string {
+  return `${override.preset} · vx ${override.vx.toFixed(2)} · vy ${override.vy.toFixed(2)} · wz ${override.wz.toFixed(2)}`;
+}
+
+function TwistOverrideFields(props: {
+  label: string;
+  prefix: string;
+  preset: TwistPresetChoice;
+  onPreset: (value: TwistPresetChoice) => void;
+  vx: number;
+  onVx: (value: number) => void;
+  vy: number;
+  onVy: (value: number) => void;
+  wz: number;
+  onWz: (value: number) => void;
+  disabled?: boolean;
+}) {
+  const t = useT();
+  return (
+    <>
+      <label>
+        {props.label}
+        <select
+          aria-label={props.label}
+          value={props.preset}
+          disabled={props.disabled}
+          onChange={(event) => props.onPreset(event.target.value as TwistPresetChoice)}
+        >
+          <option value="none">{t("Random commands")}</option>
+          <option value="straight">{t("Straight vx=0.2")}</option>
+          <option value="turn_in_place">{t("Turn in place")}</option>
+          <option value="custom">{t("Custom twist")}</option>
+        </select>
+      </label>
+      {props.preset === "custom" && (
+        <>
+          <label>vx<NumericInput
+            label={`${props.prefix} vx`}
+            value={props.vx}
+            disabled={props.disabled}
+            onChange={(event) => props.onVx(Number(event.target.value))}
+          /></label>
+          <label>vy<NumericInput
+            label={`${props.prefix} vy`}
+            value={props.vy}
+            disabled={props.disabled}
+            onChange={(event) => props.onVy(Number(event.target.value))}
+          /></label>
+          <label>wz<NumericInput
+            label={`${props.prefix} wz`}
+            value={props.wz}
+            disabled={props.disabled}
+            onChange={(event) => props.onWz(Number(event.target.value))}
+          /></label>
+        </>
+      )}
+    </>
+  );
+}
 
 export function EvaluationLabPage(props: Props) {
   const t = useT();
@@ -67,6 +152,14 @@ export function EvaluationLabPage(props: Props) {
   const [numEpisodes, setNumEpisodes] = useState(1);
   const [seed, setSeed] = useState(42);
   const [maxSteps, setMaxSteps] = useState(250);
+  const [twistPreset, setTwistPreset] = useState<TwistPresetChoice>("none");
+  const [twistVx, setTwistVx] = useState(0.2);
+  const [twistVy, setTwistVy] = useState(0);
+  const [twistWz, setTwistWz] = useState(0.5);
+  const [protocolTwistPreset, setProtocolTwistPreset] = useState<TwistPresetChoice>("none");
+  const [protocolTwistVx, setProtocolTwistVx] = useState(0.2);
+  const [protocolTwistVy, setProtocolTwistVy] = useState(0);
+  const [protocolTwistWz, setProtocolTwistWz] = useState(0.5);
   const [protocolJson, setProtocolJson] = useState("");
   const [protocol, setProtocol] = useState<EvaluationProtocol | null>(null);
   const [protocolEvalIds, setProtocolEvalIds] = useState<string[]>([]);
@@ -233,11 +326,13 @@ export function EvaluationLabPage(props: Props) {
     setBusy(true);
     setError(null);
     try {
+      const twistOverride = twistOverridePayload(twistPreset, twistVx, twistVy, twistWz);
       const created = await startEvaluation(selectedCkptId, {
         num_episodes: numEpisodes,
         record_video: recordVideo,
         seed,
         max_steps: maxSteps,
+        ...(twistOverride ? { twist_override: twistOverride } : {}),
       });
       const payload = await getEvaluation(created.id);
       resetReplay();
@@ -257,22 +352,31 @@ export function EvaluationLabPage(props: Props) {
     setBusy(true);
     setError(null);
     try {
-      const payload = protocolJson.trim()
-        ? JSON.parse(protocolJson) as Record<string, unknown>
-        : {
-            name: "lab-protocol",
-            model_revision_id: selectedRow.model_revision_id,
-            task_revision_id: selectedRow.task_revision_id,
-            seeds: [seed, seed + 1],
-            scenes: [{ scene_id: "flat", scene: {} }],
-            num_episodes: numEpisodes,
-            max_steps: maxSteps,
-            metrics: [
-              { metric_id: "locomotion_return", group: "locomotion", kind: "episode_return" },
-              { metric_id: "recovery_success", group: "recovery", kind: "survival_rate" },
-            ],
-            regression_thresholds: { locomotion_return: 0.1, recovery_success: 0.05 },
-          };
+      const protocolTwist = twistOverridePayload(
+        protocolTwistPreset, protocolTwistVx, protocolTwistVy, protocolTwistWz,
+      );
+      let payload: Record<string, unknown>;
+      if (protocolJson.trim()) {
+        payload = JSON.parse(protocolJson) as Record<string, unknown>;
+        // The selector always wins over a hand-written twist_override in the JSON.
+        if (protocolTwist) payload = { ...payload, twist_override: protocolTwist };
+      } else {
+        payload = {
+          name: "lab-protocol",
+          model_revision_id: selectedRow.model_revision_id,
+          task_revision_id: selectedRow.task_revision_id,
+          seeds: [seed, seed + 1],
+          scenes: [{ scene_id: "flat", scene: {} }],
+          num_episodes: numEpisodes,
+          max_steps: maxSteps,
+          metrics: [
+            { metric_id: "locomotion_return", group: "locomotion", kind: "episode_return" },
+            { metric_id: "recovery_success", group: "recovery", kind: "survival_rate" },
+          ],
+          regression_thresholds: { locomotion_return: 0.1, recovery_success: 0.05 },
+          ...(protocolTwist ? { twist_override: protocolTwist } : {}),
+        };
+      }
       const created = await createEvaluationProtocol(props.projectId, payload);
       setProtocol(created);
       setProtocolJson(JSON.stringify({
@@ -286,6 +390,7 @@ export function EvaluationLabPage(props: Props) {
         metrics: created.metrics,
         regression_thresholds: created.regression_thresholds,
         pass_criteria: created.pass_criteria,
+        ...(created.twist_override ? { twist_override: created.twist_override } : {}),
       }, null, 2));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to create evaluation protocol");
@@ -366,6 +471,7 @@ export function EvaluationLabPage(props: Props) {
   const metrics = detail?.evaluation.summary_metrics;
   const meanReward = typeof metrics?.mean_reward === "number" ? metrics.mean_reward : null;
   const videoSkipReason = typeof metrics?.video_skipped_reason === "string" ? metrics.video_skipped_reason : null;
+  const evaluationTwist = metrics?.twist_override;
   const frame = trajectory?.frames[frameIndex];
 
 
@@ -421,6 +527,19 @@ export function EvaluationLabPage(props: Props) {
                 value={maxSteps}
                 onChange={(e) => setMaxSteps(Number(e.target.value))}
               /></label>
+              <TwistOverrideFields
+                label={t("Twist command")}
+                prefix="evaluation"
+                preset={twistPreset}
+                onPreset={setTwistPreset}
+                vx={twistVx}
+                onVx={setTwistVx}
+                vy={twistVy}
+                onVy={setTwistVy}
+                wz={twistWz}
+                onWz={setTwistWz}
+                disabled={busy || running}
+              />
               <label className="evaluation-record">
                 <input type="checkbox" checked={recordVideo} disabled={busy || running}
                   onChange={event => setRecordVideo(event.target.checked)} />
@@ -445,6 +564,19 @@ export function EvaluationLabPage(props: Props) {
                 placeholder='{"name":"lab-protocol","seeds":[42,43],"scenes":[{"scene_id":"flat","scene":{}}]}'
               />
             </label>
+            <TwistOverrideFields
+              label={t("Protocol twist command")}
+              prefix="protocol"
+              preset={protocolTwistPreset}
+              onPreset={setProtocolTwistPreset}
+              vx={protocolTwistVx}
+              onVx={setProtocolTwistVx}
+              vy={protocolTwistVy}
+              onVy={setProtocolTwistVy}
+              wz={protocolTwistWz}
+              onWz={setProtocolTwistWz}
+              disabled={busy}
+            />
             <div className="evaluation-controls">
               <Button type="button" disabled={busy || !selectedRow} onClick={() => void onCreateProtocol()}>
                 <ActionLabel name="Create protocol" />
@@ -457,6 +589,11 @@ export function EvaluationLabPage(props: Props) {
               </Button>
             </div>
             {protocol ? <p>{protocol.id} · {protocol.seeds.join(", ")}</p> : null}
+            {protocol?.twist_override ? (
+              <p className="ws-muted" data-testid="protocol-twist-override">
+                {t("Twist override: {0}", formatTwistOverride(protocol.twist_override))}
+              </p>
+            ) : null}
             {detail?.evaluation.protocol_result ? (
               <ul>
                 {Object.entries(detail.evaluation.protocol_result.aggregates).map(([metricId, value]) => (
@@ -568,6 +705,9 @@ export function EvaluationLabPage(props: Props) {
               <span>{t("Episodes")} <b>{metrics.episodes}</b></span>
               <span>{t("Terminated episodes")} <b>{metrics.terminated_episodes}</b></span>
             </div>}
+            {!monitor && evaluationTwist && <p className="evaluation-twist" data-testid="evaluation-twist-override">
+              {t("Twist override: {0}", formatTwistOverride(evaluationTwist))}
+            </p>}
           </section>
 
           {!monitor && trajectory && <Signals trajectory={trajectory} />}

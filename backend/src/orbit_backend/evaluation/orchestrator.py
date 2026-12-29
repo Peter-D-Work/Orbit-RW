@@ -436,6 +436,8 @@ class EvaluationOrchestrator:
                 "weight_sha256_before": meta.get("weight_sha256_before"),
                 "weight_sha256_after": sha_after,
             }
+            if meta.get("twist_override") is not None:
+                forensics["twist_override"] = meta.get("twist_override")
             if resumed_from:
                 forensics["resumed_from_evaluation_id"] = resumed_from
             forensics_rel = f"{project_id}/evaluations/{evaluation_id}/forensics.json"
@@ -485,6 +487,9 @@ class EvaluationOrchestrator:
                 metrics["terminated_episodes"] = float(summary["terminated_episodes"])
             if video_skipped_reason:
                 metrics["video_skipped_reason"] = str(video_skipped_reason)
+            twist_override = summary.get("twist_override") or meta.get("twist_override")
+            if twist_override is not None:
+                metrics["twist_override"] = twist_override
             if protocol_result:
                 resumed_from = meta.get("resumed_from_evaluation_id")
                 if resumed_from:
