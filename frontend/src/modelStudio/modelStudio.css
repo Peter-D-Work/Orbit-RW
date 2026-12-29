@@ -125,6 +125,21 @@
 .ms-tools :is(select,input) { min-width: 0; width: 100%; }
 .ms-tools > *, .ms-tools label { min-width: 0; }
 .ms-sim, .ms-sim-field, .ms-sim dl { display: grid; gap: var(--space-2); }
+.ms-blender { display: grid; gap: var(--space-2); align-content: start; }
+.ms-blender > .orbit-button { width: 100%; }
+.ms-blender-legacy { color: var(--muted); font-size: var(--caption); text-decoration: underline; }
+.ms-blender-legacy:hover { color: var(--paper); }
+.ms-blender-preview {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border: var(--rule);
+  border-radius: var(--radius);
+  background: var(--plate);
+}
+.ms-blender-diff, .ms-blender-diagnostics { max-height: 150px; overflow: auto; }
+.ms-blender-diagnostics li[data-level="ERROR"] { color: var(--danger); }
+.ms-blender-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .ms-sim-actions, .ms-sim-wrench { display: flex; flex-wrap: wrap; gap: 6px; }
 .ms-sim-actions { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
 .ms-sim-actions button { padding: 6px; }

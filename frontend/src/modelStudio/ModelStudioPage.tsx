@@ -17,6 +17,7 @@ import {
   rollbackRevision,
   stepSimulation,
 } from "./api";
+import { BlenderPanel } from "./BlenderPanel";
 import { DiagnosticsBar } from "./DiagnosticsBar";
 import { Inspector } from "./Inspector";
 import { ModelTree } from "./ModelTree";
@@ -546,6 +547,15 @@ export function ModelStudioPage(props: ModelStudioPageProps) {
                 }),
               )
             }
+          />
+          <BlenderPanel
+            modelId={props.modelId}
+            revisionId={activeRevisionId}
+            disabled={busy}
+            onApplied={(revisionId) => {
+              knownRevisionIdsRef.current.add(revisionId);
+              navigateToRevision(revisionId);
+            }}
           />
           <Inspector
             structure={revision?.structure ?? null}

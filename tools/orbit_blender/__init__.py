@@ -10,7 +10,7 @@ scene manifest v2 from an MjSpec/MjModel and requires ``mujoco``.
 
 from __future__ import annotations
 
-from . import manifest, patch, paths, profile, workspace
+from . import addon, manifest, patch, paths, profile, workspace
 from .errors import (
     ManifestValidationError,
     OrbitBlenderError,
@@ -30,6 +30,7 @@ __all__ = [
     "ProfileValidationError",
     "WorkspaceValidationError",
     "__version__",
+    "addon",
     "manifest",
     "patch",
     "paths",

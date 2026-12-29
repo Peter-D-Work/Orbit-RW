@@ -17,6 +17,7 @@ It has **no `bpy` and no `orbit_backend` dependencies**:
 | `orbit_blender.workspace` | stdlib | Deterministic workspace ZIP builder and verified reader |
 | `orbit_blender.mjcf` | `mujoco` | Builds manifest v2 from `MjSpec` + compiled `MjModel` |
 | `orbit_blender.patch` | stdlib | `replacement_spec.json` parsing/validation, STL checks, in-place XML write-back (PET-187; see [blender-geometry-patch.md](blender-geometry-patch.md)) |
+| `orbit_blender.addon` | stdlib | Pure Blender add-on core (PET-188): untrusted workspace scene plan, mesh transform placement, scene snapshot -> validated patch package, STL parse/encode, add-on metadata (see [blender-addon.md](../product/blender-addon.md)) |
 
 Importing `orbit_blender` (and the `manifest`, `profile`, `workspace`,
 `paths`, `errors`, `patch` submodules) never imports `mujoco` or `orbit_backend`
@@ -491,9 +492,17 @@ bundle directory; `original/` artifacts are never modified.
   `pos`/`quat`/`scale` (plus `ref_pos`/`ref_quat`) in body frames; evaluate
   `profile.check_collision_rules` / `protected_mesh_ids` when a profile is
   present and fall back to generic validation when it is absent.
-* **PET-188 (Blender add-on)**: vendor the pure modules (`manifest`, `profile`,
-  `workspace`, `paths`, `errors`, `patch`) — do not import `orbit_blender.mjcf`.
-  Build one Empty per non-world body (parent from `body.parent`) using
-  `body.pos`/`body.quat`; mesh geoms load `workspace_path` raw bytes and apply
-  the mesh vertex transform from §2.4 (`ref_pos`/`ref_quat`/`scale`, then
-  geom `pos`/`quat`); units are metres, quaternions `[w,x,y,z]`.
+* **PET-188 (Blender add-on)**: implemented in `tools/orbit_blender/addon.py`
+  (pure core) and `tools/blender_addon/` (thin `bpy` layer + deterministic
+  packager for Blender 4.2+ Extension and 3.6-4.1 Legacy Add-on ZIPs, served
+  by `GET /api/v1/blender-addon?flavor=extension|legacy`). Vendor the pure
+  modules (`manifest`, `profile`, `workspace`, `paths`, `errors`, `patch`,
+  `addon`) — do not import or ship `orbit_blender.mjcf`. Build one Empty per
+  non-world body (parent from `body.parent`) using `body.pos`/`body.quat`; mesh
+  geoms load `workspace_path` raw bytes and apply the mesh vertex transform
+  from §2.4 (`ref_pos`/`ref_quat`/`scale`, then geom `pos`/`quat`); units are
+  metres, quaternions `[w,x,y,z]`. Model Studio exposes Export to Blender,
+  Import patch (dry-run preview then confirm) and Download add-on. Installation,
+  usage, untrusted-input notes and the manual Blender acceptance checklist are
+  in [blender-addon.md](../product/blender-addon.md); the `bpy` layer has not
+  been executed in Blender during development.

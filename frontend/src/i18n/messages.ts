@@ -679,5 +679,20 @@ export const zh = {
   "Select teacher…": "选择教师…",
   "Expert rule JSON": "专家规则 JSON",
   "Warm start checkpoint": "Warm Start checkpoint",
-  "Expert rule JSON is invalid": "专家规则 JSON 无效"
+  "Expert rule JSON is invalid": "专家规则 JSON 无效",
+  "Blender workflow": "Blender 工作流",
+  "Export to Blender": "导出到 Blender",
+  "Import patch": "导入修改包",
+  "Download add-on": "下载插件",
+  "Download add-on (Blender 3.6-4.1)": "下载插件（Blender 3.6–4.1）",
+  "Select a patch ZIP exported from Blender. A dry-run preview is shown before anything is applied.": "选择从 Blender 导出的修改包 ZIP，先显示 dry-run 预览，确认后才会应用。",
+  "Checking patch…": "正在检查修改包…",
+  "Dry-run preview": "Dry-run 预览",
+  "Applied": "已应用",
+  "Patch did not create a new revision.": "修改包未生成新修订。",
+  "{0} dangling reference(s)": "{0} 个悬空引用",
+  "Confirm creates a new model revision.": "确认后将创建新的模型修订。",
+  "Confirm apply": "确认应用",
+  "Cancel": "取消",
+  "Applied as revision r{0}.": "已应用为修订 r{0}。"
 } as const;
