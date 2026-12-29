@@ -99,7 +99,7 @@ def test_revision_serialization_omits_unset_source_bundle() -> None:
     assert bundled.model_dump(mode="json")["source_bundle_artifact_id"] == bundle_id
 
 
-def test_migration_0012_is_additive_and_preserves_content_sha256(tmp_path: Path) -> None:
+def test_migration_0013_is_additive_and_preserves_content_sha256(tmp_path: Path) -> None:
     db_path = tmp_path / "bundle.sqlite"
     url = f"sqlite:///{db_path}"
     config = alembic_config(url)
