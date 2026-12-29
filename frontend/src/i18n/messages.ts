@@ -278,6 +278,7 @@ export const zh = {
   "Select a completed evaluation to replay.": "选择一次已完成的评估以回放。",
   "Video": "视频",
   "No video yet.": "暂无视频。",
+  "No video: {0}": "未录制视频：{0}",
   "Export": "导出",
   "No export yet.": "暂无导出。",
   "PT/ONNX max abs error {0}": "PT/ONNX 最大绝对误差 {0}",

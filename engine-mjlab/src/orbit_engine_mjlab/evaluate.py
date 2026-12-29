@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes.util
 import hashlib
 import json
 import math
@@ -37,6 +38,47 @@ from orbit_engine_mjlab.translate_checks import joint_pos_semantics
 EXIT_OK = 0
 EXIT_INTERNAL = 1
 EXIT_SPEC = 4
+
+_DISABLED_GL_VALUES = frozenset({"disable", "disabled", "off", "false", "0"})
+OSMESA_VIDEO_SKIP_REASON = (
+    "CPU fallback has no working renderer for video: OSMesa (libOSMesa) is not "
+    "available on this host, so the evaluation ran without video"
+)
+
+
+def osmesa_available() -> bool:
+    """Whether the OSMesa software OpenGL library can be loaded on this host."""
+    try:
+        return ctypes.util.find_library("OSMesa") is not None
+    except OSError:
+        return False
+
+
+def resolve_render_environment(raw: dict[str, Any]) -> tuple[str, bool, str | None]:
+    """Resolve MUJOCO_GL, effective record_video, and any no-video reason.
+
+    Never requests OSMesa when it is unavailable (MuJoCo would fail to import),
+    and drops video recording when rendering is disabled or impossible. The
+    evaluation itself is expected to complete in all cases.
+    """
+    gl = str(raw.get("mujoco_gl") or os.environ.get("MUJOCO_GL") or "osmesa")
+    gl = gl.strip().lower()
+    record_video = bool(raw.get("record_video", True))
+    raw_reason = raw.get("video_skipped_reason")
+    skip_reason = (
+        str(raw_reason).strip() if isinstance(raw_reason, str) and raw_reason.strip() else None
+    )
+    if skip_reason:
+        record_video = False
+    if gl == "osmesa" and not osmesa_available():
+        if record_video:
+            skip_reason = OSMESA_VIDEO_SKIP_REASON
+        record_video = False
+        gl = "disabled"
+    if record_video and gl in _DISABLED_GL_VALUES:
+        skip_reason = f"MUJOCO_GL={gl} disables rendering; the evaluation ran without video"
+        record_video = False
+    return gl, record_video, skip_reason
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -230,6 +272,47 @@ def _persist_completed_cell(
             key: value for key, value in summary_meta.items() if value is not None
         }
     _atomic_write_json(cells_dir / f"{cell_key}.json", payload)
+
+
+def install_safe_video_recorder(recorder: Any) -> dict[str, str | None]:
+    """Make a VideoRecorder tolerate frame-render and video-encode failures.
+
+    Failures in ``_record_frame`` (render) or ``_finish_recording`` (encode on
+    episode end / close) are recorded in the returned state instead of failing
+    the evaluation; recording is disabled and partial state cleared.
+    """
+    state: dict[str, str | None] = {"error": None}
+    original_record_frame = recorder._record_frame  # noqa: SLF001
+    original_finish_recording = recorder._finish_recording  # noqa: SLF001
+
+    def _reset_recording_state() -> None:
+        recorder.is_recording = False
+        recorder.current_video_frames = []
+        recorder.current_video_path = None
+        recorder.trigger_type = None
+
+    def _safe_record_frame() -> None:
+        if state["error"] is not None:
+            return
+        try:
+            original_record_frame()
+        except Exception as exc:
+            state["error"] = f"{type(exc).__name__}: {exc}"
+            _reset_recording_state()
+
+    def _safe_finish_recording() -> None:
+        if state["error"] is not None:
+            _reset_recording_state()
+            return
+        try:
+            original_finish_recording()
+        except Exception as exc:
+            state["error"] = f"{type(exc).__name__}: {exc}"
+            _reset_recording_state()
+
+    recorder._record_frame = _safe_record_frame  # type: ignore[method-assign]  # noqa: SLF001
+    recorder._finish_recording = _safe_finish_recording  # type: ignore[method-assign]  # noqa: SLF001
+    return state
 
 
 def _resolve_eval_contract(smoke: SmokeSpec, raw: dict[str, Any]) -> tuple[str, dict[str, Any], str]:
@@ -577,6 +660,13 @@ def _run_single_evaluation(
     protocol_metrics: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     import torch
+
+    gl, record_video, video_skipped_reason = resolve_render_environment(raw)
+    # Select the backend before importing mjlab/mujoco, and never inherit a
+    # PYOPENGL_PLATFORM that disagrees with MUJOCO_GL.
+    os.environ["MUJOCO_GL"] = gl
+    os.environ.pop("PYOPENGL_PLATFORM", None)
+
     from mjlab.envs import ManagerBasedRlEnv
     from mjlab.rl import MjlabOnPolicyRunner, RslRlVecEnvWrapper
     from mjlab.utils.torch import configure_torch_backends
@@ -587,8 +677,6 @@ def _run_single_evaluation(
 
     configure_torch_backends()
     device = str(raw.get("device") or ("cuda:0" if torch.cuda.is_available() else "cpu"))
-    gl = str(raw.get("mujoco_gl") or os.environ.get("MUJOCO_GL") or "osmesa")
-    os.environ["MUJOCO_GL"] = gl
 
     max_steps = int(raw.get("max_steps") or 250)
     num_episodes = int(raw.get("num_episodes") or 1)
@@ -597,24 +685,49 @@ def _run_single_evaluation(
     checkpoint = ensure_within_root(checkpoint, smoke.output_dir, field_name="checkpoint_path")
     policy_id, contract, group_name = _resolve_eval_contract(smoke, raw)
 
-    env_cfg = build_env_cfg(replace(smoke, task_revision=nominal_evaluation_task(smoke.task_revision)))
-    env_cfg.seed = seed
-    env_cfg.scene.num_envs = 1
-    env_cfg.viewer.width = 640
-    env_cfg.viewer.height = 360
+    def _make_env(render_mode: str | None) -> Any:
+        env_cfg = build_env_cfg(
+            replace(smoke, task_revision=nominal_evaluation_task(smoke.task_revision))
+        )
+        env_cfg.seed = seed
+        env_cfg.scene.num_envs = 1
+        env_cfg.viewer.width = 640
+        env_cfg.viewer.height = 360
+        return ManagerBasedRlEnv(cfg=env_cfg, device=device, render_mode=render_mode)
 
-    record_video = raw.get("record_video", True)
-    render_mode = "rgb_array" if record_video else None
-    env = ManagerBasedRlEnv(cfg=env_cfg, device=device, render_mode=render_mode)
-    raw_env = env
-    try:
-        raw_env.reset(seed=seed)
-        sample_obs = _sample_observations(env)
+    def _observation_dim(env_obj: Any) -> int | None:
+        sample_obs = _sample_observations(env_obj)
         group = _require_group(sample_obs, group_name=group_name, policy_id=policy_id)
-        observation_dim = None
         if hasattr(group, "shape"):
             shape = tuple(int(dim) for dim in group.shape)
-            observation_dim = int(shape[-1]) if shape else None
+            return int(shape[-1]) if shape else None
+        return None
+
+    env: Any = None
+    video_recorder_state: dict[str, str | None] = {"error": None}
+    try:
+        if record_video:
+            try:
+                env = _make_env("rgb_array")
+                env.reset(seed=seed)
+                observation_dim = _observation_dim(env)
+            except Exception as exc:
+                if env is not None:
+                    try:
+                        env.close()
+                    except Exception:
+                        pass
+                env = None
+                video_skipped_reason = (
+                    f"video renderer unavailable ({type(exc).__name__}: {exc}); "
+                    "the evaluation ran without video"
+                )
+                record_video = False
+        if env is None:
+            env = _make_env(None)
+            env.reset(seed=seed)
+            observation_dim = _observation_dim(env)
+        raw_env = env
         if record_video:
             video_folder = output_dir / "videos"
             video_folder.mkdir(parents=True, exist_ok=True)
@@ -625,6 +738,7 @@ def _run_single_evaluation(
                 video_length=max_steps * num_episodes,
                 disable_logger=True,
             )
+            video_recorder_state = install_safe_video_recorder(env)
         agent_cfg = build_ppo_runner_cfg(
             max_iterations=1,
             algorithm=strip_ppo_training_hyperparameters(smoke.algorithm),
@@ -766,8 +880,16 @@ def _run_single_evaluation(
                 episode_returns.append(episode_return)
                 terminated_flags.append(episode_terminated)
     finally:
-        env.close()
+        if env is not None:
+            env.close()
 
+    video_runtime_error = video_recorder_state.get("error")
+    if video_runtime_error is not None:
+        record_video = False
+        video_skipped_reason = (
+            f"video recording failed during rollout ({video_runtime_error}); "
+            "the evaluation ran without video"
+        )
     traj_path = output_dir / "trajectory.npz"
     np.savez_compressed(
         traj_path,
@@ -809,6 +931,8 @@ def _run_single_evaluation(
         "observation_dim": observation_dim,
         "observation_group": group_name,
     }
+    if video_skipped_reason:
+        summary["video_skipped_reason"] = video_skipped_reason
     if collect_protocol:
         summary["cell_metrics"] = compute_cell_metrics(
             protocol_metrics or [],
@@ -834,8 +958,12 @@ def main(argv: list[str] | None = None) -> int:
         if output_dir != smoke.output_dir.resolve():
             raise SpecRejected("PATH_ESCAPE", "CLI --output-dir must equal spec.output_dir", str(output_dir))
         output_dir.mkdir(parents=True, exist_ok=True)
-        gl = str(raw.get("mujoco_gl") or "osmesa")
+        gl, record_video, video_skipped_reason = resolve_render_environment(raw)
         os.environ["MUJOCO_GL"] = gl
+        os.environ.pop("PYOPENGL_PLATFORM", None)
+        raw = {**raw, "mujoco_gl": gl, "record_video": record_video}
+        if video_skipped_reason:
+            raw["video_skipped_reason"] = video_skipped_reason
         from orbit_engine_mjlab.algorithms.registry import get_adapter_for_payload
 
         adapter = get_adapter_for_payload(smoke.algorithm)

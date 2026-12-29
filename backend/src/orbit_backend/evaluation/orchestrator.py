@@ -383,13 +383,16 @@ class EvaluationOrchestrator:
         summary_path = output_dir / "summary.json"
         if not trajectory_src.is_file():
             raise RuntimeError("evaluation did not produce trajectory.npz")
-        record_video = meta.get("record_video", True)
-        if record_video and not video_src.is_file():
-            raise RuntimeError("evaluation did not produce rollout.mp4")
 
         summary: dict[str, Any] = {}
         if summary_path.is_file():
             summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        video_skipped_reason = summary.get("video_skipped_reason") or meta.get(
+            "video_skipped_reason"
+        )
+        record_video = bool(meta.get("record_video", True)) and not video_skipped_reason
+        if record_video and not video_src.is_file():
+            raise RuntimeError("evaluation did not produce rollout.mp4")
 
         traj_rel = f"{project_id}/evaluations/{evaluation_id}/trajectory.npz"
         video_rel = f"{project_id}/evaluations/{evaluation_id}/rollout.mp4"
@@ -480,6 +483,8 @@ class EvaluationOrchestrator:
             }
             if summary.get("terminated_episodes") is not None:
                 metrics["terminated_episodes"] = float(summary["terminated_episodes"])
+            if video_skipped_reason:
+                metrics["video_skipped_reason"] = str(video_skipped_reason)
             if protocol_result:
                 resumed_from = meta.get("resumed_from_evaluation_id")
                 if resumed_from:
