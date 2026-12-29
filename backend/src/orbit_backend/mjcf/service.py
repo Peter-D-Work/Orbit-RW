@@ -11,6 +11,11 @@ from typing import Any
 import mujoco
 from sqlalchemy.orm import Session
 
+from orbit_backend.blender.builder import (
+    BlenderWorkspaceResult,
+    build_revision_workspace,
+    canonicalize_compiled_xml,
+)
 from orbit_backend.db.repository import Repository
 from orbit_backend.domain import (
     Artifact,
@@ -258,6 +263,32 @@ class ModelImportService:
             project_id=robot.project_id,
             original_prefix=original_prefix,
             scene=scene,
+        )
+
+    def build_blender_workspace(
+        self, *, model_id: str, revision_id: str
+    ) -> BlenderWorkspaceResult:
+        """Build the Blender workspace ZIP for this revision's compiled model."""
+        robot, revision, bundle, original_prefix, root_mjcf = self._load_revision_context(
+            model_id=model_id, revision_id=revision_id
+        )
+        outcome = self._compile_revision(
+            original_prefix=original_prefix,
+            root_mjcf=root_mjcf,
+            overrides=list(revision.overrides),
+            unsupported_xml_paths=[],
+        )
+        return build_revision_workspace(
+            model=robot,
+            revision=revision,
+            bundle=bundle,
+            original_prefix=original_prefix,
+            root_mjcf=root_mjcf,
+            store=self._store,
+            spec=outcome.spec,
+            compiled_model=outcome.model,
+            compiled_xml=outcome.compiled_xml,
+            compile_error=outcome.compile_error,
         )
 
     def list_revisions(self, *, model_id: str) -> list[ModelRevision]:
@@ -847,10 +878,11 @@ def _compile_archived_root(
         mjcf_path = tmp_root / root_mjcf
         if not mjcf_path.is_file():
             return None, f"root MJCF missing after archive: {root_mjcf}", None, None
+        tmp_prefix = str(tmp_root.resolve())
         try:
             spec = mujoco.MjSpec.from_file(str(mjcf_path))
         except Exception as exc:  # noqa: BLE001 - MuJoCo raises varied native errors
-            return None, str(exc), None, None
+            return None, _sanitize_temp_path(str(exc), tmp_prefix), None, None
         try:
             if overrides:
                 apply_overrides(spec, overrides)
@@ -858,9 +890,21 @@ def _compile_archived_root(
             raise
         try:
             model = spec.compile()
-            return spec, None, spec.to_xml(), model
+            canonical_xml = canonicalize_compiled_xml(
+                spec.to_xml(),
+                modelfiledir=str(getattr(spec, "modelfiledir", "") or tmp_prefix),
+                root_mjcf=root_mjcf,
+            )
+            return spec, None, canonical_xml, model
         except Exception as exc:  # noqa: BLE001
-            return spec, str(exc), None, None
+            return spec, _sanitize_temp_path(str(exc), tmp_prefix), None, None
+
+
+def _sanitize_temp_path(message: str, tmp_prefix: str) -> str:
+    prefix = tmp_prefix.rstrip("/")
+    if not prefix:
+        return message
+    return message.replace(prefix + "/", "").replace(prefix, "")
 
 
 def _split_original_root(bundle_relative_path: str) -> tuple[str, str]:

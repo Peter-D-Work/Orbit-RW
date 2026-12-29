@@ -19,3 +19,13 @@ class XxeRejected(MjcfImportError):
 class InvalidMjcfPackage(MjcfImportError):
     code = "INVALID_MJCF_PACKAGE"
     http_status = 400
+
+
+class InvalidRobotProfile(MjcfImportError):
+    code = "INVALID_ROBOT_PROFILE"
+    http_status = 422
+
+
+class WorkspaceUnavailable(MjcfImportError):
+    code = "BLENDER_WORKSPACE_UNAVAILABLE"
+    http_status = 422

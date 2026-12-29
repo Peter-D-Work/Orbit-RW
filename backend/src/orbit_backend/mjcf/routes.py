@@ -475,6 +475,35 @@ def get_model_scene(
         return _to_scene_response(result)
 
 
+@router.get("/api/v1/models/{model_id}/revisions/{revision_id}/blender-workspace")
+def get_blender_workspace(
+    model_id: str,
+    revision_id: str,
+    request: Request,
+) -> Response:
+    """Download the manifest v2 workspace ZIP (manifest, meshes, profile, hashes)."""
+    store: ArtifactStore = request.app.state.artifact_store
+    with session_scope(request.app.state.session_factory) as session:
+        service = ModelImportService(session, store)
+        try:
+            result = service.build_blender_workspace(
+                model_id=model_id,
+                revision_id=revision_id,
+            )
+        except LookupError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail=f"model revision not found: {model_id}/{revision_id}",
+            ) from exc
+    return Response(
+        content=result.archive,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{result.filename}"',
+        },
+    )
+
+
 @router.get("/api/v1/models/{model_id}/revisions/{revision_id}/files")
 def get_model_revision_file(
     model_id: str,
