@@ -131,6 +131,16 @@ from orbit_engine_mjlab.observation_params import (
     nominal_fields,
     privileged_fields,
 )
+from orbit_engine_mjlab.curriculum_params import (
+    VELOCITY_MIX_PARAMS,
+    check_command_params,
+    check_curriculum_component,
+)
+from orbit_engine_mjlab.curriculum_terms import (
+    TurnInPlaceVelocityCommandCfg,
+    command_param_curriculum,
+    reward_weight_stage_curriculum,
+)
 from orbit_engine_mjlab.dr_params import (
     DR_DEFAULTS,
     DR_EVENT_PARAMS,
@@ -191,6 +201,8 @@ class UniformVectorCommandCfg(CommandTermCfg):
     low: tuple[float, ...]
     high: tuple[float, ...]
 
+    zero_command_prob: float = 0.0
+
     def __post_init__(self) -> None:
         if self.dimension < 1:
             raise ValueError(f"dimension must be >= 1, got {self.dimension}")
@@ -236,6 +248,15 @@ class UniformVectorCommand(CommandTerm):
         )
         sampled = self._low + u * self._span
         self._command[env_ids] = torch.clamp(sampled, min=self._low, max=self._high)
+        if self.cfg.zero_command_prob > 0.0:
+            zero = torch.rand(len(env_ids), device=self.device) < self.cfg.zero_command_prob
+            self._command[env_ids[zero]] = 0.0
+
+    def set_ranges(self, low: list[float], high: list[float]) -> None:
+        """Curriculum hook; applies from the next resample."""
+        self._low = torch.tensor(low, device=self.device, dtype=torch.float32)
+        self._high = torch.tensor(high, device=self.device, dtype=torch.float32)
+        self._span = self._high - self._low
 
     def _update_command(self) -> None:
         pass
@@ -1720,19 +1741,38 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                 ang_vel_z=float_pair(params.get("ang_vel_z"), default=(-1.0, 1.0), field_name="ang_vel_z"),
                 heading=(-3.141592653589793, 3.141592653589793) if heading_command else None,
             )
-            commands[name] = UniformVelocityCommandCfg(
+            problem = check_command_params(ctype, params)
+            if problem is not None:
+                raise SpecRejected("UNSUPPORTED_BY_ENGINE", problem[1], f"commands.{name}.{problem[0]}")
+            mix = {
+                key: float(params[key])
+                for key in VELOCITY_MIX_PARAMS
+                if key != "resampling_time_range" and params.get(key) is not None
+            }
+            times = params.get("resampling_time_range")
+            command_cls = UniformVelocityCommandCfg
+            if mix.get("rel_turn_in_place_envs", 0.0) > 0.0:
+                command_cls = TurnInPlaceVelocityCommandCfg
+            else:
+                mix.pop("rel_turn_in_place_envs", None)
+            commands[name] = command_cls(
                 entity_name=_ROBOT_ENTITY,
-                resampling_time_range=(10.0, 10.0),
+                resampling_time_range=(10.0, 10.0) if times is None else (float(times[0]), float(times[1])),
                 heading_command=heading_command,
                 debug_vis=False,
                 ranges=ranges,
+                **mix,
             )
         elif ctype == "uniform_vector":
             vec_params = parse_uniform_vector_params(
                 params,
                 field_prefix=f"commands.{name}",
             )
+            problem = check_command_params(ctype, params)
+            if problem is not None:
+                raise SpecRejected("UNSUPPORTED_BY_ENGINE", problem[1], f"commands.{name}.{problem[0]}")
             commands[name] = UniformVectorCommandCfg(
+                zero_command_prob=float(params.get("zero_command_prob") or 0.0),
                 dimension=vec_params.dimension,
                 low=vec_params.low,
                 high=vec_params.high,
@@ -2713,6 +2753,30 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                     "interpolation": curriculum_spec.interpolation,
                     "stages": curriculum_spec.stages,
                     "mode_names": curriculum_spec.mode_names,
+                    "boundary": curriculum_spec.boundary,
+                },
+            )
+        elif ctype == "reward_weight_stage_curriculum" or ctype == "command_param_curriculum":
+            problem = check_curriculum_component(
+                ctype,
+                params,
+                commands=_component_items(task, "commands"),
+                reward_names=set(rewards),
+            )
+            if problem is not None:
+                raise SpecRejected(
+                    "UNSUPPORTED_BY_ENGINE", f"{ctype}: {problem[1]}", f"curriculum.{name}.params.{problem[0]}"
+                )
+            curriculum[name] = CurriculumTermCfg(
+                func=(
+                    reward_weight_stage_curriculum
+                    if ctype == "reward_weight_stage_curriculum"
+                    else command_param_curriculum
+                ),
+                params={
+                    **params,
+                    "boundary": params.get("boundary") or "at",
+                    "steps_per_iteration": steps_per_iteration,
                 },
             )
         else:

@@ -35,6 +35,11 @@ from orbit_backend.tasks.scene import (
     check_scene_collision_geoms,
 )
 from orbit_backend.tasks.gait_params import GAIT_PARAMS, check_gait_component
+from orbit_backend.tasks.curriculum_params import (
+    CURRICULUM_TYPES,
+    check_command_params,
+    check_curriculum_component,
+)
 from orbit_backend.tasks.dr_params import (
     DR_EVENT_PARAMS,
     check_dr_component,
@@ -241,6 +246,18 @@ def validate_task_against_model(
 
             if resolved.component_type in GAIT_PARAMS or resolved.component_type in POSE_REWARD_PARAMS:
                 _validate_gait_component(
+                    task,
+                    resolved.component_type,
+                    dict(component.params),
+                    target=target,
+                    diagnostics=diagnostics,
+                )
+
+            if resolved.component_type in CURRICULUM_TYPES or resolved.component_type in {
+                "uniform_velocity",
+                "uniform_vector",
+            }:
+                _validate_curriculum_component(
                     task,
                     resolved.component_type,
                     dict(component.params),
@@ -993,6 +1010,37 @@ def _validate_gait_component(
         where = f"{target}.params.{where}" if where else f"{target}.params"
     diagnostics.append(
         ValidationItem(level="ERROR", code="invalid_gait_component", message=message, target=where)
+    )
+
+
+def _validate_curriculum_component(
+    task: TaskRevision,
+    component_type: str,
+    params: dict[str, Any],
+    *,
+    target: str,
+    diagnostics: list[ValidationItem],
+) -> None:
+    """ORW-84 rules (tasks/curriculum_params.py)."""
+    if component_type in CURRICULUM_TYPES:
+        problem = check_curriculum_component(
+            component_type,
+            params,
+            commands=[item.model_dump() for item in task.commands],
+            reward_names={item.name or item.component_type for item in task.rewards},
+        )
+    else:
+        problem = check_command_params(component_type, params)
+    if problem is None:
+        return
+    where, message = problem
+    diagnostics.append(
+        ValidationItem(
+            level="ERROR",
+            code="invalid_curriculum_component",
+            message=message,
+            target=f"{target}.params.{where}" if where else f"{target}.params",
+        )
     )
 
 

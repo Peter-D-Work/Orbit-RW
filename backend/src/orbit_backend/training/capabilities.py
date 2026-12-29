@@ -18,6 +18,11 @@ from orbit_backend.envdiag.service import resolve_engine_root
 from orbit_backend.tasks.finite import describe_problem, first_non_finite, safe_float
 from orbit_backend.tasks.gait_params import GAIT_PARAMS, check_gait_component
 from orbit_backend.tasks.observation_params import CORRUPTION_FLAGS, check_observation_contracts
+from orbit_backend.tasks.curriculum_params import (
+    CURRICULUM_TYPES,
+    check_command_params,
+    check_curriculum_component,
+)
 from orbit_backend.tasks.dr_params import (
     DR_EVENT_PARAMS,
     check_dr_component,
@@ -589,6 +594,10 @@ def check_task_capabilities(
                     return rej
             if ctype in GAIT_PARAMS or ctype in POSE_REWARD_PARAMS:
                 rej = _check_gait_item(ctype, params, task_snapshot=task_snapshot)
+                if rej is not None:
+                    return rej
+            if ctype in CURRICULUM_TYPES or ctype in {"uniform_velocity", "uniform_vector"}:
+                rej = _check_curriculum_item(ctype, params, task_snapshot=task_snapshot)
                 if rej is not None:
                     return rej
             if ctype in DR_EVENT_PARAMS or ctype == "reset_root_state":
@@ -1170,6 +1179,34 @@ def _check_gait_item(
         where = f"{ctype}.{where}" if where else ctype
     return CapabilityRejection(
         code="UNSUPPORTED_BY_ENGINE", message=f"{ctype}: {message}", target=where
+    )
+
+
+def _check_curriculum_item(
+    ctype: str, params: Any, *, task_snapshot: dict[str, Any]
+) -> CapabilityRejection | None:
+    """ORW-84 rules, shared with the engine through ``tasks.curriculum_params``."""
+    params = {} if params is None else params
+    if ctype in CURRICULUM_TYPES:
+        problem = check_curriculum_component(
+            ctype,
+            params,
+            commands=[c for c in task_snapshot.get("commands") or [] if isinstance(c, dict)],
+            reward_names={
+                str(r.get("name") or r.get("component_type"))
+                for r in task_snapshot.get("rewards") or []
+                if isinstance(r, dict)
+            },
+        )
+    else:
+        problem = check_command_params(ctype, params)
+    if problem is None:
+        return None
+    where, message = problem
+    return CapabilityRejection(
+        code="UNSUPPORTED_BY_ENGINE",
+        message=f"{ctype}: {message}",
+        target=f"{ctype}.{where}" if where else ctype,
     )
 
 

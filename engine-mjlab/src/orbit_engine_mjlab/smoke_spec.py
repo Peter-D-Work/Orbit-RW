@@ -51,6 +51,8 @@ BUILTIN_COMPONENT_TYPES: frozenset[str] = frozenset(
         "actuator_dynamics_randomize",
         "action_scale_randomize",
         "reward_weight_curriculum",
+        "reward_weight_stage_curriculum",
+        "command_param_curriculum",
         "reset_pose_mixture",
         "push_root_velocity",
         "geom_friction_randomize",

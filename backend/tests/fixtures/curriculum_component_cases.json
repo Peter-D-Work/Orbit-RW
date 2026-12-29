@@ -1,0 +1,677 @@
+{
+ "commands": [
+  {
+   "name": "twist",
+   "component_type": "uniform_velocity",
+   "params": {}
+  },
+  {
+   "name": "head_pose",
+   "component_type": "uniform_vector",
+   "params": {
+    "dimension": 2
+   }
+  }
+ ],
+ "reward_names": [
+  "r"
+ ],
+ "cases": [
+  {
+   "id": "reward",
+   "component_type": "reward_weight_stage_curriculum",
+   "params": {
+    "target_name": "r",
+    "stages": [
+     {
+      "iteration": 0,
+      "value": 1.0
+     },
+     {
+      "iteration": 10,
+      "value": -1
+     }
+    ]
+   },
+   "valid": true
+  },
+  {
+   "id": "reward-after",
+   "component_type": "reward_weight_stage_curriculum",
+   "params": {
+    "target_name": "r",
+    "stages": [
+     {
+      "iteration": 0,
+      "value": 1.0
+     },
+     {
+      "iteration": 10,
+      "value": -1
+     }
+    ],
+    "boundary": "after"
+   },
+   "valid": true
+  },
+  {
+   "id": "reward-bad-boundary",
+   "component_type": "reward_weight_stage_curriculum",
+   "params": {
+    "target_name": "r",
+    "stages": [
+     {
+      "iteration": 0,
+      "value": 1.0
+     },
+     {
+      "iteration": 10,
+      "value": -1
+     }
+    ],
+    "boundary": "later"
+   },
+   "valid": false
+  },
+  {
+   "id": "reward-unknown-target",
+   "component_type": "reward_weight_stage_curriculum",
+   "params": {
+    "target_name": "x",
+    "stages": [
+     {
+      "iteration": 0,
+      "value": 1.0
+     },
+     {
+      "iteration": 10,
+      "value": -1
+     }
+    ]
+   },
+   "valid": false
+  },
+  {
+   "id": "reward-late-first",
+   "component_type": "reward_weight_stage_curriculum",
+   "params": {
+    "target_name": "r",
+    "stages": [
+     {
+      "iteration": 1,
+      "value": 1
+     }
+    ]
+   },
+   "valid": false
+  },
+  {
+   "id": "reward-unordered",
+   "component_type": "reward_weight_stage_curriculum",
+   "params": {
+    "target_name": "r",
+    "stages": [
+     {
+      "iteration": 0,
+      "value": 1
+     },
+     {
+      "iteration": 0,
+      "value": 2
+     }
+    ]
+   },
+   "valid": false
+  },
+  {
+   "id": "reward-bool",
+   "component_type": "reward_weight_stage_curriculum",
+   "params": {
+    "target_name": "r",
+    "stages": [
+     {
+      "iteration": 0,
+      "value": true
+     }
+    ]
+   },
+   "valid": false
+  },
+  {
+   "id": "reward-empty",
+   "component_type": "reward_weight_stage_curriculum",
+   "params": {
+    "target_name": "r",
+    "stages": []
+   },
+   "valid": false
+  },
+  {
+   "id": "reward-extra",
+   "component_type": "reward_weight_stage_curriculum",
+   "params": {
+    "target_name": "r",
+    "stages": [
+     {
+      "iteration": 0,
+      "value": 1.0
+     },
+     {
+      "iteration": 10,
+      "value": -1
+     }
+    ],
+    "weight": 1
+   },
+   "valid": false
+  },
+  {
+   "id": "ranges",
+   "component_type": "command_param_curriculum",
+   "params": {
+    "command_name": "head_pose",
+    "parameter": "ranges",
+    "stages": [
+     {
+      "iteration": 0,
+      "value": {
+       "low": [
+        -1,
+        -1
+       ],
+       "high": [
+        1,
+        1
+       ]
+      }
+     }
+    ]
+   },
+   "valid": true
+  },
+  {
+   "id": "standing",
+   "component_type": "command_param_curriculum",
+   "params": {
+    "command_name": "twist",
+    "parameter": "rel_standing_envs",
+    "stages": [
+     {
+      "iteration": 0,
+      "value": 0.1
+     },
+     {
+      "iteration": 10,
+      "value": 0.2
+     }
+    ]
+   },
+   "valid": true
+  },
+  {
+   "id": "standing-out",
+   "component_type": "command_param_curriculum",
+   "params": {
+    "command_name": "twist",
+    "parameter": "rel_standing_envs",
+    "stages": [
+     {
+      "iteration": 0,
+      "value": 1.5
+     }
+    ]
+   },
+   "valid": false
+  },
+  {
+   "id": "standing-on-vector",
+   "component_type": "command_param_curriculum",
+   "params": {
+    "command_name": "head_pose",
+    "parameter": "rel_standing_envs",
+    "stages": [
+     {
+      "iteration": 0,
+      "value": 0.1
+     }
+    ]
+   },
+   "valid": false
+  },
+  {
+   "id": "ranges-on-velocity",
+   "component_type": "command_param_curriculum",
+   "params": {
+    "command_name": "twist",
+    "parameter": "ranges",
+    "stages": [
+     {
+      "iteration": 0,
+      "value": {
+       "low": [
+        -1,
+        -1
+       ],
+       "high": [
+        1,
+        1
+       ]
+      }
+     }
+    ]
+   },
+   "valid": false
+  },
+  {
+   "id": "ranges-dim",
+   "component_type": "command_param_curriculum",
+   "params": {
+    "command_name": "head_pose",
+    "parameter": "ranges",
+    "stages": [
+     {
+      "iteration": 0,
+      "value": {
+       "low": [
+        0
+       ],
+       "high": [
+        1
+       ]
+      }
+     }
+    ]
+   },
+   "valid": false
+  },
+  {
+   "id": "ranges-inverted",
+   "component_type": "command_param_curriculum",
+   "params": {
+    "command_name": "head_pose",
+    "parameter": "ranges",
+    "stages": [
+     {
+      "iteration": 0,
+      "value": {
+       "low": [
+        1,
+        1
+       ],
+       "high": [
+        0,
+        0
+       ]
+      }
+     }
+    ]
+   },
+   "valid": false
+  },
+  {
+   "id": "unknown-parameter",
+   "component_type": "command_param_curriculum",
+   "params": {
+    "command_name": "head_pose",
+    "parameter": "std",
+    "stages": [
+     {
+      "iteration": 0,
+      "value": {
+       "low": [
+        -1,
+        -1
+       ],
+       "high": [
+        1,
+        1
+       ]
+      }
+     }
+    ]
+   },
+   "valid": false
+  },
+  {
+   "id": "mix",
+   "component_type": "uniform_velocity",
+   "params": {
+    "resampling_time_range": [
+     3,
+     8
+    ],
+    "rel_standing_envs": 0.02,
+    "rel_forward_envs": 0.2,
+    "rel_heading_envs": 0,
+    "rel_turn_in_place_envs": 0.15,
+    "turn_in_place_min_fraction": 0.4,
+    "heading_control_stiffness": 0.5
+   },
+   "valid": true
+  },
+  {
+   "id": "mix-fraction",
+   "component_type": "uniform_velocity",
+   "params": {
+    "rel_forward_envs": 1.2
+   },
+   "valid": false
+  },
+  {
+   "id": "mix-times",
+   "component_type": "uniform_velocity",
+   "params": {
+    "resampling_time_range": [
+     0,
+     8
+    ]
+   },
+   "valid": false
+  },
+  {
+   "id": "mix-times-order",
+   "component_type": "uniform_velocity",
+   "params": {
+    "resampling_time_range": [
+     8,
+     3
+    ]
+   },
+   "valid": false
+  },
+  {
+   "id": "mix-min-alone",
+   "component_type": "uniform_velocity",
+   "params": {
+    "turn_in_place_min_fraction": 0.4
+   },
+   "valid": false
+  },
+  {
+   "id": "mix-stiffness",
+   "component_type": "uniform_velocity",
+   "params": {
+    "heading_control_stiffness": -1
+   },
+   "valid": false
+  },
+  {
+   "id": "zero-prob",
+   "component_type": "uniform_vector",
+   "params": {
+    "dimension": 2,
+    "zero_command_prob": 0.3
+   },
+   "valid": true
+  },
+  {
+   "id": "zero-prob-out",
+   "component_type": "uniform_vector",
+   "params": {
+    "dimension": 2,
+    "zero_command_prob": 2
+   },
+   "valid": false
+  }
+ ],
+ "teachers": {
+  "velocity": {
+   "action_rate_weight": {
+    "boundary": "after",
+    "iterations": [
+     0,
+     500,
+     750,
+     1000,
+     1250,
+     1500
+    ],
+    "values": [
+     -0.1,
+     -0.2,
+     -0.4,
+     -0.6,
+     -0.8,
+     -1.0
+    ]
+   },
+   "head_pose_range": {
+    "boundary": "at",
+    "iterations": [
+     0,
+     500,
+     1000,
+     1500,
+     2000
+    ]
+   },
+   "com_range": {
+    "boundary": "after",
+    "iterations": [
+     0,
+     500,
+     1000,
+     1500
+    ]
+   },
+   "head_com_range": {
+    "boundary": "after",
+    "iterations": [
+     0,
+     500,
+     1000
+    ]
+   },
+   "standing_envs": {
+    "boundary": "after",
+    "iterations": [
+     0,
+     500,
+     750,
+     1000,
+     1500,
+     2000
+    ],
+    "values": [
+     0.02,
+     0.05,
+     0.1,
+     0.15,
+     0.2,
+     0.25
+    ]
+   },
+   "head_pose_bias_weight": {
+    "boundary": "after",
+    "iterations": [
+     0,
+     600,
+     1000,
+     1500
+    ],
+    "values": [
+     0.0,
+     -1.0,
+     -2.0,
+     -3.0
+    ]
+   },
+   "body_pose_range": {
+    "boundary": "at",
+    "iterations": [
+     0
+    ]
+   }
+  },
+  "standup": {
+   "action_rate_weight": {
+    "boundary": "after",
+    "iterations": [
+     0,
+     500,
+     750,
+     1000,
+     1250,
+     1500
+    ],
+    "values": [
+     -0.1,
+     -0.2,
+     -0.4,
+     -0.6,
+     -0.8,
+     -1.0
+    ]
+   },
+   "head_pose_range": {
+    "boundary": "at",
+    "iterations": [
+     0,
+     500,
+     1000,
+     1500,
+     2000
+    ]
+   },
+   "com_range": {
+    "boundary": "after",
+    "iterations": [
+     0,
+     500,
+     1000,
+     1500
+    ]
+   },
+   "head_com_range": {
+    "boundary": "after",
+    "iterations": [
+     0,
+     500,
+     1000
+    ]
+   },
+   "ground_state_mix": {
+    "boundary": "at",
+    "iterations": [
+     0,
+     600,
+     1500,
+     2500
+    ]
+   },
+   "push_magnitude": {
+    "boundary": "after",
+    "iterations": [
+     0,
+     500,
+     1000
+    ],
+    "values": [
+     0.0,
+     0.26666666666666666,
+     1.0
+    ]
+   },
+   "arrival_damping_weight": {
+    "boundary": "after",
+    "iterations": [
+     0,
+     3000,
+     4000
+    ],
+    "values": [
+     0.0,
+     -0.025,
+     -0.05
+    ]
+   },
+   "head_pose_bias_weight": {
+    "boundary": "after",
+    "iterations": [
+     0,
+     3000,
+     4000
+    ],
+    "values": [
+     0.0,
+     -0.5,
+     -1.5
+    ]
+   },
+   "torque_rate_weight": {
+    "boundary": "after",
+    "iterations": [
+     0,
+     3000
+    ],
+    "values": [
+     0.0,
+     -0.001
+    ]
+   },
+   "body_pose_tracking_weight": {
+    "boundary": "after",
+    "iterations": [
+     0,
+     2500,
+     3000,
+     4000
+    ],
+    "values": [
+     0.0,
+     1.5,
+     3.0,
+     4.0
+    ]
+   },
+   "body_pose_range": {
+    "boundary": "at",
+    "iterations": [
+     0,
+     2500,
+     3000,
+     4000
+    ]
+   },
+   "height_stand_sharp_weight": {
+    "boundary": "after",
+    "iterations": [
+     0,
+     3000,
+     4000
+    ],
+    "values": [
+     1.0,
+     0.5,
+     0.2
+    ]
+   },
+   "upright_sharp_weight": {
+    "boundary": "after",
+    "iterations": [
+     0,
+     3000,
+     4000
+    ],
+    "values": [
+     1.5,
+     1.0,
+     0.5
+    ]
+   },
+   "standing_composite_weight": {
+    "boundary": "after",
+    "iterations": [
+     0,
+     3000,
+     4000
+    ],
+    "values": [
+     3.75,
+     2.5,
+     1.5
+    ]
+   }
+  }
+ }
+}

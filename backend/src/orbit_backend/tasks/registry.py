@@ -87,6 +87,13 @@ def _build_registry() -> dict[str, BuiltinComponent]:
                 "lin_vel_y": _p("float_list", default=[-0.5, 0.5], unit="m/s"),
                 "ang_vel_z": _p("float_list", default=[-1.0, 1.0], unit="rad/s"),
                 "heading_command": _p("bool", default=False),
+                "resampling_time_range": _p("float_list", default=None, unit="s", description="[low, high]; default 10 s"),
+                "rel_standing_envs": _p("float", description="Fraction of envs commanded to stand"),
+                "rel_forward_envs": _p("float", description="Fraction driving straight: vx = max(|vx|, 0.3), vy = wz = 0"),
+                "rel_heading_envs": _p("float", description="Fraction under heading control (heading_command)"),
+                "heading_control_stiffness": _p("float"),
+                "rel_turn_in_place_envs": _p("float", description="Fraction turning on the spot"),
+                "turn_in_place_min_fraction": _p("float", description="Lower |wz| as a fraction of max (0.4)"),
             },
             dim_mode="fixed",
             dim_fixed=3,
@@ -97,6 +104,7 @@ def _build_registry() -> dict[str, BuiltinComponent]:
             section="commands",
             description="Sample bounded continuous vector commands of configurable dimension.",
             params_schema={
+                "zero_command_prob": _p("float", description="Probability that a resample is all zeros"),
                 "dimension": _p(
                     "int",
                     required=True,
@@ -1046,11 +1054,11 @@ def _build_registry() -> dict[str, BuiltinComponent]:
             section="curriculum",
             description=(
                 "Schedule a numeric parameter of an event over training iterations: mode_weights of a "
-                "reset_pose_mixture or velocity_scale of a push_root_velocity."
+                "reset_pose_mixture, velocity_scale of a push_root_velocity or range of a body_com_randomize."
             ),
             params_schema={
                 "target_event": _p("string", required=True, description="Name of the target task event"),
-                "parameter": _p("string", required=True, description="'mode_weights' or 'velocity_scale'"),
+                "parameter": _p("string", required=True, description="'mode_weights', 'velocity_scale' or 'range' (body_com_randomize)"),
                 "stages": _p(
                     "json",
                     required=True,
@@ -1060,6 +1068,32 @@ def _build_registry() -> dict[str, BuiltinComponent]:
                     ),
                 ),
                 "interpolation": _p("string", default="linear", description="'linear' or 'step'"),
+                "boundary": _p("string", description="With 'step': 'at' (>=, default) or 'after' (>) the stage step"),
+            },
+        ),
+        BuiltinComponent(
+            component_type="reward_weight_stage_curriculum",
+            section="curriculum",
+            description="Set a reward weight in steps over training iterations.",
+            params_schema={
+                "target_name": _p("string", required=True),
+                "stages": _p("json", required=True, description="[{iteration, value}] starting at iteration 0"),
+                "boundary": _p("string", description="'at' (>=, default) or 'after' (>) the stage step"),
+            },
+        ),
+        BuiltinComponent(
+            component_type="command_param_curriculum",
+            section="curriculum",
+            description="Set rel_standing_envs or vector command ranges in steps over training iterations.",
+            params_schema={
+                "command_name": _p("string", required=True),
+                "parameter": _p("string", required=True, description="'rel_standing_envs' or 'ranges'"),
+                "stages": _p(
+                    "json",
+                    required=True,
+                    description="[{iteration, value}]; value is a fraction or {low: [...], high: [...]}",
+                ),
+                "boundary": _p("string", description="'at' (>=, default) or 'after' (>) the stage step"),
             },
         ),
     ]
