@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes.util
 import hashlib
 import json
 import os
@@ -70,6 +71,63 @@ def _task_has_actuator_models(task: TaskRevision) -> bool:
     if isinstance(scene, dict):
         return bool(scene.get("actuator_models"))
     return bool(getattr(scene, "actuator_models", None))
+
+
+CPU_OSMESA_VIDEO_SKIP_REASON = (
+    "CPU fallback has no working renderer for video: OSMesa (libOSMesa) is not "
+    "available on this host, so the evaluation ran without video"
+)
+
+
+def osmesa_available() -> bool:
+    """Whether the OSMesa software OpenGL library can be loaded on this host."""
+    try:
+        return ctypes.util.find_library("OSMesa") is not None
+    except OSError:
+        return False
+
+
+def select_render_plan(
+    *,
+    use_gpu: bool,
+    record_video: bool,
+    osmesa_ok: bool,
+) -> tuple[str, bool, str | None]:
+    """Choose MUJOCO_GL and whether video can be recorded for an eval subprocess.
+
+    Returns (mujoco_gl, effective_record_video, video_skipped_reason).
+
+    GPU evals keep EGL rendering. CPU fallbacks never touch the GPU: they use
+    OSMesa only when video was requested and OSMesa is available, otherwise
+    MuJoCo runs with rendering disabled and the reason is recorded.
+    """
+    if use_gpu:
+        return "egl", record_video, None
+    if not record_video:
+        return "disabled", False, None
+    if osmesa_ok:
+        return "osmesa", True, None
+    return "disabled", False, CPU_OSMESA_VIDEO_SKIP_REASON
+
+
+def build_engine_env(
+    base: dict[str, str],
+    *,
+    gl: str,
+    workspace: str,
+) -> dict[str, str]:
+    """Build a clean subprocess environment for engine jobs.
+
+    A backend process that imported MuJoCo (for example with MUJOCO_GL=egl) has
+    PYOPENGL_PLATFORM forced into os.environ; inheriting it into a child that
+    selects another backend makes PyOpenGL reject the child's MUJOCO_GL. The
+    child's own MuJoCo import sets PYOPENGL_PLATFORM from MUJOCO_GL.
+    """
+    env = dict(base)
+    env.pop("PYOPENGL_PLATFORM", None)
+    env["MUJOCO_GL"] = gl
+    env["ORBIT_WORKSPACE"] = workspace
+    return env
 
 
 class EvaluationService:
@@ -219,7 +277,11 @@ class EvaluationService:
         shutil.copy2(ctx["checkpoint_path"], ckpt_local)
 
         use_gpu = prefer_gpu and self._gpu_available_for_eval()
-        gl = "egl" if use_gpu else "osmesa"
+        gl, effective_record_video, video_skipped_reason = select_render_plan(
+            use_gpu=use_gpu,
+            record_video=record_video,
+            osmesa_ok=osmesa_available(),
+        )
         device = "cuda:0" if use_gpu else "cpu"
 
         spec = {
@@ -237,10 +299,12 @@ class EvaluationService:
             "seed": seed,
             "max_steps": max_steps,
             "realtime": realtime,
-            "record_video": record_video,
+            "record_video": effective_record_video,
             "device": device,
             "mujoco_gl": gl,
         }
+        if video_skipped_reason:
+            spec["video_skipped_reason"] = video_skipped_reason
         spec_path = output_dir / "eval_spec.json"
         spec_path.write_text(json.dumps(spec, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
 
@@ -249,9 +313,9 @@ class EvaluationService:
             spec_path=spec_path,
             output_dir=output_dir,
         )
-        env = os.environ.copy()
-        env["MUJOCO_GL"] = gl
-        env["ORBIT_WORKSPACE"] = str(self._settings.workspace)
+        env = build_engine_env(
+            os.environ, gl=gl, workspace=str(self._settings.workspace)
+        )
 
         self._session.commit()
         try:
@@ -265,7 +329,9 @@ class EvaluationService:
                 meta={
                     "project_id": ctx["project_id"],
                     "num_episodes": num_episodes,
-                    "record_video": record_video,
+                    "record_video": effective_record_video,
+                    "record_video_requested": record_video,
+                    "video_skipped_reason": video_skipped_reason,
                     "checkpoint_id": checkpoint_id,
                 },
             )
@@ -343,7 +409,11 @@ class EvaluationService:
         shutil.copy2(weight_path, weight_local)
 
         use_gpu = prefer_gpu and self._gpu_available_for_eval()
-        gl = "egl" if use_gpu else "osmesa"
+        gl, _, _ = select_render_plan(
+            use_gpu=use_gpu,
+            record_video=False,
+            osmesa_ok=osmesa_available(),
+        )
         device = "cuda:0" if use_gpu else "cpu"
         spec = {
             "workspace_root": str(self._settings.workspace),
@@ -407,9 +477,9 @@ class EvaluationService:
             spec_path=spec_path,
             output_dir=output_dir,
         )
-        env = os.environ.copy()
-        env["MUJOCO_GL"] = gl
-        env["ORBIT_WORKSPACE"] = str(self._settings.workspace)
+        env = build_engine_env(
+            os.environ, gl=gl, workspace=str(self._settings.workspace)
+        )
 
         self._session.commit()
         try:
@@ -588,9 +658,9 @@ class EvaluationService:
             spec_path=spec_path,
             output_dir=output_dir,
         )
-        env = os.environ.copy()
-        env["MUJOCO_GL"] = "disabled"
-        env["ORBIT_WORKSPACE"] = str(self._settings.workspace)
+        env = build_engine_env(
+            os.environ, gl="disabled", workspace=str(self._settings.workspace)
+        )
 
         pending = {
             "id": export_id,

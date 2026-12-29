@@ -364,6 +364,8 @@ export function EvaluationLabPage(props: Props) {
   const live = detail?.live_frame;
   const running = detail?.evaluation.status === "running";
   const metrics = detail?.evaluation.summary_metrics;
+  const meanReward = typeof metrics?.mean_reward === "number" ? metrics.mean_reward : null;
+  const videoSkipReason = typeof metrics?.video_skipped_reason === "string" ? metrics.video_skipped_reason : null;
   const frame = trajectory?.frames[frameIndex];
 
 
@@ -560,8 +562,8 @@ export function EvaluationLabPage(props: Props) {
                 {frame && <output>{t("Frame {0} / {1}", frameIndex + 1, trajectory?.frames.length ?? 0)}</output>}
               </div>}
             </div>
-            {!monitor && metrics && metrics.mean_reward != null && <div className="evaluation-summary">
-              <span>{t("Mean reward")} <b>{metrics.mean_reward.toFixed(4)}</b></span>
+            {!monitor && metrics && meanReward != null && <div className="evaluation-summary">
+              <span>{t("Mean reward")} <b>{meanReward.toFixed(4)}</b></span>
               <span>{t("Steps")} <b>{metrics.steps}</b></span>
               <span>{t("Episodes")} <b>{metrics.episodes}</b></span>
               <span>{t("Terminated episodes")} <b>{metrics.terminated_episodes}</b></span>
@@ -573,6 +575,11 @@ export function EvaluationLabPage(props: Props) {
           {!monitor && detail?.video_url && <section className="ws-panel" aria-label={t("Video")}>
             <h2>{t("Video")}</h2>
             <video controls src={detail.video_url} data-testid="evaluation-video" />
+          </section>}
+
+          {!monitor && !detail?.video_url && videoSkipReason && <section className="ws-panel" aria-label={t("Video")} data-testid="evaluation-video-skipped">
+            <h2>{t("Video")}</h2>
+            <p className="ws-muted">{t("No video: {0}", videoSkipReason)}</p>
           </section>}
 
         </div>

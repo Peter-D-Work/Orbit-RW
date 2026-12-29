@@ -27,7 +27,7 @@ export type Evaluation = {
   seed: number;
   status: "running" | "completed" | "failed" | "interrupted";
   resumed_from_evaluation_id?: string;
-  summary_metrics: Record<string, number>;
+  summary_metrics: Record<string, number | string>;
   protocol_result?: {
     protocol_id: string;
     target: { kind: string; id: string };

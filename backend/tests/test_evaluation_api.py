@@ -301,11 +301,14 @@ def _wait_status(fetch, *, want: str, timeout_s: float = 8.0) -> dict:
 
 
 @pytest.mark.parametrize("record_video", [True, False])
-def test_evaluation_subprocess_produces_artifacts(client, tmp_path: Path, record_video: bool) -> None:  # type: ignore[no-untyped-def]
+def test_evaluation_subprocess_produces_artifacts(client, tmp_path: Path, record_video: bool, monkeypatch: pytest.MonkeyPatch) -> None:  # type: ignore[no-untyped-def]
     ids = _seed_checkpoint(client, client.app.state.settings.workspace)
     script = _fake_eval_worker(tmp_path)
 
     from orbit_backend.evaluation import service as service_mod
+
+    # CPU fallback records video only when OSMesa is available.
+    monkeypatch.setattr(service_mod, "osmesa_available", lambda: True)
 
     def _argv(self, *, module: str, spec_path: Path, output_dir: Path) -> list[str]:  # noqa: ANN001
         assert json.loads(spec_path.read_text())["algorithm"] == CUSTOM_PROFILE
@@ -341,6 +344,132 @@ def test_evaluation_subprocess_produces_artifacts(client, tmp_path: Path, record
             assert video.headers["content-type"].startswith("video/")
     finally:
         service_mod.EvaluationService._build_engine_argv = original  # type: ignore[method-assign]
+
+
+def test_evaluation_without_osmesa_completes_without_video_and_records_reason(
+    client,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # type: ignore[no-untyped-def]
+    ids = _seed_checkpoint(client, client.app.state.settings.workspace)
+    script = _fake_eval_worker(tmp_path)
+
+    from orbit_backend.evaluation import service as service_mod
+
+    monkeypatch.setattr(service_mod, "osmesa_available", lambda: False)
+    monkeypatch.setenv("PYOPENGL_PLATFORM", "egl")
+    captured_specs: list[dict] = []
+
+    def _argv(self, *, module: str, spec_path: Path, output_dir: Path) -> list[str]:  # noqa: ANN001
+        captured_specs.append(json.loads(spec_path.read_text(encoding="utf-8")))
+        return [sys.executable, str(script), "--spec", str(spec_path), "--output-dir", str(output_dir)]
+
+    original = service_mod.EvaluationService._build_engine_argv
+    service_mod.EvaluationService._build_engine_argv = _argv  # type: ignore[method-assign]
+    try:
+        response = client.post(
+            f"/api/v1/checkpoints/{ids['checkpoint_id']}/evaluations",
+            json={"num_episodes": 1, "seed": 3, "max_steps": 8, "prefer_gpu": False},
+        )
+        assert response.status_code == 201, response.text
+        evl_id = response.json()["id"]
+        detail = _wait_status(
+            lambda: client.get(f"/api/v1/evaluations/{evl_id}").json(),
+            want="completed",
+        )
+    finally:
+        service_mod.EvaluationService._build_engine_argv = original  # type: ignore[method-assign]
+
+    evaluation = detail["evaluation"]
+    assert evaluation["status"] == "completed"
+    assert evaluation["trajectory_artifact_id"]
+    assert evaluation["video_artifact_id"] is None
+    assert detail["video_url"] is None
+    assert "OSMesa" in evaluation["summary_metrics"]["video_skipped_reason"]
+    spec = captured_specs[0]
+    assert spec["record_video"] is False
+    assert spec["mujoco_gl"] == "disabled"
+    assert "OSMesa" in spec["video_skipped_reason"]
+
+
+@pytest.mark.parametrize(
+    "osmesa_ok,record_video,expected_gl,expected_record_video",
+    [
+        (False, True, "disabled", False),
+        (True, True, "osmesa", True),
+        (False, False, "disabled", False),
+        (True, False, "disabled", False),
+    ],
+)
+def test_evaluation_subprocess_environment_drops_inherited_pyopengl_platform(
+    client,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    osmesa_ok: bool,
+    record_video: bool,
+    expected_gl: str,
+    expected_record_video: bool,
+) -> None:  # type: ignore[no-untyped-def]
+    ids = _seed_checkpoint(client, client.app.state.settings.workspace)
+    captured = tmp_path / "captured.json"
+    probe = tmp_path / "probe_eval_env.py"
+    probe.write_text(
+        f"""
+import json, os, sys
+from pathlib import Path
+spec_path = Path(sys.argv[sys.argv.index("--spec") + 1])
+spec = json.loads(spec_path.read_text(encoding="utf-8"))
+Path({str(captured)!r}).write_text(
+    json.dumps({{
+        "env": {{
+            "MUJOCO_GL": os.environ.get("MUJOCO_GL"),
+            "PYOPENGL_PLATFORM": os.environ.get("PYOPENGL_PLATFORM"),
+        }},
+        "spec": spec,
+    }}),
+    encoding="utf-8",
+)
+sys.exit(1)
+""",
+        encoding="utf-8",
+    )
+
+    from orbit_backend.evaluation import service as service_mod
+
+    monkeypatch.setattr(service_mod, "osmesa_available", lambda: osmesa_ok)
+    monkeypatch.setenv("PYOPENGL_PLATFORM", "egl")
+
+    def _argv(self, *, module: str, spec_path: Path, output_dir: Path) -> list[str]:  # noqa: ANN001
+        return [sys.executable, str(probe), "--spec", str(spec_path), "--output-dir", str(output_dir)]
+
+    original = service_mod.EvaluationService._build_engine_argv
+    service_mod.EvaluationService._build_engine_argv = _argv  # type: ignore[method-assign]
+    try:
+        response = client.post(
+            f"/api/v1/checkpoints/{ids['checkpoint_id']}/evaluations",
+            json={
+                "num_episodes": 1,
+                "seed": 3,
+                "max_steps": 8,
+                "prefer_gpu": False,
+                "record_video": record_video,
+            },
+        )
+        assert response.status_code == 201, response.text
+        evl_id = response.json()["id"]
+        _wait_status(lambda: client.get(f"/api/v1/evaluations/{evl_id}").json(), want="failed")
+    finally:
+        service_mod.EvaluationService._build_engine_argv = original  # type: ignore[method-assign]
+
+    data = json.loads(captured.read_text(encoding="utf-8"))
+    assert data["env"]["MUJOCO_GL"] == expected_gl
+    assert data["env"]["PYOPENGL_PLATFORM"] is None
+    assert data["spec"]["mujoco_gl"] == expected_gl
+    assert data["spec"]["record_video"] is expected_record_video
+    if record_video and not osmesa_ok:
+        assert "OSMesa" in data["spec"]["video_skipped_reason"]
+    else:
+        assert "video_skipped_reason" not in data["spec"]
 
 
 def test_export_bundle_manifest_and_path_containment(client, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
