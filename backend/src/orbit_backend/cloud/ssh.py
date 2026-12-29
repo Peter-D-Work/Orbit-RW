@@ -15,13 +15,17 @@ Security invariants:
 
 from __future__ import annotations
 
+import atexit
 import base64
 import binascii
 import hashlib
 import os
 import shlex
+import shutil
+import signal
 import subprocess
 import tempfile
+import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -150,8 +154,19 @@ def ensure_host_key_trusted(
     if not keys:
         raise CloudError(f"ssh-keyscan returned no usable host key for {target.host}:{target.port}")
 
-    fingerprints = [(key_type, _fingerprint(key_b64)) for key_type, key_b64 in keys]
-    if not confirm_host_key(target, fingerprints):
+    def _key_rank(item: tuple[str, str]) -> int:
+        key_type = item[0]
+        if key_type == "ssh-ed25519":
+            return 0
+        if key_type.startswith("ecdsa-sha2-"):
+            return 1
+        if key_type.startswith("ssh-rsa"):
+            return 2
+        return 3
+
+    key_type, key_b64 = sorted(keys, key=_key_rank)[0]
+    fingerprint = _fingerprint(key_b64)
+    if not confirm_host_key(target, [(key_type, fingerprint)]):
         raise CloudError("host key was not confirmed; aborted before sending any password")
     known_hosts.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -162,14 +177,44 @@ def ensure_host_key_trusted(
     with open(known_hosts, "a", encoding="utf-8") as handle:
         if needs_newline:
             handle.write("\n")
-        for key_type, key_b64 in keys:
-            handle.write(f"{entry} {key_type} {key_b64}\n")
+        handle.write(f"{entry} {key_type} {key_b64}\n")
         handle.flush()
         os.fsync(handle.fileno())
     try:
         known_hosts.chmod(0o600)
     except OSError:
         pass
+    return True
+
+
+def forget_host_key(known_hosts: Path, target: SshTarget) -> bool:
+    """Remove the pinned host key entry so the next connect re-confirms it."""
+    entry = known_hosts_entry(target)
+    if not known_hosts.is_file():
+        return False
+    try:
+        lines = known_hosts.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    kept: list[str] = []
+    removed = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and stripped.split()[0] == entry:
+            removed = True
+            continue
+        if stripped:
+            kept.append(line)
+    if not removed:
+        return False
+    tmp = known_hosts.with_name(f".{known_hosts.name}.tmp-{os.getpid()}")
+    with open(tmp, "w", encoding="utf-8") as handle:
+        if kept:
+            handle.write("\n".join(kept) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, known_hosts)
     return True
 
 
@@ -230,34 +275,64 @@ def _askpass_env(password: str) -> Iterator[dict[str, str]]:
     """Provide ssh with an askpass helper that reads a short-lived 0600 file.
 
     The secret is not in the returned environment (only the helper script path
-    is), and the helper removes the secret file after its first read.
+    is). The file stays readable for repeated askpass prompts during the
+    context and is removed on exit or on termination signals.
     """
-    with tempfile.TemporaryDirectory(prefix=ASKPASS_TEMP_PREFIX) as tmp:
-        tmp_path = Path(tmp)
-        try:
-            tmp_path.chmod(0o700)
-        except OSError:
-            pass
-        secret_file = tmp_path / "secret"
-        secret_file.write_text(password + ("\n" if not password.endswith("\n") else ""), encoding="utf-8")
-        secret_file.chmod(0o600)
-        script = tmp_path / "askpass.sh"
-        quoted_secret = shlex.quote(str(secret_file))
-        script.write_text(
-            "#!/bin/sh\n"
-            f"SECRET_FILE={quoted_secret}\n"
-            'if [ -f "$SECRET_FILE" ]; then\n'
-            '  cat "$SECRET_FILE"\n'
-            '  rm -f "$SECRET_FILE"\n'
-            "fi\n",
-            encoding="utf-8",
-        )
-        script.chmod(0o700)
+    tmp_path = Path(tempfile.mkdtemp(prefix=ASKPASS_TEMP_PREFIX))
+    try:
+        tmp_path.chmod(0o700)
+    except OSError:
+        pass
+    secret_file = tmp_path / "secret"
+    secret_file.write_text(password + ("\n" if not password.endswith("\n") else ""), encoding="utf-8")
+    secret_file.chmod(0o600)
+    script = tmp_path / "askpass.sh"
+    quoted_secret = shlex.quote(str(secret_file))
+    script.write_text(
+        "#!/bin/sh\n"
+        f"SECRET_FILE={quoted_secret}\n"
+        'if [ -f "$SECRET_FILE" ]; then\n'
+        '  cat "$SECRET_FILE"\n'
+        "fi\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o700)
+
+    def _cleanup() -> None:
+        shutil.rmtree(tmp_path, ignore_errors=True)
+
+    atexit.register(_cleanup)
+    previous_handlers: dict[int, object] = {}
+    if threading.current_thread() is threading.main_thread():
+        def _handle_signal(signum: int, _frame: object) -> None:
+            _cleanup()
+            for sig, old in previous_handlers.items():
+                try:
+                    signal.signal(sig, old)  # type: ignore[arg-type]
+                except (OSError, ValueError):
+                    pass
+            raise SystemExit(128 + signum)
+
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
+            try:
+                previous_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _handle_signal)
+            except (OSError, ValueError):
+                previous_handlers.pop(sig, None)
+    try:
         yield {
             "SSH_ASKPASS": str(script),
             "SSH_ASKPASS_REQUIRE": "force",
             "DISPLAY": "orbit-cloud",
         }
+    finally:
+        atexit.unregister(_cleanup)
+        for sig, old in previous_handlers.items():
+            try:
+                signal.signal(sig, old)  # type: ignore[arg-type]
+            except (OSError, ValueError):
+                pass
+        _cleanup()
 
 
 def run_remote(
@@ -405,7 +480,9 @@ def setup_key_auth(
     if _looks_like_host_key_failure(first.stderr):
         raise CloudError(
             "host key verification failed: the pinned key in "
-            f"{known_hosts} does not match the server; refusing to send credentials"
+            f"{known_hosts} does not match the server; refusing to send credentials. "
+            'If the instance was rebuilt, run `orbit-cloud forget-host "ssh -p <port> <user>@<host>"` '
+            "and reconnect to confirm the new key"
         )
 
     password = password_provider()

@@ -6,6 +6,7 @@ import getpass
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import sqlite3
@@ -24,6 +25,7 @@ from orbit_backend.cloud.ssh import (
     HostKeyConfirmer,
     Runner,
     build_rsync_argv,
+    forget_host_key,
     q,
     run_remote,
     setup_key_auth,
@@ -58,15 +60,83 @@ HEALTH_SCRIPT = (
     "    pass\n"
 )
 
-ACTIVE_RUNS_SCRIPT = (
+ACTIVE_JOBS_SCRIPT = (
     "import json, os, sqlite3, sys\n"
     "path = sys.argv[1]\n"
     "if not os.path.exists(path):\n"
     "    print(json.dumps({'exists': False, 'active': []}))\n"
     "else:\n"
     "    con = sqlite3.connect(path, timeout=30)\n"
-    "    rows = con.execute(\"SELECT id, status FROM experiment_runs WHERE status IN ('starting','running','paused','stopping')\").fetchall()\n"
-    "    print(json.dumps({'exists': True, 'active': [{'id': r[0], 'status': r[1]} for r in rows]}))\n"
+    "    runs = con.execute(\"SELECT id, status FROM experiment_runs WHERE status IN ('starting','running','paused','stopping')\").fetchall()\n"
+    "    evals = con.execute(\"SELECT id, status FROM evaluations WHERE status = 'running'\").fetchall()\n"
+    "    active = [{'id': r[0], 'status': r[1], 'kind': 'run'} for r in runs]\n"
+    "    active += [{'id': e[0], 'status': e[1], 'kind': 'evaluation'} for e in evals]\n"
+    "    print(json.dumps({'exists': True, 'active': active}))\n"
+)
+
+BACKEND_PID_SCRIPT = (
+    "import os, subprocess, sys\n"
+    "MARKER = 'orbit_backend.main:app'\n"
+    "try:\n"
+    "    pid = int(open(sys.argv[1], encoding='utf-8').read().strip())\n"
+    "except Exception:\n"
+    "    sys.exit(0)\n"
+    "if pid <= 1:\n"
+    "    sys.exit(0)\n"
+    "try:\n"
+    "    os.kill(pid, 0)\n"
+    "except OSError:\n"
+    "    sys.exit(0)\n"
+    "cmdline = b''\n"
+    "try:\n"
+    "    with open(f'/proc/{pid}/cmdline', 'rb') as handle:\n"
+    "        cmdline = handle.read()\n"
+    "except OSError:\n"
+    "    cmdline = b''\n"
+    "if cmdline:\n"
+    "    if MARKER.encode() in cmdline:\n"
+    "        print('ORBIT_BACKEND_PID_ALIVE')\n"
+    "    sys.exit(0)\n"
+    "try:\n"
+    "    out = subprocess.run(['ps', '-p', str(pid), '-o', 'args='], capture_output=True, text=True, timeout=5).stdout\n"
+    "except Exception:\n"
+    "    out = ''\n"
+    "if out and MARKER in out:\n"
+    "    print('ORBIT_BACKEND_PID_ALIVE')\n"
+)
+
+PRUNE_SCRIPT = (
+    "import json, os, sys\n"
+    "code_dir, manifest = sys.argv[1], sys.argv[2]\n"
+    "with open(manifest, encoding='utf-8') as handle:\n"
+    "    expected = set(line.strip() for line in handle if line.strip())\n"
+    "protected = {'.venv', 'node_modules', '__pycache__'}\n"
+    "removed = []\n"
+    "for dirpath, dirnames, filenames in os.walk(code_dir, topdown=True):\n"
+    "    dirnames[:] = [d for d in dirnames if d not in protected and not d.startswith('.venv-')]\n"
+    "    for name in filenames:\n"
+    "        full = os.path.join(dirpath, name)\n"
+    "        rel = os.path.relpath(full, code_dir).replace(os.sep, '/')\n"
+    "        if rel not in expected:\n"
+    "            try:\n"
+    "                os.remove(full)\n"
+    "                removed.append(rel)\n"
+    "            except OSError:\n"
+    "                pass\n"
+    "for dirpath, dirnames, filenames in os.walk(code_dir, topdown=False):\n"
+    "    base = os.path.basename(dirpath)\n"
+    "    if base in protected or base.startswith('.venv-'):\n"
+    "        continue\n"
+    "    try:\n"
+    "        if not os.listdir(dirpath):\n"
+    "            os.rmdir(dirpath)\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "try:\n"
+    "    os.remove(manifest)\n"
+    "except OSError:\n"
+    "    pass\n"
+    "print(json.dumps({'removed': removed}))\n"
 )
 
 STOP_RUNS_SCRIPT = (
@@ -173,10 +243,10 @@ PULL_PREP_SCRIPT = (
     "                continue\n"
     "            if stability > 0 and (now - st.st_mtime) < stability:\n"
     "                unstable.append(rel)\n"
-    "                continue\n"
+    "            else:\n"
+    "                stable_files += 1\n"
+    "                stable_bytes += st.st_size\n"
     "            entries.append(f'{rel}:{st.st_size}:{st.st_mtime_ns}')\n"
-    "            stable_files += 1\n"
-    "            stable_bytes += st.st_size\n"
     "art_hash = hashlib.sha256('\\n'.join(entries).encode()).hexdigest()\n"
     "fp = hashlib.sha256(f'db:{db_sha or \"none\"};artifacts:{art_hash}'.encode()).hexdigest()\n"
     "print(json.dumps({'fingerprint': fp, 'db_sha256': db_sha, 'snapshot_path': snapshot_path, 'unstable': unstable, 'stable_files': stable_files, 'stable_bytes': stable_bytes}))\n"
@@ -234,9 +304,14 @@ def _is_ssh_failure(result: CommandResult) -> bool:
 
 
 def _remote_python_command(state: InstanceState, script: str, *args: str) -> str:
-    parts = [q(state.backend_python), "-c", q(script)]
-    parts.extend(q(arg) for arg in args)
-    return " ".join(parts)
+    joined_args = (" " + " ".join(q(arg) for arg in args)) if args else ""
+    primary = f"{q(state.backend_python)} -c {q(script)}{joined_args}"
+    fallback = f"python3 -c {q(script)}{joined_args}"
+    return (
+        f"if [ -x {q(state.backend_python)} ]; then {primary}; "
+        f"elif command -v python3 >/dev/null 2>&1; then {fallback}; "
+        "else echo ORBIT_NO_PYTHON; exit 127; fi"
+    )
 
 
 def _health_probe_command(state: InstanceState, remote_port: int) -> str:
@@ -245,20 +320,8 @@ def _health_probe_command(state: InstanceState, remote_port: int) -> str:
 
 
 def _backend_pid_probe_command(state: InstanceState) -> str:
-    return (
-        f"if [ -s {q(state.pid_file)} ] && kill -0 \"$(cat {q(state.pid_file)})\" 2>/dev/null; "
-        "then echo ORBIT_BACKEND_PID_ALIVE; fi"
-    )
-
-
-def _active_runs_probe_command(state: InstanceState) -> str:
-    db_path = f"{state.workspace_dir}/orbit.db"
-    inner = _remote_python_command(state, ACTIVE_RUNS_SCRIPT, db_path)
-    return (
-        f"if [ -f {q(db_path)} ]; then "
-        f"if [ -x {q(state.backend_python)} ]; then {inner}; else echo ORBIT_DB_UNINSPECTABLE; fi; "
-        "fi"
-    )
+    inner = _remote_python_command(state, BACKEND_PID_SCRIPT, state.pid_file)
+    return f"if [ -s {q(state.pid_file)} ]; then {inner}; fi"
 
 
 def _build_start_command(state: InstanceState, remote_port: int) -> str:
@@ -328,23 +391,27 @@ def _remote_fingerprint(
     return parsed
 
 
-def _remote_active_runs(
+def _remote_active_jobs(
     runner: Runner,
     target: SshTarget,
     key: Path,
     state: InstanceState,
     home: Path,
-) -> list[dict[str, Any]] | None:
+) -> tuple[list[dict[str, Any]] | None, str]:
     db_path = f"{state.workspace_dir}/orbit.db"
-    command = _remote_python_command(state, ACTIVE_RUNS_SCRIPT, db_path)
+    command = _remote_python_command(state, ACTIVE_JOBS_SCRIPT, db_path)
     result = run_remote(runner, target, key, command, known_hosts=state.known_hosts(home), timeout=60.0)
+    if _is_ssh_failure(result):
+        return None, "ssh connection failed"
     if result.returncode != 0:
-        return None
+        if "ORBIT_NO_PYTHON" in result.stdout:
+            return None, "no python interpreter on the instance"
+        return None, _tail(result.stderr or result.stdout) or f"exit code {result.returncode}"
     parsed = _parse_last_json(result.stdout)
     if parsed is None:
-        return None
+        return None, "unrecognized response"
     active = parsed.get("active")
-    return active if isinstance(active, list) else []
+    return (active if isinstance(active, list) else []), ""
 
 
 def _tail(text: str, limit: int = 300) -> str:
@@ -486,6 +553,21 @@ def _write_upload_list(entries: list[str]) -> Path:
     return Path(name)
 
 
+def _write_manifest(entries: list[str]) -> Path:
+    fd, name = tempfile.mkstemp(prefix="orbit-cloud-manifest-", suffix=".txt")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            for entry in entries:
+                handle.write(entry + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(name, 0o600)
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
+    return Path(name)
+
+
 def _default_host_key_confirmer(input_fn: Callable[[str], str]) -> HostKeyConfirmer:
     def confirm(target: SshTarget, fingerprints: list[tuple[str, str]]) -> bool:
         print(f"First contact with {target.host}:{target.port}. SSH host key fingerprints:", flush=True)
@@ -495,6 +577,35 @@ def _default_host_key_confirmer(input_fn: Callable[[str], str]) -> HostKeyConfir
         return answer.strip().lower() == "yes"
 
     return confirm
+
+
+def cmd_forget_host(
+    ssh_command: str,
+    *,
+    home: Path | None = None,
+    reporter: Reporter = print_reporter,
+) -> int:
+    home = home if home is not None else state_home()
+    try:
+        target = parse_ssh_command(ssh_command)
+    except CloudError as exc:
+        reporter("fail", "forget host", str(exc))
+        return 1
+    known_hosts = home / "known_hosts"
+    try:
+        removed = forget_host_key(known_hosts, target)
+    except OSError as exc:
+        reporter("fail", "forget host", f"could not update {known_hosts}: {exc}")
+        return 1
+    if removed:
+        reporter(
+            "done",
+            "forget host",
+            f"removed pinned host key for {target.host}:{target.port}; the next `orbit-cloud up` will ask to confirm the new key",
+        )
+    else:
+        reporter("skip", "forget host", f"no pinned host key for {target.host}:{target.port}")
+    return 0
 
 
 def cmd_up(
@@ -694,29 +805,10 @@ def cmd_up(
                 f"(inspect {state.log_file} or stop it first)",
             )
             return 1
-        active_probe = run_remote(
-            runner, target, key, _active_runs_probe_command(state), known_hosts=known_hosts, timeout=30.0, heartbeat=heartbeat
-        )
-        if _is_ssh_failure(active_probe):
-            reporter("fail", "check workbench", f"ssh connection failed: {_tail(active_probe.stderr) or 'connection error'}")
-            return 1
-        if "ORBIT_DB_UNINSPECTABLE" in active_probe.stdout:
-            reporter(
-                "fail",
-                "check workbench",
-                "existing workspace database cannot be inspected (backend venv missing); refusing to overwrite",
-            )
-            return 1
-        active_info = _parse_last_json(active_probe.stdout)
-        active_runs = active_info.get("active") if isinstance(active_info, dict) else []
-        if active_runs:
-            ids = ", ".join(f"{item.get('id')} ({item.get('status')})" for item in active_runs if isinstance(item, dict))
-            reporter(
-                "fail",
-                "check workbench",
-                f"active training run(s) exist ({ids}); refusing to replace code, sync deps or start another backend",
-            )
-            return 1
+        # No backend process is alive (verified by pid + cmdline above) and the
+        # health endpoint is down. Stale 'running' rows in the DB (e.g. after a
+        # crash/reboot) must not deadlock deployment: start the backend and let
+        # its startup recovery reconcile them.
 
         # 4a. Upload only git-tracked files plus frontend/dist.
         if not (repo_root / "frontend" / "dist" / "index.html").is_file():
@@ -754,7 +846,40 @@ def cmd_up(
         if upload.returncode != 0:
             reporter("fail", "upload code + frontend", f"rsync failed: {_tail(upload.stderr)}")
             return 1
-        reporter("done", "upload code + frontend", f"{len(entries)} tracked/built files -> {code_dir}")
+
+        # Prune files removed/renamed locally inside the code dir (never venvs).
+        manifest_remote = f"{state.run_dir}/upload-manifest"
+        manifest_path = _write_manifest(entries)
+        try:
+            manifest_args = build_rsync_argv(
+                target,
+                key,
+                known_hosts=known_hosts,
+                source=str(manifest_path),
+                destination=f"{target.destination}:{manifest_remote}",
+                heartbeat=heartbeat,
+            )
+            manifest_upload = runner.run(manifest_args, timeout=120.0)
+        finally:
+            manifest_path.unlink(missing_ok=True)
+        if manifest_upload.returncode != 0:
+            reporter("fail", "upload code + frontend", f"manifest rsync failed: {_tail(manifest_upload.stderr)}")
+            return 1
+        prune_cmd = _remote_python_command(state, PRUNE_SCRIPT, state.code_dir, manifest_remote)
+        prune = run_remote(runner, target, key, prune_cmd, known_hosts=known_hosts, timeout=120.0, heartbeat=heartbeat)
+        if _is_ssh_failure(prune):
+            reporter("fail", "upload code + frontend", f"ssh connection failed: {_tail(prune.stderr)}")
+            return 1
+        if prune.returncode != 0:
+            reporter("fail", "upload code + frontend", f"prune failed: {_tail(prune.stderr or prune.stdout)}")
+            return 1
+        prune_info = _parse_last_json(prune.stdout)
+        removed = len(prune_info.get("removed") or []) if isinstance(prune_info, dict) else 0
+        reporter(
+            "done",
+            "upload code + frontend",
+            f"{len(entries)} tracked/built files -> {code_dir} (pruned {removed} removed file(s))",
+        )
 
         # 4b. Install dependencies with the mainland mirror, keyed on lockfiles.
         try:
@@ -930,6 +1055,19 @@ def cmd_status(
     else:
         reporter("skip", "disk", f"could not read free space for {state.data_disk}")
 
+    active_jobs, active_err = _remote_active_jobs(runner, target, key, state, home)
+    if active_jobs is None:
+        reporter("skip", "active jobs", f"could not inspect active jobs ({active_err})")
+    elif active_jobs:
+        described = ", ".join(
+            f"{item.get('kind', 'run')} {item.get('id')} ({item.get('status')})"
+            for item in active_jobs
+            if isinstance(item, dict)
+        )
+        reporter("done", "active jobs", described)
+    else:
+        reporter("skip", "active jobs", "none")
+
     fp = _remote_fingerprint(runner, target, key, state, home, stability_seconds=stability_seconds)
     if fp is None:
         reporter("skip", "results", "could not fingerprint remote workspace")
@@ -1011,6 +1149,9 @@ def cmd_pull(
     runner: Runner | None = None,
     reporter: Reporter = print_reporter,
     stability_seconds: float = PULL_STABILITY_SECONDS,
+    stability_wait_attempts: int = 30,
+    stability_wait_delay: float = 1.0,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> int:
     home = home if home is not None else state_home()
     runner = runner if runner is not None else Runner()
@@ -1044,23 +1185,48 @@ def cmd_pull(
     prep_cmd = _remote_python_command(
         state, PULL_PREP_SCRIPT, state.workspace_dir, snapshot_path, f"{stability_seconds}"
     )
-    prep = run_remote(runner, target, key, prep_cmd, known_hosts=known_hosts, timeout=180.0, heartbeat=heartbeat)
-    if prep.returncode != 0:
-        parsed_err = _parse_last_json(prep.stdout)
-        reason = (
-            parsed_err.get("error")
-            if isinstance(parsed_err, dict) and parsed_err.get("error")
-            else (_tail(prep.stderr or prep.stdout) or "remote snapshot failed")
+    parsed: dict[str, Any] | None = None
+    for attempt in range(max(1, stability_wait_attempts)):
+        prep = run_remote(
+            runner, target, key, prep_cmd, known_hosts=known_hosts, timeout=180.0, heartbeat=heartbeat
         )
-        reporter("fail", "pull", f"could not snapshot remote database: {reason}")
+        if prep.returncode != 0:
+            parsed_err = _parse_last_json(prep.stdout)
+            reason = (
+                parsed_err.get("error")
+                if isinstance(parsed_err, dict) and parsed_err.get("error")
+                else (_tail(prep.stderr or prep.stdout) or "remote snapshot failed")
+            )
+            run_remote(
+                runner, target, key, f"rm -f {q(snapshot_path)}",
+                known_hosts=known_hosts, timeout=20.0, heartbeat=heartbeat,
+            )
+            reporter("fail", "pull", f"could not snapshot remote database: {reason}")
+            return 1
+        parsed = _parse_last_json(prep.stdout)
+        if parsed is None or "fingerprint" not in parsed:
+            reporter("fail", "pull", "remote snapshot returned no fingerprint")
+            return 1
+        unstable_now = [str(item) for item in (parsed.get("unstable") or [])]
+        if not unstable_now:
+            break
+        if attempt + 1 < max(1, stability_wait_attempts):
+            sleep(stability_wait_delay)
+            continue
+        examples = ", ".join(unstable_now[:3])
+        run_remote(
+            runner, target, key, f"rm -f {q(snapshot_path)}",
+            known_hosts=known_hosts, timeout=20.0, heartbeat=heartbeat,
+        )
+        reporter(
+            "fail",
+            "pull",
+            f"{len(unstable_now)} file(s) are still being written ({examples}); nothing was pulled",
+        )
         return 1
-    parsed = _parse_last_json(prep.stdout)
-    if parsed is None or "fingerprint" not in parsed:
-        reporter("fail", "pull", "remote snapshot returned no fingerprint")
-        return 1
+    assert parsed is not None
     fingerprint = parsed["fingerprint"]
     db_sha = parsed.get("db_sha256")
-    unstable = [str(item) for item in (parsed.get("unstable") or [])]
     stable_files = int(parsed.get("stable_files") or 0)
     stable_bytes = int(parsed.get("stable_bytes") or 0)
     remote_snapshot = parsed.get("snapshot_path")
@@ -1079,10 +1245,8 @@ def cmd_pull(
         "*.db-shm",
         "/locks",
         ".orbit-*.tmp",
-    ) + tuple(f"/{rel}" for rel in unstable)
+    )
     try:
-        if unstable:
-            reporter("note", "pull", f"excluding {len(unstable)} file(s) still being written")
         rsync_args = build_rsync_argv(
             target,
             key,
@@ -1144,7 +1308,7 @@ def cmd_pull(
             "remote_workspace": state.workspace_dir,
             "fingerprint": fingerprint,
             "db_sha256": db_sha,
-            "unstable_excluded": unstable,
+            "unstable_excluded": [],
             "changed_during_pull": changed_during_pull,
         }
         (destination / "pull-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
@@ -1184,6 +1348,10 @@ def cmd_down(
     stop_wait_attempts: int = 30,
     stop_wait_delay: float = 1.0,
     stability_seconds: float = PULL_STABILITY_SECONDS,
+    stability_wait_attempts: int = 30,
+    stability_wait_delay: float = 1.0,
+    shutdown_wait_attempts: int = 20,
+    shutdown_wait_delay: float = 1.0,
 ) -> int:
     home = home if home is not None else state_home()
     runner = runner if runner is not None else Runner()
@@ -1199,58 +1367,133 @@ def cmd_down(
     known_hosts = state.known_hosts(home)
     heartbeat = (platform.ssh_heartbeat_interval, platform.ssh_heartbeat_count)
 
-    active = _remote_active_runs(runner, target, key, state, home)
-    if active is None:
-        reporter("fail", "down", f"cannot reach or inspect {target.destination}; nothing was shut down")
+    health = run_remote(
+        runner, target, key, _health_probe_command(state, state.remote_port),
+        known_hosts=known_hosts, timeout=20.0, heartbeat=heartbeat,
+    )
+    if _is_ssh_failure(health):
+        reporter("fail", "down", f"cannot reach {target.destination} over ssh; nothing was shut down")
         return 1
-    if active:
-        ids = ", ".join(f"{item.get('id')} ({item.get('status')})" for item in active if isinstance(item, dict))
-        if yes:
-            reporter("skip", "stop active runs", f"--yes given; stopping active runs: {ids}")
-        else:
+    backend_healthy = "ORBIT_HEALTH_OK" in health.stdout
+
+    active_jobs, active_err = _remote_active_jobs(runner, target, key, state, home)
+    if active_jobs is None:
+        if "ssh connection failed" in active_err:
+            reporter("fail", "down", f"cannot reach {target.destination} over ssh; nothing was shut down")
+            return 1
+        reporter("note", "active jobs", f"could not inspect active jobs ({active_err})")
+        if not yes:
             answer = confirm(
-                f"Active training run(s): {ids}. Type 'yes' to stop them through the API, pull results and continue: "
+                "Could not inspect active jobs. Type 'yes' to continue without stopping them, "
+                "pull results and shut down: "
             )
             if answer.strip().lower() != "yes":
-                reporter("skip", "stop active runs", "cancelled; active runs were not stopped and nothing was shut down")
+                reporter("skip", "confirm", "cancelled; nothing was shut down")
                 return 1
-            reporter("done", "stop active runs", "confirmed stopping active runs")
-        stop_cmd = _remote_python_command(
-            state, STOP_RUNS_SCRIPT, f"{state.workspace_dir}/orbit.db", str(state.remote_port)
+            reporter("done", "confirm", "confirmed")
+        active_jobs = []
+
+    if active_jobs:
+        described = ", ".join(
+            f"{item.get('kind', 'run')} {item.get('id')} ({item.get('status')})"
+            for item in active_jobs
+            if isinstance(item, dict)
         )
-        stop_res = run_remote(runner, target, key, stop_cmd, known_hosts=known_hosts, timeout=120.0, heartbeat=heartbeat)
-        stop_parsed = _parse_last_json(stop_res.stdout)
-        if stop_res.returncode != 0 or stop_parsed is None or stop_parsed.get("errors"):
-            errors = (
-                "; ".join(str(item) for item in stop_parsed.get("errors", []))
-                if isinstance(stop_parsed, dict)
-                else (_tail(stop_res.stderr or stop_res.stdout) or "stop request failed")
+        active_runs = [item for item in active_jobs if item.get("kind", "run") == "run"]
+        active_evals = [item for item in active_jobs if item.get("kind") == "evaluation"]
+        if backend_healthy:
+            if yes:
+                reporter("skip", "stop active jobs", f"--yes given; stopping active job(s): {described}")
+            else:
+                answer = confirm(
+                    f"Active job(s): {described}. Type 'yes' to stop them through the API, "
+                    "pull results and continue: "
+                )
+                if answer.strip().lower() != "yes":
+                    reporter(
+                        "skip",
+                        "stop active jobs",
+                        "cancelled; active jobs were not stopped and nothing was shut down",
+                    )
+                    return 1
+                reporter("done", "stop active jobs", "confirmed stopping active jobs")
+            if active_runs:
+                stop_cmd = _remote_python_command(
+                    state, STOP_RUNS_SCRIPT, f"{state.workspace_dir}/orbit.db", str(state.remote_port)
+                )
+                stop_res = run_remote(
+                    runner, target, key, stop_cmd, known_hosts=known_hosts, timeout=120.0, heartbeat=heartbeat
+                )
+                stop_parsed = _parse_last_json(stop_res.stdout)
+                if stop_res.returncode != 0 or stop_parsed is None or stop_parsed.get("errors"):
+                    errors = (
+                        "; ".join(str(item) for item in stop_parsed.get("errors", []))
+                        if isinstance(stop_parsed, dict)
+                        else (_tail(stop_res.stderr or stop_res.stdout) or "stop request failed")
+                    )
+                    reporter("fail", "stop active jobs", f"could not stop active runs through the API: {errors}")
+                    return 1
+                reporter(
+                    "done",
+                    "stop active jobs",
+                    f"stop requested for {', '.join(stop_parsed.get('stopped') or []) or 'no runs'}; waiting",
+                )
+                still_running: list[dict[str, Any]] = active_runs
+                for attempt in range(max(1, stop_wait_attempts)):
+                    current, current_err = _remote_active_jobs(runner, target, key, state, home)
+                    if current is None:
+                        reporter(
+                            "fail",
+                            "stop active jobs",
+                            f"lost contact while waiting for runs to stop ({current_err}); refusing to shut down",
+                        )
+                        return 1
+                    still_running = [item for item in current if item.get("kind", "run") == "run"]
+                    if not still_running:
+                        break
+                    if attempt + 1 < max(1, stop_wait_attempts):
+                        sleep(stop_wait_delay)
+                if still_running:
+                    remaining = ", ".join(
+                        f"{item.get('id')} ({item.get('status')})"
+                        for item in still_running
+                        if isinstance(item, dict)
+                    )
+                    reporter(
+                        "fail",
+                        "stop active jobs",
+                        f"runs still active after wait: {remaining}; refusing to shut down",
+                    )
+                    return 1
+                reporter("done", "stop active jobs", "all active training runs stopped")
+            if active_evals:
+                eval_ids = ", ".join(str(item.get("id")) for item in active_evals if isinstance(item, dict))
+                reporter(
+                    "note",
+                    "active evaluations",
+                    f"active evaluation(s) {eval_ids} have no stop API; they will be terminated by shutdown",
+                )
+        else:
+            if yes:
+                reporter(
+                    "skip",
+                    "active jobs",
+                    f"--yes given; backend is not responding, continuing without API stop for: {described}",
+                )
+            else:
+                answer = confirm(
+                    f"Active job row(s) found: {described}, but the backend is not responding so they "
+                    "cannot be stopped through the API. Type 'yes' to pull results and shut down anyway: "
+                )
+                if answer.strip().lower() != "yes":
+                    reporter("skip", "confirm", "cancelled; nothing was shut down")
+                    return 1
+                reporter("done", "confirm", "confirmed")
+            reporter(
+                "note",
+                "active jobs",
+                "backend is not responding; stale active rows will be reconciled by startup recovery",
             )
-            reporter("fail", "stop active runs", f"could not stop active runs through the API: {errors}")
-            return 1
-        reporter(
-            "done",
-            "stop active runs",
-            f"stop requested for {', '.join(stop_parsed.get('stopped') or []) or 'no runs'}; waiting",
-        )
-        still_active: list[dict[str, Any]] = active
-        for attempt in range(stop_wait_attempts):
-            current = _remote_active_runs(runner, target, key, state, home)
-            if current is None:
-                reporter("fail", "stop active runs", "lost contact while waiting for runs to stop; refusing to shut down")
-                return 1
-            still_active = current
-            if not still_active:
-                break
-            if attempt + 1 < stop_wait_attempts:
-                sleep(stop_wait_delay)
-        if still_active:
-            remaining = ", ".join(
-                f"{item.get('id')} ({item.get('status')})" for item in still_active if isinstance(item, dict)
-            )
-            reporter("fail", "stop active runs", f"runs still active after wait: {remaining}; refusing to shut down")
-            return 1
-        reporter("done", "stop active runs", "all active runs stopped")
 
     fp = _remote_fingerprint(runner, target, key, state, home, stability_seconds=stability_seconds)
     if fp is None:
@@ -1270,6 +1513,9 @@ def cmd_down(
             runner=runner,
             reporter=reporter,
             stability_seconds=stability_seconds,
+            stability_wait_attempts=stability_wait_attempts,
+            stability_wait_delay=stability_wait_delay,
+            sleep=sleep,
         )
         if rc != 0:
             reporter("fail", "down", "results were not pulled; refusing to shut down")
@@ -1289,7 +1535,7 @@ def cmd_down(
         reporter("done", "confirm", "confirmed")
 
     # Re-check after confirmation: trust only an existing pull directory whose
-    # fingerprint still matches the remote workspace.
+    # fingerprint still matches the remote workspace (including unstable files).
     verified_pull = _valid_last_pull(state)
     if verified_pull is None:
         reporter("fail", "down", "previous pull directory is missing or invalid; refusing to shut down")
@@ -1317,26 +1563,74 @@ def cmd_down(
         key,
         platform.shutdown_remote_command,
         known_hosts=known_hosts,
-        timeout=20.0,
+        timeout=30.0,
         heartbeat=heartbeat,
     )
-    if shutdown.returncode != 0 or "ORBIT_SHUTDOWN_REQUESTED" not in shutdown.stdout:
-        reason = _tail(shutdown.stderr or shutdown.stdout) or f"exit code {shutdown.returncode}"
-        if "ORBIT_SHUTDOWN_MISSING" in shutdown.stdout:
-            reason = "`shutdown` command is not available on the instance"
+    exit_match = re.search(r"ORBIT_SHUTDOWN_EXIT:(\d+)", shutdown.stdout)
+    shutdown_ok = False
+    shutdown_detail = ""
+    if "ORBIT_SHUTDOWN_MISSING" in shutdown.stdout:
         reporter(
             "fail",
             "shutdown",
-            f"shutdown was not started ({reason}); use the {platform.display_name} console to shut it down "
+            f"shutdown was not started (`shutdown` command is not available on the instance); use the "
+            f"{platform.display_name} console to shut it down and verify the instance shows 已关机 (stopped)",
+        )
+        return 1
+    if exit_match is not None:
+        code = int(exit_match.group(1))
+        if code == 0 and shutdown.returncode == 0:
+            shutdown_ok = True
+            shutdown_detail = (
+                "shutdown command exited 0; verify in the Compshare console that the instance shows "
+                "已关机 (stopped) — if it is still running, use the console 关机 button"
+            )
+        else:
+            reason = f"shutdown exited with code {code}"
+            reporter(
+                "fail",
+                "shutdown",
+                f"shutdown failed ({reason}); use the {platform.display_name} console to shut it down "
+                "and verify the instance shows 已关机 (stopped)",
+            )
+            return 1
+    elif _is_ssh_failure(shutdown):
+        went_away = False
+        for attempt in range(max(1, shutdown_wait_attempts)):
+            probe = run_remote(
+                runner, target, key, "true", known_hosts=known_hosts, timeout=5.0, heartbeat=heartbeat
+            )
+            if _is_ssh_failure(probe):
+                went_away = True
+                break
+            if attempt + 1 < max(1, shutdown_wait_attempts):
+                sleep(shutdown_wait_delay)
+        if went_away:
+            shutdown_ok = True
+            shutdown_detail = (
+                "connection dropped and the host became unreachable; verify in the console that the "
+                "instance shows 已关机 (stopped)"
+            )
+        else:
+            reporter(
+                "fail",
+                "shutdown",
+                f"shutdown command lost its connection but the instance is still reachable; check the "
+                f"{platform.display_name} console and shut it down manually if needed",
+            )
+            return 1
+    else:
+        reason = _tail(shutdown.stderr or shutdown.stdout) or f"exit code {shutdown.returncode}"
+        reporter(
+            "fail",
+            "shutdown",
+            f"shutdown failed ({reason}); use the {platform.display_name} console to shut it down "
             "and verify the instance shows 已关机 (stopped)",
         )
         return 1
+    if not shutdown_ok:
+        return 1
     state.last_shutdown = {"at": utcnow_iso()}
     save_instance(state, home)
-    reporter(
-        "done",
-        "shutdown",
-        "shutdown requested; verify in the Compshare console that the instance shows 已关机 (stopped) — "
-        "if it is still running, use the console 关机 button (billing continues while running)",
-    )
+    reporter("done", "shutdown", shutdown_detail)
     return 0

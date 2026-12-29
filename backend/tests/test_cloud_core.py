@@ -8,6 +8,7 @@ import os
 import shlex
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,7 @@ from orbit_backend.cloud.ssh import (
     build_rsync_argv,
     build_ssh_argv,
     ensure_host_key_trusted,
+    forget_host_key,
     q,
 )
 from orbit_backend.cloud.target import SshTarget, parse_ssh_command
@@ -80,7 +82,7 @@ def test_platform_facts_come_from_docs() -> None:
     assert COMPSHARE.cuda_requirement == "12.8"
     assert COMPSHARE.mirror_env()["UV_DEFAULT_INDEX"].startswith("https://")
     assert "ORBIT_SHUTDOWN_MISSING" in COMPSHARE.shutdown_remote_command
-    assert "ORBIT_SHUTDOWN_REQUESTED" in COMPSHARE.shutdown_remote_command
+    assert "ORBIT_SHUTDOWN_EXIT:$code" in COMPSHARE.shutdown_remote_command
 
 
 def test_platform_gpu_parse_and_driver_gate() -> None:
@@ -220,6 +222,34 @@ def test_host_key_rejection_aborts_and_writes_nothing(tmp_path: Path) -> None:
     assert not known_hosts.exists()
 
 
+def test_host_key_prefers_ed25519_and_pins_only_one(tmp_path: Path) -> None:
+    rsa = base64.b64encode(b"rsa-key").decode()
+    ecdsa = base64.b64encode(b"ecdsa-key").decode()
+    ed = base64.b64encode(b"ed-key").decode()
+    runner = _RecordingRunner(
+        keyscan_stdout=(
+            f"[1.2.3.4]:23 ssh-rsa {rsa}\n"
+            f"[1.2.3.4]:23 ecdsa-sha2-nistp256 {ecdsa}\n"
+            f"[1.2.3.4]:23 ssh-ed25519 {ed}\n"
+        )
+    )
+    target = SshTarget("root", "1.2.3.4", 23)
+    known_hosts = tmp_path / "known_hosts"
+    seen: list[tuple[str, str]] = []
+
+    def confirm(_target: SshTarget, fps: list[tuple[str, str]]) -> bool:
+        seen.extend(fps)
+        return True
+
+    assert ensure_host_key_trusted(runner, target, known_hosts, confirm) is True  # type: ignore[arg-type]
+    assert len(seen) == 1 and seen[0][0] == "ssh-ed25519"
+    lines = [line for line in known_hosts.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert lines == [f"[1.2.3.4]:23 ssh-ed25519 {ed}"]
+    assert forget_host_key(known_hosts, target) is True
+    assert known_hosts.read_text(encoding="utf-8") == ""
+    assert forget_host_key(known_hosts, target) is False
+
+
 def test_askpass_hands_password_only_via_short_lived_file(tmp_path: Path) -> None:
     secret = "pw-with-'quotes'-$x"
     with _askpass_env(secret) as env:
@@ -230,15 +260,155 @@ def test_askpass_hands_password_only_via_short_lived_file(tmp_path: Path) -> Non
         assert secret_file.is_file()
         assert stat.S_IMODE(secret_file.stat().st_mode) == 0o600
         assert secret not in script.read_text(encoding="utf-8")
-        out = subprocess.run(
-            [str(script)],
-            env={**os.environ, **env},
+        for _ in range(3):
+            out = subprocess.run(
+                [str(script)],
+                env={**os.environ, **env},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            assert out.stdout == secret + "\n"
+            assert secret_file.exists()
+    assert not secret_file.exists()
+    assert not script.parent.exists()
+
+
+def test_askpass_secret_file_removed_on_sigterm(tmp_path: Path) -> None:
+    import signal
+    import time
+
+    code = (
+        "import sys, time\n"
+        "from orbit_backend.cloud.ssh import _askpass_env\n"
+        "with _askpass_env('signal-secret') as env:\n"
+        "    print(env['SSH_ASKPASS'], flush=True)\n"
+        "    time.sleep(60)\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        assert proc.stdout is not None
+        script_path = Path(proc.stdout.readline().strip())
+        secret_file = script_path.parent / "secret"
+        deadline = time.monotonic() + 5
+        while not secret_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert secret_file.exists()
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert not secret_file.exists()
+    assert not script_path.parent.exists()
+
+
+def test_remote_driver_scripts_verify_identity_and_unstable_fingerprint(tmp_path: Path) -> None:
+    import sqlite3
+    import time
+
+    from orbit_backend.cloud.ops import BACKEND_PID_SCRIPT, PULL_PREP_SCRIPT
+
+    # Pid script: unrelated live process is not treated as backend.
+    pid_file = tmp_path / "workbench.pid"
+    pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    unrelated = subprocess.run(
+        [sys.executable, "-c", BACKEND_PID_SCRIPT, str(pid_file)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert unrelated.stdout.strip() == ""
+
+    # Process whose cmdline contains the backend marker is detected.
+    tagged = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)", "orbit_backend.main:app"]
+    )
+    try:
+        pid_file.write_text(f"{tagged.pid}\n", encoding="utf-8")
+        matched = subprocess.run(
+            [sys.executable, "-c", BACKEND_PID_SCRIPT, str(pid_file)],
             capture_output=True,
             text=True,
             check=True,
         )
-        assert out.stdout == secret + "\n"
-        assert not secret_file.exists()
+        assert matched.stdout.strip() == "ORBIT_BACKEND_PID_ALIVE"
+    finally:
+        tagged.terminate()
+        tagged.wait(timeout=5)
+
+    # Pull prepare: unstable files count in the fingerprint.
+    ws = tmp_path / "ws"
+    (ws / "artifacts").mkdir(parents=True)
+    con = sqlite3.connect(str(ws / "orbit.db"))
+    con.execute("CREATE TABLE t (v INTEGER)")
+    con.commit()
+    con.close()
+    artifact = ws / "artifacts" / "fresh.bin"
+    artifact.write_bytes(b"one")
+
+    def prep() -> dict:
+        out = subprocess.run(
+            [sys.executable, "-c", PULL_PREP_SCRIPT, str(ws), "-", "60"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return __import__("json").loads(out.stdout.strip().splitlines()[-1])
+
+    first = prep()
+    assert first["unstable"] == ["artifacts/fresh.bin"]
+    artifact.write_bytes(b"one-two")
+    second = prep()
+    assert second["unstable"] == ["artifacts/fresh.bin"]
+    assert second["fingerprint"] != first["fingerprint"]
+    assert first["stable_files"] == 0 and first["stable_bytes"] == 0
+    os.utime(artifact, (1700000000, 1700000000))
+    stable = prep()
+    assert stable["unstable"] == []
+    assert stable["stable_files"] == 1 and stable["stable_bytes"] == 7
+
+
+def test_remote_python_command_falls_back_to_python3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from orbit_backend.cloud.ops import _remote_python_command
+    from orbit_backend.cloud.state import InstanceState
+
+    state = InstanceState(
+        instance_id="i",
+        user="root",
+        host="h",
+        port=23,
+        key_path=str(tmp_path / "key"),
+        data_disk="/cloud",
+        remote_root="/cloud/orbit-rw",
+        code_dir=str(tmp_path / "missing-code"),
+        workspace_dir="/cloud/orbit-rw/workspace",
+        run_dir="/cloud/orbit-rw/run",
+        remote_port=8090,
+        local_port=8190,
+        created_at="2026-12-29T00:00:00+00:00",
+        updated_at="2026-12-29T00:00:00+00:00",
+    )
+    if subprocess.run(["sh", "-c", "command -v python3"], capture_output=True).returncode != 0:
+        pytest.skip("python3 not available on PATH")
+    command = _remote_python_command(state, "import sys; print('OK:' + sys.argv[1])", "value")
+    assert "elif command -v python3" in command
+    result = subprocess.run(["sh", "-c", command], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "OK:value" in result.stdout
 
 
 def test_tunnel_argv_binds_loopback_only(tmp_path: Path) -> None:

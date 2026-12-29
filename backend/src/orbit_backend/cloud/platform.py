@@ -74,8 +74,7 @@ class CompsharePlatform:
     # and always asks the user to verify 已关机 in the console.
     shutdown_remote_command: str = (
         "if ! command -v shutdown >/dev/null 2>&1; then echo ORBIT_SHUTDOWN_MISSING; exit 127; fi; "
-        "nohup sh -c 'sleep 1; shutdown -h now' >/dev/null 2>&1 < /dev/null & "
-        "echo ORBIT_SHUTDOWN_REQUESTED"
+        "shutdown -h now; code=$?; echo ORBIT_SHUTDOWN_EXIT:$code; exit $code"
     )
     recycle_notes: tuple[str, ...] = (
         "Pay-as-you-go instance shut down with no arrears: instance, system disk and EIP are "

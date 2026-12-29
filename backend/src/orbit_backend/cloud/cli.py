@@ -49,6 +49,11 @@ def build_parser() -> argparse.ArgumentParser:
     down.add_argument("--instance", default=None, help="instance id (default: current)")
     down.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
 
+    forget = sub.add_parser(
+        "forget-host", help="forget the pinned SSH host key (next up re-confirms it)"
+    )
+    forget.add_argument("ssh_command", help='SSH login command, e.g. "ssh -p 23 root@1.2.3.4"')
+
     return parser
 
 
@@ -70,6 +75,8 @@ def main(argv: list[str] | None = None) -> int:
         return ops.cmd_pull(instance_id=args.instance, dest=args.dest, home=home)
     if args.command == "down":
         return ops.cmd_down(instance_id=args.instance, yes=args.yes, home=home)
+    if args.command == "forget-host":
+        return ops.cmd_forget_host(args.ssh_command, home=home)
     raise AssertionError(f"unhandled command: {args.command}")
 
 
