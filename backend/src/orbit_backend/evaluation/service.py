@@ -13,6 +13,7 @@ from typing import Any, Literal
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from orbit_backend.tasks.observation_params import export_contract
 from orbit_backend.config import Settings
 from orbit_backend.db.repository import Repository
 from orbit_backend.domain import (
@@ -355,7 +356,7 @@ class EvaluationService:
             # between scenes.
             "task_revision": checked["task_revision"],
             "policy_id": target["policy_id"],
-            "observation_contract": checked["observation_contract"],
+            "observation_contract": export_contract(checked["observation_contract"]),
             "observation_group": checked["observation_group"],
             "algorithm": algorithm,
             "checkpoint_path": str(weight_local),
@@ -431,7 +432,7 @@ class EvaluationService:
                     "target": {"kind": target["kind"], "id": target["id"]},
                     "model_revision_id": protocol.model_revision_id,
                     "task_revision_id": protocol.task_revision_id,
-                    "observation_contract": checked["observation_contract"],
+                    "observation_contract": export_contract(checked["observation_contract"]),
                     "algorithm": algorithm,
                     "seeds": protocol.seeds,
                     "scenes": [item.model_dump(mode="json") for item in protocol.scenes],

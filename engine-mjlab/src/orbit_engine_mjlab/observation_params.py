@@ -159,12 +159,12 @@ def check_observation_contracts(contracts: list[dict[str, Any]], *, sensors: Any
     return None
 
 
-def nominal_field(field: dict[str, Any], *, drop_bias: bool = False) -> dict[str, Any]:
+def nominal_field(field: dict[str, Any]) -> dict[str, Any]:
     """The field without randomness: no noise or mounting error; a constant lag is kept.
 
     A random lag collapses to ``min_lag``. A constant lag (``min_lag == max_lag``) is sensor
-    latency the policy was trained with, so it stays. ``drop_bias`` also removes
-    ``joint_pos.biased``; evaluation leaves it to the ORW-83 ``domain_randomization`` flag.
+    latency the policy was trained with, so it stays. ``joint_pos.biased`` is untouched: it is an
+    explicit setting, and evaluation leaves it to the ORW-83 ``domain_randomization`` flag.
     """
     out = copy.deepcopy(field)
     ctype = str(out.get("component_type") or "")
@@ -172,8 +172,6 @@ def nominal_field(field: dict[str, Any], *, drop_bias: bool = False) -> dict[str
     if not isinstance(params, dict):
         params = {}
     params.pop("noise", None)
-    if drop_bias:
-        params.pop("biased", None)
     delay = params.get("delay")
     if isinstance(delay, dict) and check_observation_params(ctype, {"delay": delay}) is None:
         low = delay.get("min_lag", 0)
@@ -192,25 +190,38 @@ def corruption_enabled(scene: Any, flag: str) -> bool:
     return isinstance(randomization, dict) and randomization.get(flag) is True
 
 
-def _has_corruption(field: Any, *, drop_bias: bool) -> bool:
+def _has_corruption(field: Any) -> bool:
     if not isinstance(field, dict):
         return False
     params = field.get("params")
     params = params if isinstance(params, dict) else {}
     return (
         str(field.get("component_type") or "") in IMU_COMPONENTS
-        or (drop_bias and params.get("biased") is True)
         or params.get("noise") is not None
         or params.get("delay") is not None
     )
 
 
-def nominal_fields(fields: list[Any], *, drop_bias: bool = False) -> list[Any]:
+def nominal_fields(fields: list[Any]) -> list[Any]:
     """``nominal_field`` for each field that has something to remove; others are untouched."""
-    return [
-        nominal_field(field, drop_bias=drop_bias) if _has_corruption(field, drop_bias=drop_bias) else field
-        for field in fields
-    ]
+    return [nominal_field(field) if _has_corruption(field) else field for field in fields]
+
+
+def privileged_fields(fields: list[Any]) -> list[Any]:
+    """Fields as a privileged group reads them: true state, so no noise, delay, bias or mounting error."""
+    out: list[Any] = []
+    for field in fields:
+        params = field.get("params") if isinstance(field, dict) else None
+        params = params if isinstance(params, dict) else {}
+        ctype = str(field.get("component_type") or "") if isinstance(field, dict) else ""
+        if ctype not in IMU_COMPONENTS and not {"noise", "delay", "biased"} & set(params):
+            out.append(field)
+            continue
+        clean = {k: v for k, v in params.items() if k not in ("noise", "delay", "biased")}
+        if ctype in IMU_COMPONENTS:
+            clean["max_misalignment_deg"] = 0.0
+        out.append({**field, "params": clean})
+    return out
 
 
 def nominal_observations(task: dict[str, Any]) -> dict[str, Any]:
@@ -256,9 +267,48 @@ def semantic_type(ctype: str) -> str:
 
 
 def semantic_params(params: Any) -> dict[str, Any]:
-    """Field params that define what is observed, for teacher/student compatibility checks."""
+    """Field params that define what is observed; sensor errors are compared by ``sensor_mismatch``."""
     params = params if isinstance(params, dict) else {}
-    return {k: v for k, v in params.items() if k not in TRAINING_ONLY_PARAMS}
+    return {k: v for k, v in params.items() if k not in TRAINING_ONLY_PARAMS and k != "biased"}
+
+
+def _sensor_errors(field: dict[str, Any]) -> dict[str, Any]:
+    """The persistent sensor errors of a field: lag range, mounting error angle and encoder bias."""
+    params = field.get("params")
+    params = params if isinstance(params, dict) else {}
+    delay = params.get("delay")
+    lag = (0, 0)
+    if isinstance(delay, dict):
+        lag = (delay.get("min_lag", 0), delay.get("max_lag", 0))
+    imu = str(field.get("component_type") or "") in IMU_COMPONENTS
+    return {
+        "delay": lag,
+        "max_misalignment_deg": misalignment_deg(params) if imu else 0.0,
+        "biased": params.get("biased") is True,
+    }
+
+
+def sensor_mismatch(trained: dict[str, Any], other: dict[str, Any]) -> str | None:
+    """Why ``other`` cannot reuse weights trained on ``trained``, or None.
+
+    A lag, mounting error or encoder bias that ``trained`` declares must be the same on ``other``:
+    it records how the weights were trained. An undeclared one makes no claim, because teacher
+    contracts usually describe the signal only (exported manifests carry no noise, delay or
+    mounting error). Noise is zero-mean per step and never compared.
+    """
+    declared, actual = _sensor_errors(trained), _sensor_errors(other)
+    for key, value in declared.items():
+        if value not in ((0, 0), 0.0, False) and value != actual[key]:
+            return f"{key} {value!r} vs {actual[key]!r}"
+    return None
+
+
+def export_contract(contract: dict[str, Any]) -> dict[str, Any]:
+    """A policy input contract without the training-only params."""
+    fields = contract.get("fields")
+    if not isinstance(fields, list):
+        return contract
+    return {**contract, "fields": [export_field(field) for field in fields]}
 
 
 def export_field(field: Any) -> Any:
@@ -283,13 +333,16 @@ __all__ = [
     "check_observation_params",
     "corruption_enabled",
     "delay_settings",
+    "export_contract",
     "export_field",
     "foot_dim",
     "misalignment_deg",
     "nominal_field",
     "nominal_fields",
     "nominal_observations",
+    "privileged_fields",
     "semantic_params",
     "semantic_type",
+    "sensor_mismatch",
     "teacher_reads_student_group",
 ]

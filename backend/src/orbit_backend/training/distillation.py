@@ -15,7 +15,7 @@ from typing import Any
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
-from orbit_backend.tasks.observation_params import semantic_params, semantic_type
+from orbit_backend.tasks.observation_params import semantic_params, semantic_type, sensor_mismatch
 from orbit_backend.db.repository import Repository
 from orbit_backend.domain import (
     ActionContract,
@@ -807,6 +807,14 @@ def _check_mapped_field_semantics(
             ),
             target,
         )
+    problem = sensor_mismatch(teacher_decl, student_decl)
+    if problem is not None:
+        return _reject(
+            "WARM_START_TEACHER_INCOMPATIBLE",
+            f"student field {student_field!r} lacks the sensor error teacher {teacher_field!r} "
+            f"was trained with: {problem}",
+            target,
+        )
     if student_type == "joint_pos":
         student_semantics = _joint_pos_semantics_for(student_contract, student_field)
         teacher_semantics = _joint_pos_semantics_for(teacher_contract, teacher_field)
@@ -998,7 +1006,7 @@ def _check_warm_start_fold_contracts(
             str(task_field.get("component_type") or "")
         ) or _canonical_params(semantic_params(artifact_field.get("params"))) != _canonical_params(
             semantic_params(task_field.get("params"))
-        ):
+        ) or sensor_mismatch(artifact_field, task_field) is not None:
             return (
                 _reject(
                     "WARM_START_TEACHER_INCOMPATIBLE",

@@ -64,9 +64,25 @@ def task_revision_contract(task_revision: dict[str, Any]) -> dict[str, Any]:
     }
     for section in sections:
         contract[section] = task_revision.get(section) or []
+    from orbit_backend.tasks.observation_params import PRIVILEGED_ROLES, export_contract, export_field
     from orbit_backend.tasks.observations import policy_input_contract
 
-    student = policy_input_contract(task_revision, policy_id="student")
+    # Same rule as the engine export: no privileged contracts, no training-only params.
+    contracts = [item for item in contract["observation_contracts"] if isinstance(item, dict)]
+    privileged = {str(c.get("contract_id") or "") for c in contracts if c.get("role") in PRIVILEGED_ROLES}
+    contract["observations"] = [export_field(item) for item in contract["observations"]]
+    contract["observation_contracts"] = [
+        export_contract(item) for item in contracts if item.get("role") not in PRIVILEGED_ROLES
+    ]
+    contract["observation_mappings"] = [
+        item
+        for item in contract["observation_mappings"]
+        if not (
+            isinstance(item, dict)
+            and {item.get("source_contract_id"), item.get("target_contract_id")} & privileged
+        )
+    ]
+    student = export_contract(policy_input_contract(task_revision, policy_id="student"))
     contract["observation_input"] = student
     contract["observations"] = list(student.get("fields") or contract["observations"])
     return contract

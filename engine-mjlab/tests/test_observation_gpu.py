@@ -146,3 +146,26 @@ def test_teacher_group_opt_in(tmp_path: Path) -> None:
     task = _env_task({"teacher_observation_corruption": True})
     cfg = build_env_cfg(_smoke_spec(tmp_path, task, mjcf_xml=_mjcf()))
     assert cfg.observations["teacher_walk"].enable_corruption is True
+
+
+def test_critic_drops_bias_and_delay(tmp_path: Path) -> None:
+    """Implicit critic, and an explicit critic that declares ``biased``."""
+    from orbit_engine_mjlab.translate import build_env_cfg
+
+    implicit = _env_task()
+    implicit["observation_contracts"] = implicit["observation_contracts"][:1]
+    explicit = _env_task()
+    for field in explicit["observation_contracts"][1]["fields"]:
+        if field["name"] == "joint_pos":
+            field["params"]["biased"] = True
+    for task in (implicit, explicit):
+        cfg = build_env_cfg(_smoke_spec(tmp_path, task, mjcf_xml=_mjcf()))
+        critic = cfg.observations["critic"]
+        assert critic.enable_corruption is False
+        assert "biased" not in critic.terms["joint_pos"].params
+        assert critic.terms["joint_vel"].delay_max_lag == 0
+        assert cfg.observations["actor"].terms["joint_pos"].params["biased"] is True
+        assert cfg.observations["actor"].terms["joint_vel"].delay_max_lag == 1
+    implicit_cfg = build_env_cfg(_smoke_spec(tmp_path, implicit, mjcf_xml=_mjcf()))
+    term = implicit_cfg.observations["critic"].terms["projected_gravity"]
+    assert term.params["max_misalignment_deg"] == 0.0 and term.delay_max_lag == 0

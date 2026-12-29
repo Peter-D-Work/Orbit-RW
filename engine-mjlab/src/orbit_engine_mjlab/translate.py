@@ -123,11 +123,13 @@ from orbit_engine_mjlab.observation_contracts import (
 )
 from orbit_engine_mjlab.ppo_config import validate_algorithm_profile
 from orbit_engine_mjlab.observation_params import (
+    CORRUPTIBLE_ROLES,
     TEACHER_CORRUPTION_FLAG,
     corruption_enabled,
     delay_settings,
     misalignment_deg,
     nominal_fields,
+    privileged_fields,
 )
 from orbit_engine_mjlab.dr_params import (
     DR_DEFAULTS,
@@ -1951,9 +1953,12 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
     for contract in contracts:
         group_name = observation_group_name(contract)
         fields = [item for item in (contract.get("fields") or []) if isinstance(item, dict)]
-        # Distillation teachers read clean inputs unless the scene opts in.
+        # Distillation teachers read clean inputs unless the scene opts in. An explicit
+        # ``joint_pos.biased`` is kept: removing it would change what a resumed run feeds them.
         if contract.get("role") == "teacher" and not corruption_enabled(scene, TEACHER_CORRUPTION_FLAG):
-            fields = nominal_fields(fields, drop_bias=True)
+            fields = nominal_fields(fields)
+        elif contract.get("role") not in CORRUPTIBLE_ROLES:
+            fields = privileged_fields(fields)
         if group_name == "actor":
             actor_fields = fields
         terms = _build_obs_terms(fields, group_name=group_name)
@@ -1972,7 +1977,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
     if "actor" not in observations:
         raise SpecRejected("UNKNOWN_COMPONENT", "observations must not be empty", "observations")
     if "critic" not in observations:
-        clean = nominal_fields(actor_fields)
+        clean = privileged_fields(actor_fields)
         observations["critic"] = ObservationGroupCfg(
             terms=(
                 dict(observations["actor"].terms)

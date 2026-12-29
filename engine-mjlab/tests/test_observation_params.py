@@ -194,6 +194,89 @@ def test_warm_start_ignores_training_only_params_and_imu_types() -> None:
     _check_artifact_field_params(plain, noisy)
 
 
-def test_clean_teacher_fields_drop_encoder_bias() -> None:
-    fields = observation_params.nominal_fields(_FIXTURE["teacher"]["actor"], drop_bias=True)
-    assert not any({"noise", "biased"} & set(f["params"]) for f in fields)
+def test_privileged_fields_read_true_state() -> None:
+    # Finding: an implicit critic must not inherit the actor's encoder bias or constant delay.
+    fields = observation_params.privileged_fields(_FIXTURE["teacher"]["actor"])
+    for field in fields:
+        assert not {"noise", "delay", "biased"} & set(field["params"])
+        if field["component_type"] in observation_params.IMU_COMPONENTS:
+            assert field["params"]["max_misalignment_deg"] == 0.0
+    clean = _FIXTURE["teacher"]["velocity_critic"]
+    assert observation_params.privileged_fields(clean) == clean
+
+
+def test_clean_teacher_keeps_explicit_bias() -> None:
+    fields = {f["name"]: f for f in observation_params.nominal_fields(_FIXTURE["teacher"]["actor"])}
+    assert fields["joint_pos"]["params"]["biased"] is True
+    assert "noise" not in fields["joint_pos"]["params"]
+
+
+def test_manifest_observation_contract_has_no_training_only_params() -> None:
+    from orbit_engine_mjlab.export_policy import _export_manifest
+
+    task = _task()
+    # Absolute joint_pos, so that no live env is needed.
+    for contract in task["observation_contracts"]:
+        for field in contract["fields"]:
+            field["params"].pop("relative_to", None)
+    manifest = _export_manifest(
+        None, task_revision=task, raw={}, checkpoint_sha256="0", observation_dim=61, action_dim=14,
+        action_clip={}, files={}, consistency={},
+    )
+    text = json.dumps([manifest["observation_contract"], manifest["task_revision"]["observation_contracts"]])
+    assert manifest["observation_contract"]["fields"]
+    for word in ('"noise"', '"delay"', '"max_misalignment_deg"'):
+        assert word not in text
+
+
+def test_eval_contract_has_no_training_only_params() -> None:
+    from types import SimpleNamespace
+
+    from orbit_engine_mjlab.evaluate import _resolve_eval_contract
+
+    for raw in ({}, {"observation_contract": _task()["observation_contracts"][0]}):
+        _, contract, _ = _resolve_eval_contract(SimpleNamespace(task_revision=_task()), raw)
+        assert not any(set(observation_params.TRAINING_ONLY_PARAMS) & set(f["params"]) for f in contract["fields"])
+
+
+def _field(ctype: str, **params) -> dict:
+    return {"name": "x", "component_type": ctype, "params": {"joint_names": ["j"], **params}}
+
+
+# (teacher field, student field, accepted). The first block is the HD1910 case.
+_WARM_PAIRS = [
+    (_field("joint_vel"), _field("joint_vel", noise=[-0.25, 0.25], delay={"min_lag": 1, "max_lag": 1}), True),
+    (_field("base_ang_vel"), _field("imu_ang_vel", noise=[-0.03, 0.03], delay={"max_lag": 1},
+                                    max_misalignment_deg=6.0), True),
+    (_field("joint_pos"), _field("joint_pos", biased=True, noise=[-0.001, 0.001]), True),
+    (_field("imu_ang_vel", delay={"max_lag": 1}), _field("imu_ang_vel", delay={"max_lag": 1},
+                                                         noise=[-0.03, 0.03]), True),
+    (_field("joint_vel", delay={"min_lag": 1, "max_lag": 1}), _field("joint_vel"), False),
+    (_field("joint_vel", delay={"min_lag": 1, "max_lag": 1}),
+     _field("joint_vel", delay={"min_lag": 3, "max_lag": 3}), False),
+    (_field("imu_ang_vel", max_misalignment_deg=6.0), _field("base_ang_vel"), False),
+    (_field("imu_ang_vel", max_misalignment_deg=6.0), _field("imu_ang_vel", max_misalignment_deg=30.0), False),
+    (_field("joint_pos", biased=True), _field("joint_pos"), False),
+]
+
+
+@pytest.mark.parametrize("teacher,student,accepted", _WARM_PAIRS)
+def test_warm_start_sensor_error_rule(teacher, student, accepted) -> None:
+    from orbit_engine_mjlab.warm_start import _check_artifact_field_params, _check_mapped_field_semantics
+
+    def contract(field: dict) -> dict:
+        return {"fields": [field]}
+
+    def mapped() -> None:
+        _check_mapped_field_semantics(
+            student_contract=contract(student), teacher_contract=contract(teacher),
+            student_field="x", teacher_field="x", target="t",
+        )
+
+    for check in (mapped, lambda: _check_artifact_field_params(contract(teacher), contract(student))):
+        if accepted:
+            check()
+        else:
+            with pytest.raises(SpecRejected) as info:
+                check()
+            assert info.value.code == "WARM_START_TEACHER_INCOMPATIBLE"

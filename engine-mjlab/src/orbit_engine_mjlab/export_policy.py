@@ -37,7 +37,7 @@ from orbit_engine_mjlab.deployment_adapter import (
 )
 from orbit_engine_mjlab.dr_params import nominal_evaluation_task
 from orbit_engine_mjlab.observation_contracts import student_input_contract
-from orbit_engine_mjlab.observation_params import PRIVILEGED_ROLES, export_field
+from orbit_engine_mjlab.observation_params import PRIVILEGED_ROLES, export_contract, export_field
 from orbit_engine_mjlab.ppo_config import strip_ppo_training_hyperparameters
 from orbit_engine_mjlab.smoke_spec import SmokeSpec, SpecRejected, ensure_within_root, load_smoke_spec
 from orbit_engine_mjlab.translate_checks import canonical_home_value
@@ -234,7 +234,7 @@ def _export_manifest(
     consistency: dict[str, Any],
 ) -> dict[str, Any]:
     """Assemble ``manifest.json``; ``env`` is only read for relative joint_pos terms."""
-    observation_contract = student_input_contract(task_revision)
+    observation_contract = export_contract(student_input_contract(task_revision))
     task_contract = _task_contract(task_revision)
     semantics = None
     if "joint_pos_semantics" in observation_contract:

@@ -19,6 +19,7 @@ from typing import Any
 
 import numpy as np
 
+from orbit_engine_mjlab.observation_params import export_contract
 from orbit_engine_mjlab.dr_params import nominal_evaluation_task
 from orbit_engine_mjlab.eval_metrics import (
     aggregate_cells,
@@ -239,7 +240,8 @@ def _resolve_eval_contract(smoke: SmokeSpec, raw: dict[str, Any]) -> tuple[str, 
     else:
         contract = policy_input_contract(smoke.task_revision, policy_id=policy_id)
     group_name = str(raw.get("observation_group") or observation_group_name(contract))
-    return policy_id, contract, group_name
+    # The contract is persisted with results: no training-only params.
+    return policy_id, export_contract(contract), group_name
 
 
 def _sample_observations(env: Any) -> Any:

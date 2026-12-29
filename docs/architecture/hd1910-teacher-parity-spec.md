@@ -154,13 +154,18 @@ Critic dims: 76 velocity, 74 standup.
 - Evaluation and export remove noise and the mounting error, collapse a random lag to `min_lag` and
   keep a constant lag. `scene.randomization.observation_corruption: true` keeps the configured
   inputs. `joint_pos.biased` still follows `domain_randomization`.
-- Distillation teacher groups are clean by default, without `biased`. Replica labels actions from
+- Distillation teacher groups are clean by default; an explicit `joint_pos.biased: true` on a
+  teacher contract is kept. The critic never gets `biased` or delay. Replica labels actions from
   the student's own corrupted observations:
   `scene.randomization.teacher_observation_corruption: true` feeds a teacher the student's tensor
   when its contract has the same fields in the same order.
 - Replica evaluates and exports in play mode with actor corruption still on. ORBIT differs on
   purpose.
-- The exported manifest omits `critic` / `privileged` contracts and the training-only params.
+- Exported manifests, evaluation specs and forensics omit `critic` / `privileged` contracts and the
+  training-only params.
+- Teacher-fold warm start ignores noise. A delay range, mounting error or `biased` that the teacher
+  artifact or teacher contract declares must be the same on the student; an undeclared one makes no
+  claim.
 
 ## 3. ORW-81: walking rewards and terminations (velocity)
 

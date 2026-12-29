@@ -89,15 +89,17 @@ def _protocol_body(ids: dict[str, str], **overrides: object) -> dict:
     return body
 
 
-def _attach_contracts(client, task_revision_id: str) -> None:  # type: ignore[no-untyped-def]
+def _attach_contracts(client, task_revision_id: str, **student_params: object) -> None:  # type: ignore[no-untyped-def]
     factory = client.app.state.session_factory
+    student = _student_contract()
+    student["fields"][0]["params"].update(student_params)
     with session_scope(factory) as session:
         task = Repository(session, TaskRevision).get(task_revision_id)
         assert task is not None
         Repository(session, TaskRevision).update(
             task_revision_id,
             observation_contracts=[
-                ObservationContract.model_validate(_student_contract()).model_dump(mode="json"),
+                ObservationContract.model_validate(student).model_dump(mode="json"),
                 ObservationContract.model_validate(_teacher_contract()).model_dump(mode="json"),
             ],
         )
@@ -266,6 +268,8 @@ def test_two_contracts_resolve_to_own_groups(client) -> None:  # type: ignore[no
 
 def test_protocol_eval_repeatable_forensics_and_regression(client, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
     ids = _seed_checkpoint(client, client.app.state.settings.workspace)
+    # Training-only params must not reach the eval spec or forensics contract.
+    _attach_contracts(client, ids["task_revision_id"], noise=[-0.001, 0.001], delay={"max_lag": 1})
     protocol = client.post(
         f"/api/v1/projects/{ids['project_id']}/evaluation-protocols",
         json=_protocol_body(ids),
@@ -321,6 +325,7 @@ print(json.dumps({"ok": True}))
 
     def _argv(self, *, module: str, spec_path: Path, output_dir: Path) -> list[str]:  # noqa: ANN001
         spec = json.loads(spec_path.read_text())
+        assert not {"noise", "delay"} & set(spec["observation_contract"]["fields"][0]["params"])
         if "protocol" in spec:
             return [sys.executable, str(script), "--spec", str(spec_path), "--output-dir", str(output_dir)]
         return [sys.executable, str(_fake_eval_worker(tmp_path)), "--spec", str(spec_path), "--output-dir", str(output_dir)]
@@ -349,6 +354,8 @@ print(json.dumps({"ok": True}))
         assert detail_a["forensics_url"]
         forensics = client.get(detail_a["forensics_url"]).json()
         assert forensics["observation_contract"]
+        for field in forensics["observation_contract"]["fields"]:
+            assert not {"noise", "delay", "max_misalignment_deg"} & set(field["params"])
         assert forensics["seeds"] == [7, 11]
         assert forensics["scenes"]
         assert forensics["results"]["cells"]
