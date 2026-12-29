@@ -152,6 +152,16 @@ FAKE_SSH = textwrap.dedent(
         if os.path.exists(state_path("backend_pid_alive")):
             print("ORBIT_BACKEND_PID_ALIVE")
         sys.exit(0)
+    if "LOCK_EX" in decoded and "engine.lock" in decoded:
+        if os.environ.get("FAKE_NO_PYTHON3") == "1" and not os.path.exists(state_path("venv_installed")):
+            print("ORBIT_NO_PYTHON")
+            sys.exit(127)
+        locks_file = state_path("engine_locks.json")
+        if os.path.exists(locks_file):
+            print(open(locks_file, encoding="utf-8").read().strip())
+        else:
+            print(json.dumps({"held": []}))
+        sys.exit(0)
     if "/api/v1/runs/" in decoded and "method='POST'" in decoded:
         active_file = state_path("active_runs.json")
         run_ids, remaining = [], []
@@ -204,6 +214,9 @@ FAKE_SSH = textwrap.dedent(
         sys.stdout.write(out)
         sys.exit(proc.returncode)
     if "protected = " in decoded and "expected = set" in decoded:
+        if os.environ.get("FAKE_NO_PYTHON3") == "1" and not os.path.exists(state_path("venv_installed")):
+            print("ORBIT_NO_PYTHON")
+            sys.exit(127)
         tokens = [tok[:-1] if tok.endswith(";") else tok for tok in shlex.split(command)]
         script_index = next(i for i, tok in enumerate(tokens) if "expected = set" in tok)
         code_arg, manifest_arg = tokens[script_index + 1:script_index + 3]
@@ -231,14 +244,18 @@ FAKE_SSH = textwrap.dedent(
             print("ORBIT_SHUTDOWN_MISSING")
             sys.exit(127)
         if os.environ.get("FAKE_SHUTDOWN_DROPS") == "1":
+            if os.environ.get("FAKE_SHUTDOWN_DROPS_AFTER_START") == "1":
+                print("ORBIT_SHUTDOWN_STARTED", flush=True)
             if os.environ.get("FAKE_SHUTDOWN_STILL_UP") != "1":
                 open(state_path("shutdown_dropped"), "w", encoding="utf-8").write("1")
             sys.stderr.write("Connection to host closed by remote host\n")
             sys.exit(255)
         if os.environ.get("FAKE_SHUTDOWN_FAIL") == "1":
+            print("ORBIT_SHUTDOWN_STARTED")
             print("ORBIT_SHUTDOWN_EXIT:1")
             sys.exit(1)
         open(state_path("shutdown"), "w", encoding="utf-8").write("1")
+        print("ORBIT_SHUTDOWN_STARTED")
         print("ORBIT_SHUTDOWN_EXIT:0")
         sys.exit(0)
     sys.exit(0)
@@ -340,6 +357,14 @@ FAKE_RSYNC = textwrap.dedent(
                     shutil.copy2(full, dst)
         else:
             os.makedirs(destination, exist_ok=True)
+        if os.environ.get("FAKE_RSYNC_TRUNCATE_ARTIFACT") == "1":
+            for dirpath, _dirnames, filenames in os.walk(os.path.join(destination, "artifacts")):
+                for name in filenames:
+                    if name.endswith(".bin"):
+                        target = os.path.join(dirpath, name)
+                        data = open(target, "rb").read()
+                        open(target, "wb").write(data[: max(1, len(data) // 2)])
+                        break
         if os.environ.get("FAKE_PULL_CHANGE_DURING") == "1":
             extra_dir = os.path.join(src, "artifacts", "run")
             os.makedirs(extra_dir, exist_ok=True)
@@ -413,8 +438,11 @@ def fake_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]
         "FAKE_EXPECT_PASSWORD",
         "FAKE_UPLOAD_DROP",
         "FAKE_SHUTDOWN_DROPS",
+        "FAKE_SHUTDOWN_DROPS_AFTER_START",
         "FAKE_SHUTDOWN_STILL_UP",
         "FAKE_BACKEND_PY_MISSING",
+        "FAKE_NO_PYTHON3",
+        "FAKE_RSYNC_TRUNCATE_ARTIFACT",
     ):
         monkeypatch.delenv(name, raising=False)
     return {"bin": bin_dir, "state": state, "remote": remote, "tmp": tmp_path}
@@ -787,7 +815,7 @@ def test_up_prunes_deleted_and_renamed_files_but_protects_venvs(fake_env: dict[s
     assert not (code_dir / "extra.txt").exists()
     assert (code_dir / "renamed.txt").is_file()
     assert venv_file.read_text(encoding="utf-8") == "venv"
-    assert any("pruned" in detail for _, step, detail in steps2 if step == "upload code + frontend")
+    assert any(status == "done" and step == "prune remote code" and "pruned" in detail for status, step, detail in steps2)
 
 
 def test_up_distinguishes_ssh_failure_from_health_failure(
@@ -938,7 +966,7 @@ def test_pull_snapshots_db_verifies_and_never_copies_wal_or_temp(fake_env: dict[
     assert (dest / "workspace" / "artifacts" / "run" / "ckpt.bin").read_bytes() == b"weights-data"
     assert not (dest / "workspace" / "orbit.db-wal").exists()
     assert not (dest / "workspace" / "orbit.db-shm").exists()
-    assert not (dest / "workspace" / "artifacts" / "run" / ".orbit-temp123.tmp").exists()
+    assert (dest / "workspace" / "artifacts" / "run" / ".orbit-temp123.tmp").exists()
     con = sqlite3.connect(str(dest / "workspace" / "orbit.db"))
     assert con.execute("SELECT v FROM t").fetchone() == (42,)
     con.close()
@@ -956,7 +984,7 @@ def test_pull_snapshots_db_verifies_and_never_copies_wal_or_temp(fake_env: dict[
     assert "-s" in pull_argv and "--delete" not in pull_argv
     for pattern in ("--exclude=/orbit.db", "--exclude=/orbit.db-wal", "--exclude=/orbit.db-shm"):
         assert pattern in pull_argv
-    assert "--exclude=.orbit-*.tmp" in pull_argv
+    assert "--exclude=.orbit-*.tmp" not in pull_argv
     snapshot_calls = [argv for argv in _rsync_calls(tmp) if argv[-2].endswith(".db")]
     assert len(snapshot_calls) == 1
     assert snapshot_calls[0][-1].endswith("/workspace/orbit.db")
@@ -1302,7 +1330,7 @@ def test_down_shutdown_missing_or_failing_is_reported(
     assert load_current(home).last_shutdown is None
 
 
-def test_down_verifies_host_gone_when_shutdown_drops_connection(
+def test_down_shutdown_dropped_before_start_is_unverified(
     fake_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tmp = fake_env["tmp"]
@@ -1316,8 +1344,32 @@ def test_down_verifies_host_gone_when_shutdown_drops_connection(
         home=home, runner=Runner(), reporter=reporter, yes=True, tunnels=FakeTunnels(),
         shutdown_wait_attempts=2, shutdown_wait_delay=0.0, sleep=lambda _s: None,
     )
+    assert rc == 1
+    assert any(
+        status == "fail" and step == "shutdown" and "unverified" in detail and "console" in detail
+        for status, step, detail in steps
+    )
+    assert not any(status == "done" and step == "shutdown" for status, step, _ in steps)
+    assert load_current(home).last_shutdown is None
+
+
+def test_down_verifies_host_gone_when_shutdown_drops_after_start(
+    fake_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tmp = fake_env["tmp"]
+    rc, _ = _run_up(fake_env)
+    assert rc == 0
+    home = tmp / "cloud-home"
+    _populate_workspace(fake_env)
+    monkeypatch.setenv("FAKE_SHUTDOWN_DROPS", "1")
+    monkeypatch.setenv("FAKE_SHUTDOWN_DROPS_AFTER_START", "1")
+    steps, reporter = _collect()
+    rc = ops.cmd_down(
+        home=home, runner=Runner(), reporter=reporter, yes=True, tunnels=FakeTunnels(),
+        shutdown_wait_attempts=2, shutdown_wait_delay=0.0, sleep=lambda _s: None,
+    )
     assert rc == 0, steps
-    assert any(status == "done" and step == "shutdown" and "unreachable" in detail for status, step, detail in steps)
+    assert any(status == "done" and step == "shutdown" and "acknowledged" in detail for status, step, detail in steps)
     assert load_current(home).last_shutdown is not None
 
     monkeypatch.setenv("FAKE_SHUTDOWN_STILL_UP", "1")
@@ -1365,10 +1417,17 @@ def test_down_counts_active_evaluations_as_active_jobs(
         json.dumps([{"id": "evl_active", "status": "running", "kind": "evaluation"}]),
         encoding="utf-8",
     )
+    prompts: list[str] = []
+
+    def confirm_no(prompt: str) -> str:
+        prompts.append(prompt)
+        return "no"
+
     steps, reporter = _collect()
-    rc = ops.cmd_down(home=home, runner=Runner(), reporter=reporter, confirm=lambda _p: "no", tunnels=FakeTunnels())
+    rc = ops.cmd_down(home=home, runner=Runner(), reporter=reporter, confirm=confirm_no, tunnels=FakeTunnels())
     assert rc == 1
     assert any(status == "skip" and step == "stop active jobs" for status, step, _ in steps)
+    assert any("cannot be stopped through the API" in prompt and "LOSE" in prompt for prompt in prompts)
     assert not (fake_env["state"] / "shutdown").exists()
 
     steps2, reporter2 = _collect()
@@ -1377,9 +1436,134 @@ def test_down_counts_active_evaluations_as_active_jobs(
         stability_wait_attempts=2, stability_wait_delay=0.0, sleep=lambda _s: None,
     )
     assert rc2 == 0, steps2
-    assert any(step == "active evaluations" and "no stop API" in detail for _, step, detail in steps2)
+    assert any(step == "active evaluations" and "LOST" in detail for _, step, detail in steps2)
     assert (fake_env["state"] / "shutdown").exists()
     assert not (fake_env["state"] / "stop_log.json").exists()
+
+
+def test_down_pulls_final_results_during_live_evaluation_and_warns_lost(
+    fake_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tmp = fake_env["tmp"]
+    rc, _ = _run_up(fake_env)
+    assert rc == 0
+    home = tmp / "cloud-home"
+    ws = _populate_workspace(fake_env)
+    (ws / "artifacts" / "run" / "live.json").write_text('{"step": 1}')
+    (ws / "artifacts" / "run" / "metrics.jsonl").write_text('{"reward": 1}\n')
+    (fake_env["state"] / "active_runs.json").write_text(
+        json.dumps([{"id": "evl_live", "status": "running", "kind": "evaluation"}]),
+        encoding="utf-8",
+    )
+    steps, reporter = _collect()
+    rc = ops.cmd_down(
+        home=home,
+        runner=Runner(),
+        reporter=reporter,
+        yes=True,
+        tunnels=FakeTunnels(),
+        stability_wait_attempts=1,
+        stability_wait_delay=0.0,
+        sleep=lambda _s: None,
+    )
+    assert rc == 0, steps
+    assert any(step == "active evaluations" and "LOST" in detail for _, step, detail in steps)
+    assert (fake_env["state"] / "shutdown").exists()
+    state = load_current(home)
+    assert state.last_pull is not None
+    pulled = Path(state.last_pull["local_dir"]) / "workspace"
+    assert (pulled / "artifacts" / "run" / "ckpt.bin").read_bytes() == b"weights-data"
+    assert (pulled / "artifacts" / "run" / "live.json").exists()
+
+
+def test_pull_works_during_training_copying_volatile_files_best_effort(
+    fake_env: dict[str, Path],
+) -> None:
+    tmp = fake_env["tmp"]
+    rc, _ = _run_up(fake_env)
+    assert rc == 0
+    home = tmp / "cloud-home"
+    ws = _populate_workspace(fake_env)
+    for name, content in (
+        ("live.json", '{"step": 1}'),
+        ("metrics.jsonl", '{"iter": 1}\n'),
+        ("train.log", "iter 1\n"),
+        ("events.out.tfevents.1", "tensorboard"),
+    ):
+        path = ws / "artifacts" / "run" / name
+        path.write_text(content)
+    dest = tmp / "pull-training"
+    steps, reporter = _collect()
+    rc = ops.cmd_pull(
+        dest=dest, home=home, runner=Runner(), reporter=reporter,
+        stability_wait_attempts=1, stability_wait_delay=0.0, sleep=lambda _s: None,
+    )
+    assert rc == 0, steps
+    for name in ("live.json", "metrics.jsonl", "train.log", "events.out.tfevents.1"):
+        assert (dest / "workspace" / "artifacts" / "run" / name).exists()
+    assert (dest / "workspace" / "artifacts" / "run" / "ckpt.bin").read_bytes() == b"weights-data"
+
+    # Volatile progress changes afterwards must not mark results as unpulled.
+    status_steps, status_reporter = _collect()
+    ops.cmd_status(home=home, runner=Runner(), reporter=status_reporter, tunnels=FakeTunnels())
+    assert any("no unpulled results" in detail for _, _, detail in status_steps)
+    (ws / "artifacts" / "run" / "live.json").write_text('{"step": 2}')
+    (ws / "artifacts" / "run" / "metrics.jsonl").write_text('{"iter": 2}\n')
+    status_steps2, status_reporter2 = _collect()
+    ops.cmd_status(home=home, runner=Runner(), reporter=status_reporter2, tunnels=FakeTunnels())
+    assert any("no unpulled results" in detail for _, _, detail in status_steps2)
+
+
+def test_pull_rejects_truncated_final_artifact(
+    fake_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tmp = fake_env["tmp"]
+    rc, _ = _run_up(fake_env)
+    assert rc == 0
+    home = tmp / "cloud-home"
+    _populate_workspace(fake_env)
+    monkeypatch.setenv("FAKE_RSYNC_TRUNCATE_ARTIFACT", "1")
+    dest = tmp / "pull-truncated"
+    steps, reporter = _collect()
+    rc = ops.cmd_pull(dest=dest, home=home, runner=Runner(), reporter=reporter)
+    assert rc == 1
+    assert any("partial pull" in detail for _, _, detail in steps)
+    assert not dest.exists()
+    assert load_current(home).last_pull is None
+
+
+def test_up_skips_prune_and_uv_sync_under_live_orphan_engine(
+    fake_env: dict[str, Path],
+) -> None:
+    tmp = fake_env["tmp"]
+    lock_path = "/cloud/orbit-rw/workspace/artifacts/prj/experiments/exp/runs/run/engine.lock"
+    (fake_env["state"] / "engine_locks.json").write_text(
+        json.dumps({"held": [lock_path]}), encoding="utf-8"
+    )
+    rc, steps = _run_up(fake_env)
+    assert rc == 0, steps
+    commands = [argv[-1] for argv in _ssh_calls(tmp)]
+    assert not any("uv sync" in command for command in commands)
+    assert not any("expected = set" in command for command in commands)
+    assert not any("manifest" in " ".join(argv) for argv in _rsync_calls(tmp))
+    assert any("uvicorn orbit_backend.main:app" in command for command in commands)
+    assert any(step == "install dependencies" and status == "skip" and "live engine" in detail for status, step, detail in steps)
+    assert any(step == "prune remote code" and status == "skip" and "live engine" in detail for status, step, detail in steps)
+
+
+def test_up_on_fresh_image_without_python3_does_not_fail_at_prune(
+    fake_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_NO_PYTHON3", "1")
+    rc, steps = _run_up(fake_env)
+    assert rc == 0, steps
+    assert any(step == "install dependencies" and status == "done" for status, step, _ in steps)
+    assert any(step == "prune remote code" and status == "done" for status, step, _ in steps)
+    commands = [argv[-1] for argv in _ssh_calls(fake_env["tmp"])]
+    uv_indices = [i for i, command in enumerate(commands) if "uv sync" in command]
+    prune_indices = [i for i, command in enumerate(commands) if "expected = set" in command]
+    assert uv_indices and prune_indices
+    assert uv_indices[0] < prune_indices[0]
 
 
 def test_down_not_blocked_by_unreachable_backend_or_missing_venv(

@@ -74,6 +74,7 @@ class CompsharePlatform:
     # and always asks the user to verify 已关机 in the console.
     shutdown_remote_command: str = (
         "if ! command -v shutdown >/dev/null 2>&1; then echo ORBIT_SHUTDOWN_MISSING; exit 127; fi; "
+        "echo ORBIT_SHUTDOWN_STARTED; "
         "shutdown -h now; code=$?; echo ORBIT_SHUTDOWN_EXIT:$code; exit $code"
     )
     recycle_notes: tuple[str, ...] = (

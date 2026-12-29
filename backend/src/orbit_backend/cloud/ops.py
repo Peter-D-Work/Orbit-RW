@@ -223,9 +223,18 @@ PULL_PREP_SCRIPT = (
     "        except OSError:\n"
     "            pass\n"
     "art_root = os.path.join(ws, 'artifacts')\n"
-    "entries, unstable = [], []\n"
+    "entries, unstable, stable_manifest = [], [], []\n"
     "stable_files, stable_bytes = 0, 0\n"
+    "volatile_files, volatile_bytes = 0, 0\n"
     "now = time.time()\n"
+    "def is_volatile(name):\n"
+    "    return (\n"
+    "        name == 'live.json'\n"
+    "        or name.endswith('.tmp')\n"
+    "        or name in ('evaluation.log', 'train.log', 'metrics.jsonl')\n"
+    "        or 'tfevents' in name\n"
+    "        or name.startswith('events.out.tfevents')\n"
+    "    )\n"
     "if os.path.isdir(art_root):\n"
     "    for dirpath, dirnames, filenames in os.walk(art_root):\n"
     "        dirnames.sort()\n"
@@ -234,22 +243,53 @@ PULL_PREP_SCRIPT = (
     "            full = os.path.join(dirpath, name)\n"
     "            if os.path.islink(full) or not os.path.isfile(full):\n"
     "                continue\n"
-    "            if name.startswith('.orbit-') and name.endswith('.tmp'):\n"
-    "                continue\n"
     "            rel = os.path.relpath(full, ws).replace(os.sep, '/')\n"
     "            try:\n"
     "                st = os.stat(full)\n"
     "            except OSError:\n"
+    "                continue\n"
+    "            if is_volatile(name):\n"
+    "                volatile_files += 1\n"
+    "                volatile_bytes += st.st_size\n"
     "                continue\n"
     "            if stability > 0 and (now - st.st_mtime) < stability:\n"
     "                unstable.append(rel)\n"
     "            else:\n"
     "                stable_files += 1\n"
     "                stable_bytes += st.st_size\n"
+    "                stable_manifest.append(f'{rel}:{st.st_size}')\n"
     "            entries.append(f'{rel}:{st.st_size}:{st.st_mtime_ns}')\n"
     "art_hash = hashlib.sha256('\\n'.join(entries).encode()).hexdigest()\n"
+    "manifest_hash = hashlib.sha256('\\n'.join(sorted(stable_manifest)).encode()).hexdigest()\n"
     "fp = hashlib.sha256(f'db:{db_sha or \"none\"};artifacts:{art_hash}'.encode()).hexdigest()\n"
-    "print(json.dumps({'fingerprint': fp, 'db_sha256': db_sha, 'snapshot_path': snapshot_path, 'unstable': unstable, 'stable_files': stable_files, 'stable_bytes': stable_bytes}))\n"
+    "print(json.dumps({'fingerprint': fp, 'db_sha256': db_sha, 'snapshot_path': snapshot_path, 'unstable': unstable, 'stable_files': stable_files, 'stable_bytes': stable_bytes, 'stable_manifest_hash': manifest_hash, 'volatile_files': volatile_files, 'volatile_bytes': volatile_bytes}))\n"
+)
+
+ENGINE_LOCK_SCRIPT = (
+    "import fcntl, glob, json, os, sys\n"
+    "workspace = sys.argv[1]\n"
+    "paths = []\n"
+    "gpu_lock = os.path.join(workspace, 'locks', 'gpu.lock')\n"
+    "if os.path.isfile(gpu_lock):\n"
+    "    paths.append(gpu_lock)\n"
+    "for pattern in ('*/experiments/*/runs/*/engine.lock', '*/evaluations/*/work/engine.lock', '*/exports/*/work/engine.lock'):\n"
+    "    paths.extend(sorted(glob.glob(os.path.join(workspace, 'artifacts', pattern))))\n"
+    "held = []\n"
+    "for path in paths:\n"
+    "    try:\n"
+    "        handle = open(path, 'r+', encoding='utf-8')\n"
+    "    except OSError:\n"
+    "        continue\n"
+    "    try:\n"
+    "        try:\n"
+    "            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+    "        except BlockingIOError:\n"
+    "            held.append(path)\n"
+    "        else:\n"
+    "            fcntl.flock(handle, fcntl.LOCK_UN)\n"
+    "    finally:\n"
+    "        handle.close()\n"
+    "print(json.dumps({'held': held}))\n"
 )
 
 
@@ -788,6 +828,7 @@ def cmd_up(
     if running:
         reporter("skip", "upload code + frontend", "workbench already running; code left untouched")
         reporter("skip", "install dependencies", "workbench already running; dependencies left untouched")
+        reporter("skip", "prune remote code", "workbench already running; code left untouched")
         reporter("skip", "start workbench", f"already healthy on 127.0.0.1:{remote_port}")
     else:
         pid_probe = run_remote(
@@ -847,39 +888,35 @@ def cmd_up(
             reporter("fail", "upload code + frontend", f"rsync failed: {_tail(upload.stderr)}")
             return 1
 
-        # Prune files removed/renamed locally inside the code dir (never venvs).
-        manifest_remote = f"{state.run_dir}/upload-manifest"
-        manifest_path = _write_manifest(entries)
-        try:
-            manifest_args = build_rsync_argv(
-                target,
-                key,
-                known_hosts=known_hosts,
-                source=str(manifest_path),
-                destination=f"{target.destination}:{manifest_remote}",
-                heartbeat=heartbeat,
-            )
-            manifest_upload = runner.run(manifest_args, timeout=120.0)
-        finally:
-            manifest_path.unlink(missing_ok=True)
-        if manifest_upload.returncode != 0:
-            reporter("fail", "upload code + frontend", f"manifest rsync failed: {_tail(manifest_upload.stderr)}")
-            return 1
-        prune_cmd = _remote_python_command(state, PRUNE_SCRIPT, state.code_dir, manifest_remote)
-        prune = run_remote(runner, target, key, prune_cmd, known_hosts=known_hosts, timeout=120.0, heartbeat=heartbeat)
-        if _is_ssh_failure(prune):
-            reporter("fail", "upload code + frontend", f"ssh connection failed: {_tail(prune.stderr)}")
-            return 1
-        if prune.returncode != 0:
-            reporter("fail", "upload code + frontend", f"prune failed: {_tail(prune.stderr or prune.stdout)}")
-            return 1
-        prune_info = _parse_last_json(prune.stdout)
-        removed = len(prune_info.get("removed") or []) if isinstance(prune_info, dict) else 0
-        reporter(
-            "done",
-            "upload code + frontend",
-            f"{len(entries)} tracked/built files -> {code_dir} (pruned {removed} removed file(s))",
+        reporter("done", "upload code + frontend", f"{len(entries)} tracked/built files -> {code_dir}")
+
+        # Check engine/GPU lock files before changing dependencies or pruning code.
+        lock_cmd = _remote_python_command(state, ENGINE_LOCK_SCRIPT, state.workspace_dir)
+        lock_res = run_remote(
+            runner, target, key, lock_cmd, known_hosts=known_hosts, timeout=60.0, heartbeat=heartbeat
         )
+        engine_held: list[str] = []
+        if _is_ssh_failure(lock_res):
+            reporter("fail", "check engine lock", f"ssh connection failed: {_tail(lock_res.stderr)}")
+            return 1
+        if "ORBIT_NO_PYTHON" in lock_res.stdout:
+            # Fresh image before install: no prior workspace/engine can exist.
+            reporter("skip", "check engine lock", "no python available before install; assuming no orphan engine")
+        elif lock_res.returncode != 0:
+            reporter("fail", "check engine lock", f"error: {_tail(lock_res.stderr or lock_res.stdout)}")
+            return 1
+        else:
+            lock_info = _parse_last_json(lock_res.stdout)
+            if isinstance(lock_info, dict) and isinstance(lock_info.get("held"), list):
+                engine_held = [str(item) for item in lock_info["held"]]
+            if engine_held:
+                reporter(
+                    "note",
+                    "check engine lock",
+                    f"live orphan engine holds lock(s): {', '.join(engine_held)}; skipping uv sync and prune",
+                )
+            else:
+                reporter("skip", "check engine lock", "no live engine/GPU lock held")
 
         # 4b. Install dependencies with the mainland mirror, keyed on lockfiles.
         try:
@@ -899,7 +936,9 @@ def cmd_up(
         if _is_ssh_failure(marker):
             reporter("fail", "install dependencies", f"ssh connection failed: {_tail(marker.stderr)}")
             return 1
-        if marker.stdout.strip() == deps_hash:
+        if engine_held:
+            reporter("skip", "install dependencies", "live engine holds engine/GPU lock; skipping uv sync")
+        elif marker.stdout.strip() == deps_hash:
             reporter("skip", "install dependencies", "lockfiles unchanged; dependencies already installed")
         else:
             install_cmd = _build_deps_install_command(state, platform, deps_hash)
@@ -921,6 +960,41 @@ def cmd_up(
                 "install dependencies",
                 f"installed backend + engine-mjlab with {platform.pypi_mirror}",
             )
+
+        # Prune files removed/renamed locally inside the code dir (never venvs).
+        if engine_held:
+            reporter("skip", "prune remote code", "live engine holds engine/GPU lock; skipping prune")
+        else:
+            manifest_remote = f"{state.run_dir}/upload-manifest"
+            manifest_path = _write_manifest(entries)
+            try:
+                manifest_args = build_rsync_argv(
+                    target,
+                    key,
+                    known_hosts=known_hosts,
+                    source=str(manifest_path),
+                    destination=f"{target.destination}:{manifest_remote}",
+                    heartbeat=heartbeat,
+                )
+                manifest_upload = runner.run(manifest_args, timeout=120.0)
+            finally:
+                manifest_path.unlink(missing_ok=True)
+            if manifest_upload.returncode != 0:
+                reporter("fail", "prune remote code", f"manifest rsync failed: {_tail(manifest_upload.stderr)}")
+                return 1
+            prune_cmd = _remote_python_command(state, PRUNE_SCRIPT, state.code_dir, manifest_remote)
+            prune = run_remote(
+                runner, target, key, prune_cmd, known_hosts=known_hosts, timeout=120.0, heartbeat=heartbeat
+            )
+            if _is_ssh_failure(prune):
+                reporter("fail", "prune remote code", f"ssh connection failed: {_tail(prune.stderr)}")
+                return 1
+            if prune.returncode != 0:
+                reporter("fail", "prune remote code", f"prune failed: {_tail(prune.stderr or prune.stdout)}")
+                return 1
+            prune_info = _parse_last_json(prune.stdout)
+            removed = len(prune_info.get("removed") or []) if isinstance(prune_info, dict) else 0
+            reporter("done", "prune remote code", f"pruned {removed} file(s) removed locally")
 
         # 4c. Start the backend in the background, bound to 127.0.0.1 only.
         start = run_remote(
@@ -1113,17 +1187,35 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _local_artifact_stats(workspace: Path) -> tuple[int, int]:
+def _is_volatile_artifact_name(name: str) -> bool:
+    return (
+        name == "live.json"
+        or name.endswith(".tmp")
+        or name in ("evaluation.log", "train.log", "metrics.jsonl")
+        or "tfevents" in name
+        or name.startswith("events.out.tfevents")
+    )
+
+
+def _local_final_stats(workspace: Path) -> tuple[int, int, str]:
+    """Final (non-volatile) artifact file count, bytes and rel:size manifest hash."""
     root = workspace / "artifacts"
-    if not root.is_dir():
-        return 0, 0
+    entries: list[str] = []
     count = 0
     total = 0
-    for path in root.rglob("*"):
-        if path.is_file() and not path.is_symlink():
+    if root.is_dir():
+        for path in sorted(root.rglob("*")):
+            if not path.is_file() or path.is_symlink():
+                continue
+            if _is_volatile_artifact_name(path.name):
+                continue
+            size = path.stat().st_size
+            rel = path.relative_to(workspace).as_posix()
+            entries.append(f"{rel}:{size}")
             count += 1
-            total += path.stat().st_size
-    return count, total
+            total += size
+    manifest_hash = hashlib.sha256("\n".join(sorted(entries)).encode()).hexdigest()
+    return count, total, manifest_hash
 
 
 def _verify_local_db(path: Path, expected_sha: str) -> None:
@@ -1229,6 +1321,8 @@ def cmd_pull(
     db_sha = parsed.get("db_sha256")
     stable_files = int(parsed.get("stable_files") or 0)
     stable_bytes = int(parsed.get("stable_bytes") or 0)
+    stable_manifest_hash = str(parsed.get("stable_manifest_hash") or "")
+    volatile_files = int(parsed.get("volatile_files") or 0)
     remote_snapshot = parsed.get("snapshot_path")
 
     try:
@@ -1244,7 +1338,6 @@ def cmd_pull(
         "*.db-wal",
         "*.db-shm",
         "/locks",
-        ".orbit-*.tmp",
     )
     try:
         rsync_args = build_rsync_argv(
@@ -1258,7 +1351,9 @@ def cmd_pull(
             heartbeat=heartbeat,
         )
         result = runner.run(rsync_args, timeout=3600.0)
-        if result.returncode != 0:
+        if result.returncode == 24:
+            reporter("note", "pull", "some volatile progress files vanished during copy (best-effort)")
+        elif result.returncode != 0:
             raise CloudError(f"rsync failed: {_tail(result.stderr or result.stdout)}")
 
         if db_sha:
@@ -1286,10 +1381,13 @@ def cmd_pull(
             stray = destination / "workspace" / f"orbit.db{suffix}"
             if stray.exists():
                 raise CloudError(f"unexpected SQLite sidecar copied: {stray.name}")
-        local_files, local_bytes = _local_artifact_stats(destination / "workspace")
-        if (local_files, local_bytes) != (stable_files, stable_bytes):
+        local_files, local_bytes, local_manifest_hash = _local_final_stats(destination / "workspace")
+        if (
+            (local_files, local_bytes) != (stable_files, stable_bytes)
+            or (stable_manifest_hash and local_manifest_hash != stable_manifest_hash)
+        ):
             raise CloudError(
-                "partial pull: artifact files do not match the remote snapshot "
+                "partial pull: final artifact files do not match the remote snapshot "
                 f"({local_files} files/{local_bytes} bytes vs expected {stable_files}/{stable_bytes})"
             )
 
@@ -1309,6 +1407,7 @@ def cmd_pull(
             "fingerprint": fingerprint,
             "db_sha256": db_sha,
             "unstable_excluded": [],
+            "volatile_files_best_effort": volatile_files,
             "changed_during_pull": changed_during_pull,
         }
         (destination / "pull-info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
@@ -1401,14 +1500,23 @@ def cmd_down(
         )
         active_runs = [item for item in active_jobs if item.get("kind", "run") == "run"]
         active_evals = [item for item in active_jobs if item.get("kind") == "evaluation"]
+        eval_ids_text = ", ".join(str(item.get("id")) for item in active_evals if isinstance(item, dict))
         if backend_healthy:
             if yes:
                 reporter("skip", "stop active jobs", f"--yes given; stopping active job(s): {described}")
             else:
-                answer = confirm(
-                    f"Active job(s): {described}. Type 'yes' to stop them through the API, "
-                    "pull results and continue: "
-                )
+                if active_evals:
+                    prompt_text = (
+                        f"Active job(s): {described}. Active evaluation(s) {eval_ids_text} cannot be "
+                        "stopped through the API; pulling final results and shutting down will LOSE "
+                        "them. Type 'yes' to stop active runs, pull final results and continue: "
+                    )
+                else:
+                    prompt_text = (
+                        f"Active job(s): {described}. Type 'yes' to stop them through the API, "
+                        "pull results and continue: "
+                    )
+                answer = confirm(prompt_text)
                 if answer.strip().lower() != "yes":
                     reporter(
                         "skip",
@@ -1467,11 +1575,11 @@ def cmd_down(
                     return 1
                 reporter("done", "stop active jobs", "all active training runs stopped")
             if active_evals:
-                eval_ids = ", ".join(str(item.get("id")) for item in active_evals if isinstance(item, dict))
                 reporter(
                     "note",
                     "active evaluations",
-                    f"active evaluation(s) {eval_ids} have no stop API; they will be terminated by shutdown",
+                    f"active evaluation(s) {eval_ids_text} have no stop API; they will be LOST when the "
+                    "instance shuts down (final results are pulled first; volatile progress files are best-effort)",
                 )
         else:
             if yes:
@@ -1567,6 +1675,7 @@ def cmd_down(
         heartbeat=heartbeat,
     )
     exit_match = re.search(r"ORBIT_SHUTDOWN_EXIT:(\d+)", shutdown.stdout)
+    shutdown_started = "ORBIT_SHUTDOWN_STARTED" in shutdown.stdout
     shutdown_ok = False
     shutdown_detail = ""
     if "ORBIT_SHUTDOWN_MISSING" in shutdown.stdout:
@@ -1595,6 +1704,14 @@ def cmd_down(
             )
             return 1
     elif _is_ssh_failure(shutdown):
+        if not shutdown_started:
+            reporter(
+                "fail",
+                "shutdown",
+                "shutdown unverified: the ssh connection dropped before the shutdown command started; "
+                f"check the {platform.display_name} console and shut the instance down manually if needed",
+            )
+            return 1
         went_away = False
         for attempt in range(max(1, shutdown_wait_attempts)):
             probe = run_remote(
@@ -1608,15 +1725,15 @@ def cmd_down(
         if went_away:
             shutdown_ok = True
             shutdown_detail = (
-                "connection dropped and the host became unreachable; verify in the console that the "
-                "instance shows 已关机 (stopped)"
+                "shutdown command started (acknowledged), connection dropped and the host became "
+                "unreachable; verify in the console that the instance shows 已关机 (stopped)"
             )
         else:
             reporter(
                 "fail",
                 "shutdown",
-                f"shutdown command lost its connection but the instance is still reachable; check the "
-                f"{platform.display_name} console and shut it down manually if needed",
+                f"shutdown command started but lost its connection while the instance is still reachable; "
+                f"check the {platform.display_name} console and shut it down manually if needed",
             )
             return 1
     else:

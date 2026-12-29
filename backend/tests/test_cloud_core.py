@@ -377,6 +377,62 @@ def test_remote_driver_scripts_verify_identity_and_unstable_fingerprint(tmp_path
     assert stable["unstable"] == []
     assert stable["stable_files"] == 1 and stable["stable_bytes"] == 7
 
+    # Volatile progress files never gate stability and stay out of the fingerprint.
+    live = ws / "artifacts" / "live.json"
+    live.write_text('{"step": 1}')
+    with_live = prep()
+    assert with_live["unstable"] == []
+    assert with_live["volatile_files"] == 1
+    assert with_live["fingerprint"] == stable["fingerprint"]
+    live.write_text('{"step": 2, "changed": true}')
+    still = prep()
+    assert still["volatile_files"] == 1
+    assert still["fingerprint"] == stable["fingerprint"]
+
+
+def test_engine_lock_script_detects_held_locks(tmp_path: Path) -> None:
+    import json
+
+    from orbit_backend.cloud.ops import ENGINE_LOCK_SCRIPT
+
+    workspace = tmp_path / "workspace"
+    (workspace / "locks").mkdir(parents=True)
+    (workspace / "locks" / "gpu.lock").write_text("", encoding="utf-8")
+    work = workspace / "artifacts" / "prj" / "evaluations" / "evl_1" / "work"
+    work.mkdir(parents=True)
+    engine_lock = work / "engine.lock"
+    engine_lock.write_text("", encoding="utf-8")
+
+    def run_script() -> list[str]:
+        out = subprocess.run(
+            [sys.executable, "-c", ENGINE_LOCK_SCRIPT, str(workspace)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(out.stdout.strip().splitlines()[-1])["held"]
+
+    assert run_script() == []
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import fcntl, sys, time; f = open(sys.argv[1], 'r+'); "
+            "fcntl.flock(f, fcntl.LOCK_EX); print('locked', flush=True); time.sleep(30)",
+            str(engine_lock),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "locked"
+        assert run_script() == [str(engine_lock)]
+    finally:
+        holder.terminate()
+        holder.wait(timeout=5)
+    assert run_script() == []
+
 
 def test_remote_python_command_falls_back_to_python3(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
