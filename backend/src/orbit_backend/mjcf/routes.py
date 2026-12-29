@@ -130,6 +130,7 @@ class SceneGeomOut(BaseModel):
     quat: list[float]
     rgba: list[float]
     mesh: str | None
+    scale: list[float]
 
 
 class ModelSceneOut(BaseModel):

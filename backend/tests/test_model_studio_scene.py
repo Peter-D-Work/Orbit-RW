@@ -65,6 +65,7 @@ def test_arm_scene_matches_structure_visual_flags(client: TestClient, project_id
         assert len(geom["rgba"]) == 4
         assert geom["name"] in structure_geoms
         assert geom["visual"] is structure_geoms[geom["name"]]
+        assert geom["scale"] == [1.0, 1.0, 1.0]
     assert payload["bodies"]
     assert any(item["parent"] is None for item in payload["bodies"])
     for body in payload["bodies"]:
@@ -101,6 +102,7 @@ def test_mesh_bundle_scene_and_file_bytes(client: TestClient, project_id: str, u
     mesh_rel = mesh_geoms[0]["mesh"]
     assert mesh_rel.endswith(".stl")
     assert not mesh_rel.startswith("/")
+    assert mesh_geoms[0]["scale"] == [1.0, 1.0, 1.0]
 
     short = client.get(
         f"/api/v1/models/{model_id}/revisions/{revision_id}/files",
