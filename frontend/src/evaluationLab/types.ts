@@ -18,6 +18,17 @@ export type CheckpointRow = {
   model_revision_id: string;
 };
 
+export type TwistOverride = {
+  preset: string;
+  vx: number;
+  vy: number;
+  wz: number;
+};
+
+export type TwistOverrideInput =
+  | { preset: "straight" | "turn_in_place" }
+  | { vx: number; vy: number; wz: number };
+
 export type Evaluation = {
   id: string;
   checkpoint_id: string | null;
@@ -27,7 +38,7 @@ export type Evaluation = {
   seed: number;
   status: "running" | "completed" | "failed" | "interrupted";
   resumed_from_evaluation_id?: string;
-  summary_metrics: Record<string, number | string>;
+  summary_metrics: Record<string, number | string> & { twist_override?: TwistOverride };
   protocol_result?: {
     protocol_id: string;
     target: { kind: string; id: string };
@@ -55,6 +66,7 @@ export type EvaluationProtocol = {
   metrics: Array<Record<string, unknown>>;
   regression_thresholds: Record<string, number>;
   pass_criteria?: Array<Record<string, unknown>> | null;
+  twist_override?: TwistOverride | null;
   content_sha256: string;
   created_at: string;
 };
@@ -110,4 +122,7 @@ export type TrajectoryFrame = {
   reward: number;
   body_pos?: number[][];
   body_quat?: number[][];
+  twist?: number[];
+  head_pose?: number[];
+  body_pose?: number[];
 };

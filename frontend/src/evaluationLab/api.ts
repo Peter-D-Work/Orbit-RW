@@ -5,6 +5,7 @@ import type {
   EvaluationProtocol,
   PolicyExport,
   ProtocolRegression,
+  TwistOverrideInput,
 } from "./types";
 
 export function evaluationLabHref(projectId: string, taskId: string, revisionId: string) {
@@ -36,7 +37,13 @@ export async function listEvaluations(checkpointId: string): Promise<Evaluation[
 
 export async function startEvaluation(
   checkpointId: string,
-  body: { record_video?: boolean; num_episodes: number; seed: number; max_steps: number },
+  body: {
+    record_video?: boolean;
+    num_episodes: number;
+    seed: number;
+    max_steps: number;
+    twist_override?: TwistOverrideInput;
+  },
 ): Promise<Evaluation> {
   const response = await fetch(`/api/v1/checkpoints/${checkpointId}/evaluations`, {
     method: "POST",

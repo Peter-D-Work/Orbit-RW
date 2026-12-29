@@ -51,6 +51,7 @@ from orbit_backend.evaluation.snapshots import (
     resolve_checkpoint_target,
     resolve_policy_artifact_target,
 )
+from orbit_backend.evaluation.twist import validate_twist_override
 from orbit_backend.ids import new_id
 from orbit_backend.mjcf.errors import InvalidMjcfPackage
 from orbit_backend.mjcf.overrides import OverrideError
@@ -244,6 +245,7 @@ class EvaluationService:
         max_steps: int = 250,
         prefer_gpu: bool = True,
         argv_override: list[str] | None = None,
+        twist_override: Any = None,
     ) -> Evaluation:
         if num_episodes < 1:
             raise EvaluationConfigError("num_episodes must be >= 1")
@@ -251,6 +253,12 @@ class EvaluationService:
             raise EvaluationConfigError("max_steps must be in 1..10000")
 
         ctx = self._checkpoint_context(checkpoint_id)
+        try:
+            normalized_twist = validate_twist_override(
+                twist_override, task=ctx["task_revision"]
+            )
+        except ValueError as exc:
+            raise EvaluationConfigError(str(exc)) from exc
         algorithm = inference_algorithm_profile(ctx.get("algorithm"))
         self._require_snapshot_algorithm(algorithm)
         evaluation = Evaluation(
@@ -305,6 +313,8 @@ class EvaluationService:
         }
         if video_skipped_reason:
             spec["video_skipped_reason"] = video_skipped_reason
+        if normalized_twist is not None:
+            spec["twist_override"] = normalized_twist
         spec_path = output_dir / "eval_spec.json"
         spec_path.write_text(json.dumps(spec, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
 
@@ -333,6 +343,7 @@ class EvaluationService:
                     "record_video_requested": record_video,
                     "video_skipped_reason": video_skipped_reason,
                     "checkpoint_id": checkpoint_id,
+                    "twist_override": normalized_twist,
                 },
             )
         except Exception as exc:
@@ -371,6 +382,12 @@ class EvaluationService:
         self._require_snapshot_algorithm(algorithm)
 
         ctx = self._target_runtime_context(protocol, target)
+        try:
+            normalized_twist = validate_twist_override(
+                protocol.twist_override, task=checked["task_revision"]
+            )
+        except ValueError as exc:
+            raise EvaluationConfigError(str(exc)) from exc
         weight_path = ctx["weight_path"]
         sha_before = hashlib.sha256(weight_path.read_bytes()).hexdigest()
 
@@ -467,6 +484,8 @@ class EvaluationService:
                 or {}
             )
             spec["network_architecture"] = dict(target.get("network_architecture") or {})
+        if normalized_twist is not None:
+            spec["twist_override"] = normalized_twist
         if resumed_from_evaluation_id is not None:
             spec["resumed_from_evaluation_id"] = resumed_from_evaluation_id
         spec_path = output_dir / "eval_spec.json"
@@ -509,6 +528,7 @@ class EvaluationService:
                     "max_steps": protocol.max_steps,
                     "weight_path": str(weight_path),
                     "weight_sha256_before": sha_before,
+                    "twist_override": normalized_twist,
                 },
             )
         except Exception as exc:
@@ -751,6 +771,11 @@ class EvaluationService:
         body_quat = np.asarray(data["body_quat"]).tolist() if "body_quat" in data.files else []
         body_names = [str(x) for x in np.asarray(data["body_names"]).tolist()] if "body_names" in data.files else []
         dt = float(np.asarray(data["dt"]).reshape(-1)[0]) if "dt" in data.files else 0.02
+        command_arrays = {
+            key: np.asarray(data[key]).tolist()
+            for key in ("twist", "head_pose", "body_pose")
+            if key in data.files and np.asarray(data[key]).size > 0
+        }
         frames = []
         for index, jp in enumerate(joint_pos):
             terms = reward_terms[index] if index < len(reward_terms) else []
@@ -759,18 +784,19 @@ class EvaluationService:
             else:
                 terms = [float(x) for x in terms]
             reward = float(sum(terms)) if terms else 0.0
-            frames.append(
-                {
-                    "joint_pos": jp,
-                    "joint_vel": joint_vel[index] if index < len(joint_vel) else [],
-                    "imu": imu[index] if index < len(imu) else [],
-                    "contact": contact[index] if index < len(contact) else [],
-                    "reward": reward,
-                    "reward_terms": terms,
-                    "body_pos": body_pos[index] if index < len(body_pos) else [],
-                    "body_quat": body_quat[index] if index < len(body_quat) else [],
-                }
-            )
+            frame = {
+                "joint_pos": jp,
+                "joint_vel": joint_vel[index] if index < len(joint_vel) else [],
+                "imu": imu[index] if index < len(imu) else [],
+                "contact": contact[index] if index < len(contact) else [],
+                "reward": reward,
+                "reward_terms": terms,
+                "body_pos": body_pos[index] if index < len(body_pos) else [],
+                "body_quat": body_quat[index] if index < len(body_quat) else [],
+            }
+            for key, values in command_arrays.items():
+                frame[key] = values[index] if index < len(values) else []
+            frames.append(frame)
         return {"dt": dt, "body_names": body_names, "frames": frames, "num_frames": len(frames)}
 
     def resolve_artifact_content(self, artifact_id: str) -> tuple[Artifact, Path]:

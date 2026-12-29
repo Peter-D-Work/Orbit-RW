@@ -26,6 +26,7 @@ class EvaluationCreateIn(BaseModel):
     seed: int = 42
     max_steps: int = Field(default=250, ge=1, le=10_000)
     prefer_gpu: bool = True
+    twist_override: dict[str, Any] | str | None = None
 
 
 class ExportCreateIn(BaseModel):
@@ -49,6 +50,7 @@ class EvaluationProtocolCreateIn(BaseModel):
     regression_thresholds: dict[str, float]
     pass_criteria: list[dict[str, Any]] | None = None
     inherit_task_scene: bool = False
+    twist_override: dict[str, Any] | str | None = None
 
 
 class ProtocolEvaluationCreateIn(BaseModel):
@@ -115,6 +117,7 @@ def create_evaluation(
             seed=body.seed,
             max_steps=body.max_steps,
             prefer_gpu=body.prefer_gpu,
+            twist_override=body.twist_override,
         )
         record_audit(
             session,

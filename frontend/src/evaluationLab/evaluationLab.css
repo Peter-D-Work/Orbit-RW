@@ -15,7 +15,24 @@
   overflow: hidden;
   border-radius: var(--panel-radius);
 }
-.evaluation-viewer { height: clamp(360px, 52vh, 720px); }
+.evaluation-viewer { height: clamp(360px, 52vh, 720px); position: relative; }
+.evaluation-command-overlay {
+  position: absolute;
+  inset: 12px auto auto 12px;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: var(--space-2);
+  color: var(--lime);
+  background: var(--overlay);
+  border-radius: var(--radius);
+  font-size: var(--caption);
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+.evaluation-command-overlay svg { width: 100px; height: 110px; overflow: visible; }
+.evaluation-twist { color: var(--muted); font-size: var(--caption); padding-top: 6px; }
 .evaluation-viewer canvas { display: block; }
 .evaluation-hint {
   position: absolute;
