@@ -46,6 +46,17 @@ ORBIT behaviour re-implemented from microduck-replica (ORW-83)
                                  from randomize_bam_friction and
                                  actuator/friction_dr_bam.py
 
+ORBIT behaviour ported from microduck-replica (ORW-80)
+  engine-mjlab/src/orbit_engine_mjlab/translate.py
+    _imu_mounting_quat           from _imu_misalignment_quat
+    imu_ang_vel                  from base_ang_vel_imu_misaligned
+    imu_projected_gravity        from projected_gravity_imu_misaligned
+    foot_height_obs, foot_air_time_obs, foot_contact_forces_obs
+                                 from foot_height_safe, foot_air_time_safe,
+                                 foot_contact_forces_safe
+  The mounting error is cached per body as axis and unit angle, the body is a
+  parameter, and sensor names come from the ORBIT scene.
+
 Changes made for ORBIT
   Joint names and command names are task parameters instead of fixed neck joints.
   Passive backlash joints are not read, and the optional fine_std term is omitted.
