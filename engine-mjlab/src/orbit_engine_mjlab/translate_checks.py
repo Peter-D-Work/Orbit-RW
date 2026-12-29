@@ -807,18 +807,9 @@ def resolve_mjcf_assets_dir(
             return None
         return resolved
 
-    # A revision without its own original/ may have inherited a bundle stored under a
-    # sibling revision directory. Never silently fall back to the base model original/.
-    try:
-        siblings = list(revisions_root.iterdir())
-    except OSError:
-        siblings = []
-    if any(
-        sibling != revision_dir
-        and not sibling.is_symlink()
-        and (sibling / "original").is_dir()
-        for sibling in siblings
-    ):
+    # A revision that inherits another revision's bundle carries this marker; never
+    # silently fall back to the base model original/ when model_assets_dir is absent.
+    if (revision_dir / "source_bundle.json").is_file():
         raise SpecRejected(
             "PATH_ESCAPE",
             "revision inherits a source bundle; model_assets_dir is required",

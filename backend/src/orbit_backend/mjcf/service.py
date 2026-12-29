@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -35,6 +36,8 @@ from orbit_backend.mjcf.structure import build_diagnostics, extract_structure, v
 from orbit_backend.storage.artifacts import ArtifactStore, StoredFile
 from orbit_backend.storage.errors import InvalidArtifactPath
 from orbit_backend.storage.paths import validate_relative_path
+
+SOURCE_BUNDLE_MARKER = "source_bundle.json"
 
 
 @dataclass(frozen=True)
@@ -446,6 +449,16 @@ class ModelImportService:
         compiled_stored = self._store.write_bytes_atomic(
             compiled_rel, outcome.compiled_xml.encode("utf-8")
         )
+        marker_stored = None
+        if parent.source_bundle_artifact_id is not None:
+            marker_stored = _write_source_bundle_marker(
+                self._store,
+                project_id=robot.project_id,
+                model_id=model_id,
+                revision_id=revision_id,
+                bundle=bundle,
+                source_bundle_artifact_id=parent.source_bundle_artifact_id,
+            )
         try:
             compiled_row = Artifact(
                 kind="compiled_mjcf",
@@ -473,6 +486,8 @@ class ModelImportService:
             Repository(self._session, ModelRevision).add(revision)
         except Exception:
             self._store.discard(compiled_stored.relative_path)
+            if marker_stored is not None:
+                self._store.discard(marker_stored.relative_path)
             raise
 
         return ImportResult(
@@ -585,6 +600,16 @@ class ModelImportService:
         compiled_stored = self._store.write_bytes_atomic(
             compiled_rel, outcome.compiled_xml.encode("utf-8")
         )
+        marker_stored = None
+        if source_bundle_artifact_id is not None:
+            marker_stored = _write_source_bundle_marker(
+                self._store,
+                project_id=robot.project_id,
+                model_id=model_id,
+                revision_id=revision_id,
+                bundle=bundle,
+                source_bundle_artifact_id=source_bundle_artifact_id,
+            )
         try:
             compiled_row = Artifact(
                 kind="compiled_mjcf",
@@ -612,6 +637,8 @@ class ModelImportService:
             Repository(self._session, ModelRevision).add(revision)
         except Exception:
             self._store.discard(compiled_stored.relative_path)
+            if marker_stored is not None:
+                self._store.discard(marker_stored.relative_path)
             raise
         return ImportResult(
             model=robot,
@@ -711,6 +738,33 @@ class ModelImportService:
             raise InvalidMjcfPackage("base MJCF artifact is missing")
         original_prefix, root_mjcf = _split_original_root(bundle.relative_path)
         return robot, revision, bundle, original_prefix, root_mjcf
+
+
+def _write_source_bundle_marker(
+    store: ArtifactStore,
+    *,
+    project_id: str,
+    model_id: str,
+    revision_id: str,
+    bundle: Artifact,
+    source_bundle_artifact_id: str,
+) -> StoredFile:
+    """Record that ``revision_id`` inherits another revision's source bundle.
+
+    The engine reads this marker to refuse silently resolving the model base original/
+    when a spec omits ``model_assets_dir``.
+    """
+    marker_rel = (
+        f"{project_id}/models/{model_id}/revisions/{revision_id}/{SOURCE_BUNDLE_MARKER}"
+    )
+    payload = {
+        "source_bundle_artifact_id": source_bundle_artifact_id,
+        "bundle_relative_path": bundle.relative_path,
+    }
+    return store.write_bytes_atomic(
+        marker_rel,
+        (json.dumps(payload, indent=2, ensure_ascii=True) + "\n").encode("utf-8"),
+    )
 
 
 def resolve_source_bundle(

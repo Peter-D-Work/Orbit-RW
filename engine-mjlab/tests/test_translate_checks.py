@@ -386,6 +386,9 @@ def test_collect_mjcf_assets_rejects_inherited_bundle_without_explicit_dir(tmp_p
     parent_stl = _binary_tetrahedron_stl()
     (base_assets / "link.stl").write_bytes(base_stl)
     (parent_assets / "link.stl").write_bytes(parent_stl)
+    (child_rev / "source_bundle.json").write_text(
+        '{"source_bundle_artifact_id": "art_2"}', encoding="utf-8"
+    )
 
     compiled = child_rev / "compiled.xml"
     compiled.write_text(
@@ -409,6 +412,36 @@ def test_collect_mjcf_assets_rejects_inherited_bundle_without_explicit_dir(tmp_p
         model_assets_dir=parent_rev / "original",
     )
     assert assets == {"assets/link.stl": parent_stl}
+
+
+def test_collect_mjcf_assets_base_revision_ignores_bundle_sibling(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    model_root = ws / "artifacts" / "prj_1" / "models" / "mdl_1"
+    base_rev = model_root / "revisions" / "mrev_1"
+    bundle_sibling = model_root / "revisions" / "mrev_2"
+    base_assets = model_root / "original" / "assets"
+    sibling_assets = bundle_sibling / "original" / "assets"
+    base_rev.mkdir(parents=True)
+    sibling_assets.mkdir(parents=True)
+    base_assets.mkdir(parents=True)
+
+    base_stl = b"base-stl-bytes"
+    sibling_stl = _binary_tetrahedron_stl()
+    (base_assets / "link.stl").write_bytes(base_stl)
+    (sibling_assets / "link.stl").write_bytes(sibling_stl)
+
+    compiled = base_rev / "compiled.xml"
+    compiled.write_text(
+        """<mujoco model="mesh_bot">
+  <asset><mesh name="link" file="assets/link.stl"/></asset>
+  <worldbody><body name="base"><geom type="mesh" mesh="link"/></body></worldbody>
+</mujoco>
+""",
+        encoding="utf-8",
+    )
+
+    assets = collect_mjcf_assets(compiled, workspace_root=ws)
+    assert assets == {"assets/link.stl": base_stl}
 
 
 def test_collect_mjcf_assets_explicit_nested_dir_and_escape(tmp_path: Path) -> None:

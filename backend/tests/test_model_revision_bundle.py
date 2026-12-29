@@ -388,6 +388,16 @@ def test_bundle_revision_resolves_compile_scene_files_sim_and_services(client: T
     assert override_response.status_code == 200, override_response.text
     override = override_response.json()
     assert override["source_bundle_artifact_id"] == bundle_artifact_id
+    marker_path = store.resolve(
+        f"{project_id}/models/{model_id}/revisions/{override['revision_id']}/source_bundle.json"
+    )
+    assert marker_path.is_file()
+    marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    assert marker["source_bundle_artifact_id"] == bundle_artifact_id
+    assert marker["bundle_relative_path"].endswith(f"/revisions/{bundle_revision_id}/original/robot.xml")
+    assert not store.resolve(
+        f"{project_id}/models/{model_id}/revisions/{bundle_revision_id}/source_bundle.json"
+    ).exists()
     override_scene = client.get(
         f"/api/v1/models/{model_id}/revisions/{override['revision_id']}/scene"
     ).json()
@@ -424,6 +434,10 @@ def test_bundle_revision_resolves_compile_scene_files_sim_and_services(client: T
     assert rolled.status_code == 200, rolled.text
     rolled_body = rolled.json()
     assert rolled_body["source_bundle_artifact_id"] == bundle_artifact_id
+    rolled_marker = store.resolve(
+        f"{project_id}/models/{model_id}/revisions/{rolled_body['revision_id']}/source_bundle.json"
+    )
+    assert rolled_marker.is_file()
     rolled_scene = client.get(
         f"/api/v1/models/{model_id}/revisions/{rolled_body['revision_id']}/scene"
     ).json()
