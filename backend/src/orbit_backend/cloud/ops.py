@@ -311,6 +311,50 @@ ENGINE_LOCK_SCRIPT = (
 )
 
 
+REMOTE_TOOLS_PROBE_COMMAND = (
+    'missing=""; '
+    'if ! command -v rsync >/dev/null 2>&1; then missing="$missing rsync"; fi; '
+    'if command -v ldconfig >/dev/null 2>&1 && ldconfig -p 2>/dev/null | grep -q \'libEGL\\.so\\.1\'; then :; '
+    'elif ls /usr/lib/*/libEGL.so.1 /usr/lib/libEGL.so.1 /lib/*/libEGL.so.1 >/dev/null 2>&1; then :; '
+    'else missing="$missing libegl1"; fi; '
+    'if command -v apt-get >/dev/null 2>&1; then apt=yes; else apt=no; fi; '
+    'echo "ORBIT_TOOLS_MISSING:$missing"; '
+    'echo "ORBIT_APT_GET:$apt"; '
+    'echo "ORBIT_UID:$(id -u 2>/dev/null || echo unknown)"'
+)
+REMOTE_TOOL_PACKAGES: dict[str, str] = {"rsync": "rsync", "libegl1": "libegl1"}
+
+
+def _parse_remote_tools_probe(stdout: str) -> tuple[list[str], str, str] | None:
+    missing_line: str | None = None
+    apt_line: str | None = None
+    uid_line: str | None = None
+    for raw in stdout.splitlines():
+        line = raw.strip()
+        if line.startswith("ORBIT_TOOLS_MISSING:"):
+            missing_line = line.split(":", 1)[1]
+        elif line.startswith("ORBIT_APT_GET:"):
+            apt_line = line.split(":", 1)[1].strip()
+        elif line.startswith("ORBIT_UID:"):
+            uid_line = line.split(":", 1)[1].strip()
+    if missing_line is None or apt_line is None or uid_line is None:
+        return None
+    missing = [token for token in missing_line.split() if token]
+    if any(token not in REMOTE_TOOL_PACKAGES for token in missing):
+        return None
+    return missing, apt_line, uid_line
+
+
+def _remote_tools_install_command(missing: list[str]) -> str:
+    packages = " ".join(REMOTE_TOOL_PACKAGES[name] for name in missing)
+    return (
+        "set -e; export DEBIAN_FRONTEND=noninteractive; "
+        "if ! command -v apt-get >/dev/null 2>&1; then echo ORBIT_APT_MISSING; exit 127; fi; "
+        'if [ "$(id -u)" != "0" ]; then echo ORBIT_NOT_ROOT; exit 126; fi; '
+        f"apt-get update; apt-get install -y --no-install-recommends {packages}"
+    )
+
+
 @dataclass
 class TunnelController:
     home: Path
@@ -911,6 +955,99 @@ def cmd_up(
         )
     else:
         reporter("done", "check disk", f"{selected_disk} ({selected_free_gb} GiB free), workspace at {workspace_dir}")
+
+    # 3b. Preflight remote tools needed by upload (rsync) and MuJoCo EGL (libEGL.so.1).
+    tools_probe = run_remote(
+        runner, target, key, REMOTE_TOOLS_PROBE_COMMAND,
+        known_hosts=known_hosts, timeout=30.0, heartbeat=heartbeat,
+    )
+    if _is_ssh_failure(tools_probe):
+        reporter("fail", "check remote tools", f"ssh connection failed: {_tail(tools_probe.stderr) or 'connection error'}")
+        return 1
+    if tools_probe.returncode != 0:
+        reporter(
+            "fail",
+            "check remote tools",
+            f"could not inspect remote tools: {_tail(tools_probe.stderr or tools_probe.stdout) or f'exit code {tools_probe.returncode}'}",
+        )
+        return 1
+    tools = _parse_remote_tools_probe(tools_probe.stdout)
+    if tools is None:
+        reporter(
+            "fail",
+            "check remote tools",
+            f"could not inspect remote tools: {_tail(tools_probe.stdout) or 'unrecognized response'}",
+        )
+        return 1
+    missing_tools, apt_available, remote_uid = tools
+    if not missing_tools:
+        reporter("done", "check remote tools", "rsync and libEGL.so.1 are available (no install needed)")
+    else:
+        described_tools = ", ".join(missing_tools)
+        if remote_uid != "0":
+            reporter(
+                "fail",
+                "check remote tools",
+                f"missing remote tool(s): {described_tools}; installing them with apt requires root, but the "
+                f"remote user is not root (uid {remote_uid}) — use a root image or install them manually",
+            )
+            return 1
+        if apt_available != "yes":
+            reporter(
+                "fail",
+                "check remote tools",
+                f"missing remote tool(s): {described_tools}; apt-get is not available on the remote — "
+                "install rsync / libegl1 manually or use an image that provides apt",
+            )
+            return 1
+        reporter(
+            "note",
+            "check remote tools",
+            f"missing remote tool(s): {described_tools}; installing with apt-get",
+        )
+        tools_install = run_remote(
+            runner, target, key, _remote_tools_install_command(missing_tools),
+            known_hosts=known_hosts, timeout=600.0, heartbeat=heartbeat,
+        )
+        if _is_ssh_failure(tools_install):
+            reporter(
+                "fail",
+                "check remote tools",
+                f"ssh connection failed while installing {described_tools}: {_tail(tools_install.stderr) or 'connection error'}",
+            )
+            return 1
+        if tools_install.returncode != 0:
+            if "ORBIT_APT_MISSING" in tools_install.stdout:
+                reason = "apt-get is not available on the remote"
+            elif "ORBIT_NOT_ROOT" in tools_install.stdout:
+                reason = "the remote user is not root"
+            else:
+                reason = _tail(tools_install.stderr or tools_install.stdout) or f"exit code {tools_install.returncode}"
+            reporter("fail", "check remote tools", f"apt-get install failed for {described_tools}: {reason}")
+            return 1
+        recheck_tools = run_remote(
+            runner, target, key, REMOTE_TOOLS_PROBE_COMMAND,
+            known_hosts=known_hosts, timeout=30.0, heartbeat=heartbeat,
+        )
+        if _is_ssh_failure(recheck_tools):
+            reporter(
+                "fail",
+                "check remote tools",
+                f"ssh connection failed after installing {described_tools}: {_tail(recheck_tools.stderr) or 'connection error'}",
+            )
+            return 1
+        rechecked = _parse_remote_tools_probe(recheck_tools.stdout) if recheck_tools.returncode == 0 else None
+        if rechecked is None:
+            reporter("fail", "check remote tools", "could not verify remote tools after apt-get install")
+            return 1
+        if rechecked[0]:
+            reporter(
+                "fail",
+                "check remote tools",
+                f"remote tools are still missing after apt-get install: {', '.join(rechecked[0])}",
+            )
+            return 1
+        reporter("done", "check remote tools", f"installed remote tool(s) via apt-get: {described_tools}")
 
     # 4. Workbench status: distinguish ssh failure from health failure, and
     # never replace code/deps or start a second backend while one exists.

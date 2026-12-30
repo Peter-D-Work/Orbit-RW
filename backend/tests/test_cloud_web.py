@@ -93,6 +93,11 @@ class FakeRunner:
         self.fingerprint = "fp-203"
         self.start_commands: list[str] = []
         self.mounted_disks: dict[str, str] = {"/cloud": "104857600"}
+        self.missing_tools: list[str] = []
+        self.apt_available = True
+        self.remote_uid = "0"
+        self.apt_installs: list[str] = []
+        self.apt_fail = False
 
     def run(
         self,
@@ -109,6 +114,23 @@ class FakeRunner:
         if argv and argv[0] == "ssh-keyscan":
             return CommandResult(tuple(argv), 0, f"[1.2.3.4]:23 ssh-ed25519 {HOST_KEY_BLOB}\n", "")
         if not argv or argv[0] != "ssh":
+            return CommandResult(tuple(argv), 0, "", "")
+        command_text = argv[-1]
+        if "ORBIT_TOOLS_MISSING" in command_text:
+            missing = " ".join(self.missing_tools)
+            return CommandResult(
+                tuple(argv),
+                0,
+                f"ORBIT_TOOLS_MISSING:{missing}\n"
+                f"ORBIT_APT_GET:{'yes' if self.apt_available else 'no'}\n"
+                f"ORBIT_UID:{self.remote_uid}\n",
+                "",
+            )
+        if "apt-get install" in command_text:
+            if self.apt_fail:
+                return CommandResult(tuple(argv), 100, "", "E: Unable to locate package\n")
+            self.apt_installs.append(command_text)
+            self.missing_tools = []
             return CommandResult(tuple(argv), 0, "", "")
         if env is not None and "SSH_ASKPASS" in env:
             assert all(PASSWORD not in value for value in env.values())
@@ -680,6 +702,7 @@ def test_up_system_disk_opt_in_through_api(tmp_path: Path) -> None:
     runner = FakeRunner(deploy=True)
     # /cloud is a placeholder mount with 0 GiB free (no data disk attached).
     runner.mounted_disks = {"/cloud": "0", "/": str(76 * 1024 * 1024)}
+    runner.missing_tools = ["rsync", "libegl1"]
     client, _service, _runner, _tunnels = _make_cloud_client(
         settings, tmp_path=tmp_path, repo=repo, runner=runner
     )
@@ -711,6 +734,14 @@ def test_up_system_disk_opt_in_through_api(tmp_path: Path) -> None:
         notes = [event["detail"] for event in done["events"] if event["status"] == "note" and event["step"] == "check disk"]
         assert any("system disk" in detail and "recycled" in detail for detail in notes)
         assert "ORBIT_WORKSPACE=/root/orbit-rw/workspace" in runner.start_commands[0]
+        assert len(runner.apt_installs) == 1
+        assert "apt-get install -y --no-install-recommends rsync libegl1" in runner.apt_installs[0]
+        assert any(
+            event["status"] == "done"
+            and event["step"] == "check remote tools"
+            and "installed remote tool(s) via apt-get: rsync, libegl1" in event["detail"]
+            for event in done["events"]
+        )
         state = client.get("/api/v1/cloud/state").json()
         assert state["instance"]["data_disk"] == "/"
         assert state["instance"]["workspace_dir"] == "/root/orbit-rw/workspace"

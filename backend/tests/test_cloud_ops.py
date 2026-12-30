@@ -76,6 +76,28 @@ FAKE_SSH = textwrap.dedent(
         sys.exit(255)
     if command == "true":
         sys.exit(0)
+    if "ORBIT_TOOLS_MISSING" in command:
+        missing = os.environ.get("FAKE_MISSING_TOOLS", "")
+        if os.path.exists(state_path("tools_installed")):
+            missing = ""
+        print("ORBIT_TOOLS_MISSING:" + (" " + missing if missing else ""))
+        print("ORBIT_APT_GET:" + os.environ.get("FAKE_APT_GET", "yes"))
+        print("ORBIT_UID:" + os.environ.get("FAKE_UID", "0"))
+        sys.exit(0)
+    if "apt-get install" in command:
+        if os.environ.get("FAKE_APT_MISSING") == "1":
+            print("ORBIT_APT_MISSING")
+            sys.exit(127)
+        if os.environ.get("FAKE_NOT_ROOT") == "1":
+            print("ORBIT_NOT_ROOT")
+            sys.exit(126)
+        if os.environ.get("FAKE_APT_INSTALL_FAIL") == "1":
+            sys.stderr.write("E: Unable to locate package libegl1\n")
+            sys.exit(100)
+        with open(state_path("apt_log"), "a", encoding="utf-8") as handle:
+            handle.write(command + "\n")
+        open(state_path("tools_installed"), "w", encoding="utf-8").write("1")
+        sys.exit(0)
     if "nvidia-smi --query-gpu" in command:
         rc = int(os.environ.get("FAKE_GPU_RC", "0"))
         if rc != 0:
@@ -460,6 +482,12 @@ def fake_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]
         "FAKE_NO_PYTHON3",
         "FAKE_RSYNC_TRUNCATE_ARTIFACT",
         "FAKE_VENV_BROKEN",
+        "FAKE_MISSING_TOOLS",
+        "FAKE_APT_GET",
+        "FAKE_UID",
+        "FAKE_APT_MISSING",
+        "FAKE_NOT_ROOT",
+        "FAKE_APT_INSTALL_FAIL",
     ):
         monkeypatch.delenv(name, raising=False)
     return {"bin": bin_dir, "state": state, "remote": remote, "tmp": tmp_path}
@@ -1816,3 +1844,89 @@ def test_cli_up_has_system_disk_flag() -> None:
     args = build_parser().parse_args(["up", "ssh -p 23 root@1.2.3.4", "--use-system-disk"])
     assert args.use_system_disk is True
     assert build_parser().parse_args(["up", "ssh -p 23 root@1.2.3.4"]).use_system_disk is False
+
+
+def test_up_installs_missing_remote_tools_via_apt(
+    fake_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_MISSING_TOOLS", "rsync libegl1")
+    rc, steps = _run_up(fake_env)
+    assert rc == 0, steps
+    notes = [d for s, st, d in steps if s == "note" and st == "check remote tools"]
+    assert notes and "rsync" in notes[0] and "libegl1" in notes[0] and "apt-get" in notes[0]
+    dones = [d for s, st, d in steps if s == "done" and st == "check remote tools"]
+    assert dones and "installed" in dones[0] and "rsync" in dones[0] and "libegl1" in dones[0]
+    apt_log = (fake_env["state"] / "apt_log").read_text(encoding="utf-8").splitlines()
+    assert len(apt_log) == 1
+    assert "apt-get install -y --no-install-recommends rsync libegl1" in apt_log[0]
+    assert "DEBIAN_FRONTEND=noninteractive" in apt_log[0]
+    assert (fake_env["remote"] / "cloud" / "orbit-rw" / "code" / "frontend" / "dist" / "index.html").is_file()
+
+    rc2, steps2 = _run_up(fake_env)
+    assert rc2 == 0, steps2
+    assert any(
+        s == "done" and st == "check remote tools" and "available" in d for s, st, d in steps2
+    )
+    assert len((fake_env["state"] / "apt_log").read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_up_reports_remote_tools_available(fake_env: dict[str, Path]) -> None:
+    rc, steps = _run_up(fake_env)
+    assert rc == 0, steps
+    assert any(
+        s == "done" and st == "check remote tools" and "rsync and libEGL.so.1 are available" in d
+        for s, st, d in steps
+    )
+    assert not (fake_env["state"] / "apt_log").exists()
+
+
+def test_up_fails_clearly_when_missing_tools_need_root(
+    fake_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_MISSING_TOOLS", "libegl1")
+    monkeypatch.setenv("FAKE_UID", "1000")
+    rc, steps = _run_up(fake_env)
+    assert rc == 1
+    failures = [d for s, st, d in steps if s == "fail" and st == "check remote tools"]
+    assert failures
+    assert "libegl1" in failures[0] and "requires root" in failures[0] and "not root" in failures[0]
+    assert not (fake_env["state"] / "apt_log").exists()
+    assert not _rsync_calls(fake_env["tmp"])
+
+
+def test_up_fails_clearly_when_apt_unavailable(
+    fake_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_MISSING_TOOLS", "rsync")
+    monkeypatch.setenv("FAKE_APT_GET", "no")
+    rc, steps = _run_up(fake_env)
+    assert rc == 1
+    failures = [d for s, st, d in steps if s == "fail" and st == "check remote tools"]
+    assert failures
+    assert "rsync" in failures[0] and "apt-get is not available" in failures[0]
+    assert not _rsync_calls(fake_env["tmp"])
+
+
+def test_up_fails_clearly_when_apt_install_fails(
+    fake_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_MISSING_TOOLS", "libegl1")
+    monkeypatch.setenv("FAKE_APT_INSTALL_FAIL", "1")
+    rc, steps = _run_up(fake_env)
+    assert rc == 1
+    failures = [d for s, st, d in steps if s == "fail" and st == "check remote tools"]
+    assert failures
+    assert "apt-get install failed" in failures[0] and "libegl1" in failures[0]
+    assert "Unable to locate package" in failures[0]
+    assert not _rsync_calls(fake_env["tmp"])
+
+
+def test_up_fails_clearly_when_apt_missing_sentinel(
+    fake_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_MISSING_TOOLS", "rsync")
+    monkeypatch.setenv("FAKE_APT_MISSING", "1")
+    rc, steps = _run_up(fake_env)
+    assert rc == 1
+    failures = [d for s, st, d in steps if s == "fail" and st == "check remote tools"]
+    assert failures and "apt-get is not available" in failures[0]
