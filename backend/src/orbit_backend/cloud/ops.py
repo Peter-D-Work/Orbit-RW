@@ -313,7 +313,7 @@ ENGINE_LOCK_SCRIPT = (
 
 REMOTE_TOOLS_PROBE_COMMAND = (
     'has_lib() { if command -v ldconfig >/dev/null 2>&1 && ldconfig -p 2>/dev/null | grep -Fq "$1"; then return 0; fi; '
-    'ls /usr/lib/*/"$1" /usr/lib/"$1" /lib/*/"$1" /lib64/"$1" /usr/lib64/"$1" >/dev/null 2>&1; }; '
+    'ls /usr/lib/*/"$1" /usr/lib/"$1" /lib/*/"$1" /lib64/"$1" /usr/lib64/"$1" 2>/dev/null | grep -Fq "$1"; }; '
     'missing=""; '
     'if ! command -v rsync >/dev/null 2>&1; then missing="$missing rsync"; fi; '
     'has_lib libEGL.so.1 || missing="$missing libegl1"; '
@@ -388,34 +388,56 @@ def _nvidia_egl_vendor_write_command() -> str:
     )
 
 
-def _mujoco_import_command(state: InstanceState) -> str:
+MUJOCO_EGL_CHECK_SCRIPT = (
+    "import mujoco\n"
+    "print('ORBIT_MUJOCO_IMPORT_OK', getattr(mujoco, '__version__', '?'), flush=True)\n"
+    "ctx = mujoco.GLContext(16, 16)\n"
+    "try:\n"
+    "    ctx.make_current()\n"
+    "    print('ORBIT_EGL_CONTEXT_OK', flush=True)\n"
+    "finally:\n"
+    "    ctx.free()\n"
+)
+
+
+def _mujoco_egl_check_command(state: InstanceState) -> str:
     backend_python = q(state.backend_python)
+    script = q(MUJOCO_EGL_CHECK_SCRIPT)
     return (
         f"if [ -x {backend_python} ]; then PY={backend_python}; "
         "elif command -v python3 >/dev/null 2>&1; then PY=python3; "
         "else echo ORBIT_NO_PYTHON; exit 127; fi; "
-        '\"$PY\" -c \'import mujoco; print("ORBIT_MUJOCO_IMPORT_OK", getattr(mujoco, "__version__", "?"))\'; '
+        f'MUJOCO_GL=egl "$PY" -c {script}; '
         "code=$?; echo ORBIT_MUJOCO_IMPORT_RC:$code; exit $code"
     )
 
 
-def _mujoco_import_outcome(result: CommandResult) -> tuple[str, str]:
-    if result.returncode == 0 and "ORBIT_MUJOCO_IMPORT_OK" in result.stdout:
-        version = ""
-        for line in result.stdout.splitlines():
-            if "ORBIT_MUJOCO_IMPORT_OK" in line:
-                parts = line.split()
-                if len(parts) > 1:
-                    version = parts[1]
-        return "ok", (f"import mujoco succeeded (version {version})" if version else "import mujoco succeeded")
-    combined = (result.stdout or "") + "\n" + (result.stderr or "")
-    if "ORBIT_NO_PYTHON" in (result.stdout or ""):
+def _mujoco_egl_outcome(result: CommandResult) -> tuple[str, str]:
+    stdout = result.stdout or ""
+    combined = stdout + "\n" + (result.stderr or "")
+    version = ""
+    for line in stdout.splitlines():
+        if "ORBIT_MUJOCO_IMPORT_OK" in line:
+            parts = line.split()
+            if len(parts) > 1:
+                version = parts[1]
+    imported = "ORBIT_MUJOCO_IMPORT_OK" in stdout
+    egl_ok = "ORBIT_EGL_CONTEXT_OK" in stdout
+    if result.returncode == 0 and imported and egl_ok:
+        detail = (
+            f"import mujoco and EGL context creation succeeded (version {version})"
+            if version
+            else "import mujoco and EGL context creation succeeded"
+        )
+        return "ok", detail
+    if "ORBIT_NO_PYTHON" in stdout:
         return "no_python", "no Python interpreter on the instance"
-    if "ModuleNotFoundError" in combined or "No module named" in combined:
+    if not imported and ("ModuleNotFoundError" in combined or "No module named" in combined):
         return "missing", "mujoco module is not installed in the remote Python yet"
     detail = _tail(result.stderr or result.stdout) or f"exit code {result.returncode}"
+    if imported and not egl_ok:
+        return "egl_failed", detail
     return "failed", detail
-
 
 @dataclass
 class TunnelController:
@@ -1160,32 +1182,40 @@ def cmd_up(
             f"rsync, libEGL.so.1, libGL.so.1 and libOpenGL.so.0 are available; {nvidia_detail}",
         )
 
-    # Verify the backend's Python can actually import mujoco when available. On a
-    # fresh image mujoco is not installed yet; verification is repeated after deps install.
+    # Early mujoco/EGL check is informative only: it must never block reconnecting to
+    # an already running healthy workbench. A deploy verifies again with the backend
+    # environment after dependencies are installed.
     mujoco_probe = run_remote(
-        runner, target, key, _mujoco_import_command(state),
+        runner, target, key, _mujoco_egl_check_command(state),
         known_hosts=known_hosts, timeout=60.0, heartbeat=heartbeat,
     )
     if _is_ssh_failure(mujoco_probe):
         reporter(
-            "fail",
+            "note",
             "verify mujoco",
-            f"ssh connection failed while verifying mujoco import: {_tail(mujoco_probe.stderr) or 'connection error'}",
+            f"early mujoco/EGL check could not run ({_tail(mujoco_probe.stderr) or 'ssh connection failed'}); "
+            "continuing without blocking",
         )
-        return 1
-    mujoco_outcome, mujoco_detail = _mujoco_import_outcome(mujoco_probe)
-    if mujoco_outcome == "ok":
-        reporter("done", "verify mujoco", mujoco_detail)
-    elif mujoco_outcome in ("missing", "no_python"):
-        reporter("skip", "verify mujoco", f"{mujoco_detail}; will verify again after dependency install")
     else:
-        reporter(
-            "fail",
-            "verify mujoco",
-            f"import mujoco failed after installing libraries: {mujoco_detail} "
-            "(check libGL.so.1/libOpenGL.so.0/libEGL.so.1 and the NVIDIA EGL vendor file)",
-        )
-        return 1
+        mujoco_outcome, mujoco_detail = _mujoco_egl_outcome(mujoco_probe)
+        if mujoco_outcome == "ok":
+            reporter("done", "verify mujoco", mujoco_detail)
+        elif mujoco_outcome in ("missing", "no_python"):
+            reporter("skip", "verify mujoco", f"{mujoco_detail}; will verify again after dependency install")
+        elif mujoco_outcome == "egl_failed":
+            reporter(
+                "note",
+                "verify mujoco",
+                f"early EGL context check failed ({mujoco_detail}); not blocking reconnect — "
+                "deploy verifies again with the backend environment before starting",
+            )
+        else:
+            reporter(
+                "note",
+                "verify mujoco",
+                f"early mujoco/EGL check failed ({mujoco_detail}); not blocking reconnect — "
+                "deploy verifies again with the backend environment before starting",
+            )
 
     # 4. Workbench status: distinguish ssh failure from health failure, and
     # never replace code/deps or start a second backend while one exists.
@@ -1331,21 +1361,29 @@ def cmd_up(
         # 4b-verify. Actually import mujoco in the remote backend Python so missing
         # libGL/libOpenGL/EGL or NVIDIA vendor files fail before starting the backend.
         post_import = run_remote(
-            runner, target, key, _mujoco_import_command(state),
+            runner, target, key, _mujoco_egl_check_command(state),
             known_hosts=known_hosts, timeout=60.0, heartbeat=heartbeat,
         )
         if _is_ssh_failure(post_import):
             reporter(
                 "fail",
                 "verify mujoco",
-                f"ssh connection failed while verifying mujoco import: {_tail(post_import.stderr) or 'connection error'}",
+                f"ssh connection failed while verifying mujoco/EGL: {_tail(post_import.stderr) or 'connection error'}",
             )
             return 1
-        post_outcome, post_detail = _mujoco_import_outcome(post_import)
+        post_outcome, post_detail = _mujoco_egl_outcome(post_import)
         if post_outcome == "ok":
             reporter("done", "verify mujoco", post_detail)
         elif post_outcome in ("missing", "no_python") and engine_held:
             reporter("skip", "verify mujoco", f"{post_detail} (dependency install skipped under live engine lock)")
+        elif post_outcome == "egl_failed":
+            reporter(
+                "fail",
+                "verify mujoco",
+                f"mujoco imported but EGL context creation failed after installing dependencies: {post_detail} "
+                f"(check libEGL.so.1, the NVIDIA EGL vendor file {NVIDIA_EGL_VENDOR_PATH} and GPU access)",
+            )
+            return 1
         else:
             reporter(
                 "fail",

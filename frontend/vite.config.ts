@@ -8,11 +8,13 @@ export default defineConfig({
     {
       name: "orbit-local-api-guard",
       configureServer(server) {
+        const configuredHost = server.config.server.host;
         server.middlewares.use((req, res, next) =>
           localApiGuardMiddleware(
             req as unknown as GuardRequest,
             res as unknown as GuardResponse,
             () => next(),
+            { configuredHost },
           ),
         );
       },

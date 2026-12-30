@@ -101,6 +101,7 @@ class FakeRunner:
         self.nvidia_egl = "present"
         self.vendor_writes: list[str] = []
         self.mujoco_import_fail = False
+        self.egl_fail = False
         self.ssh_down = False
 
     def run(
@@ -142,7 +143,14 @@ class FakeRunner:
         if "ORBIT_MUJOCO_IMPORT_OK" in command_text:
             if self.mujoco_import_fail:
                 return CommandResult(tuple(argv), 1, "", "ImportError: libGL.so.1: cannot open shared object file\n")
-            return CommandResult(tuple(argv), 0, "ORBIT_MUJOCO_IMPORT_OK 3.2.0\n", "")
+            if self.egl_fail:
+                return CommandResult(
+                    tuple(argv),
+                    1,
+                    "ORBIT_MUJOCO_IMPORT_OK 3.2.0\n",
+                    "ImportError: Cannot initialize a EGL device display.\n",
+                )
+            return CommandResult(tuple(argv), 0, "ORBIT_MUJOCO_IMPORT_OK 3.2.0\nORBIT_EGL_CONTEXT_OK\n", "")
         if "apt-get install" in command_text:
             if self.apt_fail:
                 return CommandResult(tuple(argv), 100, "", "E: Unable to locate package\n")

@@ -105,6 +105,11 @@ FAKE_SSH = textwrap.dedent(
             sys.stderr.write("ImportError: libGL.so.1: cannot open shared object file: No such file or directory\n")
             sys.exit(1)
         print("ORBIT_MUJOCO_IMPORT_OK 3.2.0")
+        if "ORBIT_EGL_CONTEXT_OK" in command:
+            if os.environ.get("FAKE_EGL_CONTEXT_FAIL") == "1":
+                sys.stderr.write("ImportError: Cannot initialize a EGL device display.\n")
+                sys.exit(1)
+            print("ORBIT_EGL_CONTEXT_OK")
         sys.exit(0)
     if "apt-get install" in command:
         if os.environ.get("FAKE_APT_MISSING") == "1":
@@ -512,6 +517,7 @@ def fake_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]
         "FAKE_APT_INSTALL_FAIL",
         "FAKE_NVIDIA_EGL",
         "FAKE_MUJOCO_IMPORT_FAIL",
+        "FAKE_EGL_CONTEXT_FAIL",
     ):
         monkeypatch.delenv(name, raising=False)
     return {"bin": bin_dir, "state": state, "remote": remote, "tmp": tmp_path}
@@ -1905,7 +1911,7 @@ def test_up_reports_remote_tools_available(fake_env: dict[str, Path]) -> None:
         for s, st, d in steps
     )
     assert any(
-        s == "done" and st == "verify mujoco" and "import mujoco succeeded" in d for s, st, d in steps
+        s == "done" and st == "verify mujoco" and "import mujoco and EGL context creation succeeded" in d for s, st, d in steps
     )
     assert not (fake_env["state"] / "apt_log").exists()
     assert not (fake_env["state"] / "vendor_log").exists()
@@ -1993,7 +1999,7 @@ def test_up_writes_nvidia_egl_vendor_file_when_missing(
     assert "/usr/share/glvnd/egl_vendor.d/10_nvidia.json" in vendor_log[0]
     assert '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_nvidia.so.0"}}' in vendor_log[0]
     assert any(
-        s == "done" and st == "verify mujoco" and "import mujoco succeeded" in d for s, st, d in steps
+        s == "done" and st == "verify mujoco" and "import mujoco and EGL context creation succeeded" in d for s, st, d in steps
     )
 
     rc2, steps2 = _run_up(fake_env)
@@ -2048,10 +2054,25 @@ def test_remote_tools_probe_falls_back_without_ldconfig(tmp_path: Path) -> None:
 
     from orbit_backend.cloud.ops import REMOTE_TOOLS_PROBE_COMMAND, _parse_remote_tools_probe
 
+    import shutil
+
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     scripts = {
-        "ls": "#!/bin/sh\nfor arg in \"$@\"; do case \"$arg\" in *libEGL.so.1|*libGL.so.1|*libOpenGL.so.0) exit 0;; esac; done; exit 1\n",
+        # Mimic real ls: print existing entries to stdout, error on missing ones and exit 2.
+        "ls": (
+            "#!/bin/sh\n"
+            "missing=0\n"
+            "for arg in \"$@\"; do\n"
+            "  case \"$arg\" in\n"
+            "    */libEGL.so.1|libEGL.so.1|*/libGL.so.1|libGL.so.1|*/libOpenGL.so.0|libOpenGL.so.0)\n"
+            "      printf '%s\\n' \"$arg\" ;;\n"
+            "    *) missing=1 ;;\n"
+            "  esac\n"
+            "done\n"
+            "[ \"$missing\" = 1 ] && exit 2\n"
+            "exit 0\n"
+        ),
         "id": "#!/bin/sh\necho 0\n",
         "rsync": "#!/bin/sh\nexit 0\n",
         "apt-get": "#!/bin/sh\nexit 0\n",
@@ -2060,6 +2081,9 @@ def test_remote_tools_probe_falls_back_without_ldconfig(tmp_path: Path) -> None:
         path = bin_dir / name
         path.write_text(content, encoding="utf-8")
         path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    grep_path = shutil.which("grep")
+    assert grep_path is not None
+    (bin_dir / "grep").symlink_to(grep_path)
     result = subprocess.run(
         ["/bin/sh", "-c", REMOTE_TOOLS_PROBE_COMMAND],
         env={"PATH": str(bin_dir)},
@@ -2073,3 +2097,37 @@ def test_remote_tools_probe_falls_back_without_ldconfig(tmp_path: Path) -> None:
     missing, apt, uid, nvidia_egl = parsed
     assert missing == []
     assert apt == "yes" and uid == "0" and nvidia_egl == "no-driver"
+
+
+def test_up_verifies_egl_context_and_reports_egl_failure(
+    fake_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_EGL_CONTEXT_FAIL", "1")
+    rc, steps = _run_up(fake_env)
+    assert rc == 1
+    failures = [d for s, st, d in steps if s == "fail" and st == "verify mujoco"]
+    assert failures
+    assert "EGL context creation failed after installing dependencies" in failures[0]
+    assert "Cannot initialize a EGL device display" in failures[0]
+    assert "10_nvidia.json" in failures[0]
+    start_commands = [
+        argv[-1] for argv in _ssh_calls(fake_env["tmp"]) if "uvicorn orbit_backend.main:app" in argv[-1]
+    ]
+    assert start_commands == []
+
+
+def test_running_workbench_reconnect_not_blocked_by_early_egl_failure(
+    fake_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rc, steps = _run_up(fake_env)
+    assert rc == 0, steps
+    monkeypatch.setenv("FAKE_EGL_CONTEXT_FAIL", "1")
+    tunnels = FakeTunnels()
+    rc2, steps2 = _run_up(fake_env, tunnels=tunnels)
+    assert rc2 == 0, steps2
+    assert any(
+        s == "note" and st == "verify mujoco" and "not blocking reconnect" in d
+        for s, st, d in steps2
+    )
+    assert any(step == "start workbench" and s == "skip" for s, step, _ in steps2)
+    assert tunnels.started
