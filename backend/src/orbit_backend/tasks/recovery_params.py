@@ -85,6 +85,8 @@ CURRICULUM_PARAMETERS: dict[str, str] = {
     "mode_weights": "reset_pose_mixture",
     "velocity_scale": "push_root_velocity",
     "range": "body_com_randomize",
+    "kp_scale_range": "actuator_dynamics_randomize",
+    "friction_scale_range": "actuator_dynamics_randomize",
 }
 CURRICULUM_INTERPOLATIONS: tuple[str, ...] = ("linear", "step")
 RECOVERY_MODES: tuple[str, ...] = ("once", "continuous")
@@ -555,6 +557,27 @@ def _check_stage_value(
                     path,
                 )
             ]
+        return []
+    if parameter in ("kp_scale_range", "friction_scale_range"):
+        if not isinstance(value, (list, tuple)) or len(value) != 2:
+            return [_issue("invalid_range", f"{parameter} stage value must be a [low, high] pair", path)]
+        if not (_finite(value[0]) and _finite(value[1])):
+            return [_issue("non_finite_param", f"{parameter} stage bounds must be finite numbers", path)]
+        low, high = float(value[0]), float(value[1])
+        if low > high:
+            return [_issue("invalid_range", f"{parameter} stage requires low ({low}) <= high ({high})", path)]
+        if abs(low) > MAX_PARAM_MAGNITUDE or abs(high) > MAX_PARAM_MAGNITUDE:
+            return [
+                _issue(
+                    "param_out_of_range",
+                    f"{parameter} stage bounds must lie within [-{MAX_PARAM_MAGNITUDE:g}, {MAX_PARAM_MAGNITUDE:g}]",
+                    path,
+                )
+            ]
+        if parameter == "kp_scale_range" and low <= 0.0:
+            return [_issue("param_out_of_range", f"kp_scale_range stage low ({low}) must be > 0", path)]
+        if parameter == "friction_scale_range" and low < 0.0:
+            return [_issue("param_out_of_range", f"friction_scale_range stage low ({low}) must be >= 0", path)]
         return []
     # mode_weights
     if not isinstance(value, dict):

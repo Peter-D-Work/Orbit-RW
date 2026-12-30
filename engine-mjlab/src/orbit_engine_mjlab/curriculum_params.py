@@ -35,6 +35,8 @@ CURRICULUM_TYPES: tuple[str, ...] = ("reward_weight_stage_curriculum", "command_
 BOUNDARIES: tuple[str, ...] = ("at", "after")
 # command_param_curriculum parameter -> command component type it applies to
 COMMAND_PARAMETERS: dict[str, str] = {"rel_standing_envs": "uniform_velocity", "ranges": "uniform_vector"}
+# event_param_curriculum parameters of domain-randomization events; removed by evaluation/export.
+DR_EVENT_CURRICULUM_PARAMETERS: tuple[str, ...] = ("range", "kp_scale_range", "friction_scale_range")
 
 _MAX_STAGES = 64
 _MAX_ITERATION = 10**9
@@ -217,9 +219,10 @@ def staged_value(stages: list[dict[str, Any]], step: int, *, steps_per_iteration
 def nominal_commands_and_curricula(task: dict[str, Any]) -> dict[str, Any]:
     """The task as evaluation and export run it: ORW-84 command mix and curricula switched off.
 
-    Removes the stage curricula, ``event_param_curriculum`` with ``parameter: range``, the optional
-    velocity command params and ``zero_command_prob``, so evaluation samples commands as it did
-    before these settings existed. Older curricula are untouched.
+    Removes the stage curricula, ``event_param_curriculum`` with a domain-randomization parameter
+    (``range``, ``kp_scale_range``, ``friction_scale_range``), the optional velocity command params
+    and ``zero_command_prob``, so evaluation samples commands and dynamics as declared on the
+    target events. Older curricula are untouched.
     """
     nominal = copy.deepcopy(task)
     curriculum = nominal.get("curriculum")
@@ -234,7 +237,7 @@ def nominal_commands_and_curricula(task: dict[str, Any]) -> dict[str, Any]:
                     or (
                         item.get("component_type") == "event_param_curriculum"
                         and isinstance(item.get("params"), dict)
-                        and item["params"].get("parameter") == "range"
+                        and item["params"].get("parameter") in DR_EVENT_CURRICULUM_PARAMETERS
                     )
                 )
             )

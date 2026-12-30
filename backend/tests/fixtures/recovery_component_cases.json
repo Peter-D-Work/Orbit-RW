@@ -4214,5 +4214,420 @@
         }
       }
     ]
+  },
+  {
+    "id": "cur_kp_scale_range",
+    "component_type": "event_param_curriculum",
+    "params": {
+      "target_event": "motor_dr",
+      "parameter": "kp_scale_range",
+      "stages": [
+        {
+          "iteration": 0,
+          "value": [
+            0.9,
+            1.05
+          ]
+        },
+        {
+          "iteration": 1500,
+          "value": [
+            0.75,
+            1.1
+          ]
+        },
+        {
+          "iteration": 3500,
+          "value": [
+            0.58,
+            1.1
+          ]
+        }
+      ],
+      "interpolation": "step"
+    },
+    "valid": true,
+    "randomization": [
+      {
+        "name": "motor_dr",
+        "component_type": "actuator_dynamics_randomize",
+        "params": {
+          "kp_scale_range": [
+            0.9,
+            1.05
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "cur_friction_scale_range",
+    "component_type": "event_param_curriculum",
+    "params": {
+      "target_event": "motor_dr",
+      "parameter": "friction_scale_range",
+      "stages": [
+        {
+          "iteration": 0,
+          "value": [
+            0.9,
+            1.2
+          ]
+        },
+        {
+          "iteration": 1500,
+          "value": [
+            0.85,
+            1.7
+          ]
+        },
+        {
+          "iteration": 3500,
+          "value": [
+            0.85,
+            2.3
+          ]
+        }
+      ],
+      "interpolation": "step"
+    },
+    "valid": true,
+    "randomization": [
+      {
+        "name": "motor_dr",
+        "component_type": "actuator_dynamics_randomize",
+        "params": {
+          "friction_scale_range": [
+            0.9,
+            1.2
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "cur_kp_scale_range_linear",
+    "component_type": "event_param_curriculum",
+    "params": {
+      "target_event": "motor_dr",
+      "parameter": "kp_scale_range",
+      "stages": [
+        {
+          "iteration": 0,
+          "value": [
+            0.9,
+            1.05
+          ]
+        },
+        {
+          "iteration": 1500,
+          "value": [
+            0.75,
+            1.1
+          ]
+        },
+        {
+          "iteration": 3500,
+          "value": [
+            0.58,
+            1.1
+          ]
+        }
+      ],
+      "interpolation": "linear"
+    },
+    "valid": true,
+    "randomization": [
+      {
+        "name": "motor_dr",
+        "component_type": "actuator_dynamics_randomize",
+        "params": {
+          "kp_scale_range": [
+            0.9,
+            1.05
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "cur_kp_scale_range_after",
+    "component_type": "event_param_curriculum",
+    "params": {
+      "target_event": "motor_dr",
+      "parameter": "kp_scale_range",
+      "stages": [
+        {
+          "iteration": 0,
+          "value": [
+            0.9,
+            1.05
+          ]
+        },
+        {
+          "iteration": 1500,
+          "value": [
+            0.75,
+            1.1
+          ]
+        },
+        {
+          "iteration": 3500,
+          "value": [
+            0.58,
+            1.1
+          ]
+        }
+      ],
+      "interpolation": "step",
+      "boundary": "after"
+    },
+    "valid": true,
+    "randomization": [
+      {
+        "name": "motor_dr",
+        "component_type": "actuator_dynamics_randomize",
+        "params": {
+          "kp_scale_range": [
+            0.9,
+            1.05
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "cur_kp_scale_range_zero_low",
+    "component_type": "event_param_curriculum",
+    "params": {
+      "target_event": "motor_dr",
+      "parameter": "kp_scale_range",
+      "stages": [
+        {
+          "iteration": 0,
+          "value": [
+            0.0,
+            1.05
+          ]
+        }
+      ],
+      "interpolation": "step"
+    },
+    "valid": false,
+    "randomization": [
+      {
+        "name": "motor_dr",
+        "component_type": "actuator_dynamics_randomize",
+        "params": {
+          "kp_scale_range": [
+            0.9,
+            1.0
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "cur_kp_scale_range_inverted",
+    "component_type": "event_param_curriculum",
+    "params": {
+      "target_event": "motor_dr",
+      "parameter": "kp_scale_range",
+      "stages": [
+        {
+          "iteration": 0,
+          "value": [
+            1.1,
+            0.9
+          ]
+        }
+      ],
+      "interpolation": "step"
+    },
+    "valid": false,
+    "randomization": [
+      {
+        "name": "motor_dr",
+        "component_type": "actuator_dynamics_randomize",
+        "params": {
+          "kp_scale_range": [
+            0.9,
+            1.0
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "cur_friction_negative_low",
+    "component_type": "event_param_curriculum",
+    "params": {
+      "target_event": "motor_dr",
+      "parameter": "friction_scale_range",
+      "stages": [
+        {
+          "iteration": 0,
+          "value": [
+            -0.1,
+            1.2
+          ]
+        }
+      ],
+      "interpolation": "step"
+    },
+    "valid": false,
+    "randomization": [
+      {
+        "name": "motor_dr",
+        "component_type": "actuator_dynamics_randomize",
+        "params": {
+          "friction_scale_range": [
+            0.9,
+            1.0
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "cur_scale_range_not_pair",
+    "component_type": "event_param_curriculum",
+    "params": {
+      "target_event": "motor_dr",
+      "parameter": "kp_scale_range",
+      "stages": [
+        {
+          "iteration": 0,
+          "value": 0.9
+        }
+      ],
+      "interpolation": "step"
+    },
+    "valid": false,
+    "randomization": [
+      {
+        "name": "motor_dr",
+        "component_type": "actuator_dynamics_randomize",
+        "params": {
+          "kp_scale_range": [
+            0.9,
+            1.0
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "cur_scale_range_non_finite",
+    "component_type": "event_param_curriculum",
+    "params": {
+      "target_event": "motor_dr",
+      "parameter": "friction_scale_range",
+      "stages": [
+        {
+          "iteration": 0,
+          "value": [
+            0.9,
+            1e+300
+          ]
+        }
+      ],
+      "interpolation": "step"
+    },
+    "valid": false,
+    "randomization": [
+      {
+        "name": "motor_dr",
+        "component_type": "actuator_dynamics_randomize",
+        "params": {
+          "friction_scale_range": [
+            0.9,
+            1.0
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "cur_scale_range_wrong_event_type",
+    "component_type": "event_param_curriculum",
+    "params": {
+      "target_event": "motor_dr",
+      "parameter": "kp_scale_range",
+      "stages": [
+        {
+          "iteration": 0,
+          "value": [
+            0.9,
+            1.05
+          ]
+        },
+        {
+          "iteration": 1500,
+          "value": [
+            0.75,
+            1.1
+          ]
+        },
+        {
+          "iteration": 3500,
+          "value": [
+            0.58,
+            1.1
+          ]
+        }
+      ],
+      "interpolation": "step"
+    },
+    "valid": false,
+    "randomization": [
+      {
+        "name": "motor_dr",
+        "component_type": "joint_friction_randomize",
+        "params": {
+          "joint_names": [
+            "hip"
+          ],
+          "friction_scale": [
+            0.9,
+            1.1
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "cur_scale_range_missing_target",
+    "component_type": "event_param_curriculum",
+    "params": {
+      "target_event": "motor_dr",
+      "parameter": "kp_scale_range",
+      "stages": [
+        {
+          "iteration": 0,
+          "value": [
+            0.9,
+            1.05
+          ]
+        },
+        {
+          "iteration": 1500,
+          "value": [
+            0.75,
+            1.1
+          ]
+        },
+        {
+          "iteration": 3500,
+          "value": [
+            0.58,
+            1.1
+          ]
+        }
+      ],
+      "interpolation": "step"
+    },
+    "valid": false,
+    "randomization": []
   }
 ]

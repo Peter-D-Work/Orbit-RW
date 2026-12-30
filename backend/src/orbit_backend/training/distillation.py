@@ -37,6 +37,7 @@ from orbit_backend.tasks.joint_pos import (
     with_task_semantics,
 )
 from orbit_backend.tasks.observations import (
+    action_contract_transform_mismatches,
     derive_action_contract,
     policy_input_contract,
     resolve_observation_contracts,
@@ -1311,7 +1312,8 @@ def _check_warm_start_teacher(
                 ),
                 None,
             )
-    teacher_action_dim = _as_action(dict(artifact.action_contract or {}), policy_id="warm_start_teacher").dimension
+    teacher_action = _as_action(dict(artifact.action_contract or {}), policy_id="warm_start_teacher")
+    teacher_action_dim = teacher_action.dimension
     expected_action_dim = int(action_dim) if action_dim else int(student_action_dim)
     if int(teacher_action_dim) != expected_action_dim:
         return (
@@ -1322,6 +1324,24 @@ def _check_warm_start_teacher(
             ),
             None,
         )
+    if task is not None:
+        student_action = _task_action(
+            task, policy_id="student", action_dim=int(expected_action_dim)
+        )
+        mismatched_fields = action_contract_transform_mismatches(student_action, teacher_action)
+        if mismatched_fields:
+            return (
+                _reject(
+                    "WARM_START_TEACHER_INCOMPATIBLE",
+                    (
+                        "teacher action "
+                        + ", ".join(mismatched_fields)
+                        + " does not match the student task action contract"
+                    ),
+                    target,
+                ),
+                None,
+            )
     student_hparams = dict((algo_snap or {}).get("hyperparameters") or {})
     student_net = _actor_network(student_hparams)
     teacher_net = _actor_network(dict(artifact.network_architecture or {}))

@@ -167,6 +167,27 @@ def _require_text(value: Any, *, code: str, target: str, message: str) -> None:
         raise SpecRejected(code, message, target)
 
 
+def _action_transform_signature(value: Any) -> Any:
+    """Normalize an action transform field (bounds mapping or range pair) for equality."""
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        try:
+            if all(
+                isinstance(item, (int, float)) and not isinstance(item, bool)
+                for item in value
+            ):
+                return (float(value[0]), float(value[1]))
+        except (TypeError, ValueError, OverflowError):
+            return value
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            out[str(key)] = _action_transform_signature(item)
+        return out
+    return value
+
+
 def validate_observation_bundle(task_revision: dict[str, Any]) -> list[dict[str, Any]]:
     contracts = resolve_observation_contracts(task_revision)
     if not contracts:
@@ -384,6 +405,15 @@ def validate_observation_bundle(task_revision: dict[str, Any]) -> list[dict[str,
                     "joint/actuator mapping differs; conversion is not supported",
                     f"action_contracts[{index}].joint_actuator_mapping",
                 )
+            for field in ("action_clip", "runtime_scale_range", "joint_target_limits"):
+                if _action_transform_signature(contract.get(field)) != _action_transform_signature(
+                    baseline.get(field)
+                ):
+                    raise SpecRejected(
+                        "ACTION_CONTRACT_MISMATCH",
+                        f"action {field} differs; conversion is not supported",
+                        f"action_contracts[{index}].{field}",
+                    )
     return contracts
 
 

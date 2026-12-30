@@ -85,6 +85,7 @@ _RANGE_PARAM_RULES: dict[tuple[str, str], bool] = {
     ("joint_friction_randomize", "friction_scale"): True,
     ("actuator_gain_randomize", "gain_scale"): True,
     ("action_scale_randomize", "scale_range"): False,
+    ("joint_position", "runtime_scale_range"): False,
     ("actuator_dynamics_randomize", "kp_scale_range"): True,
     ("actuator_dynamics_randomize", "kd_scale_range"): True,
     ("actuator_dynamics_randomize", "voltage_range"): True,
@@ -478,6 +479,33 @@ def _check_joint_pos_params(
     return None
 
 
+def _action_joint_pool(
+    params: dict[str, Any],
+    task_snapshot: dict[str, Any],
+    model_structure: dict[str, Any] | None,
+) -> list[str]:
+    """Candidate joint/actuator names for resolving action clip / target limit expressions."""
+    pool: list[str] = []
+    binding = task_snapshot.get("role_binding")
+    if isinstance(binding, dict):
+        for field in ("controlled_joints", "actuators"):
+            raw_names = binding.get(field)
+            if isinstance(raw_names, list):
+                pool.extend(n for n in raw_names if isinstance(n, str) and n not in pool)
+    raw_actuators = params.get("actuator_names")
+    if isinstance(raw_actuators, list):
+        pool.extend(n for n in raw_actuators if isinstance(n, str) and n != "*" and n not in pool)
+    if isinstance(model_structure, dict):
+        for field in ("joints", "actuators"):
+            for item in model_structure.get(field) or []:
+                if not isinstance(item, dict):
+                    continue
+                name = item.get("name")
+                if isinstance(name, str) and name and name not in pool:
+                    pool.append(name)
+    return pool
+
+
 def check_task_capabilities(
     task_snapshot: dict[str, Any],
     *,
@@ -680,16 +708,7 @@ def check_task_capabilities(
                 if ctype in {"joint_position", "joint_effort"} and params.get("clip") is not None:
                     try:
                         clip = parse_action_clip(params["clip"])
-                        binding = task_snapshot.get("role_binding")
-                        pool: list[str] = []
-                        if isinstance(binding, dict):
-                            for field in ("controlled_joints", "actuators"):
-                                raw_names = binding.get(field)
-                                if isinstance(raw_names, list):
-                                    pool.extend(n for n in raw_names if isinstance(n, str) and n not in pool)
-                        raw_actuators = params.get("actuator_names")
-                        if isinstance(raw_actuators, list):
-                            pool.extend(n for n in raw_actuators if isinstance(n, str) and n != "*" and n not in pool)
+                        pool = _action_joint_pool(params, task_snapshot, model_structure)
                         if pool:
                             resolve_action_clip(clip, pool)
                     except ActionClipError as exc:
@@ -698,6 +717,124 @@ def check_task_capabilities(
                             message=f"{ctype}.clip: {exc.message}",
                             target=f"{ctype}.clip",
                         )
+                if ctype == "joint_position":
+                    if params.get("runtime_scale_range") is not None:
+                        raw_range = params["runtime_scale_range"]
+                        if (
+                            isinstance(raw_range, (list, tuple))
+                            and len(raw_range) == 2
+                            and _is_finite_number(raw_range[0])
+                            and float(raw_range[0]) <= 0.0
+                        ):
+                            return CapabilityRejection(
+                                code="UNSUPPORTED_BY_ENGINE",
+                                message="joint_position.runtime_scale_range low must be > 0.0",
+                                target="joint_position.runtime_scale_range",
+                            )
+                    if params.get("joint_target_limits") is not None:
+                        try:
+                            limits = parse_action_clip(params["joint_target_limits"])
+                            pool = _action_joint_pool(params, task_snapshot, model_structure)
+                            if pool:
+                                resolve_action_clip(limits, pool)
+                        except ActionClipError as exc:
+                            return CapabilityRejection(
+                                code="UNSUPPORTED_BY_ENGINE",
+                                message=f"joint_position.joint_target_limits: {exc.message}",
+                                target="joint_position.joint_target_limits",
+                            )
+                if ctype == "action_over_limit":
+                    raw_overshoot = params.get("overshoot")
+                    if raw_overshoot is not None and (
+                        not _is_finite_number(raw_overshoot) or float(raw_overshoot) < 0.0
+                    ):
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message="action_over_limit.overshoot must be a finite number >= 0.0",
+                            target="action_over_limit.overshoot",
+                        )
+                    raw_flag = params.get("use_hardware_limits")
+                    if raw_flag is not None and not isinstance(raw_flag, bool):
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message="action_over_limit.use_hardware_limits must be a boolean",
+                            target="action_over_limit.use_hardware_limits",
+                        )
+                    action_names = [
+                        str(a.get("name") or a.get("component_type") or "")
+                        for a in task_snapshot.get("actions") or []
+                        if isinstance(a, dict)
+                    ]
+                    raw_action_name = params.get("action_name")
+                    if raw_action_name is not None and (
+                        not isinstance(raw_action_name, str) or not raw_action_name
+                    ):
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message="action_over_limit.action_name must be a non-empty string",
+                            target="action_over_limit.action_name",
+                        )
+                    if isinstance(raw_action_name, str) and raw_action_name and raw_action_name not in action_names:
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message=f"action_over_limit.action_name {raw_action_name!r} does not match any task action",
+                            target="action_over_limit.action_name",
+                        )
+                    if not action_names and raw_action_name is None:
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message="action_over_limit requires at least one task action",
+                            target="action_over_limit.action_name",
+                        )
+                    resolved = (
+                        raw_action_name
+                        if isinstance(raw_action_name, str) and raw_action_name
+                        else next(
+                            (
+                                str(a.get("name") or a.get("component_type") or "")
+                                for a in task_snapshot.get("actions") or []
+                                if isinstance(a, dict)
+                            ),
+                            "",
+                        )
+                    )
+                    target_action = next(
+                        (
+                            a
+                            for a in task_snapshot.get("actions") or []
+                            if isinstance(a, dict)
+                            and str(a.get("name") or a.get("component_type") or "") == resolved
+                        ),
+                        None,
+                    )
+                    if (
+                        isinstance(target_action, dict)
+                        and target_action.get("component_type") != "joint_position"
+                    ):
+                        return CapabilityRejection(
+                            code="UNSUPPORTED_BY_ENGINE",
+                            message=(
+                                f"action_over_limit requires a joint_position action "
+                                f"(action {resolved!r} is {target_action.get('component_type')!r})"
+                            ),
+                            target="action_over_limit.action_name",
+                        )
+                    if params.get("use_hardware_limits") is True:
+                        declared = (
+                            isinstance(target_action, dict)
+                            and target_action.get("component_type") == "joint_position"
+                            and isinstance(target_action.get("params"), dict)
+                            and target_action["params"].get("joint_target_limits") is not None
+                        )
+                        if not declared:
+                            return CapabilityRejection(
+                                code="UNSUPPORTED_BY_ENGINE",
+                                message=(
+                                    f"action_over_limit.use_hardware_limits requires action {resolved!r} "
+                                    "to declare joint_target_limits"
+                                ),
+                                target="action_over_limit.use_hardware_limits",
+                            )
                 if ctype == "action_scale_randomize":
                     raw_range = params.get("scale_range")
                     if (
@@ -724,6 +861,34 @@ def check_task_capabilities(
                             message="action_scale_randomize.per_joint must be a boolean",
                             target="action_scale_randomize.per_joint",
                         )
+                    action_items = [a for a in task_snapshot.get("actions") or [] if isinstance(a, dict)]
+                    raw_action_name = params.get("action_name")
+                    resolved = (
+                        raw_action_name
+                        if isinstance(raw_action_name, str) and raw_action_name
+                        else next(
+                            (
+                                str(a.get("name") or a.get("component_type") or "")
+                                for a in action_items
+                            ),
+                            "",
+                        )
+                    )
+                    for action_item in action_items:
+                        if (
+                            str(action_item.get("name") or action_item.get("component_type") or "") == resolved
+                            and action_item.get("component_type") == "joint_position"
+                            and isinstance(action_item.get("params"), dict)
+                            and action_item["params"].get("runtime_scale_range") is not None
+                        ):
+                            return CapabilityRejection(
+                                code="UNSUPPORTED_BY_ENGINE",
+                                message=(
+                                    f"action_scale_randomize cannot target action {resolved!r}: "
+                                    "it declares runtime_scale_range (use one per-episode action scale source)"
+                                ),
+                                target="action_scale_randomize.action_name",
+                            )
                 if ctype == "actuator_dynamics_randomize":
                     rej = _check_actuator_dynamics_randomize_params(params, task_snapshot=task_snapshot)
                     if rej is not None:
@@ -1168,6 +1333,11 @@ def _snapshot_events(task_snapshot: dict[str, Any]) -> list[dict[str, Any]]:
     return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
 
 
+def _snapshot_randomization(task_snapshot: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = task_snapshot.get("randomization") or []
+    return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+
+
 def _check_gait_item(
     ctype: str, params: Any, *, task_snapshot: dict[str, Any]
 ) -> CapabilityRejection | None:
@@ -1248,7 +1418,10 @@ def _check_recovery_item(
     a non-root ``body_name`` is rejected by the engine translator (the structure has no parentage).
     """
     params_obj = {} if params is None else params
-    issues = check_recovery_component(ctype, params_obj, events=_snapshot_events(task_snapshot))
+    target_items = _snapshot_events(task_snapshot)
+    if ctype == "event_param_curriculum":
+        target_items = target_items + _snapshot_randomization(task_snapshot)
+    issues = check_recovery_component(ctype, params_obj, events=target_items)
     if issues:
         issue = issues[0]
         target = f"{ctype}.{issue.path}" if issue.path else ctype

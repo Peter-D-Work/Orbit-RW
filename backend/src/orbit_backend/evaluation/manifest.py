@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from orbit_backend.tasks.action_clip import ActionClipError, parse_action_clip
 
 
 MANIFEST_SCHEMA_VERSION = 1
@@ -88,6 +91,47 @@ def task_revision_contract(task_revision: dict[str, Any]) -> dict[str, Any]:
     return contract
 
 
+def action_transform_contract(task_revision: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Effective evaluation action transform: runtime scale range and hardware target limits.
+
+    Evaluation/export pin ``runtime_scale_range`` to ``[1.0, 1.0]`` unless the scene opts
+    into ``domain_randomization``; ``joint_target_limits`` stay active. Only actions that
+    declare these params appear in the contract.
+    """
+    actions = task_revision.get("actions") or []
+    scene = task_revision.get("scene") or {}
+    randomization = scene.get("randomization") if isinstance(scene, dict) else None
+    keep_dr = isinstance(randomization, dict) and randomization.get("domain_randomization") is True
+    runtime_scale_range: dict[str, list[float]] = {}
+    target_limits: dict[str, dict[str, list[float]]] = {}
+    for item in actions if isinstance(actions, list) else []:
+        if not isinstance(item, dict) or item.get("component_type") != "joint_position":
+            continue
+        name = str(item.get("name") or "joint_position")
+        params = item.get("params") if isinstance(item.get("params"), dict) else {}
+        raw_range = params.get("runtime_scale_range")
+        if (
+            isinstance(raw_range, (list, tuple))
+            and len(raw_range) == 2
+            and all(
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(float(value))
+                for value in raw_range
+            )
+        ):
+            runtime_scale_range[name] = (
+                [float(raw_range[0]), float(raw_range[1])] if keep_dr else [1.0, 1.0]
+            )
+        raw_limits = params.get("joint_target_limits")
+        if raw_limits is not None:
+            try:
+                target_limits[name] = parse_action_clip(raw_limits)
+            except ActionClipError:
+                pass  # invalid limits are rejected by task validation
+    return runtime_scale_range, target_limits
+
+
 def build_manifest(
     *,
     checkpoint_id: str,
@@ -132,6 +176,11 @@ def build_manifest(
     }
     if isinstance(observation_contract, dict) and observation_contract.get("joint_pos_semantics"):
         manifest["joint_pos_semantics"] = dict(observation_contract["joint_pos_semantics"])
+    runtime_scale_range, target_limits = action_transform_contract(task_revision)
+    if runtime_scale_range:
+        manifest["action_runtime_scale_range"] = runtime_scale_range
+    if target_limits:
+        manifest["action_target_limits"] = target_limits
     if deployment_extensions is not None:
         manifest["deployment_extensions"] = deployment_extensions
     return manifest

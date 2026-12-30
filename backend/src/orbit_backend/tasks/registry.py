@@ -346,6 +346,22 @@ def _build_registry() -> dict[str, BuiltinComponent]:
                 ),
                 "scale": _p("float", default=0.5, unit="rad"),
                 "use_default_offset": _p("bool", default=True),
+                "runtime_scale_range": _p(
+                    "float_list",
+                    unit="1",
+                    description=(
+                        "Optional [low, high] per-episode action scale multiplier with 0 < low <= high; "
+                        "sampled per environment on reset and applied on top of scale"
+                    ),
+                ),
+                "joint_target_limits": _p(
+                    "json",
+                    unit="rad",
+                    description=(
+                        "Optional per-joint hardware hard clamp on the absolute position target: "
+                        "[low, high] pair or {joint_name_or_regex: [low, high]}; applied after clip"
+                    ),
+                ),
                 "clip": _p(
                     "json",
                     unit="rad",
@@ -415,6 +431,32 @@ def _build_registry() -> dict[str, BuiltinComponent]:
             section="rewards",
             description="Penalize action rate (smoothing).",
             params_schema={},
+        ),
+        BuiltinComponent(
+            component_type="action_over_limit",
+            section="rewards",
+            description=(
+                "Penalize commanding a joint position target beyond its hard limit plus an overshoot "
+                "margin; uses MJCF joint limits, optionally intersected with the action's "
+                "joint_target_limits. Returns a non-negative cost (use a negative weight)."
+            ),
+            params_schema={
+                "action_name": _p(
+                    "string",
+                    description="Target action term name (defaults to the first action item)",
+                ),
+                "overshoot": _p(
+                    "float",
+                    default=0.3,
+                    unit="rad",
+                    description="Margin beyond the hard limit before penalising (>= 0)",
+                ),
+                "use_hardware_limits": _p(
+                    "bool",
+                    default=False,
+                    description="Intersect MJCF limits with the action's hardware joint_target_limits",
+                ),
+            },
         ),
         BuiltinComponent(
             component_type="joint_torques_l2",
@@ -1054,17 +1096,31 @@ def _build_registry() -> dict[str, BuiltinComponent]:
             section="curriculum",
             description=(
                 "Schedule a numeric parameter of an event over training iterations: mode_weights of a "
-                "reset_pose_mixture, velocity_scale of a push_root_velocity or range of a body_com_randomize."
+                "reset_pose_mixture, velocity_scale of a push_root_velocity, range of a "
+                "body_com_randomize, or kp_scale_range / friction_scale_range of an "
+                "actuator_dynamics_randomize."
             ),
             params_schema={
-                "target_event": _p("string", required=True, description="Name of the target task event"),
-                "parameter": _p("string", required=True, description="'mode_weights', 'velocity_scale' or 'range' (body_com_randomize)"),
+                "target_event": _p(
+                    "string",
+                    required=True,
+                    description="Name of the target task event (events or randomization item)",
+                ),
+                "parameter": _p(
+                    "string",
+                    required=True,
+                    description=(
+                        "'mode_weights', 'velocity_scale', 'range' (body_com_randomize), "
+                        "'kp_scale_range' or 'friction_scale_range' (actuator_dynamics_randomize)"
+                    ),
+                ),
                 "stages": _p(
                     "json",
                     required=True,
                     description=(
-                        "Increasing list of {iteration (0..1e9), value}; value is {mode: weight} or a "
-                        "velocity scale in [0, 1] (the declared push range is the 1x maximum)"
+                        "Increasing list of {iteration (0..1e9), value}; value is {mode: weight}, a "
+                        "velocity scale in [0, 1] (the declared push range is the 1x maximum), or a "
+                        "[low, high] range pair"
                     ),
                 ),
                 "interpolation": _p("string", default="linear", description="'linear' or 'step'"),

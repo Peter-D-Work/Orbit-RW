@@ -58,11 +58,12 @@ _SECTION = {
 
 
 def _component(name: str, ctype: str, params: dict[str, Any]) -> TaskComponentRef:
+    component = get_component(ctype)
     return TaskComponentRef(
         name=name,
         component_type=ctype,
         params=params,
-        weight=1.0 if _SECTION[ctype] == "rewards" else None,
+        weight=1.0 if component is not None and component.section == "rewards" else None,
     )
 
 
@@ -71,6 +72,7 @@ def _task(
     events: list[TaskComponentRef] | None = None,
     rewards: list[TaskComponentRef] | None = None,
     curriculum: list[TaskComponentRef] | None = None,
+    randomization: list[TaskComponentRef] | None = None,
     scene: TaskScene | None = None,
     base_body: str | None = "base",
 ) -> TaskRevision:
@@ -82,9 +84,30 @@ def _task(
         events=events or [],
         rewards=rewards or [],
         curriculum=curriculum or [],
+        randomization=randomization or [],
         scene=scene or default_task_scene(),
         role_binding=TaskRoleBinding(base_body=base_body),
         content_sha256=SHA,
+    )
+
+
+def _dr_scene() -> TaskScene:
+    return TaskScene(
+        actuator_models=[
+            {
+                "name": "motor_dr",
+                "target_names_expr": ["hip", "knee"],
+                "kind": "parametric_servo",
+                "stiffness": 25.0,
+                "damping": 1.2,
+                "effort_limit": 8.0,
+                "velocity_limit": 10.0,
+                "nominal_voltage": 12.0,
+                "back_emf_gain": 0.4,
+                "friction_viscous": 0.05,
+                "friction_coulomb": 0.1,
+            }
+        ]
     )
 
 
@@ -93,11 +116,15 @@ def _task_for_case(case: dict[str, Any]) -> TaskRevision:
     section = _SECTION[ctype]
     component = _component("subject", ctype, case["params"])
     events = [_component(e["name"], e["component_type"], e["params"]) for e in case.get("events", [])]
+    randomization = [
+        _component(e["name"], e["component_type"], e["params"]) for e in case.get("randomization", [])
+    ]
+    scene = _dr_scene() if randomization else None
     if section == "events":
-        return _task(events=[component])
+        return _task(events=[component], randomization=randomization, scene=scene)
     if section == "rewards":
-        return _task(rewards=[component])
-    return _task(events=events, curriculum=[component])
+        return _task(rewards=[component], randomization=randomization, scene=scene)
+    return _task(events=events, curriculum=[component], randomization=randomization, scene=scene)
 
 
 def _errors(task: TaskRevision) -> list[Any]:
@@ -142,7 +169,7 @@ def test_registry_declares_all_components_with_stable_sections() -> None:
         component = get_component(ctype)
         assert component is not None, ctype
         assert component.section == _SECTION[ctype]
-    assert len(BUILTIN_COMPONENTS) == 76
+    assert len(BUILTIN_COMPONENTS) == 77
     for reward in ("orientation_progress", "height_progress", "upward_velocity", "state_condition_penalty"):
         assert get_component(reward).ref_params == {"body_name": "body"}  # type: ignore[union-attr]
     assert get_component("recovery_success_bonus").params_schema["mode"].default == "once"  # type: ignore[union-attr]

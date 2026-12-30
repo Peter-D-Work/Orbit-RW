@@ -990,6 +990,57 @@ def parse_action_scale_randomize(params: dict[str, Any], *, field_name: str) -> 
     return ActionScaleRandomizeParams(action_name=action_name, scale_range=(low, high), per_joint=per_joint)
 
 
+def parse_action_runtime_scale_range(value: Any, *, field_name: str) -> tuple[float, float] | None:
+    """Validate ``joint_position.runtime_scale_range`` (``0 < low <= high``, finite)."""
+    if value is None:
+        return None
+    low, high = validate_range_pair(value, field_name=field_name, non_negative=True)
+    if low <= 0.0:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name} low ({low}) must be > 0.0",
+            field_name,
+        )
+    return (low, high)
+
+
+@dataclass(frozen=True)
+class ActionOverLimitParams:
+    action_name: str | None
+    overshoot: float
+    use_hardware_limits: bool
+
+
+def parse_action_over_limit(params: dict[str, Any], *, field_name: str) -> ActionOverLimitParams:
+    """Validate ``action_over_limit`` reward params (non-negative overshoot, bool flag)."""
+    action_name = params.get("action_name")
+    if action_name is not None and (not isinstance(action_name, str) or not action_name):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE", f"{field_name}.action_name must be a non-empty string", field_name
+        )
+    overshoot = parse_finite_float(
+        params.get("overshoot"),
+        default=0.3,
+        field_name=f"{field_name}.overshoot",
+    )
+    if overshoot < 0.0:
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE", f"{field_name}.overshoot must be >= 0.0 (got {overshoot})", field_name
+        )
+    use_hardware_limits = params.get("use_hardware_limits", False)
+    if not isinstance(use_hardware_limits, bool):
+        raise SpecRejected(
+            "UNSUPPORTED_BY_ENGINE",
+            f"{field_name}.use_hardware_limits must be a boolean",
+            field_name,
+        )
+    return ActionOverLimitParams(
+        action_name=action_name,
+        overshoot=overshoot,
+        use_hardware_limits=use_hardware_limits,
+    )
+
+
 def resolve_target_body(
     params: dict[str, Any],
     *,

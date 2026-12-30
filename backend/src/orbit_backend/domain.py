@@ -246,13 +246,20 @@ class ActionJointActuatorMap(DomainModel):
 
 
 class ActionContract(DomainModel):
-    """Action dimension, semantic, and joint/actuator mapping for one policy."""
+    """Action dimension, semantic, mapping and target transform for one policy.
+
+    ``action_clip``, ``runtime_scale_range`` and ``joint_target_limits`` describe how raw
+    policy actions become joint position targets (clamp, per-episode scale range, hardware
+    hard limits). Unset fields mean the legacy contract with no such transform.
+    """
 
     policy_id: str
     dimension: int = Field(ge=0)
     semantic: str
     joint_actuator_mapping: list[ActionJointActuatorMap] = Field(default_factory=list)
     action_clip: dict[str, list[float]] | None = None
+    runtime_scale_range: list[float] | None = None
+    joint_target_limits: dict[str, list[float]] | None = None
 
 
 def _default_task_scene() -> Any:

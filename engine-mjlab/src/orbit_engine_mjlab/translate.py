@@ -77,6 +77,10 @@ from mjlab.utils.spec_config import CollisionCfg
 from mjlab.viewer import ViewerConfig
 
 from orbit_engine_mjlab import gait_terms, pose_terms
+from orbit_engine_mjlab.action_terms import (
+    HardwareAlignedJointPositionActionCfg,
+    action_over_limit_penalty,
+)
 from orbit_engine_mjlab.gait_params import (
     GAIT_DEFAULTS,
     GAIT_REWARD_PARAMS,
@@ -162,6 +166,8 @@ from orbit_engine_mjlab.translate_checks import (
     collect_mjcf_assets,
     compute_curriculum_weight,
     float_pair,
+    parse_action_over_limit,
+    parse_action_runtime_scale_range,
     parse_action_scale_randomize,
     parse_actuator_dynamics_randomize,
     parse_finite_float,
@@ -2055,13 +2061,35 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
             )
             use_default_offset = bool(params.get("use_default_offset", True))
             clip_cfg = _action_clip_cfg(params.get("clip"), joint_targets, name=name)
-            actions[name] = JointPositionActionCfg(
-                entity_name=_ROBOT_ENTITY,
-                actuator_names=tuple(joint_targets),
-                scale=scale,
-                use_default_offset=use_default_offset,
-                clip=clip_cfg,
+            runtime_scale_range = parse_action_runtime_scale_range(
+                params.get("runtime_scale_range"),
+                field_name=f"actions.{name}.runtime_scale_range",
             )
+            target_limits = resolve_action_clip(
+                params.get("joint_target_limits"),
+                joint_names=list(joint_targets),
+                field_name=f"actions.{name}.joint_target_limits",
+            )
+            if runtime_scale_range is not None or target_limits is not None:
+                actions[name] = HardwareAlignedJointPositionActionCfg(
+                    entity_name=_ROBOT_ENTITY,
+                    actuator_names=tuple(joint_targets),
+                    scale=scale,
+                    use_default_offset=use_default_offset,
+                    clip=clip_cfg,
+                    runtime_scale_range=(
+                        runtime_scale_range if runtime_scale_range is not None else (1.0, 1.0)
+                    ),
+                    joint_target_limits_rad=dict(target_limits or {}),
+                )
+            else:
+                actions[name] = JointPositionActionCfg(
+                    entity_name=_ROBOT_ENTITY,
+                    actuator_names=tuple(joint_targets),
+                    scale=scale,
+                    use_default_offset=use_default_offset,
+                    clip=clip_cfg,
+                )
         elif ctype == "joint_effort":
             actuator_names = _string_list(
                 params.get("actuator_names"),
@@ -2165,6 +2193,44 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
             )
         elif ctype == "action_rate_l2":
             rewards[name] = RewardTermCfg(func=action_rate_l2, weight=weight)
+        elif ctype == "action_over_limit":
+            limit_params = parse_action_over_limit(params, field_name=f"rewards.{name}")
+            target_action = (
+                limit_params.action_name if limit_params.action_name is not None else next(iter(actions))
+            )
+            if target_action not in actions:
+                raise SpecRejected(
+                    "NAME_MISSING",
+                    f"action_over_limit action_name not found: {target_action}",
+                    target_action,
+                )
+            if not isinstance(actions[target_action], JointPositionActionCfg):
+                raise SpecRejected(
+                    "UNSUPPORTED_BY_ENGINE",
+                    f"action_over_limit requires a joint_position action (got {target_action!r})",
+                    f"rewards.{name}.action_name",
+                )
+            if limit_params.use_hardware_limits:
+                target_cfg = actions[target_action]
+                if not (
+                    isinstance(target_cfg, HardwareAlignedJointPositionActionCfg)
+                    and target_cfg.joint_target_limits_rad
+                ):
+                    raise SpecRejected(
+                        "UNSUPPORTED_BY_ENGINE",
+                        f"action_over_limit use_hardware_limits requires action {target_action!r} "
+                        "to declare joint_target_limits",
+                        f"rewards.{name}.use_hardware_limits",
+                    )
+            rewards[name] = RewardTermCfg(
+                func=action_over_limit_penalty,
+                weight=weight,
+                params={
+                    "action_name": target_action,
+                    "overshoot": limit_params.overshoot,
+                    "use_hardware_limits": limit_params.use_hardware_limits,
+                },
+            )
         elif ctype == "joint_torques_l2":
             default_actuators = list(binding.get("actuators") or []) or sorted(catalog.actuators)
             actuator_names = _string_list(params.get("actuator_names"), default=default_actuators)
@@ -2533,6 +2599,13 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
                     "per_joint": asr.per_joint,
                 },
             )
+            if isinstance(actions[target_action], HardwareAlignedJointPositionActionCfg):
+                raise SpecRejected(
+                    "UNSUPPORTED_BY_ENGINE",
+                    f"action_scale_randomize cannot target action {target_action!r}: "
+                    "it declares runtime_scale_range (use one per-episode action scale source)",
+                    f"events.{name}.params.action_name",
+                )
         else:
             raise SpecRejected("UNSUPPORTED_BY_ENGINE", f"unsupported event: {ctype}", ctype)
 
@@ -2739,7 +2812,7 @@ def build_env_cfg(spec: SmokeSpec) -> ManagerBasedRlEnvCfg:
         elif ctype == "event_param_curriculum":
             curriculum_spec = parse_event_param_curriculum(
                 params,
-                events=_component_items(task, "events"),
+                events=_component_items(task, "events") + _component_items(task, "randomization"),
                 steps_per_iteration=steps_per_iteration,
                 field_name=f"curriculum.{name}",
             )
