@@ -29,6 +29,36 @@ _READ_ONLY_POST_SUFFIXES = (
     "/validate",
     "/role-binding/status",
 )
+_CLOUD_PATH_PREFIX = "/api/v1/cloud/"
+_CLOUD_SECRET_KEYS = frozenset({"password", "passwd", "secret"})
+_CLOUD_REDACTED = "<redacted>"
+
+
+def _redact_cloud_body(path: str, body_bytes: bytes) -> bytes:
+    """Strip secrets from cloud request bodies before they are hashed into the audit log.
+
+    Cloud endpoints accept an SSH password; it must never reach the audit table,
+    even indirectly as a hash. Non-JSON cloud bodies are replaced entirely.
+    """
+    if not path.startswith(_CLOUD_PATH_PREFIX) or not body_bytes:
+        return body_bytes
+
+    def strip(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {
+                key: _CLOUD_REDACTED if str(key).lower() in _CLOUD_SECRET_KEYS else strip(item)
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [strip(item) for item in value]
+        return value
+
+    try:
+        parsed = json.loads(body_bytes.decode("utf-8"))
+    except Exception:
+        return _CLOUD_REDACTED.encode("utf-8")
+    cleaned = strip(parsed)
+    return json.dumps(cleaned, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
 
 
 def resolve_actor(request: Request, *, fallback: CreatedBy = "gui") -> CreatedBy:
@@ -185,13 +215,14 @@ def install_audit_middleware(app: FastAPI) -> None:
             "http_status": response.status_code,
         }
         tool_name = f"{request.method.lower()}:{request.url.path}"
+        audit_body = _redact_cloud_body(request.url.path, body_bytes)
         try:
             with session_scope(request.app.state.session_factory) as session:
                 record_audit(
                     session,
                     actor=actor,
                     tool=tool_name,
-                    request_payload=body_bytes or request.url.path.encode("utf-8"),
+                    request_payload=audit_body or request.url.path.encode("utf-8"),
                     diff_summary=diff_summary,
                     status=status_label,
                     event_bus=getattr(request.app.state, "event_bus", None),

@@ -2,6 +2,7 @@ import { useT } from "../i18n";
 import { useCallback, useEffect, useState } from "react";
 import { ActionLabel, Badge, Button, CheckRow, Feedback } from "../design";
 import type { ApiError } from "./api";
+import { CloudPanel } from "./CloudPanel";
 import { getEnvironmentReport, type EnvironmentReport } from "./environmentApi";
 
 type Props = {
@@ -34,6 +35,7 @@ export function EnvironmentPage({ serviceLabel }: Props) {
   const [report, setReport] = useState<EnvironmentReport | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [tab, setTab] = useState<"local" | "cloud">("local");
 
   const refresh = useCallback(async () => {
     setBusy(true);
@@ -61,13 +63,40 @@ export function EnvironmentPage({ serviceLabel }: Props) {
             {serviceLabel} {t("· Machine diagnostics")} </p>
         </div>
         <div className="ws-actions">
-          <Button type="button" variant="primary" disabled={busy} onClick={() => void refresh()}>
-            <ActionLabel name={busy ? "Checking…" : "Re-check"} />
-          </Button>
+          {tab === "local" ? (
+            <Button type="button" variant="primary" disabled={busy} onClick={() => void refresh()}>
+              <ActionLabel name={busy ? "Checking…" : "Re-check"} />
+            </Button>
+          ) : null}
           <a href="/"><ActionLabel name="Back to projects" /></a>
         </div>
       </header>
 
+      <nav className="ws-tabs" role="tablist" aria-label={t("Environment target")}>
+        <button
+          type="button"
+          role="tab"
+          className="ws-tab"
+          aria-selected={tab === "local"}
+          onClick={() => setTab("local")}
+        >
+          {t("Local host")}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          className="ws-tab"
+          aria-selected={tab === "cloud"}
+          onClick={() => setTab("cloud")}
+        >
+          {t("Cloud instance")}
+        </button>
+      </nav>
+
+      {tab === "cloud" ? <CloudPanel /> : null}
+
+      {tab === "local" ? (
+        <>
       {error ? <Feedback kind="error" request>{error}</Feedback> : null}
       {!error && !report ? <Feedback kind="loading">{t("Running environment checks…")}</Feedback> : null}
 
@@ -213,6 +242,8 @@ export function EnvironmentPage({ serviceLabel }: Props) {
               </Feedback>
             ) : null}
           </section>
+        </>
+      ) : null}
         </>
       ) : null}
     </main>

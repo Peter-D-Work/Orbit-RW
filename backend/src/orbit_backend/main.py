@@ -22,6 +22,8 @@ from orbit_backend.agent.events import EventBus
 from orbit_backend.agent.routes import router as agent_router
 from orbit_backend.blender.routes import router as blender_router
 from orbit_backend.api import router
+from orbit_backend.cloud.routes import router as cloud_router
+from orbit_backend.cloud.service import CloudRequestError, CloudService
 from orbit_backend.config import ConfigError, Settings
 from orbit_backend.db.engine import make_engine, make_session_factory, session_scope
 from orbit_backend.db.migrate import upgrade_to_head
@@ -98,6 +100,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.sim_sessions = SimulationSessionStore()
     app.state.task_debug_sessions = TaskDebugStore()
     app.state.event_bus = EventBus()
+    app.state.cloud_service = CloudService(settings)
 
     install_audit_middleware(app)
     install_security(app, settings)
@@ -108,6 +111,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(tasks_router)
     app.include_router(simulation_router)
     app.include_router(environment_router)
+    app.include_router(cloud_router)
     app.include_router(training_router)
     app.include_router(evaluation_router)
     app.include_router(policy_router)
@@ -123,6 +127,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_exception_handler(EvaluationError, evaluation_error_handler)
     app.add_exception_handler(PolicyError, policy_error_handler)
     app.add_exception_handler(TeacherError, teacher_error_handler)
+    app.add_exception_handler(CloudRequestError, _cloud_request_error_handler)
     app.add_exception_handler(RequestValidationError, _validation_error_handler)
     app.add_exception_handler(StarletteHTTPException, _http_error_handler)
 
@@ -208,13 +213,32 @@ async def _task_debug_error_handler(_request: Request, exc: Exception) -> JSONRe
     return error_response(exc.http_status, exc.code, str(exc))
 
 
-async def _validation_error_handler(_request: Request, exc: Exception) -> JSONResponse:
+async def _cloud_request_error_handler(_request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, CloudRequestError)
+    return error_response(exc.status_code, exc.code, exc.message)
+
+
+def _sanitize_validation_errors(request: Request, errors: list[Any]) -> list[Any]:
+    cloud_path = request.url.path.startswith("/api/v1/cloud/")
+    sanitized: list[Any] = []
+    for error in errors:
+        item = dict(error) if isinstance(error, dict) else {"msg": str(error)}
+        loc = [str(part).lower() for part in (item.get("loc") or [])]
+        if cloud_path or any(part in {"password", "passwd", "secret"} for part in loc):
+            # Never echo request inputs (which may contain an SSH password).
+            item.pop("input", None)
+            item.pop("ctx", None)
+        sanitized.append(item)
+    return sanitized
+
+
+async def _validation_error_handler(request: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, RequestValidationError)
     return error_response(
         422,
         "VALIDATION_ERROR",
         "Request validation failed",
-        details=jsonable_encoder(exc.errors()),
+        details=jsonable_encoder(_sanitize_validation_errors(request, list(exc.errors()))),
     )
 
 
