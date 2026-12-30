@@ -61,6 +61,8 @@ def build_tunnel_argv(
         heartbeat=heartbeat,
     )
     argv += [
+        # Compress tunnel traffic: the link is slow and the API and UI are mostly text.
+        "-C",
         "-N",
         "-o", "ExitOnForwardFailure=yes",
         "-L", f"127.0.0.1:{int(local_port)}:127.0.0.1:{int(remote_port)}",

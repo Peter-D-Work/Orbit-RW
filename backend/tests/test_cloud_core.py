@@ -533,3 +533,188 @@ def test_tunnel_argv_binds_loopback_only(tmp_path: Path) -> None:
     assert "GlobalKnownHostsFile=/dev/null" in argv
     assert "BatchMode=yes" in argv
     assert argv[-1] == "root@1.2.3.4"
+
+
+def test_all_ssh_paths_use_small_packet_kex(tmp_path: Path) -> None:
+    from orbit_backend.cloud.ssh import SMALL_PACKET_KEX_OPTION, build_ssh_argv, build_rsync_argv, setup_key_auth
+    from orbit_backend.cloud.tunnel import build_tunnel_argv
+
+    target = SshTarget("root", "1.2.3.4", 23)
+    known_hosts = tmp_path / "known_hosts"
+    key = tmp_path / "key"
+    batch = build_ssh_argv(target, key, "true", known_hosts=known_hosts, batch_mode=True)
+    password = build_ssh_argv(target, None, "true", known_hosts=known_hosts, batch_mode=False)
+    tunnel = build_tunnel_argv(target, key, known_hosts=known_hosts, local_port=8190, remote_port=8090)
+    rsync = build_rsync_argv(
+        target,
+        key,
+        known_hosts=known_hosts,
+        source="/repo/",
+        destination="root@1.2.3.4:/cloud/orbit-rw/code/",
+    )
+    rsh = rsync[rsync.index("-e") + 1]
+    import shlex
+
+    for argv in (batch, password, tunnel, shlex.split(rsh)):
+        assert SMALL_PACKET_KEX_OPTION in argv
+        assert not any("StrictHostKeyChecking=no" in arg for arg in argv)
+        assert "StrictHostKeyChecking=yes" in argv
+
+
+class _FallbackHostKeyRunner:
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+
+    def run(self, argv: list[str], *, env=None, timeout: float = 120.0):  # type: ignore[no-untyped-def]
+        from orbit_backend.cloud.ssh import CommandResult
+
+        self.calls.append(list(argv))
+        if argv and argv[0] == "ssh-keyscan":
+            return CommandResult(tuple(argv), 124, "", "command timed out after 10.0s")
+        if argv and argv[0] == "ssh":
+            known = next((arg.split("=", 1)[1] for arg in argv if arg.startswith("UserKnownHostsFile=")), "")
+            Path(known).write_text(
+                f"[1.2.3.4]:23 ssh-ed25519 {base64.b64encode(b'fallback-key').decode()}\n",
+                encoding="utf-8",
+            )
+            return CommandResult(tuple(argv), 255, "", "Permission denied (publickey).")
+        return CommandResult(tuple(argv), 0, "", "")
+
+
+def test_host_key_fetch_falls_back_to_small_packet_ssh_after_keyscan_hang(tmp_path: Path) -> None:
+    from orbit_backend.cloud.ssh import SMALL_PACKET_KEX_OPTION
+
+    runner = _FallbackHostKeyRunner()
+    target = SshTarget("root", "1.2.3.4", 23)
+    known_hosts = tmp_path / "known_hosts"
+    seen: list[tuple[str, str]] = []
+
+    def confirm(_target: SshTarget, fps: list[tuple[str, str]]) -> bool:
+        seen.extend(fps)
+        return True
+
+    assert ensure_host_key_trusted(runner, target, known_hosts, confirm) is True  # type: ignore[arg-type]
+    expected = "SHA256:" + base64.b64encode(hashlib.sha256(b"fallback-key").digest()).decode().rstrip("=")
+    assert seen == [("ssh-ed25519", expected)]
+    fallback = runner.calls[1]
+    assert fallback[0] == "ssh"
+    assert SMALL_PACKET_KEX_OPTION in fallback
+    assert "BatchMode=yes" in fallback
+    assert "PasswordAuthentication=no" in fallback
+    assert "IdentityFile=/dev/null" in fallback
+    assert "StrictHostKeyChecking=yes" not in fallback
+    assert "GlobalKnownHostsFile=/dev/null" in fallback
+    assert f"[1.2.3.4]:23 ssh-ed25519 {base64.b64encode(b'fallback-key').decode()}" in known_hosts.read_text(
+        encoding="utf-8"
+    )
+
+
+class _ScriptedSshRunner:
+    def __init__(self, *, key_probe: tuple[int, str], password_result: tuple[int, str] | None = None) -> None:
+        self.key_probe = key_probe
+        self.password_result = password_result
+        self.calls: list[list[str]] = []
+        self.password_seen: list[str] = []
+
+    def run(self, argv: list[str], *, env=None, timeout: float = 120.0):  # type: ignore[no-untyped-def]
+        from orbit_backend.cloud.ssh import CommandResult
+
+        self.calls.append(list(argv))
+        if argv and argv[0] == "ssh-keyscan":
+            return CommandResult(
+                tuple(argv), 0, f"[1.2.3.4]:23 ssh-ed25519 {base64.b64encode(b'host-key').decode()}\n", ""
+            )
+        if env is not None and "SSH_ASKPASS" in env:
+            secret = Path(env["SSH_ASKPASS"]).parent / "secret"
+            self.password_seen.append(secret.read_text(encoding="utf-8").rstrip("\n"))
+            assert self.password_result is not None
+            rc, stderr = self.password_result
+            return CommandResult(tuple(argv), rc, "", stderr)
+        if "BatchMode=yes" in argv and argv[-1] == "true":
+            rc, stderr = self.key_probe
+            return CommandResult(tuple(argv), rc, "", stderr)
+        return CommandResult(tuple(argv), 0, "", "")
+
+
+def _key_fixture(tmp_path: Path) -> tuple[Path, SshTarget]:
+    key = tmp_path / "id_test"
+    key.write_text("dummy-private", encoding="utf-8")
+    key.with_name("id_test.pub").write_text("ssh-ed25519 AAAAorbit-test\n", encoding="utf-8")
+    return key, SshTarget("root", "1.2.3.4", 23, identity=key)
+
+
+@pytest.mark.parametrize(
+    ("rc", "stderr"),
+    [
+        (124, "command timed out after 20.0s"),
+        (255, "ssh: connect to host 1.2.3.4 port 23: Connection timed out\n"),
+        (255, "kex_exchange_identification: read: Connection reset by peer\n"),
+        (255, "ssh_dispatch_run_fatal: Connection to 1.2.3.4 port 23: Broken pipe\n"),
+    ],
+)
+def test_transport_failure_never_prompts_for_password(
+    tmp_path: Path, rc: int, stderr: str
+) -> None:
+    from orbit_backend.cloud.ssh import setup_key_auth
+
+    key, target = _key_fixture(tmp_path)
+    runner = _ScriptedSshRunner(key_probe=(rc, stderr))
+    calls: list[str] = []
+    with pytest.raises(CloudError) as excinfo:
+        setup_key_auth(
+            runner,  # type: ignore[arg-type]
+            target,
+            ssh_dir=tmp_path,
+            known_hosts=tmp_path / "known_hosts",
+            password_provider=lambda: (calls.append("prompt"), "should-not-be-used")[1],
+            confirm_host_key=lambda _t, _fps: True,
+        )
+    message = str(excinfo.value)
+    assert "failed while checking key login" in message
+    assert "no password was requested or saved" in message
+    assert "password login" not in message.lower()
+    assert calls == []
+    assert runner.password_seen == []
+
+
+def test_password_step_distinguishes_transport_hang_from_auth_rejection(tmp_path: Path) -> None:
+    from orbit_backend.cloud.ssh import setup_key_auth
+
+    key, target = _key_fixture(tmp_path)
+    timeout_runner = _ScriptedSshRunner(
+        key_probe=(255, "Permission denied (publickey).\n"),
+        password_result=(124, "command timed out after 30.0s"),
+    )
+    with pytest.raises(CloudError) as hang:
+        setup_key_auth(
+            timeout_runner,  # type: ignore[arg-type]
+            target,
+            ssh_dir=tmp_path,
+            known_hosts=tmp_path / "known_hosts",
+            password_provider=lambda: "pw",
+            confirm_host_key=lambda _t, _fps: True,
+        )
+    hang_message = str(hang.value)
+    assert "failed while installing the public key" in hang_message
+    assert "timed out" in hang_message
+    assert "password is wrong" not in hang_message
+    assert "no password was saved" in hang_message
+    assert timeout_runner.password_seen == ["pw"]
+
+    auth_runner = _ScriptedSshRunner(
+        key_probe=(255, "Permission denied (publickey).\n"),
+        password_result=(255, "Permission denied (password).\n"),
+    )
+    with pytest.raises(CloudError) as rejected:
+        setup_key_auth(
+            auth_runner,  # type: ignore[arg-type]
+            target,
+            ssh_dir=tmp_path,
+            known_hosts=tmp_path / "other_known_hosts",
+            password_provider=lambda: "wrong-password",
+            confirm_host_key=lambda _t, _fps: True,
+        )
+    rejected_message = str(rejected.value)
+    assert "SSH password login was rejected" in rejected_message
+    assert "no password was saved" in rejected_message
+    assert "host key may have changed" not in rejected_message
