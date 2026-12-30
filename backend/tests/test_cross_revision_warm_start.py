@@ -534,6 +534,154 @@ def test_action_clip_with_inherited_contract_is_rejected_when_stale() -> None:
         _compat(prior_snapshot, _snapshot(stale_contract_task), target_task=stale_contract_task)
 
 
+def test_fail_closed_rejects_semantic_changing_events_and_randomization() -> None:
+    base = _snapshot(_arm_task())
+    for component_type, params in (
+        ("encoder_bias_randomize", {"joint_names": ["shoulder"], "range": [-0.05, 0.05]}),
+        ("action_scale_randomize", {"action_name": "act", "scale_range": [0.5, 1.5]}),
+    ):
+        added = _mutated(
+            base,
+            lambda snap, t=component_type, p=params: snap.__setitem__(
+                "events", [{"name": "semantic", "component_type": t, "params": p, "weight": None}]
+            ),
+        )
+        with pytest.raises(WarmStartIncompatible, match=r"events"):
+            _compat(base, added)
+
+        prior_task = _arm_task(
+            events=[TaskComponentRef(name="semantic", component_type=component_type, params=params)]
+        )
+        prior = _snapshot(prior_task)
+        changed_params = dict(params)
+        key = "range" if "range" in params else "scale_range"
+        changed_params[key] = [-0.1, 0.1] if key == "range" else [0.8, 1.2]
+        changed_task = _arm_task(
+            revision=2,
+            content_sha256=SHA_B,
+            events=[
+                TaskComponentRef(name="semantic", component_type=component_type, params=changed_params)
+            ],
+        )
+        with pytest.raises(WarmStartIncompatible, match=r"events\[0\]\.params"):
+            _compat(prior, _snapshot(changed_task), prior_task=prior_task, target_task=changed_task)
+
+    # Identical protected events are fine; only semantic-neutral events may differ.
+    same_task = _arm_task(
+        events=[
+            TaskComponentRef(
+                name="bias",
+                component_type="encoder_bias_randomize",
+                params={"joint_names": ["shoulder"], "range": [-0.01, 0.01]},
+            )
+        ],
+        rewards=[
+            TaskComponentRef(name="alive", component_type="constant_reward", params={"value": 1.0}, weight=1.0)
+        ],
+    )
+    other_safe = _arm_task(
+        revision=2,
+        content_sha256=SHA_B,
+        events=[
+            TaskComponentRef(
+                name="bias",
+                component_type="encoder_bias_randomize",
+                params={"joint_names": ["shoulder"], "range": [-0.01, 0.01]},
+            ),
+            TaskComponentRef(
+                name="push", component_type="push_root_velocity", params={"interval_s": [3.0, 6.0]}
+            ),
+        ],
+        rewards=[
+            TaskComponentRef(name="alive", component_type="constant_reward", params={"value": 1.0}, weight=2.0)
+        ],
+    )
+    record = _compat(_snapshot(same_task), _snapshot(other_safe), prior_task=same_task, target_task=other_safe)
+    assert record["task_revision_changed"] is True
+
+
+def test_fail_closed_curricula_allow_distribution_only_and_reject_protected_targets() -> None:
+    commands = [
+        TaskComponentRef(
+            name="head_pose",
+            component_type="uniform_vector",
+            params={
+                "dimension": 1,
+                "low": [0.0],
+                "high": [1.0],
+                "resampling_time_range": [2.0, 5.0],
+                "zero_command_prob": 0.0,
+            },
+        )
+    ]
+    base_task = _arm_task(commands=commands)
+    base = _snapshot(base_task)
+    curated_task = _arm_task(
+        revision=2,
+        content_sha256=SHA_B,
+        commands=commands,
+        curriculum=[
+            TaskComponentRef(
+                name="head_range",
+                component_type="command_param_curriculum",
+                params={
+                    "command_name": "head_pose",
+                    "parameter": "ranges",
+                    "boundary": "at",
+                    "stages": [{"iteration": 0, "value": {"low": [-0.5], "high": [0.5]}}],
+                },
+            )
+        ],
+    )
+    record = _compat(base, _snapshot(curated_task), prior_task=base_task, target_task=curated_task)
+    assert record["task_revision_changed"] is True
+
+    # A command curriculum must target an existing command and only distribution parameters.
+    for params in (
+        {"command_name": "missing", "parameter": "ranges", "stages": []},
+        {
+            "command_name": "head_pose",
+            "parameter": "resampling_time_range",
+            "stages": [],
+        },
+    ):
+        bad = _mutated(
+            base,
+            lambda snap, p=params: snap.__setitem__(
+                "curriculum",
+                [{"name": "bad", "component_type": "command_param_curriculum", "params": p, "weight": None}],
+            ),
+        )
+        with pytest.raises(WarmStartIncompatible, match=r"unsupported checkpoint curriculum"):
+            _compat(base, bad)
+
+    # Curricula that target protected semantic events are rejected even when the event itself is unchanged.
+    protected_event = {
+        "name": "action_scale",
+        "component_type": "action_scale_randomize",
+        "params": {"action_name": "act", "scale_range": [0.9, 1.1]},
+        "weight": None,
+    }
+    event_task = _arm_task(events=[TaskComponentRef.model_validate(action_scale) for action_scale in [protected_event]])
+    event_base = _snapshot(event_task)
+    mutated = _mutated(
+        event_base,
+        lambda snap: snap.__setitem__(
+            "curriculum",
+            [
+                {
+                    "name": "scale_curriculum",
+                    "component_type": "event_param_curriculum",
+                    "params": {"target_event": "action_scale", "parameter": "range", "stages": []},
+                    "weight": None,
+                }
+            ],
+        ),
+    )
+    with pytest.raises(WarmStartIncompatible, match=r"targets protected event"):
+        _compat(event_base, mutated, prior_task=event_task, target_task=event_task)
+
+
 def _wait_status(client, run_id: str, wanted: str, attempts: int = 120) -> dict:  # type: ignore[no-untyped-def]
     body: dict = {}
     for _ in range(attempts):

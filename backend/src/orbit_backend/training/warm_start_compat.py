@@ -5,7 +5,16 @@ a run on a different task revision. The check is deliberately fail-closed: the
 two frozen task revision snapshots must be identical except for an explicit
 allowlist:
 
-* rewards, terminations, events, randomization and curriculum may differ;
+* rewards and terminations may differ freely;
+* only semantically neutral events may differ: episode resets, pushes and
+  dynamics randomization (friction, mass/inertia, CoM, armature, joint friction,
+  actuator dynamics/gains). Sensor bias and action-scale randomization change the
+  meaning of observations or actions and must stay identical;
+* curricula may differ when they only schedule reward weights, distribution
+  curricula of reset/push/DR events, or command distribution parameters
+  (``ranges`` and ``rel_standing_envs``) of commands that exist unchanged in both
+  revisions. Any other curriculum component (and any curriculum targeting a
+  protected event) must stay identical;
 * on ``joint_position`` action params only ``clip``, ``runtime_scale_range`` and
   ``joint_target_limits`` may differ (these are what the engine uses). Their
   source/target values are recorded; explicit ``action_contracts`` must agree
@@ -37,7 +46,30 @@ from orbit_backend.tasks.observations import (
     derive_action_contract,
 )
 
-ALLOWED_DIFF_SECTIONS = ("rewards", "terminations", "events", "randomization", "curriculum")
+ALLOWED_DIFF_SECTIONS = ("rewards", "terminations")
+ALLOWED_EVENT_TYPES = frozenset(
+    {
+        "reset_joints",
+        "reset_root_state",
+        "reset_pose_mixture",
+        "geom_friction_randomize",
+        "body_com_randomize",
+        "joint_armature_randomize",
+        "body_mass_inertia_randomize",
+        "push_root_velocity",
+    }
+)
+ALLOWED_RANDOMIZATION_TYPES = frozenset(
+    {
+        "joint_friction_randomize",
+        "actuator_gain_randomize",
+        "actuator_dynamics_randomize",
+    }
+)
+ALLOWED_REWARD_CURRICULUM_TYPES = frozenset(
+    {"reward_weight_curriculum", "reward_weight_stage_curriculum"}
+)
+ALLOWED_COMMAND_CURRICULUM_PARAMETERS = frozenset({"ranges", "rel_standing_envs"})
 ALLOWED_ACTION_TRANSFER_PARAMS = ("clip", "runtime_scale_range", "joint_target_limits")
 ALLOWED_ACTION_CONTRACT_TRANSFORM_FIELDS = (
     "action_clip",
@@ -255,6 +287,128 @@ def _strip_scene_actuator_dr(
             new_model.pop(key, None)
 
 
+def _component_types(snapshot: dict[str, Any], sections: tuple[str, ...]) -> dict[str, str]:
+    types: dict[str, str] = {}
+    ambiguous: set[str] = set()
+    for section in sections:
+        items = snapshot.get(section)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            component_type = item.get("component_type")
+            if not isinstance(name, str) or not isinstance(component_type, str):
+                continue
+            if name in types and types[name] != component_type:
+                ambiguous.add(name)
+            types[name] = component_type
+    for name in ambiguous:
+        types.pop(name, None)
+    return types
+
+
+def _snapshot_command_names(snapshot: dict[str, Any]) -> set[str]:
+    items = snapshot.get("commands")
+    if not isinstance(items, list):
+        return set()
+    return {
+        str(item.get("name"))
+        for item in items
+        if isinstance(item, dict) and isinstance(item.get("name"), str)
+    }
+
+
+def _validate_safe_curriculum(
+    item: dict[str, Any],
+    *,
+    label: str,
+    snapshot: dict[str, Any],
+    event_types: dict[str, str],
+    command_names: set[str],
+) -> bool:
+    """Whether this curriculum component is allowlisted; raise when it targets protected config."""
+    component_type = item.get("component_type")
+    params = item.get("params") if isinstance(item.get("params"), dict) else {}
+    if component_type in ALLOWED_REWARD_CURRICULUM_TYPES:
+        return True
+    if component_type == "event_param_curriculum":
+        target = params.get("target_event")
+        target_type = event_types.get(target) if isinstance(target, str) else None
+        if target_type not in ALLOWED_EVENT_TYPES and target_type not in ALLOWED_RANDOMIZATION_TYPES:
+            raise WarmStartIncompatible(
+                f"unsupported checkpoint curriculum in {label} task revision: "
+                f"event curriculum {item.get('name')!r} targets protected event {target!r} "
+                f"(type {target_type!r}); it changes observation or action semantics"
+            )
+        return True
+    if component_type == "command_param_curriculum":
+        parameter = params.get("parameter")
+        command = params.get("command_name")
+        if parameter not in ALLOWED_COMMAND_CURRICULUM_PARAMETERS:
+            raise WarmStartIncompatible(
+                f"unsupported checkpoint curriculum in {label} task revision: "
+                f"command curriculum {item.get('name')!r} changes protected parameter {parameter!r}"
+            )
+        if not isinstance(command, str) or command not in command_names:
+            raise WarmStartIncompatible(
+                f"unsupported checkpoint curriculum in {label} task revision: "
+                f"command curriculum {item.get('name')!r} targets unknown command {command!r}"
+            )
+        return True
+    return False
+
+
+def _filter_semantic_neutral_sections(
+    prior_snapshot: dict[str, Any],
+    target_snapshot: dict[str, Any],
+) -> None:
+    """Drop allowlisted components; protected ones remain and must compare equal."""
+    for label, snapshot in (("source", prior_snapshot), ("target", target_snapshot)):
+        events = snapshot.get("events")
+        randomization = snapshot.get("randomization")
+        curriculum = snapshot.get("curriculum")
+        for section, items in (
+            ("events", events),
+            ("randomization", randomization),
+            ("curriculum", curriculum),
+        ):
+            if items is None:
+                snapshot[section] = []
+            elif not isinstance(items, list):
+                raise WarmStartIncompatible(
+                    f"incompatible checkpoint {section}: {label} snapshot section must be a list"
+                )
+    for label, snapshot in (("source", prior_snapshot), ("target", target_snapshot)):
+        event_types = _component_types(snapshot, ("events", "randomization"))
+        command_names = _snapshot_command_names(snapshot)
+        filtered: dict[str, list[Any]] = {"events": [], "randomization": [], "curriculum": []}
+        for section, allowed in (
+            ("events", ALLOWED_EVENT_TYPES),
+            ("randomization", ALLOWED_RANDOMIZATION_TYPES),
+        ):
+            for item in snapshot[section]:
+                if (
+                    isinstance(item, dict)
+                    and isinstance(item.get("component_type"), str)
+                    and item["component_type"] in allowed
+                ):
+                    continue
+                filtered[section].append(item)
+        for item in snapshot["curriculum"]:
+            if isinstance(item, dict) and _validate_safe_curriculum(
+                item,
+                label=label,
+                snapshot=snapshot,
+                event_types=event_types,
+                command_names=command_names,
+            ):
+                continue
+            filtered["curriculum"].append(item)
+        snapshot.update(filtered)
+
+
 def check_warm_start_task_compatibility(
     *,
     prior_snapshot: dict[str, Any],
@@ -276,6 +430,7 @@ def check_warm_start_task_compatibility(
         target_action_dim=target_action_dim,
     )
     _strip_scene_actuator_dr(source, target)
+    _filter_semantic_neutral_sections(source, target)
     for snapshot in (source, target):
         for key in _REVISION_METADATA_KEYS:
             snapshot.pop(key, None)
