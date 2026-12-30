@@ -98,6 +98,10 @@ class FakeRunner:
         self.remote_uid = "0"
         self.apt_installs: list[str] = []
         self.apt_fail = False
+        self.nvidia_egl = "present"
+        self.vendor_writes: list[str] = []
+        self.mujoco_import_fail = False
+        self.ssh_down = False
 
     def run(
         self,
@@ -116,16 +120,29 @@ class FakeRunner:
         if not argv or argv[0] != "ssh":
             return CommandResult(tuple(argv), 0, "", "")
         command_text = argv[-1]
+        if self.ssh_down and env is None:
+            return CommandResult(tuple(argv), 255, "", "ssh: connect to host 1.2.3.4 port 23: Connection timed out\n")
         if "ORBIT_TOOLS_MISSING" in command_text:
             missing = " ".join(self.missing_tools)
+            nvidia = "present" if self.vendor_writes else self.nvidia_egl
             return CommandResult(
                 tuple(argv),
                 0,
                 f"ORBIT_TOOLS_MISSING:{missing}\n"
                 f"ORBIT_APT_GET:{'yes' if self.apt_available else 'no'}\n"
-                f"ORBIT_UID:{self.remote_uid}\n",
+                f"ORBIT_UID:{self.remote_uid}\n"
+                f"ORBIT_NVIDIA_EGL:{nvidia}\n",
                 "",
             )
+        if "ORBIT_NVIDIA_EGL_WRITTEN" in command_text:
+            if self.remote_uid != "0":
+                return CommandResult(tuple(argv), 126, "ORBIT_NOT_ROOT\n", "")
+            self.vendor_writes.append(command_text)
+            return CommandResult(tuple(argv), 0, "ORBIT_NVIDIA_EGL_WRITTEN\n", "")
+        if "ORBIT_MUJOCO_IMPORT_OK" in command_text:
+            if self.mujoco_import_fail:
+                return CommandResult(tuple(argv), 1, "", "ImportError: libGL.so.1: cannot open shared object file\n")
+            return CommandResult(tuple(argv), 0, "ORBIT_MUJOCO_IMPORT_OK 3.2.0\n", "")
         if "apt-get install" in command_text:
             if self.apt_fail:
                 return CommandResult(tuple(argv), 100, "", "E: Unable to locate package\n")
@@ -374,6 +391,20 @@ def test_up_waits_for_exact_host_key_confirmation_and_never_leaks_password(tmp_p
         assert mismatch.status_code == 409
         assert mismatch.json()["error"]["code"] == "CLOUD_FINGERPRINT_MISMATCH"
         assert runner.seen_passwords == []
+        non_ascii_id = client.post(
+            f"/api/v1/cloud/jobs/{job['id']}/confirm",
+            json={"confirmation_id": "确认", "accept": True, "fingerprint": pending["fingerprint"]},
+            headers=ORIGIN,
+        )
+        assert non_ascii_id.status_code == 409
+        assert non_ascii_id.json()["error"]["code"] == "CLOUD_CONFIRMATION_NOT_PENDING"
+        non_ascii_fp = client.post(
+            f"/api/v1/cloud/jobs/{job['id']}/confirm",
+            json={"confirmation_id": pending["confirmation_id"], "accept": True, "fingerprint": "指纹"},
+            headers=ORIGIN,
+        )
+        assert non_ascii_fp.status_code == 409
+        assert non_ascii_fp.json()["error"]["code"] == "CLOUD_FINGERPRINT_MISMATCH"
         still_waiting = client.get(f"/api/v1/cloud/jobs/{job['id']}").json()
         assert still_waiting["status"] == "awaiting_confirmation"
         assert PASSWORD not in json.dumps(still_waiting)
@@ -703,6 +734,7 @@ def test_up_system_disk_opt_in_through_api(tmp_path: Path) -> None:
     # /cloud is a placeholder mount with 0 GiB free (no data disk attached).
     runner.mounted_disks = {"/cloud": "0", "/": str(76 * 1024 * 1024)}
     runner.missing_tools = ["rsync", "libegl1"]
+    runner.nvidia_egl = "missing"
     client, _service, _runner, _tunnels = _make_cloud_client(
         settings, tmp_path=tmp_path, repo=repo, runner=runner
     )
@@ -740,6 +772,14 @@ def test_up_system_disk_opt_in_through_api(tmp_path: Path) -> None:
             event["status"] == "done"
             and event["step"] == "check remote tools"
             and "installed remote tool(s) via apt-get: rsync, libegl1" in event["detail"]
+            for event in done["events"]
+        )
+        assert len(runner.vendor_writes) == 1
+        assert "/usr/share/glvnd/egl_vendor.d/10_nvidia.json" in runner.vendor_writes[0]
+        assert any(
+            event["status"] == "done"
+            and event["step"] == "check remote tools"
+            and "wrote NVIDIA EGL vendor file" in event["detail"]
             for event in done["events"]
         )
         state = client.get("/api/v1/cloud/state").json()
@@ -836,3 +876,61 @@ def test_status_job_cancel_and_timeout_terminate_running_process(
         )
         assert done["status"] == "failed", done
         assert "timed out after 0.5s" in (done["error"] or "")
+
+
+def test_status_job_fails_when_ssh_cannot_reach_instance(tmp_path: Path) -> None:
+    settings = Settings(workspace=(tmp_path / "ws").resolve())
+    home = tmp_path / "cloud-home"
+    key = tmp_path / "ssh" / "id_test"
+    key.parent.mkdir(parents=True, exist_ok=True)
+    key.write_text("dummy-private", encoding="utf-8")
+    state = InstanceState(
+        instance_id="root_1.2.3.4_23",
+        user="root",
+        host="1.2.3.4",
+        port=23,
+        key_path=str(key),
+        data_disk="/",
+        remote_root="/root/orbit-rw",
+        code_dir="/root/orbit-rw/code",
+        workspace_dir="/root/orbit-rw/workspace",
+        run_dir="/root/orbit-rw/run",
+        remote_port=8090,
+        local_port=8190,
+        created_at="2026-12-29T00:00:00+00:00",
+        updated_at="2026-12-29T00:00:00+00:00",
+        known_hosts_path=str(home / "known_hosts"),
+    )
+    save_instance(state, home)
+    runner = FakeRunner()
+    runner.ssh_down = True
+    client, _service, _runner, _tunnels = _make_cloud_client(settings, tmp_path=tmp_path, runner=runner)
+    with client:
+        started = client.post("/api/v1/cloud/status", headers=ORIGIN)
+        assert started.status_code == 202, started.text
+        job = _wait_job(client, started.json()["id"], lambda item: item["status"] in {"succeeded", "failed", "cancelled"})
+        assert job["status"] == "failed", job
+        assert "cannot reach" in (job["error"] or "")
+        assert any(event["status"] == "fail" and event["step"] == "ssh" for event in job["events"])
+
+
+def test_unexpected_up_error_redacts_password(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = Settings(workspace=(tmp_path / "ws").resolve())
+    client, service, _runner, _tunnels = _make_cloud_client(settings, tmp_path=tmp_path)
+
+    def boom(*_args: Any, **_kwargs: Any) -> int:
+        raise RuntimeError(f"boom {PASSWORD}")
+
+    monkeypatch.setattr(ops, "cmd_up", boom)
+    with client:
+        started = client.post(
+            "/api/v1/cloud/up",
+            json={"ssh_command": "ssh -p 23 root@1.2.3.4", "password": PASSWORD},
+            headers=ORIGIN,
+        )
+        assert started.status_code == 202, started.text
+        job = _wait_job(client, started.json()["id"], lambda item: item["status"] in {"succeeded", "failed", "cancelled"})
+        assert job["status"] == "failed"
+        assert job["error"] == "RuntimeError: boom ***"
+        assert PASSWORD not in json.dumps(job)
+        assert PASSWORD not in json.dumps(service.state_payload())

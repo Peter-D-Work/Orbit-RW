@@ -312,23 +312,39 @@ ENGINE_LOCK_SCRIPT = (
 
 
 REMOTE_TOOLS_PROBE_COMMAND = (
+    'has_lib() { if command -v ldconfig >/dev/null 2>&1 && ldconfig -p 2>/dev/null | grep -Fq "$1"; then return 0; fi; '
+    'ls /usr/lib/*/"$1" /usr/lib/"$1" /lib/*/"$1" /lib64/"$1" /usr/lib64/"$1" >/dev/null 2>&1; }; '
     'missing=""; '
     'if ! command -v rsync >/dev/null 2>&1; then missing="$missing rsync"; fi; '
-    'if command -v ldconfig >/dev/null 2>&1 && ldconfig -p 2>/dev/null | grep -q \'libEGL\\.so\\.1\'; then :; '
-    'elif ls /usr/lib/*/libEGL.so.1 /usr/lib/libEGL.so.1 /lib/*/libEGL.so.1 >/dev/null 2>&1; then :; '
-    'else missing="$missing libegl1"; fi; '
+    'has_lib libEGL.so.1 || missing="$missing libegl1"; '
+    'has_lib libGL.so.1 || missing="$missing libgl1"; '
+    'has_lib libOpenGL.so.0 || missing="$missing libopengl0"; '
+    'if has_lib libEGL_nvidia.so.0; then '
+    'if ls /usr/share/glvnd/egl_vendor.d/*nvidia* >/dev/null 2>&1 || '
+    'grep -Fq libEGL_nvidia.so.0 /usr/share/glvnd/egl_vendor.d/*.json >/dev/null 2>&1; '
+    'then nvidia_egl=present; else nvidia_egl=missing; fi; '
+    'else nvidia_egl=no-driver; fi; '
     'if command -v apt-get >/dev/null 2>&1; then apt=yes; else apt=no; fi; '
     'echo "ORBIT_TOOLS_MISSING:$missing"; '
     'echo "ORBIT_APT_GET:$apt"; '
-    'echo "ORBIT_UID:$(id -u 2>/dev/null || echo unknown)"'
+    'echo "ORBIT_UID:$(id -u 2>/dev/null || echo unknown)"; '
+    'echo "ORBIT_NVIDIA_EGL:$nvidia_egl"'
 )
-REMOTE_TOOL_PACKAGES: dict[str, str] = {"rsync": "rsync", "libegl1": "libegl1"}
+REMOTE_TOOL_PACKAGES: dict[str, str] = {
+    "rsync": "rsync",
+    "libegl1": "libegl1",
+    "libgl1": "libgl1",
+    "libopengl0": "libopengl0",
+}
+NVIDIA_EGL_VENDOR_PATH = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json"
+NVIDIA_EGL_VENDOR_JSON = '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_nvidia.so.0"}}'
 
 
-def _parse_remote_tools_probe(stdout: str) -> tuple[list[str], str, str] | None:
+def _parse_remote_tools_probe(stdout: str) -> tuple[list[str], str, str, str] | None:
     missing_line: str | None = None
     apt_line: str | None = None
     uid_line: str | None = None
+    nvidia_line: str | None = None
     for raw in stdout.splitlines():
         line = raw.strip()
         if line.startswith("ORBIT_TOOLS_MISSING:"):
@@ -337,12 +353,16 @@ def _parse_remote_tools_probe(stdout: str) -> tuple[list[str], str, str] | None:
             apt_line = line.split(":", 1)[1].strip()
         elif line.startswith("ORBIT_UID:"):
             uid_line = line.split(":", 1)[1].strip()
-    if missing_line is None or apt_line is None or uid_line is None:
+        elif line.startswith("ORBIT_NVIDIA_EGL:"):
+            nvidia_line = line.split(":", 1)[1].strip()
+    if missing_line is None or apt_line is None or uid_line is None or nvidia_line is None:
         return None
     missing = [token for token in missing_line.split() if token]
     if any(token not in REMOTE_TOOL_PACKAGES for token in missing):
         return None
-    return missing, apt_line, uid_line
+    if nvidia_line not in ("present", "missing", "no-driver"):
+        return None
+    return missing, apt_line, uid_line, nvidia_line
 
 
 def _remote_tools_install_command(missing: list[str]) -> str:
@@ -353,6 +373,48 @@ def _remote_tools_install_command(missing: list[str]) -> str:
         'if [ "$(id -u)" != "0" ]; then echo ORBIT_NOT_ROOT; exit 126; fi; '
         f"apt-get update; apt-get install -y --no-install-recommends {packages}"
     )
+
+
+def _nvidia_egl_vendor_write_command() -> str:
+    tmp = q(f"{NVIDIA_EGL_VENDOR_PATH}.tmp")
+    dest = q(NVIDIA_EGL_VENDOR_PATH)
+    return (
+        "set -e; "
+        'if [ "$(id -u)" != "0" ]; then echo ORBIT_NOT_ROOT; exit 126; fi; '
+        f"mkdir -p {q('/usr/share/glvnd/egl_vendor.d')}; "
+        f"printf '%s\\n' {q(NVIDIA_EGL_VENDOR_JSON)} > {tmp}; "
+        f"mv {tmp} {dest}; "
+        "echo ORBIT_NVIDIA_EGL_WRITTEN"
+    )
+
+
+def _mujoco_import_command(state: InstanceState) -> str:
+    backend_python = q(state.backend_python)
+    return (
+        f"if [ -x {backend_python} ]; then PY={backend_python}; "
+        "elif command -v python3 >/dev/null 2>&1; then PY=python3; "
+        "else echo ORBIT_NO_PYTHON; exit 127; fi; "
+        '\"$PY\" -c \'import mujoco; print("ORBIT_MUJOCO_IMPORT_OK", getattr(mujoco, "__version__", "?"))\'; '
+        "code=$?; echo ORBIT_MUJOCO_IMPORT_RC:$code; exit $code"
+    )
+
+
+def _mujoco_import_outcome(result: CommandResult) -> tuple[str, str]:
+    if result.returncode == 0 and "ORBIT_MUJOCO_IMPORT_OK" in result.stdout:
+        version = ""
+        for line in result.stdout.splitlines():
+            if "ORBIT_MUJOCO_IMPORT_OK" in line:
+                parts = line.split()
+                if len(parts) > 1:
+                    version = parts[1]
+        return "ok", (f"import mujoco succeeded (version {version})" if version else "import mujoco succeeded")
+    combined = (result.stdout or "") + "\n" + (result.stderr or "")
+    if "ORBIT_NO_PYTHON" in (result.stdout or ""):
+        return "no_python", "no Python interpreter on the instance"
+    if "ModuleNotFoundError" in combined or "No module named" in combined:
+        return "missing", "mujoco module is not installed in the remote Python yet"
+    detail = _tail(result.stderr or result.stdout) or f"exit code {result.returncode}"
+    return "failed", detail
 
 
 @dataclass
@@ -956,48 +1018,65 @@ def cmd_up(
     else:
         reporter("done", "check disk", f"{selected_disk} ({selected_free_gb} GiB free), workspace at {workspace_dir}")
 
-    # 3b. Preflight remote tools needed by upload (rsync) and MuJoCo EGL (libEGL.so.1).
-    tools_probe = run_remote(
-        runner, target, key, REMOTE_TOOLS_PROBE_COMMAND,
-        known_hosts=known_hosts, timeout=30.0, heartbeat=heartbeat,
-    )
-    if _is_ssh_failure(tools_probe):
-        reporter("fail", "check remote tools", f"ssh connection failed: {_tail(tools_probe.stderr) or 'connection error'}")
-        return 1
-    if tools_probe.returncode != 0:
-        reporter(
-            "fail",
-            "check remote tools",
-            f"could not inspect remote tools: {_tail(tools_probe.stderr or tools_probe.stdout) or f'exit code {tools_probe.returncode}'}",
+    # 3b. Preflight remote tools needed by upload (rsync) and MuJoCo (libEGL/libGL/
+    # libOpenGL + NVIDIA EGL vendor file), then verify `import mujoco` when possible.
+    def _probe_remote_tools() -> tuple[list[str], str, str, str] | None:
+        probe = run_remote(
+            runner, target, key, REMOTE_TOOLS_PROBE_COMMAND,
+            known_hosts=known_hosts, timeout=30.0, heartbeat=heartbeat,
         )
-        return 1
-    tools = _parse_remote_tools_probe(tools_probe.stdout)
-    if tools is None:
-        reporter(
-            "fail",
-            "check remote tools",
-            f"could not inspect remote tools: {_tail(tools_probe.stdout) or 'unrecognized response'}",
-        )
-        return 1
-    missing_tools, apt_available, remote_uid = tools
-    if not missing_tools:
-        reporter("done", "check remote tools", "rsync and libEGL.so.1 are available (no install needed)")
-    else:
-        described_tools = ", ".join(missing_tools)
-        if remote_uid != "0":
+        if _is_ssh_failure(probe):
+            reporter("fail", "check remote tools", f"ssh connection failed: {_tail(probe.stderr) or 'connection error'}")
+            return None
+        if probe.returncode != 0:
             reporter(
                 "fail",
                 "check remote tools",
-                f"missing remote tool(s): {described_tools}; installing them with apt requires root, but the "
-                f"remote user is not root (uid {remote_uid}) — use a root image or install them manually",
+                f"could not inspect remote tools: {_tail(probe.stderr or probe.stdout) or f'exit code {probe.returncode}'}",
             )
-            return 1
+            return None
+        parsed = _parse_remote_tools_probe(probe.stdout)
+        if parsed is None:
+            reporter(
+                "fail",
+                "check remote tools",
+                f"could not inspect remote tools: {_tail(probe.stdout) or 'unrecognized response'}",
+            )
+            return None
+        return parsed
+
+    tools = _probe_remote_tools()
+    if tools is None:
+        return 1
+    missing_tools, apt_available, remote_uid, nvidia_egl = tools
+    described_tools = ", ".join(missing_tools)
+    vendor_missing = nvidia_egl == "missing"
+    if (missing_tools or vendor_missing) and remote_uid != "0":
+        if missing_tools and vendor_missing:
+            message = (
+                f"missing remote tool(s): {described_tools} and NVIDIA EGL vendor file {NVIDIA_EGL_VENDOR_PATH}; "
+                f"installing/configuring them requires root, but the remote user is not root (uid {remote_uid}) — "
+                "use a root image or fix manually"
+            )
+        elif missing_tools:
+            message = (
+                f"missing remote tool(s): {described_tools}; installing them with apt requires root, but the "
+                f"remote user is not root (uid {remote_uid}) — use a root image or install them manually"
+            )
+        else:
+            message = (
+                f"missing NVIDIA EGL vendor file {NVIDIA_EGL_VENDOR_PATH}; writing it requires root, but the "
+                f"remote user is not root (uid {remote_uid}) — use a root image or configure it manually"
+            )
+        reporter("fail", "check remote tools", message)
+        return 1
+    if missing_tools:
         if apt_available != "yes":
             reporter(
                 "fail",
                 "check remote tools",
                 f"missing remote tool(s): {described_tools}; apt-get is not available on the remote — "
-                "install rsync / libegl1 manually or use an image that provides apt",
+                "install rsync/libegl1/libgl1/libopengl0 manually or use an image that provides apt",
             )
             return 1
         reporter(
@@ -1025,29 +1104,88 @@ def cmd_up(
                 reason = _tail(tools_install.stderr or tools_install.stdout) or f"exit code {tools_install.returncode}"
             reporter("fail", "check remote tools", f"apt-get install failed for {described_tools}: {reason}")
             return 1
-        recheck_tools = run_remote(
-            runner, target, key, REMOTE_TOOLS_PROBE_COMMAND,
+        reporter("done", "check remote tools", f"installed remote tool(s) via apt-get: {described_tools}")
+    if vendor_missing:
+        reporter(
+            "note",
+            "check remote tools",
+            f"NVIDIA EGL vendor file missing; writing {NVIDIA_EGL_VENDOR_PATH} (library_path=libEGL_nvidia.so.0)",
+        )
+        vendor_write = run_remote(
+            runner, target, key, _nvidia_egl_vendor_write_command(),
             known_hosts=known_hosts, timeout=30.0, heartbeat=heartbeat,
         )
-        if _is_ssh_failure(recheck_tools):
+        if _is_ssh_failure(vendor_write):
             reporter(
                 "fail",
                 "check remote tools",
-                f"ssh connection failed after installing {described_tools}: {_tail(recheck_tools.stderr) or 'connection error'}",
+                f"ssh connection failed while writing {NVIDIA_EGL_VENDOR_PATH}: {_tail(vendor_write.stderr) or 'connection error'}",
             )
             return 1
-        rechecked = _parse_remote_tools_probe(recheck_tools.stdout) if recheck_tools.returncode == 0 else None
+        if vendor_write.returncode != 0 or "ORBIT_NVIDIA_EGL_WRITTEN" not in vendor_write.stdout:
+            if "ORBIT_NOT_ROOT" in vendor_write.stdout:
+                reason = "the remote user is not root"
+            else:
+                reason = _tail(vendor_write.stderr or vendor_write.stdout) or f"exit code {vendor_write.returncode}"
+            reporter("fail", "check remote tools", f"could not write {NVIDIA_EGL_VENDOR_PATH}: {reason}")
+            return 1
+        reporter(
+            "done",
+            "check remote tools",
+            f"wrote NVIDIA EGL vendor file {NVIDIA_EGL_VENDOR_PATH} (library_path=libEGL_nvidia.so.0)",
+        )
+    if missing_tools or vendor_missing:
+        rechecked = _probe_remote_tools()
         if rechecked is None:
-            reporter("fail", "check remote tools", "could not verify remote tools after apt-get install")
             return 1
         if rechecked[0]:
             reporter(
                 "fail",
                 "check remote tools",
-                f"remote tools are still missing after apt-get install: {', '.join(rechecked[0])}",
+                f"remote tools are still missing after install: {', '.join(rechecked[0])}",
             )
             return 1
-        reporter("done", "check remote tools", f"installed remote tool(s) via apt-get: {described_tools}")
+        if vendor_missing and rechecked[3] == "missing":
+            reporter("fail", "check remote tools", f"{NVIDIA_EGL_VENDOR_PATH} is still missing after writing")
+            return 1
+    else:
+        nvidia_detail = (
+            "NVIDIA EGL vendor file present"
+            if nvidia_egl == "present"
+            else "no NVIDIA EGL driver (vendor file not needed)"
+        )
+        reporter(
+            "done",
+            "check remote tools",
+            f"rsync, libEGL.so.1, libGL.so.1 and libOpenGL.so.0 are available; {nvidia_detail}",
+        )
+
+    # Verify the backend's Python can actually import mujoco when available. On a
+    # fresh image mujoco is not installed yet; verification is repeated after deps install.
+    mujoco_probe = run_remote(
+        runner, target, key, _mujoco_import_command(state),
+        known_hosts=known_hosts, timeout=60.0, heartbeat=heartbeat,
+    )
+    if _is_ssh_failure(mujoco_probe):
+        reporter(
+            "fail",
+            "verify mujoco",
+            f"ssh connection failed while verifying mujoco import: {_tail(mujoco_probe.stderr) or 'connection error'}",
+        )
+        return 1
+    mujoco_outcome, mujoco_detail = _mujoco_import_outcome(mujoco_probe)
+    if mujoco_outcome == "ok":
+        reporter("done", "verify mujoco", mujoco_detail)
+    elif mujoco_outcome in ("missing", "no_python"):
+        reporter("skip", "verify mujoco", f"{mujoco_detail}; will verify again after dependency install")
+    else:
+        reporter(
+            "fail",
+            "verify mujoco",
+            f"import mujoco failed after installing libraries: {mujoco_detail} "
+            "(check libGL.so.1/libOpenGL.so.0/libEGL.so.1 and the NVIDIA EGL vendor file)",
+        )
+        return 1
 
     # 4. Workbench status: distinguish ssh failure from health failure, and
     # never replace code/deps or start a second backend while one exists.
@@ -1189,6 +1327,33 @@ def cmd_up(
                 "install dependencies",
                 f"installed backend + engine-mjlab with {platform.pypi_mirror}",
             )
+
+        # 4b-verify. Actually import mujoco in the remote backend Python so missing
+        # libGL/libOpenGL/EGL or NVIDIA vendor files fail before starting the backend.
+        post_import = run_remote(
+            runner, target, key, _mujoco_import_command(state),
+            known_hosts=known_hosts, timeout=60.0, heartbeat=heartbeat,
+        )
+        if _is_ssh_failure(post_import):
+            reporter(
+                "fail",
+                "verify mujoco",
+                f"ssh connection failed while verifying mujoco import: {_tail(post_import.stderr) or 'connection error'}",
+            )
+            return 1
+        post_outcome, post_detail = _mujoco_import_outcome(post_import)
+        if post_outcome == "ok":
+            reporter("done", "verify mujoco", post_detail)
+        elif post_outcome in ("missing", "no_python") and engine_held:
+            reporter("skip", "verify mujoco", f"{post_detail} (dependency install skipped under live engine lock)")
+        else:
+            reporter(
+                "fail",
+                "verify mujoco",
+                f"import mujoco failed after installing dependencies: {post_detail} "
+                "(check libGL.so.1/libOpenGL.so.0/libEGL.so.1 and the NVIDIA EGL vendor file)",
+            )
+            return 1
 
         # Prune files removed/renamed locally inside the code dir (never venvs).
         if engine_held:

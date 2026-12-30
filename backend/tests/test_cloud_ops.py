@@ -80,9 +80,31 @@ FAKE_SSH = textwrap.dedent(
         missing = os.environ.get("FAKE_MISSING_TOOLS", "")
         if os.path.exists(state_path("tools_installed")):
             missing = ""
+        nvidia = os.environ.get("FAKE_NVIDIA_EGL", "present")
+        if nvidia == "missing" and os.path.exists(state_path("vendor_written")):
+            nvidia = "present"
         print("ORBIT_TOOLS_MISSING:" + (" " + missing if missing else ""))
         print("ORBIT_APT_GET:" + os.environ.get("FAKE_APT_GET", "yes"))
         print("ORBIT_UID:" + os.environ.get("FAKE_UID", "0"))
+        print("ORBIT_NVIDIA_EGL:" + nvidia)
+        sys.exit(0)
+    if "ORBIT_NVIDIA_EGL_WRITTEN" in command:
+        if os.environ.get("FAKE_NOT_ROOT") == "1":
+            print("ORBIT_NOT_ROOT")
+            sys.exit(126)
+        with open(state_path("vendor_log"), "a", encoding="utf-8") as handle:
+            handle.write(command + "\n")
+        open(state_path("vendor_written"), "w", encoding="utf-8").write("1")
+        print("ORBIT_NVIDIA_EGL_WRITTEN")
+        sys.exit(0)
+    if "ORBIT_MUJOCO_IMPORT_OK" in command:
+        if not os.path.exists(state_path("venv_installed")) and not os.path.exists(state_path("mujoco_preinstalled")):
+            sys.stderr.write("ModuleNotFoundError: No module named 'mujoco'\n")
+            sys.exit(1)
+        if os.environ.get("FAKE_MUJOCO_IMPORT_FAIL") == "1":
+            sys.stderr.write("ImportError: libGL.so.1: cannot open shared object file: No such file or directory\n")
+            sys.exit(1)
+        print("ORBIT_MUJOCO_IMPORT_OK 3.2.0")
         sys.exit(0)
     if "apt-get install" in command:
         if os.environ.get("FAKE_APT_MISSING") == "1":
@@ -488,6 +510,8 @@ def fake_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]
         "FAKE_APT_MISSING",
         "FAKE_NOT_ROOT",
         "FAKE_APT_INSTALL_FAIL",
+        "FAKE_NVIDIA_EGL",
+        "FAKE_MUJOCO_IMPORT_FAIL",
     ):
         monkeypatch.delenv(name, raising=False)
     return {"bin": bin_dir, "state": state, "remote": remote, "tmp": tmp_path}
@@ -1874,10 +1898,17 @@ def test_up_reports_remote_tools_available(fake_env: dict[str, Path]) -> None:
     rc, steps = _run_up(fake_env)
     assert rc == 0, steps
     assert any(
-        s == "done" and st == "check remote tools" and "rsync and libEGL.so.1 are available" in d
+        s == "done"
+        and st == "check remote tools"
+        and "rsync, libEGL.so.1, libGL.so.1 and libOpenGL.so.0 are available" in d
+        and "NVIDIA EGL vendor file present" in d
         for s, st, d in steps
     )
+    assert any(
+        s == "done" and st == "verify mujoco" and "import mujoco succeeded" in d for s, st, d in steps
+    )
     assert not (fake_env["state"] / "apt_log").exists()
+    assert not (fake_env["state"] / "vendor_log").exists()
 
 
 def test_up_fails_clearly_when_missing_tools_need_root(
@@ -1930,3 +1961,115 @@ def test_up_fails_clearly_when_apt_missing_sentinel(
     assert rc == 1
     failures = [d for s, st, d in steps if s == "fail" and st == "check remote tools"]
     assert failures and "apt-get is not available" in failures[0]
+
+
+def test_up_installs_libgl1_and_libopengl0_via_apt(
+    fake_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_MISSING_TOOLS", "libgl1 libopengl0")
+    rc, steps = _run_up(fake_env)
+    assert rc == 0, steps
+    apt_log = (fake_env["state"] / "apt_log").read_text(encoding="utf-8").splitlines()
+    assert len(apt_log) == 1
+    assert "apt-get install -y --no-install-recommends libgl1 libopengl0" in apt_log[0]
+    assert any(
+        s == "done" and st == "check remote tools" and "libgl1" in d and "libopengl0" in d
+        for s, st, d in steps
+    )
+
+
+def test_up_writes_nvidia_egl_vendor_file_when_missing(
+    fake_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_NVIDIA_EGL", "missing")
+    rc, steps = _run_up(fake_env)
+    assert rc == 0, steps
+    notes = [d for s, st, d in steps if s == "note" and st == "check remote tools"]
+    assert any("NVIDIA EGL vendor file missing" in d and "10_nvidia.json" in d for d in notes)
+    dones = [d for s, st, d in steps if s == "done" and st == "check remote tools"]
+    assert any("wrote NVIDIA EGL vendor file" in d and "10_nvidia.json" in d for d in dones)
+    vendor_log = (fake_env["state"] / "vendor_log").read_text(encoding="utf-8").splitlines()
+    assert len(vendor_log) == 1
+    assert "/usr/share/glvnd/egl_vendor.d/10_nvidia.json" in vendor_log[0]
+    assert '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_nvidia.so.0"}}' in vendor_log[0]
+    assert any(
+        s == "done" and st == "verify mujoco" and "import mujoco succeeded" in d for s, st, d in steps
+    )
+
+    rc2, steps2 = _run_up(fake_env)
+    assert rc2 == 0, steps2
+    assert len((fake_env["state"] / "vendor_log").read_text(encoding="utf-8").splitlines()) == 1
+    assert any(
+        s == "done" and st == "check remote tools" and "NVIDIA EGL vendor file present" in d
+        for s, st, d in steps2
+    )
+
+
+def test_up_fails_clearly_when_nvidia_egl_vendor_file_needs_root(
+    fake_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_NVIDIA_EGL", "missing")
+    monkeypatch.setenv("FAKE_UID", "1000")
+    rc, steps = _run_up(fake_env)
+    assert rc == 1
+    failures = [d for s, st, d in steps if s == "fail" and st == "check remote tools"]
+    assert failures
+    assert "NVIDIA EGL vendor file" in failures[0]
+    assert "requires root" in failures[0] and "not root" in failures[0]
+    assert not (fake_env["state"] / "vendor_log").exists()
+    assert not _rsync_calls(fake_env["tmp"])
+
+
+def test_up_verifies_mujoco_import_and_fails_if_libraries_still_broken(
+    fake_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_MUJOCO_IMPORT_FAIL", "1")
+    rc, steps = _run_up(fake_env)
+    assert rc == 1
+    # Before dependency install mujoco is absent, so preflight defers verification.
+    assert any(
+        s == "skip" and st == "verify mujoco" and "after dependency install" in d
+        for s, st, d in steps
+    )
+    failures = [d for s, st, d in steps if s == "fail" and st == "verify mujoco"]
+    assert failures
+    assert "import mujoco failed after installing dependencies" in failures[0]
+    assert "libGL.so.1" in failures[0]
+    start_commands = [
+        argv[-1] for argv in _ssh_calls(fake_env["tmp"]) if "uvicorn orbit_backend.main:app" in argv[-1]
+    ]
+    assert start_commands == []
+
+
+def test_remote_tools_probe_falls_back_without_ldconfig(tmp_path: Path) -> None:
+    import os
+    import stat
+    import subprocess
+
+    from orbit_backend.cloud.ops import REMOTE_TOOLS_PROBE_COMMAND, _parse_remote_tools_probe
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    scripts = {
+        "ls": "#!/bin/sh\nfor arg in \"$@\"; do case \"$arg\" in *libEGL.so.1|*libGL.so.1|*libOpenGL.so.0) exit 0;; esac; done; exit 1\n",
+        "id": "#!/bin/sh\necho 0\n",
+        "rsync": "#!/bin/sh\nexit 0\n",
+        "apt-get": "#!/bin/sh\nexit 0\n",
+    }
+    for name, content in scripts.items():
+        path = bin_dir / name
+        path.write_text(content, encoding="utf-8")
+        path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    result = subprocess.run(
+        ["/bin/sh", "-c", REMOTE_TOOLS_PROBE_COMMAND],
+        env={"PATH": str(bin_dir)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    parsed = _parse_remote_tools_probe(result.stdout)
+    assert parsed is not None
+    missing, apt, uid, nvidia_egl = parsed
+    assert missing == []
+    assert apt == "yes" and uid == "0" and nvidia_egl == "no-driver"

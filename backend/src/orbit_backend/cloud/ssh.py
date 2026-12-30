@@ -163,6 +163,10 @@ def _clip_text(text: str, limit: int = 240) -> str:
     return collapsed[-limit:]
 
 
+def _looks_like_cancellation(result: CommandResult) -> bool:
+    return result.returncode == 130 or "operation cancelled" in result.stderr.lower()
+
+
 def _looks_like_transport_failure(result: CommandResult) -> bool:
     if result.returncode == 124:
         return True
@@ -590,6 +594,8 @@ def setup_key_auth(
             'If the instance was rebuilt, run `orbit-cloud forget-host "ssh -p <port> <user>@<host>"` '
             "and reconnect to confirm the new key"
         )
+    if _looks_like_cancellation(first):
+        raise CloudError("operation cancelled while checking key login; no password was requested or saved")
     if _looks_like_transport_failure(first):
         detail = _clip_text(first.stderr) or "connection timed out"
         raise CloudError(
@@ -616,6 +622,8 @@ def setup_key_auth(
             raise CloudError(
                 "host key verification failed while installing the public key; no password was saved"
             )
+        if _looks_like_cancellation(result):
+            raise CloudError("operation cancelled while installing the public key; no password was saved")
         if _looks_like_transport_failure(result):
             detail = _clip_text(result.stderr) or "connection timed out"
             raise CloudError(
@@ -630,6 +638,8 @@ def setup_key_auth(
     if second.returncode != 0:
         if _looks_like_host_key_failure(second.stderr):
             raise CloudError("host key verification failed after public key install")
+        if _looks_like_cancellation(second):
+            raise CloudError("operation cancelled after installing the public key")
         if _looks_like_transport_failure(second):
             detail = _clip_text(second.stderr) or "connection timed out"
             raise CloudError(

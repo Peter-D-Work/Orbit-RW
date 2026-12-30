@@ -65,6 +65,11 @@ class CloudRequestError(Exception):
         self.message = message
 
 
+def _secret_equals(left: str, right: str) -> bool:
+    """Constant-time string comparison that also accepts non-ASCII input."""
+    return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
+
+
 def _iso_after(seconds: float) -> str:
     return (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat(timespec="seconds")
 
@@ -512,13 +517,13 @@ class CloudService:
                     409, "CLOUD_CONFIRMATION_NOT_PENDING", "No confirmation is pending for this cloud operation"
                 )
             expected_id = str(pending.get("confirmation_id") or "")
-            if not confirmation_id or not hmac.compare_digest(str(confirmation_id), expected_id):
+            if not confirmation_id or not _secret_equals(str(confirmation_id), expected_id):
                 raise CloudRequestError(
                     409, "CLOUD_CONFIRMATION_NOT_PENDING", "Confirmation does not match the pending request"
                 )
             if pending.get("kind") == "host_key" and accept:
                 shown = str(pending.get("fingerprint") or "")
-                if not fingerprint or not hmac.compare_digest(str(fingerprint), shown):
+                if not fingerprint or not _secret_equals(str(fingerprint), shown):
                     raise CloudRequestError(
                         409,
                         "CLOUD_FINGERPRINT_MISMATCH",
@@ -626,25 +631,22 @@ class CloudService:
                         raise CloudError("operation cancelled")
                     return secret or ""
 
-                try:
-                    return ops.cmd_up(
-                        commands,
-                        platform=self._platform,
-                        home=home,
-                        runner=runner,
-                        reporter=reporter,
-                        password_provider=password_provider,
-                        confirm_host_key=confirm_host_key,
-                        repo_root=repo_root,
-                        ssh_dir=ssh_dir,
-                        local_port=int(local_port),
-                        remote_port=int(remote_port),
-                        use_system_disk=bool(use_system_disk),
-                        tunnels=self._make_tunnels(home),
-                        sleep=self._sleeper(job),
-                    )
-                finally:
-                    secret = ""
+                return ops.cmd_up(
+                    commands,
+                    platform=self._platform,
+                    home=home,
+                    runner=runner,
+                    reporter=reporter,
+                    password_provider=password_provider,
+                    confirm_host_key=confirm_host_key,
+                    repo_root=repo_root,
+                    ssh_dir=ssh_dir,
+                    local_port=int(local_port),
+                    remote_port=int(remote_port),
+                    use_system_disk=bool(use_system_disk),
+                    tunnels=self._make_tunnels(home),
+                    sleep=self._sleeper(job),
+                )
             except CloudError:
                 raise
             except Exception as exc:  # noqa: BLE001 — never echo a password in an error
@@ -653,6 +655,7 @@ class CloudService:
                     message = message.replace(secret, "***")
                 raise CloudError(message) from None
             finally:
+                # Release the password after redaction has had its chance to run.
                 secret = ""
 
         return self._start_job("up", handler)
@@ -661,13 +664,25 @@ class CloudService:
         home = self.home_path()
 
         def handler(job: CloudJob, runner: Runner) -> int:
-            return ops.cmd_status(
+            failed = False
+            base_reporter = self._reporter(job)
+
+            def reporter(status: str, step: str, detail: str) -> None:
+                nonlocal failed
+                if status == "fail":
+                    failed = True
+                base_reporter(status, step, detail)
+
+            rc = ops.cmd_status(
                 platform=self._platform,
                 home=home,
                 runner=runner,
-                reporter=self._reporter(job),
+                reporter=reporter,
                 tunnels=self._make_tunnels(home),
             )
+            # cmd_status returns 0 for diagnostics even when the host is unreachable;
+            # surface an unreachable SSH host as a failed job in the UI.
+            return 1 if rc != 0 or failed else 0
 
         return self._start_job("status", handler)
 

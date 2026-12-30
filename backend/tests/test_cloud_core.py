@@ -718,3 +718,44 @@ def test_password_step_distinguishes_transport_hang_from_auth_rejection(tmp_path
     assert "SSH password login was rejected" in rejected_message
     assert "no password was saved" in rejected_message
     assert "host key may have changed" not in rejected_message
+
+
+def test_cancelled_ssh_probe_never_prompts_or_reports_password_rejection(tmp_path: Path) -> None:
+    from orbit_backend.cloud.ssh import setup_key_auth
+
+    _key, target = _key_fixture(tmp_path)
+    calls: list[str] = []
+    cancelled = _ScriptedSshRunner(key_probe=(130, "operation cancelled"))
+    with pytest.raises(CloudError) as excinfo:
+        setup_key_auth(
+            cancelled,  # type: ignore[arg-type]
+            target,
+            ssh_dir=tmp_path,
+            known_hosts=tmp_path / "known_hosts",
+            password_provider=lambda: (calls.append("password"), "pw")[1],
+            confirm_host_key=lambda _t, _fps: True,
+        )
+    message = str(excinfo.value)
+    assert "operation cancelled" in message
+    assert "password login" not in message.lower() and "rejected" not in message.lower()
+    assert calls == []
+    assert cancelled.password_seen == []
+
+    cancelled_install = _ScriptedSshRunner(
+        key_probe=(255, "Permission denied (publickey).\n"),
+        password_result=(130, "operation cancelled"),
+    )
+    with pytest.raises(CloudError) as install_exc:
+        setup_key_auth(
+            cancelled_install,  # type: ignore[arg-type]
+            target,
+            ssh_dir=tmp_path,
+            known_hosts=tmp_path / "known_hosts_install",
+            password_provider=lambda: "pw",
+            confirm_host_key=lambda _t, _fps: True,
+        )
+    install_message = str(install_exc.value)
+    assert "operation cancelled" in install_message
+    assert "rejected" not in install_message.lower()
+    assert "password is wrong" not in install_message.lower()
+    assert "no password was saved" in install_message
