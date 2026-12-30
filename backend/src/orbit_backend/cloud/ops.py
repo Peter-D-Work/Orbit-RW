@@ -519,6 +519,7 @@ def _build_start_command(state: InstanceState, remote_port: int) -> str:
         "ORBIT_ENGINE_PYTHON": state.engine_python,
         "ORBIT_CLOUD_WORKBENCH": "1",
         "MUJOCO_GL": "egl",
+        "GIT_PYTHON_REFRESH": "quiet",
     }
     env_prefix = " ".join(f"{name}={q(value)}" for name, value in env_vars.items())
     return (
@@ -1866,6 +1867,34 @@ def cmd_pull(
     return 0
 
 
+MANUAL_SHUTDOWN_REQUIRED = 3
+
+# Pin the process before checking its identity so a recycled PID cannot receive SIGTERM.
+STOP_BACKEND_SCRIPT = r"""
+import os, select, signal, sys
+from pathlib import Path
+
+pid_file, backend_dir = map(Path, sys.argv[1:])
+try:
+    pid = int(pid_file.read_text().strip())
+    if pid <= 1:
+        sys.exit("invalid backend PID")
+    fd = os.pidfd_open(pid)
+    proc = Path("/proc") / str(pid)
+    argv = (proc / "cmdline").read_bytes().split(b"\0")
+    if argv[1:4] != [b"-m", b"uvicorn", b"orbit_backend.main:app"] or not (proc / "cwd").samefile(backend_dir):
+        sys.exit("refusing to stop an unrelated process")
+    signal.pidfd_send_signal(fd, signal.SIGTERM)
+    poll = select.poll()
+    poll.register(fd, select.POLLIN)
+    if not poll.poll(15000):
+        sys.exit("backend did not exit after SIGTERM")
+except ProcessLookupError:
+    pass
+print("ORBIT_BACKEND_STOPPED")
+"""
+
+
 def cmd_down(
     *,
     instance_id: str | None = None,
@@ -2117,6 +2146,24 @@ def cmd_down(
         timeout=30.0,
         heartbeat=heartbeat,
     )
+    if "ORBIT_NO_SYSTEMD" in shutdown.stdout:
+        stop = run_remote(
+            runner, target, key,
+            _remote_python_command(state, STOP_BACKEND_SCRIPT, state.pid_file, state.backend_dir),
+            known_hosts=known_hosts, timeout=25.0, heartbeat=heartbeat,
+        )
+        stopped = stop.returncode == 0 and "ORBIT_BACKEND_STOPPED" in stop.stdout
+        if stopped:
+            reporter("done", "stop workbench", "remote backend stopped or already exited")
+        else:
+            reporter("fail", "stop workbench", _tail(stop.stderr or stop.stdout) or "backend stop unverified")
+        reporter(
+            "warn", "shutdown",
+            f"MANUAL SHUTDOWN REQUIRED: no systemd on {target.destination}. "
+            f"实例尚未关机，可能仍在计费！请立即前往 {platform.display_name} 控制台手动关机并确认已关机。",
+        )
+        return MANUAL_SHUTDOWN_REQUIRED if stopped else 1
+
     exit_match = re.search(r"ORBIT_SHUTDOWN_EXIT:(\d+)", shutdown.stdout)
     shutdown_started = "ORBIT_SHUTDOWN_STARTED" in shutdown.stdout
     shutdown_ok = False

@@ -53,7 +53,11 @@ def build_parser() -> argparse.ArgumentParser:
     pull.add_argument("--instance", default=None, help="instance id (default: current)")
     pull.add_argument("--dest", type=Path, default=None, help="new local directory (must not exist)")
 
-    down = sub.add_parser("down", help="pull results, confirm, then shut the instance down")
+    down = sub.add_parser(
+        "down", help="pull results and request shutdown (exit 3 requires manual console shutdown)",
+        description="Pull results and request shutdown. Without systemd, stop the workbench and "
+        "exit 3. Shut down the instance in the Compshare console to stop compute billing.",
+    )
     down.add_argument("--instance", default=None, help="instance id (default: current)")
     down.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
 

@@ -694,9 +694,7 @@ class ExperimentService:
         else:
             argv = self._build_engine_argv(spec_path=spec_path, output_dir=output_dir)
 
-        env = os.environ.copy()
-        env["MUJOCO_GL"] = "egl"
-        env["ORBIT_WORKSPACE"] = str(self._settings.workspace)
+        env = self._engine_env()
 
         # Commit DB row before spawning so the watcher thread can update status.
         self._session.commit()
@@ -853,9 +851,7 @@ class ExperimentService:
         argv = argv_override if argv_override is not None else self._build_engine_argv(
             spec_path=spec_path, output_dir=output_dir
         )
-        env = os.environ.copy()
-        env["MUJOCO_GL"] = "egl"
-        env["ORBIT_WORKSPACE"] = str(self._settings.workspace)
+        env = self._engine_env()
         self._session.commit()
         try:
             self._orchestrator.start_process(
@@ -1424,6 +1420,14 @@ class ExperimentService:
             / "runs"
             / run_id
         )
+
+    def _engine_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        env["MUJOCO_GL"] = "egl"
+        env["ORBIT_WORKSPACE"] = str(self._settings.workspace)
+        # rsl_rl imports GitPython even on images without a git executable.
+        env["GIT_PYTHON_REFRESH"] = "quiet"
+        return env
 
     def _build_engine_argv(self, *, spec_path: Path, output_dir: Path) -> list[str]:
         if self._settings.engine_python is not None:

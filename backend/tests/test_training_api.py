@@ -160,6 +160,7 @@ for progress in range(1, max_iters + 1):
     time.sleep(0.05)
 (out / "result.json").write_text(json.dumps({"ok": True}), encoding="utf-8")
 """
+    body = 'import os\nassert os.environ["GIT_PYTHON_REFRESH"] == "quiet"\n' + body
     script.write_text(body, encoding="utf-8")
     from orbit_backend.training import service as training_service
 

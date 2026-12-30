@@ -67,12 +67,9 @@ class CompsharePlatform:
     remote_root_name: str = "orbit-rw"
     ssh_heartbeat_interval: int = 30
     ssh_heartbeat_count: int = 3
-    # ASSUMPTION: the docs only describe shutting down from the console or via
-    # the StopCompShareInstance OpenAPI (which needs UCloud API keys). Phase 1
-    # asks the container to power off over SSH only when the shutdown binary is
-    # present; the CLI reports failure when it is missing or the request fails
-    # and always asks the user to verify 已关机 in the console.
+    # Container images may ship a shutdown symlink to systemctl without systemd.
     shutdown_remote_command: str = (
+        "if [ ! -d /run/systemd/system ]; then echo ORBIT_NO_SYSTEMD; exit 0; fi; "
         "if ! command -v shutdown >/dev/null 2>&1; then echo ORBIT_SHUTDOWN_MISSING; exit 127; fi; "
         "echo ORBIT_SHUTDOWN_STARTED; "
         "shutdown -h now; code=$?; echo ORBIT_SHUTDOWN_EXIT:$code; exit $code"
