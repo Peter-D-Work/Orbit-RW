@@ -36,6 +36,34 @@ from orbit_backend.cloud.target import SshTarget
 
 DEFAULT_KEY_NAME = "orbit_cloud_ed25519"
 ASKPASS_TEMP_PREFIX = "orbit-cloud-askpass-"
+HOSTKEY_FETCH_TEMP_PREFIX = "orbit-cloud-hostkey-"
+# Small-packet key exchange: avoids hangs at SSH2_MSG_KEX_ECDH_REPLY behind
+# proxy TUN interfaces with large MTUs (observed on WSL2). Still a modern,
+# strong ECDH exchange; host-key verification is unchanged.
+SMALL_PACKET_KEX = "curve25519-sha256"
+SMALL_PACKET_KEX_OPTION = f"KexAlgorithms={SMALL_PACKET_KEX}"
+_TRANSPORT_FAILURE_PATTERNS = (
+    "connection timed out",
+    "operation timed out",
+    "connection refused",
+    "no route to host",
+    "network is unreachable",
+    "could not resolve hostname",
+    "name or service not known",
+    "temporary failure in name resolution",
+    "connection reset",
+    "connection closed",
+    "closed by remote host",
+    "broken pipe",
+    "software caused connection abort",
+    "kex_exchange_identification",
+    "expecting ssh2_msg_kex",
+    "banner exchange",
+    "ssh: connect to host",
+    "connection failed",
+    "no response from server",
+    "timeout, server",
+)
 
 HostKeyConfirmer = Callable[[SshTarget, list[tuple[str, str]]], bool]
 
@@ -115,6 +143,75 @@ def _fingerprint(key_b64: str) -> str:
     return f"SHA256:{digest}"
 
 
+def _usable_host_keys(text: str) -> list[tuple[str, str]]:
+    keys: list[tuple[str, str]] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        fields = stripped.split()
+        if len(fields) < 3:
+            continue
+        key_type, key_b64 = fields[1], fields[2]
+        if key_type.startswith("ssh-") or key_type.startswith("ecdsa-") or key_type.startswith("sk-"):
+            keys.append((key_type, key_b64))
+    return keys
+
+
+def _clip_text(text: str, limit: int = 240) -> str:
+    collapsed = " ".join(text.strip().split())
+    return collapsed[-limit:]
+
+
+def _looks_like_transport_failure(result: CommandResult) -> bool:
+    if result.returncode == 124:
+        return True
+    lowered = result.stderr.lower()
+    return any(pattern in lowered for pattern in _TRANSPORT_FAILURE_PATTERNS)
+
+
+def _fetch_host_keys_via_ssh(runner: Runner, target: SshTarget) -> tuple[CommandResult, list[tuple[str, str]]]:
+    """Fetch host keys with the small-packet KEX into a throwaway known_hosts file."""
+    temp_dir = Path(tempfile.mkdtemp(prefix=HOSTKEY_FETCH_TEMP_PREFIX))
+    try:
+        try:
+            temp_dir.chmod(0o700)
+        except OSError:
+            pass
+        temp_known_hosts = temp_dir / "known_hosts"
+        argv = [
+            "ssh",
+            "-T",
+            "-o", "BatchMode=yes",
+            "-o", "NumberOfPasswordPrompts=0",
+            "-o", "PreferredAuthentications=publickey",
+            "-o", "PubkeyAuthentication=yes",
+            "-o", "PasswordAuthentication=no",
+            "-o", "KbdInteractiveAuthentication=no",
+            "-o", "IdentitiesOnly=yes",
+            "-o", "IdentityFile=/dev/null",
+            "-o", "IdentityAgent=none",
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "HashKnownHosts=no",
+            "-o", "UpdateHostKeys=no",
+            "-o", f"UserKnownHostsFile={temp_known_hosts}",
+            "-o", "GlobalKnownHostsFile=/dev/null",
+            "-o", SMALL_PACKET_KEX_OPTION,
+            "-o", "ConnectTimeout=15",
+            "-p", str(target.port),
+            target.destination,
+            "true",
+        ]
+        result = runner.run(argv, timeout=20.0)
+        try:
+            text = temp_known_hosts.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        return result, _usable_host_keys(text)
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
 def ensure_host_key_trusted(
     runner: Runner,
     target: SshTarget,
@@ -133,24 +230,32 @@ def ensure_host_key_trusted(
 
     scan = runner.run(
         ["ssh-keyscan", "-T", "5", "-p", str(target.port), target.host],
-        timeout=15.0,
+        timeout=10.0,
     )
-    if scan.returncode != 0:
-        raise CloudError(
-            f"could not fetch SSH host key from {target.host}:{target.port}: "
-            f"{scan.stderr.strip() or 'ssh-keyscan failed'}"
-        )
-    keys: list[tuple[str, str]] = []
-    for line in scan.stdout.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        fields = stripped.split()
-        if len(fields) < 3:
-            continue
-        key_type, key_b64 = fields[1], fields[2]
-        if key_type.startswith("ssh-") or key_type.startswith("ecdsa-") or key_type.startswith("sk-"):
-            keys.append((key_type, key_b64))
+    keys = _usable_host_keys(scan.stdout) if scan.returncode == 0 else []
+    failure_detail = _clip_text(scan.stderr.strip() or scan.stdout.strip())
+    transport_failure = _looks_like_transport_failure(scan)
+    if not keys:
+        # ssh-keyscan cannot set KexAlgorithms. Retry with an ssh-based fetch
+        # that uses the small-packet KEX; StrictHostKeyChecking=no is only used
+        # with a throwaway known_hosts file and no authentication, and the key
+        # is shown to the user for explicit fingerprint confirmation below.
+        fallback, fallback_keys = _fetch_host_keys_via_ssh(runner, target)
+        if fallback_keys:
+            keys = fallback_keys
+        else:
+            detail = _clip_text(
+                fallback.stderr.strip() or fallback.stdout.strip() or failure_detail
+            )
+            if transport_failure or _looks_like_transport_failure(fallback):
+                raise CloudError(
+                    f"could not fetch SSH host key from {target.host}:{target.port}: "
+                    f"SSH connection failed or timed out ({detail or 'no response'})"
+                )
+            raise CloudError(
+                f"could not fetch SSH host key from {target.host}:{target.port}: "
+                f"{detail or 'ssh-keyscan failed'}"
+            )
     if not keys:
         raise CloudError(f"ssh-keyscan returned no usable host key for {target.host}:{target.port}")
 
@@ -240,6 +345,7 @@ def _ssh_prefix(
         "-o", "StrictHostKeyChecking=yes",
         "-o", f"UserKnownHostsFile={known_hosts}",
         "-o", "GlobalKnownHostsFile=/dev/null",
+        "-o", SMALL_PACKET_KEX_OPTION,
         "-o", f"ServerAliveInterval={int(heartbeat[0])}",
         "-o", f"ServerAliveCountMax={int(heartbeat[1])}",
         "-o", "ConnectTimeout=15",
@@ -484,6 +590,12 @@ def setup_key_auth(
             'If the instance was rebuilt, run `orbit-cloud forget-host "ssh -p <port> <user>@<host>"` '
             "and reconnect to confirm the new key"
         )
+    if _looks_like_transport_failure(first):
+        detail = _clip_text(first.stderr) or "connection timed out"
+        raise CloudError(
+            f"SSH connection to {target.destination}:{target.port} failed while checking key login "
+            f"({detail}); no password was requested or saved. Check the network/proxy and retry"
+        )
 
     password = password_provider()
     if not password:
@@ -504,14 +616,26 @@ def setup_key_auth(
             raise CloudError(
                 "host key verification failed while installing the public key; no password was saved"
             )
+        if _looks_like_transport_failure(result):
+            detail = _clip_text(result.stderr) or "connection timed out"
+            raise CloudError(
+                f"SSH connection to {target.destination}:{target.port} failed while installing the public key "
+                f"({detail}); no password was saved. Check the network/proxy and retry"
+            )
         raise CloudError(
-            "password login failed (host key may have changed or the password is wrong); "
+            "SSH password login was rejected (the password is wrong or password login is disabled); "
             "no password was saved"
         )
     second = _key_auth_result(runner, target, key, known_hosts=known_hosts, heartbeat=heartbeat)
     if second.returncode != 0:
         if _looks_like_host_key_failure(second.stderr):
             raise CloudError("host key verification failed after public key install")
+        if _looks_like_transport_failure(second):
+            detail = _clip_text(second.stderr) or "connection timed out"
+            raise CloudError(
+                f"SSH connection to {target.destination}:{target.port} failed after installing the public key "
+                f"({detail}); the key may already be installed, check the network/proxy and retry"
+            )
         raise CloudError("public key install completed but key login still fails")
     return key, False
 

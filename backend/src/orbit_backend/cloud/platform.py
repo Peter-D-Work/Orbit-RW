@@ -86,6 +86,9 @@ class CompsharePlatform:
         "https://compshare.cn/docs/operation/charge/recycle",
         "Shutdown (关机) frees CPU/GPU/RAM and stops their billing; expanded system disk, data "
         "disk and images keep billing. https://compshare.cn/docs/operation/gpufaq",
+        "System disk opt-in (--use-system-disk): results under /root/orbit-rw live on the instance system "
+        "disk and are lost when the instance is recycled (7 days after a pay-as-you-go shutdown) or released; "
+        "pull results before shutting down.",
     )
 
     def mirror_env(self) -> dict[str, str]:

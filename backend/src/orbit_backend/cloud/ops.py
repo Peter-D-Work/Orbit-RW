@@ -693,6 +693,7 @@ def cmd_up(
     local_port: int = 8190,
     remote_port: int = 8090,
     use_tunnel: bool = True,
+    use_system_disk: bool = False,
     tunnels: TunnelController | None = None,
     sleep: Callable[[float], None] = time.sleep,
     health_attempts: int = 15,
@@ -767,40 +768,89 @@ def cmd_up(
         f"{gpu.name}, {gpu.memory}, driver {gpu.driver_version} (supports CUDA {platform.cuda_requirement})",
     )
 
-    # 3. Data disk check + remote directory layout.
-    selected_disk: str | None = None
-    selected_free_gb = 0
-    disk_lines: list[str] = []
-    for candidate in platform.disk_candidates():
-        probe = f"if [ -d {q(candidate)} ]; then df -Pk {q(candidate)} | tail -n 1; fi"
+    # 3. Data disk check + remote directory layout. A system-disk fallback
+    # (/root/orbit-rw) is only used with the explicit --use-system-disk opt-in
+    # and never silently: data there is lost on recycle or release.
+    min_free_kb = platform.min_free_gb * 1024 * 1024
+
+    def _probe_free_kb(mount: str) -> tuple[int | None, str | None]:
+        probe = f"if [ -d {q(mount)} ]; then df -Pk {q(mount)} | tail -n 1; fi"
         res = run_remote(runner, target, key, probe, known_hosts=known_hosts, timeout=30.0, heartbeat=heartbeat)
         if _is_ssh_failure(res):
-            reporter("fail", "check disk", f"ssh connection failed: {_tail(res.stderr) or 'connection error'}")
-            return 1
+            return None, f"ssh connection failed: {_tail(res.stderr) or 'connection error'}"
         line = next((ln.strip() for ln in reversed(res.stdout.splitlines()) if ln.strip()), "")
         fields = line.split()
         if res.returncode != 0 or len(fields) < 4 or not fields[3].isdigit():
+            return None, None
+        return int(fields[3]), None
+
+    selected_disk: str | None = None
+    selected_free_gb = 0
+    disk_lines: list[str] = []
+    mounted_data_disk = False
+    for candidate in platform.disk_candidates():
+        available_kb, ssh_error = _probe_free_kb(candidate)
+        if ssh_error is not None:
+            reporter("fail", "check disk", ssh_error)
+            return 1
+        if available_kb is None:
             continue
-        available_kb = int(fields[3])
+        mounted_data_disk = True
         available_gb = available_kb // (1024 * 1024)
-        disk_lines.append(f"{candidate}: {available_gb} GiB free")
-        if available_kb >= platform.min_free_gb * 1024 * 1024:
+        if available_kb >= min_free_kb:
             selected_disk = candidate
             selected_free_gb = available_gb
             break
-    if selected_disk is None:
-        if disk_lines:
-            reason = f"data disk too small (need {platform.min_free_gb} GiB): " + "; ".join(disk_lines)
+        disk_lines.append(f"{candidate}: {available_gb} GiB free (too small)")
+    if selected_disk is None and not use_system_disk:
+        recycle_warning = (
+            "system disk data is lost when the instance is recycled (7 days after shutdown) or released; "
+            "pull results before shutting down"
+        )
+        if mounted_data_disk:
+            reason = (
+                f"data disk is mounted but too small (need {platform.min_free_gb} GiB): "
+                + "; ".join(disk_lines)
+                + ". A /cloud mount with 0 GiB free usually means no data disk is attached. "
+                "Attach a data disk in the Compshare console (华北二A / 上海二B), or explicitly opt in to use "
+                f"the system disk with --use-system-disk or the Environment diagnostics checkbox ({recycle_warning})"
+            )
         else:
             reason = (
-                "no mounted data disk found at "
-                + " or ".join(platform.disk_candidates())
-                + " (Compshare data disks are only available in 华北二A / 上海二B; attach one in the console)"
+                "no data disk attached (checked "
+                + " / ".join(platform.disk_candidates())
+                + "); attach one in the Compshare console (华北二A / 上海二B), or explicitly opt in to use "
+                f"the system disk with --use-system-disk or the Environment diagnostics checkbox ({recycle_warning})"
             )
         reporter("fail", "check disk", reason)
         return 1
+    system_disk_used = False
+    if selected_disk is None:
+        # Explicit opt-in fallback to the instance system disk (never /model).
+        root_kb, ssh_error = _probe_free_kb("/")
+        if ssh_error is not None:
+            reporter("fail", "check disk", ssh_error)
+            return 1
+        if root_kb is None:
+            reporter("fail", "check disk", "system disk / is not readable on the instance; cannot opt in to the system disk")
+            return 1
+        root_gb = root_kb // (1024 * 1024)
+        if root_kb < min_free_kb:
+            reporter(
+                "fail",
+                "check disk",
+                f"system disk / is too small (need {platform.min_free_gb} GiB): {root_gb} GiB free",
+            )
+            return 1
+        selected_disk = "/"
+        selected_free_gb = root_gb
+        system_disk_used = True
 
-    remote_root = f"{selected_disk.rstrip('/')}/{platform.remote_root_name}"
+    if system_disk_used:
+        home_base = "/root" if target.user == "root" else f"/home/{target.user}"
+        remote_root = f"{home_base}/{platform.remote_root_name}"
+    else:
+        remote_root = f"{selected_disk.rstrip('/')}/{platform.remote_root_name}"
     code_dir = f"{remote_root}/code"
     workspace_dir = f"{remote_root}/workspace"
     run_dir = f"{remote_root}/run"
@@ -845,7 +895,20 @@ def cmd_up(
     if mkdir_result.returncode != 0:
         reporter("fail", "check disk", f"cannot create remote directories: {_tail(mkdir_result.stderr)}")
         return 1
-    reporter("done", "check disk", f"{selected_disk} ({selected_free_gb} GiB free), workspace at {workspace_dir}")
+    if system_disk_used:
+        reporter(
+            "note",
+            "check disk",
+            f"using the system disk at {remote_root} because no usable data disk is attached: data there is lost "
+            "when the instance is recycled (7 days after shutdown) or released — pull results before shutting down",
+        )
+        reporter(
+            "done",
+            "check disk",
+            f"system disk / ({selected_free_gb} GiB free), workspace at {workspace_dir}",
+        )
+    else:
+        reporter("done", "check disk", f"{selected_disk} ({selected_free_gb} GiB free), workspace at {workspace_dir}")
 
     # 4. Workbench status: distinguish ssh failure from health failure, and
     # never replace code/deps or start a second backend while one exists.
