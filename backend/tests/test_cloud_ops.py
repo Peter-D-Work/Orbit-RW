@@ -9,6 +9,7 @@ import os
 import sqlite3
 import stat
 import subprocess
+import sys
 import textwrap
 from pathlib import Path
 from typing import Any
@@ -201,7 +202,14 @@ FAKE_SSH = textwrap.dedent(
         ):
             print("ORBIT_HEALTH_OK")
         sys.exit(0)
+    if "ORBIT_BACKEND_STOPPED" in command:
+        if os.environ.get("FAKE_STOP_FAIL"):
+            sys.exit(1)
+        os.unlink(state_path("started"))
+        print("ORBIT_BACKEND_STOPPED")
+        sys.exit(0)
     if "uvicorn orbit_backend.main:app" in command:
+        assert "GIT_PYTHON_REFRESH=quiet" in command
         open(state_path("started"), "w", encoding="utf-8").write("1")
         match = re.search(r"--port (\d+)", command)
         if match:
@@ -305,6 +313,10 @@ FAKE_SSH = textwrap.dedent(
         print("fake workbench log line")
         sys.exit(0)
     if "shutdown -h now" in command:
+        if os.environ.get("FAKE_NO_SYSTEMD"):
+            assert command.index("ORBIT_NO_SYSTEMD") < command.index("shutdown -h now")
+            print("ORBIT_NO_SYSTEMD")
+            sys.exit(0)
         if os.environ.get("FAKE_SHUTDOWN_MISSING") == "1":
             print("ORBIT_SHUTDOWN_MISSING")
             sys.exit(127)
@@ -1405,6 +1417,47 @@ def test_down_rechecks_fingerprint_after_confirmation(fake_env: dict[str, Path])
     assert rc == 1
     assert any("changed after results were pulled" in detail for _, _, detail in steps)
     assert not (fake_env["state"] / "shutdown").exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux remote process control")
+def test_stop_backend_checks_process_identity(tmp_path: Path) -> None:
+    pid_file = tmp_path / "backend.pid"
+    command = [sys.executable, "-c", ops.STOP_BACKEND_SCRIPT, str(pid_file), str(tmp_path)]
+    (tmp_path / "uvicorn.py").write_text("import time; time.sleep(60)")
+    with subprocess.Popen([sys.executable, "-m", "uvicorn", "orbit_backend.main:app"], cwd=tmp_path) as proc:
+        try:
+            pid_file.write_text(str(proc.pid))
+            wrong_dir = subprocess.run([*command[:-1], str(tmp_path.parent)], capture_output=True)
+            assert wrong_dir.returncode != 0 and b"unrelated process" in wrong_dir.stderr
+            assert proc.poll() is None
+            subprocess.run(command, check=True, timeout=20)
+            assert proc.wait(timeout=2) == -15
+            subprocess.run(command, check=True, timeout=2)  # already exited
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+@pytest.mark.parametrize("stop_failed", [False, True])
+def test_down_without_systemd_requires_console_shutdown(
+    fake_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch, stop_failed: bool,
+) -> None:
+    tunnels = FakeTunnels()
+    assert _run_up(fake_env, tunnels=tunnels)[0] == 0
+    home = fake_env["tmp"] / "cloud-home"
+    _populate_workspace(fake_env)
+    monkeypatch.setenv("FAKE_NO_SYSTEMD", "1")
+    if stop_failed:
+        monkeypatch.setenv("FAKE_STOP_FAIL", "1")
+    steps, reporter = _collect()
+    rc = ops.cmd_down(home=home, runner=Runner(), reporter=reporter, yes=True, tunnels=tunnels)
+    assert rc == (1 if stop_failed else 3), steps
+    assert not tunnels.running
+    assert (fake_env["state"] / "started").exists() == stop_failed
+    assert not (fake_env["state"] / "shutdown").exists()
+    state = load_current(home)
+    assert state.last_pull and state.last_shutdown is None
+    assert any(status == "warn" and "手动关机" in detail and "计费" in detail for status, _, detail in steps)
 
 
 def test_down_shutdown_missing_or_failing_is_reported(
