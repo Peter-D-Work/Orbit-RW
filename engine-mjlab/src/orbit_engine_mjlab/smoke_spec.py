@@ -37,6 +37,7 @@ BUILTIN_COMPONENT_TYPES: frozenset[str] = frozenset(
         "track_ang_vel_z",
         "flat_orientation_l2",
         "action_rate_l2",
+        "action_over_limit",
         "joint_torques_l2",
         "undesired_contacts",
         "termination_penalty",

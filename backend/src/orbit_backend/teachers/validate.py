@@ -98,12 +98,15 @@ def parse_network_architecture(value: Any) -> NetworkArchitecture:
 
 
 def action_contracts_match(left: ActionContract, right: ActionContract) -> bool:
+    from orbit_backend.tasks.observations import action_contract_transform_mismatches
+
     left_map = [(item.joint, item.actuator) for item in left.joint_actuator_mapping]
     right_map = [(item.joint, item.actuator) for item in right.joint_actuator_mapping]
     return (
         left.dimension == right.dimension
         and left.semantic == right.semantic
         and left_map == right_map
+        and not action_contract_transform_mismatches(left, right)
     )
 
 
@@ -111,6 +114,7 @@ def require_matching_actions(teacher: ActionContract, student: ActionContract) -
     if action_contracts_match(teacher, student):
         return
     raise TeacherIncompatible(
-        "teacher and student Action Dimension, Action Semantic, and Joint / Actuator Mapping "
-        "must match; conversion is not supported"
+        "teacher and student Action Dimension, Action Semantic, Joint / Actuator Mapping, and "
+        "Action Transform (clip, runtime scale range, joint target limits) must match; "
+        "conversion is not supported"
     )

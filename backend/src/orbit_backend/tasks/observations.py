@@ -641,6 +641,61 @@ class ObservationContractError(ValueError):
         self.diagnostics = diagnostics or []
 
 
+def _parse_runtime_scale_range(raw: Any) -> list[float] | None:
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        return None
+    values: list[float] = []
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            return None
+        try:
+            numeric = float(item)
+        except OverflowError:
+            return None
+        if not math.isfinite(numeric):
+            return None
+        values.append(numeric)
+    if values[0] <= 0.0 or values[0] > values[1]:
+        return None
+    return values
+
+
+def _canonical_bound_map(mapping: Any) -> Any:
+    if not isinstance(mapping, dict):
+        return mapping
+    return {
+        str(key): (
+            [float(value[0]), float(value[1])]
+            if isinstance(value, (list, tuple))
+            and len(value) == 2
+            and all(
+                isinstance(item, (int, float))
+                and not isinstance(item, bool)
+                and math.isfinite(float(item))
+                for item in value
+            )
+            else value
+        )
+        for key, value in mapping.items()
+    }
+
+
+def action_contract_transform_mismatches(left: ActionContract, right: ActionContract) -> list[str]:
+    """Action-transform fields (clip, runtime scale range, hardware limits) that differ."""
+    mismatches: list[str] = []
+    if _canonical_bound_map(left.action_clip) != _canonical_bound_map(right.action_clip):
+        mismatches.append("action_clip")
+    if _parse_runtime_scale_range(left.runtime_scale_range) != _parse_runtime_scale_range(
+        right.runtime_scale_range
+    ):
+        mismatches.append("runtime_scale_range")
+    if _canonical_bound_map(left.joint_target_limits) != _canonical_bound_map(
+        right.joint_target_limits
+    ):
+        mismatches.append("joint_target_limits")
+    return mismatches
+
+
 def derive_action_contract(
     *,
     policy_id: str,
@@ -656,20 +711,37 @@ def derive_action_contract(
                 if isinstance(name, str) and name:
                     mapping.append(ActionJointActuatorMap(joint=name, actuator=name))
     action_clip: dict[str, list[float]] = {}
+    runtime_scale_range: list[float] | None = None
+    joint_target_limits: dict[str, list[float]] = {}
     for item in actions:
         raw_clip = item.params.get("clip")
-        if raw_clip is None:
+        if raw_clip is not None:
+            try:
+                action_clip.update(parse_action_clip(raw_clip))
+            except ActionClipError:
+                pass  # invalid clip is rejected by task validation, not by contract derivation
+        if item.component_type != "joint_position":
             continue
-        try:
-            action_clip.update(parse_action_clip(raw_clip))
-        except ActionClipError:
-            continue  # invalid clip is rejected by task validation, not by contract derivation
+        raw_runtime = item.params.get("runtime_scale_range")
+        if raw_runtime is not None:
+            parsed_runtime = _parse_runtime_scale_range(raw_runtime)
+            if parsed_runtime is not None:
+                runtime_scale_range = parsed_runtime
+        raw_limits = item.params.get("joint_target_limits")
+        if raw_limits is not None:
+            try:
+                parsed_limits = parse_action_clip(raw_limits)
+            except ActionClipError:
+                continue
+            joint_target_limits.update(parsed_limits)
     return ActionContract(
         policy_id=policy_id,
         dimension=dimension,
         semantic=semantic,
         joint_actuator_mapping=mapping,
         action_clip=action_clip or None,
+        runtime_scale_range=runtime_scale_range,
+        joint_target_limits=joint_target_limits or None,
     )
 
 
@@ -720,6 +792,18 @@ def validate_action_contracts(
                         f"does not match policy {baseline.policy_id!r}; conversion is not supported"
                     ),
                     f"{target}.joint_actuator_mapping",
+                )
+            )
+        for field in action_contract_transform_mismatches(baseline, contract):
+            diagnostics.append(
+                _item(
+                    "ERROR",
+                    "ACTION_CONTRACT_MISMATCH",
+                    (
+                        f"action {field} for policy {contract.policy_id!r} "
+                        f"does not match policy {baseline.policy_id!r}; conversion is not supported"
+                    ),
+                    f"{target}.{field}",
                 )
             )
 

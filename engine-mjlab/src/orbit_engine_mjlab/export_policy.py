@@ -232,6 +232,8 @@ def _export_manifest(
     action_clip: dict[str, Any],
     files: dict[str, Any],
     consistency: dict[str, Any],
+    action_runtime_scale_range: dict[str, list[float]] | None = None,
+    action_target_limits: dict[str, dict[str, list[float]]] | None = None,
 ) -> dict[str, Any]:
     """Assemble ``manifest.json``; ``env`` is only read for relative joint_pos terms."""
     observation_contract = export_contract(student_input_contract(task_revision))
@@ -257,9 +259,51 @@ def _export_manifest(
         "files": files,
         "consistency": consistency,
     }
+    if action_runtime_scale_range:
+        manifest["action_runtime_scale_range"] = action_runtime_scale_range
+    if action_target_limits:
+        manifest["action_target_limits"] = action_target_limits
     if semantics is not None:
         manifest["joint_pos_semantics"] = dict(semantics)
     return manifest
+
+
+def _action_transform_manifest(
+    action_manager: Any,
+    *,
+    runtime_scale_actions: set[str] | None = None,
+) -> tuple[dict[str, list[float]], dict[str, dict[str, list[float]]]]:
+    """Effective runtime action scale range and hardware target limits actually built.
+
+    Evaluation/export builds the env from the nominal task, so
+    ``action_runtime_scale_range`` records the pinned multiplier (``[1.0, 1.0]``) while
+    ``action_target_limits`` records the per-joint absolute clamps that stay active. Only
+    actions the task declared a ``runtime_scale_range`` for are reported in the scale map.
+    """
+    runtime_scale_range: dict[str, list[float]] = {}
+    target_limits: dict[str, dict[str, list[float]]] = {}
+    for term_name in action_manager.active_terms:
+        term = action_manager.get_term(term_name)
+        cfg = getattr(term, "cfg", None)
+        declared_range = getattr(cfg, "runtime_scale_range", None)
+        if declared_range is not None and (
+            runtime_scale_actions is None or str(term_name) in runtime_scale_actions
+        ):
+            runtime_scale_range[str(term_name)] = [float(declared_range[0]), float(declared_range[1])]
+        low = getattr(term, "_target_limit_low", None)
+        high = getattr(term, "_target_limit_high", None)
+        if low is None or high is None:
+            continue
+        lows = low[0].detach().cpu().tolist()
+        highs = high[0].detach().cpu().tolist()
+        per_joint = {
+            str(joint): [float(lo), float(hi)]
+            for joint, lo, hi in zip(term.target_names, lows, highs)
+            if math.isfinite(lo) and math.isfinite(hi)
+        }
+        if per_joint:
+            target_limits[str(term_name)] = per_joint
+    return runtime_scale_range, target_limits
 
 
 def _action_clip_manifest(action_manager: Any) -> dict[str, dict[str, list[float]]]:
@@ -618,6 +662,17 @@ def run_export(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -> di
     env = ManagerBasedRlEnv(cfg=env_cfg, device=device)
     raw_env = env
     action_clip = _action_clip_manifest(env.action_manager)
+    runtime_scale_actions = {
+        str(item.get("name") or item.get("component_type"))
+        for item in smoke.task_revision.get("actions") or []
+        if isinstance(item, dict)
+        and item.get("component_type") == "joint_position"
+        and isinstance(item.get("params"), dict)
+        and item["params"].get("runtime_scale_range") is not None
+    }
+    action_runtime_scale_range, action_target_limits = _action_transform_manifest(
+        env.action_manager, runtime_scale_actions=runtime_scale_actions
+    )
     try:
         agent_cfg = build_ppo_runner_cfg(
             max_iterations=1,
@@ -659,6 +714,8 @@ def run_export(*, smoke: SmokeSpec, raw: dict[str, Any], output_dir: Path) -> di
             observation_dim=observation_dim,
             action_dim=action_dim,
             action_clip=action_clip,
+            action_runtime_scale_range=action_runtime_scale_range,
+            action_target_limits=action_target_limits,
             files={
                 "policy.onnx": _file_entry(onnx_path),
                 "policy.pt": _file_entry(pt_path),

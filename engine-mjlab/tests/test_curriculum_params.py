@@ -11,6 +11,7 @@ from orbit_engine_mjlab.curriculum_params import (
     check_command_params,
     check_curriculum_component,
     check_curriculum_set,
+    nominal_commands_and_curricula,
     staged_value,
 )
 from orbit_engine_mjlab.recovery_checks import (
@@ -80,3 +81,35 @@ def test_range_curriculum_needs_a_reset_event(mode, valid) -> None:
     events = [{"name": "com", "component_type": "body_com_randomize", "params": {"mode": mode} if mode else {}}]
     params = {"target_event": "com", "parameter": "range", "stages": [{"iteration": 0, "value": 0.001}]}
     assert (not check_recovery_component("event_param_curriculum", params, events=events)) == valid
+
+
+def test_nominal_removes_dr_event_curricula_only() -> None:
+    task = {
+        "actions": [
+            {"name": "act", "component_type": "joint_position", "params": {"runtime_scale_range": [0.88, 1.02]}}
+        ],
+        "curriculum": [
+            {"component_type": "event_param_curriculum", "params": {"parameter": "range"}},
+            {"component_type": "event_param_curriculum", "params": {"parameter": "kp_scale_range"}},
+            {"component_type": "event_param_curriculum", "params": {"parameter": "friction_scale_range"}},
+            {"component_type": "event_param_curriculum", "params": {"parameter": "mode_weights"}},
+            {"component_type": "command_param_curriculum", "params": {}},
+        ],
+    }
+    nominal = nominal_commands_and_curricula(task)
+    assert [item["params"]["parameter"] for item in nominal["curriculum"]] == ["mode_weights"]
+    assert nominal["actions"] == task["actions"]  # runtime scaling pinned by nominal_evaluation_task
+
+
+def test_scale_range_event_curriculum_step_and_linear() -> None:
+    stages = (
+        CurriculumStage(iteration=0, step=0, value=(0.90, 1.05)),
+        CurriculumStage(iteration=10, step=240, value=(0.70, 1.10)),
+    )
+    assert evaluate_event_curriculum(stages, "step", 0) == (0.90, 1.05)
+    assert evaluate_event_curriculum(stages, "step", 239) == (0.90, 1.05)
+    assert evaluate_event_curriculum(stages, "step", 240) == (0.70, 1.10)
+    assert evaluate_event_curriculum(stages, "step", 239, "after") == (0.90, 1.05)
+    assert evaluate_event_curriculum(stages, "step", 240, "after") == (0.90, 1.05)
+    assert evaluate_event_curriculum(stages, "step", 241, "after") == (0.70, 1.10)
+    assert evaluate_event_curriculum(stages, "linear", 120) == pytest.approx((0.80, 1.075))

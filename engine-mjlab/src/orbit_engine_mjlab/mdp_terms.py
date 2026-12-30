@@ -330,8 +330,10 @@ class push_root_velocity:
 
 
 class event_param_curriculum:
-    """Drive ``mode_weights`` / ``velocity_scale`` / ``range`` of an event from the training step counter.
+    """Drive event parameters from the training step counter.
 
+    Supported parameters: ``mode_weights`` / ``velocity_scale`` / ``range`` and the
+    ``actuator_dynamics_randomize`` ranges ``kp_scale_range`` / ``friction_scale_range``.
     mjlab computes curriculum terms at the start of every ``_reset_idx``, before reset events,
     so the value used by a reset is always the one for the current step.
     """
@@ -341,8 +343,9 @@ class event_param_curriculum:
         self._term_cfg = env.event_manager.get_term_cfg(params["target_event"])
         self._target = self._term_cfg.func
         parameter = params["parameter"]
-        required = "set_mode_weights" if parameter == "mode_weights" else "velocity_scale"
-        if parameter != "range" and not hasattr(self._target, required):
+        if parameter == "mode_weights" and not hasattr(self._target, "set_mode_weights"):
+            raise ValueError(f"event {params['target_event']!r} does not support parameter {parameter!r}")
+        if parameter == "velocity_scale" and not hasattr(self._target, "velocity_scale"):
             raise ValueError(f"event {params['target_event']!r} does not support parameter {parameter!r}")
         self._apply(
             int(env.common_step_counter),
@@ -367,6 +370,11 @@ class event_param_curriculum:
             assert isinstance(value, tuple)
             self._target.set_mode_weights(value)
             return {name: float(w) for name, w in zip(mode_names, value, strict=True)}
+        if parameter in ("kp_scale_range", "friction_scale_range"):
+            assert isinstance(value, tuple)
+            low, high = float(value[0]), float(value[1])
+            self._term_cfg.params[parameter] = (low, high)
+            return low
         assert not isinstance(value, tuple)
         if parameter == "range":
             self._term_cfg.params["ranges"] = (-float(value), float(value))

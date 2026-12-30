@@ -97,6 +97,16 @@ def _contract_snapshot(item: Any) -> dict[str, Any]:
     return payload
 
 
+def _action_contract_snapshot(item: Any) -> dict[str, Any]:
+    """Keep optional action-transform fields out of legacy snapshots while unset."""
+    exclude = {
+        name
+        for name in ("runtime_scale_range", "joint_target_limits")
+        if getattr(item, name, None) is None
+    }
+    return item.model_dump(mode="json", exclude=exclude or None)
+
+
 def task_revision_snapshot(revision: TaskRevision) -> dict[str, Any]:
     """Freeze task revision including scene (no separate env config)."""
     scene = revision.scene
@@ -117,7 +127,7 @@ def task_revision_snapshot(revision: TaskRevision) -> dict[str, Any]:
         "observation_mappings": [
             item.model_dump(mode="json") for item in revision.observation_mappings
         ],
-        "action_contracts": [item.model_dump(mode="json") for item in revision.action_contracts],
+        "action_contracts": [_action_contract_snapshot(item) for item in revision.action_contracts],
         "actions": [_component_snapshot(item) for item in revision.actions],
         "rewards": [_component_snapshot(item) for item in revision.rewards],
         "terminations": [_component_snapshot(item) for item in revision.terminations],

@@ -47,7 +47,10 @@ def _parse(case: dict[str, Any]) -> Any:
         return parse_push_root_velocity(params, field_name=field)
     if ctype == "event_param_curriculum":
         return parse_event_param_curriculum(
-            params, events=case.get("events", []), steps_per_iteration=24, field_name=field
+            params,
+            events=case.get("events", []) + case.get("randomization", []),
+            steps_per_iteration=24,
+            field_name=field,
         )
     parsers = {
         "orientation_progress": parse_orientation_progress,
