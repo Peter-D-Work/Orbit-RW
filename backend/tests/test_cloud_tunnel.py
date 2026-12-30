@@ -60,6 +60,7 @@ def test_tunnel_argv_uses_loopback_and_host_key_check(tmp_path: Path) -> None:
         local_port=8190,
         remote_port=8090,
     )
+    assert "-C" in argv
     assert argv[0] == "ssh"
     assert "-N" in argv
     assert argv[argv.index("-L") + 1] == "127.0.0.1:8190:127.0.0.1:8090"
