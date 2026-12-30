@@ -36,6 +36,14 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument("--local-port", type=_port, default=8190, help="local tunnel port (default: 8190)")
     up.add_argument("--remote-port", type=_port, default=8090, help="cloud backend port on 127.0.0.1 (default: 8090)")
     up.add_argument("--no-tunnel", action="store_true", help="deploy without starting the local ssh tunnel")
+    up.add_argument(
+        "--use-system-disk",
+        action="store_true",
+        help=(
+            "if no usable data disk is attached, explicitly opt in to the instance system disk "
+            "(/root/orbit-rw); data there is lost when the instance is recycled (7 days after shutdown) or released"
+        ),
+    )
     up.add_argument("--repo-root", type=Path, default=None, help="local ORBIT checkout to upload (default: auto)")
 
     status = sub.add_parser("status", help="show workbench, training, disk and unpulled results")
@@ -68,6 +76,7 @@ def main(argv: list[str] | None = None) -> int:
             local_port=args.local_port,
             remote_port=args.remote_port,
             use_tunnel=not args.no_tunnel,
+            use_system_disk=args.use_system_disk,
         )
     if args.command == "status":
         return ops.cmd_status(instance_id=args.instance, home=home)

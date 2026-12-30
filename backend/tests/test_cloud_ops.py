@@ -1718,3 +1718,101 @@ def test_cli_parser_rejects_bad_port_and_has_commands() -> None:
     assert parser.parse_args(["pull", "--dest", "/tmp/x"]).command == "pull"
     assert parser.parse_args(["down", "--yes"]).yes is True
     assert parser.parse_args(["forget-host", "ssh -p 23 root@1.2.3.4"]).command == "forget-host"
+
+
+def test_up_without_data_disk_requires_explicit_system_disk_opt_in(
+    fake_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Placeholder /cloud mount with 0 GiB free (no data disk attached).
+    monkeypatch.setenv("FAKE_DISK", "/cloud")
+    monkeypatch.setenv("FAKE_AVAIL_KB", "0")
+    rc, steps = _run_up(fake_env)
+    assert rc == 1
+    failures = [detail for status, step, detail in steps if status == "fail" and step == "check disk"]
+    assert failures
+    detail = failures[0]
+    assert "too small" in detail
+    assert "no data disk is attached" in detail
+    assert "--use-system-disk" in detail
+    assert "recycled" in detail and "lost" in detail
+    assert not _rsync_calls(fake_env["tmp"])
+
+    # Completely unmounted data disk candidates.
+    monkeypatch.setenv("FAKE_DISK", "/")
+    rc2, steps2 = _run_up(fake_env)
+    assert rc2 == 1
+    detail2 = next(detail for status, step, detail in steps2 if status == "fail" and step == "check disk")
+    assert "no data disk attached" in detail2
+    assert "--use-system-disk" in detail2
+    assert not _rsync_calls(fake_env["tmp"])
+
+
+def _populate_system_workspace(fake_env: dict[str, Path]) -> Path:
+    ws = fake_env["remote"] / "root" / "orbit-rw" / "workspace"
+    (ws / "artifacts" / "run").mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(ws / "orbit.db"))
+    con.execute("CREATE TABLE IF NOT EXISTS t (v INTEGER)")
+    con.execute("INSERT INTO t VALUES (42)")
+    con.commit()
+    con.close()
+    ckpt = ws / "artifacts" / "run" / "ckpt.bin"
+    ckpt.write_bytes(b"system-disk-weights")
+    os.utime(ckpt, (1700000000, 1700000000))
+    return ws
+
+
+def test_up_with_system_disk_opt_in_and_status_pull_down(
+    fake_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tmp = fake_env["tmp"]
+    monkeypatch.setenv("FAKE_DISK", "/")
+    monkeypatch.setenv("FAKE_AVAIL_KB", str(76 * 1024 * 1024))
+    rc, steps = _run_up(fake_env, use_system_disk=True)
+    assert rc == 0, steps
+    notes = [detail for status, step, detail in steps if status == "note" and step == "check disk"]
+    assert any("system disk" in detail and "recycled" in detail and "pull results" in detail for detail in notes)
+    assert ("check disk", "done") in {(step, status) for status, step, _ in steps}
+    home = tmp / "cloud-home"
+    state = load_current(home)
+    assert state.data_disk == "/"
+    assert state.remote_root == "/root/orbit-rw"
+    assert state.workspace_dir == "/root/orbit-rw/workspace"
+    assert (fake_env["remote"] / "root" / "orbit-rw" / "code" / "frontend" / "dist" / "index.html").is_file()
+    ssh_calls = _ssh_calls(tmp)
+    start_commands = [argv[-1] for argv in ssh_calls if "uvicorn orbit_backend.main:app" in argv[-1]]
+    assert start_commands
+    assert "ORBIT_WORKSPACE=/root/orbit-rw/workspace" in start_commands[0]
+    assert "ORBIT_FRONTEND_DIR=/root/orbit-rw/code/frontend/dist" in start_commands[0]
+
+    _populate_system_workspace(fake_env)
+    steps_status, reporter_status = _collect()
+    rc_status = ops.cmd_status(
+        home=home, runner=Runner(), reporter=reporter_status, tunnels=FakeTunnels()
+    )
+    assert rc_status == 0, steps_status
+    assert any(step == "disk" and detail.startswith("/:") for _, step, detail in steps_status)
+    assert any(step == "results" and "never pulled" in detail for _, step, detail in steps_status)
+
+    dest = tmp / "system-pull"
+    steps_pull, reporter_pull = _collect()
+    rc_pull = ops.cmd_pull(dest=dest, home=home, runner=Runner(), reporter=reporter_pull)
+    assert rc_pull == 0, steps_pull
+    info = json.loads((dest / "pull-info.json").read_text(encoding="utf-8"))
+    assert info["remote_workspace"] == "/root/orbit-rw/workspace"
+    assert (dest / "workspace" / "artifacts" / "run" / "ckpt.bin").read_bytes() == b"system-disk-weights"
+
+    steps_down, reporter_down = _collect()
+    rc_down = ops.cmd_down(
+        home=home, runner=Runner(), reporter=reporter_down, confirm=lambda _prompt: "yes", tunnels=FakeTunnels()
+    )
+    assert rc_down == 0, steps_down
+    assert (fake_env["state"] / "shutdown").exists()
+    assert any(step == "shutdown" and status == "done" for status, step, _ in steps_down)
+
+
+def test_cli_up_has_system_disk_flag() -> None:
+    from orbit_backend.cloud.cli import build_parser
+
+    args = build_parser().parse_args(["up", "ssh -p 23 root@1.2.3.4", "--use-system-disk"])
+    assert args.use_system_disk is True
+    assert build_parser().parse_args(["up", "ssh -p 23 root@1.2.3.4"]).use_system_disk is False
