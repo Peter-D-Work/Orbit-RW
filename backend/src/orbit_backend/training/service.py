@@ -416,10 +416,14 @@ class ExperimentService:
             raise InvalidRunTransition("warm start target task revision failed validation")
         try:
             compat = check_warm_start_task_compatibility(
+                prior_snapshot=(
+                    prior_task_snapshot if isinstance(prior_task_snapshot, dict) else {}
+                ),
+                target_snapshot=(
+                    target_task_snapshot if isinstance(target_task_snapshot, dict) else {}
+                ),
                 prior_task=prior_task,
                 target_task=target_task,
-                prior_field_dims=prior_validation.observation_field_dims,
-                target_field_dims=target_validation.observation_field_dims,
                 prior_action_dim=prior_validation.action_dim,
                 target_action_dim=target_validation.action_dim,
             )

@@ -121,7 +121,6 @@ class TaskValidationResult:
     action_dim: int | None
     plugin_hashes: dict[str, str]
     observation_contracts: list[dict[str, Any]] | None = None
-    observation_field_dims: dict[str, dict[str, int]] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -365,7 +364,7 @@ def validate_task_against_model(
         else:
             obs_dim += action_dim
 
-    contract_summaries_payload, contract_field_dims = _validate_heterogeneous_observations(
+    contract_summaries_payload = _validate_heterogeneous_observations(
         task,
         catalog=catalog,
         action_dim=action_dim,
@@ -421,7 +420,6 @@ def validate_task_against_model(
         action_dim=action_dim if action_dim > 0 else (0 if status == "valid" else None),
         plugin_hashes=plugin_hashes,
         observation_contracts=contract_summaries_payload if status == "valid" else None,
-        observation_field_dims=contract_field_dims if status == "valid" else None,
     )
 
 
@@ -2248,7 +2246,7 @@ def _validate_heterogeneous_observations(
     command_types: dict[str, str],
     vector_command_dims: dict[str, int],
     student_dim: int,
-) -> tuple[list[dict[str, Any]], dict[str, dict[str, int]]]:
+) -> list[dict[str, Any]]:
     from orbit_backend.tasks.observations import (
         check_normalization_independence,
         contract_summaries,
@@ -2261,7 +2259,7 @@ def _validate_heterogeneous_observations(
     if not contracts:
         if task.observation_mappings or task.action_contracts:
             validate_action_contracts(list(task.action_contracts), diagnostics=diagnostics)
-        return [], {}
+        return []
     validate_observation_contracts(
         contracts,
         list(task.observation_mappings),
@@ -2437,7 +2435,7 @@ def _validate_heterogeneous_observations(
             summaries[index] = with_task_semantics(summary, task.scene)
         except JointPosParamError:
             continue  # already reported as a diagnostic above
-    return summaries, contract_field_dims
+    return summaries
 
 
 def validate_expert_rule_config(

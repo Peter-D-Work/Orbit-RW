@@ -1,63 +1,71 @@
-"""Cross-task-revision warm-start compatibility checks (PET-205).
+"""Fail-closed cross-task-revision warm-start compatibility (PET-205).
 
 A warm start (two-stage training, second stage) may load a checkpoint written by
-a run on a different task revision when the actor and critic networks can consume
-the new task directly:
+a run on a different task revision. The check is deliberately fail-closed: the
+two frozen task revision snapshots must be identical except for an explicit
+allowlist:
 
-* same project and model revision (checked by the caller);
-* actor and critic observation terms have the same names, order, dimensions,
-  scales, joint_pos semantics/history and sensor semantics;
-* action joints/order, action dimension and action semantic are identical;
-* the network architecture and observation-normalization setting match (checked
-  by the caller).
+* rewards, terminations, events, randomization and curriculum may differ;
+* on ``joint_position`` action params only ``clip``, ``runtime_scale_range`` and
+  ``joint_target_limits`` may differ (these are what the engine uses). Their
+  source/target values are recorded; explicit ``action_contracts`` must agree
+  with the derived contract for each revision (stale/mismatched contracts are
+  rejected);
+* inside ``scene.actuator_models`` only the supply-voltage DR settings
+  (``supply_voltage_range``, ``voltage_sag_gain_range``, ``voltage_floor``) may
+  differ.
 
-Rewards, events, curricula, terminations and domain randomization may differ.
-Action target transforms (clip, runtime scale range, hardware joint limits) may
-differ too; their source/target values are returned so the caller records them in
-the run snapshot.
+Everything else - observations (including order, params, biased/delay and
+component types), observation_contracts, observation_mappings, commands
+(including order), role_binding (including list order), scene sensors and all
+other scene fields, network inputs, control_dt and decimation, task_id - must be
+byte-for-byte equal after JSON normalization. Revision metadata (``id``,
+``revision_number``) differs by definition.
 
 Pure control-plane module: no torch, mjlab, or warp imports.
 """
 
 from __future__ import annotations
 
+import copy
 import math
 from typing import Any
 
 from orbit_backend.domain import ActionContract, TaskRevision
-from orbit_backend.tasks.joint_pos import JointPosParamError, joint_pos_semantics
-from orbit_backend.tasks.observation_params import (
-    privileged_fields,
-    semantic_params,
-    semantic_type,
-    sensor_mismatch,
-)
 from orbit_backend.tasks.observations import (
     action_contract_transform_mismatches,
     derive_action_contract,
-    resolve_observation_contracts,
 )
 
-ACTION_TRANSFORM_FIELDS = ("action_clip", "runtime_scale_range", "joint_target_limits")
-_ACTION_TRANSFORM_PARAM_KEYS = ("clip", "runtime_scale_range", "joint_target_limits")
+ALLOWED_DIFF_SECTIONS = ("rewards", "terminations", "events", "randomization", "curriculum")
+ALLOWED_ACTION_TRANSFER_PARAMS = ("clip", "runtime_scale_range", "joint_target_limits")
+ALLOWED_ACTION_CONTRACT_TRANSFORM_FIELDS = (
+    "action_clip",
+    "runtime_scale_range",
+    "joint_target_limits",
+)
+ALLOWED_SCENE_ACTUATOR_MODEL_KEYS = (
+    "supply_voltage_range",
+    "voltage_sag_gain_range",
+    "voltage_floor",
+)
+_REVISION_METADATA_KEYS = ("id", "revision_number", "content_sha256")
 
 
 class WarmStartIncompatible(ValueError):
     """The checkpoint cannot be warm-started into the target task revision."""
 
 
-def _canonical_params(value: Any) -> Any:
-    """Canonical form for semantic comparison (drop None, unify numeric types)."""
+def _json_canonical(value: Any) -> Any:
+    """JSON-compatible canonical form for equality comparisons."""
     if isinstance(value, dict):
-        result: dict[str, Any] = {}
-        for key in sorted(value, key=str):
-            item = value[key]
-            if item is None:
-                continue
-            result[str(key)] = _canonical_params(item)
-        return result
+        return {
+            str(key): _json_canonical(item)
+            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+            if item is not None
+        }
     if isinstance(value, (list, tuple)):
-        return [_canonical_params(item) for item in value]
+        return [_json_canonical(item) for item in value]
     if isinstance(value, bool) or value is None:
         return value
     if isinstance(value, (int, float)):
@@ -71,312 +79,216 @@ def _canonical_params(value: Any) -> Any:
     return value
 
 
-def _contract_payload(contract: Any, scene: Any) -> dict[str, Any]:
-    payload = contract.model_dump(mode="json")
-    fields = [dict(field) for field in (payload.get("fields") or []) if isinstance(field, dict)]
-    payload["fields"] = fields
-    try:
-        payload["_joint_pos_semantics"] = joint_pos_semantics(fields, scene=scene)
-    except JointPosParamError as exc:
-        raise WarmStartIncompatible(
-            f"incompatible checkpoint observation contract {contract.contract_id!r}: {exc.message}"
-        ) from exc
-    return payload
+def _short(value: Any, limit: int = 160) -> str:
+    text = repr(value)
+    return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
-def _network_observation_contracts(task: TaskRevision) -> dict[str, dict[str, Any]]:
-    """Effective actor/critic contracts as the engine builds them for PPO."""
-    by_role: dict[str, Any] = {}
-    for contract in resolve_observation_contracts(task):
-        by_role.setdefault(contract.role, contract)
-    actor = by_role.get("student")
-    if actor is None:
-        raise WarmStartIncompatible(
-            f"task revision {task.id!r} has no student observation contract"
-        )
-    actor_payload = _contract_payload(actor, task.scene)
-    critic = by_role.get("critic")
-    if critic is not None:
-        critic_payload = _contract_payload(critic, task.scene)
-    else:
-        # The engine derives the critic group from the actor fields when no critic
-        # contract is declared (privileged_fields strips training-only corruption).
-        fields = privileged_fields([dict(field) for field in actor_payload["fields"]])
-        try:
-            semantics = joint_pos_semantics(fields, scene=task.scene)
-        except JointPosParamError as exc:
-            raise WarmStartIncompatible(
-                f"incompatible checkpoint critic observation contract: {exc.message}"
-            ) from exc
-        critic_payload = {
-            "contract_id": "critic",
-            "role": "critic",
-            "policy_id": actor_payload.get("policy_id") or "critic",
-            "fields": fields,
-            "_joint_pos_semantics": semantics,
-        }
-    return {"actor": actor_payload, "critic": critic_payload}
-
-
-def _dims_for(
-    role_key: str,
-    contract: dict[str, Any],
-    field_dims: dict[str, dict[str, int]] | None,
-    actor_contract: dict[str, Any],
-) -> dict[str, int] | None:
-    if field_dims is None:
+def _first_difference(left: Any, right: Any, path: str) -> str | None:
+    if isinstance(left, dict) and isinstance(right, dict):
+        for key in sorted(set(left) | set(right), key=str):
+            child = f"{path}.{key}" if path else str(key)
+            if key not in left:
+                return f"{child}: missing in source (target={_short(right[key])})"
+            if key not in right:
+                return f"{child}: missing in target (source={_short(left[key])})"
+            diff = _first_difference(left[key], right[key], child)
+            if diff is not None:
+                return diff
         return None
-    dims = field_dims.get(str(contract.get("contract_id") or ""))
-    if dims is None and role_key == "critic":
-        # Derived critic shares the actor layout.
-        dims = field_dims.get(str(actor_contract.get("contract_id") or ""))
-    return dims
+    if isinstance(left, list) and isinstance(right, list):
+        if len(left) != len(right):
+            return f"{path}: length {len(left)} vs {len(right)}"
+        for index, (old_item, new_item) in enumerate(zip(left, right)):
+            diff = _first_difference(old_item, new_item, f"{path}[{index}]")
+            if diff is not None:
+                return diff
+        return None
+    equal = left == right
+    if isinstance(left, bool) or isinstance(right, bool):
+        equal = type(left) is type(right) and left == right
+    if not equal:
+        return f"{path}: {_short(left)} vs {_short(right)}"
+    return None
 
 
-def _compare_observation_contract(
-    role_key: str,
-    prior_contract: dict[str, Any],
-    target_contract: dict[str, Any],
+def _validate_explicit_action_contracts(
+    snapshot: dict[str, Any],
+    task: TaskRevision,
+    action_dim: int | None,
     *,
-    prior_dims: dict[str, int] | None,
-    target_dims: dict[str, int] | None,
-) -> None:
-    prior_fields = [
-        field for field in (prior_contract.get("fields") or []) if isinstance(field, dict)
-    ]
-    target_fields = [
-        field for field in (target_contract.get("fields") or []) if isinstance(field, dict)
-    ]
-    prior_names = [str(field.get("name") or field.get("component_type") or "") for field in prior_fields]
-    target_names = [str(field.get("name") or field.get("component_type") or "") for field in target_fields]
-    if prior_names != target_names:
-        missing = [name for name in prior_names if name not in target_names]
-        extra = [name for name in target_names if name not in prior_names]
-        if missing or extra:
+    label: str,
+) -> list[dict[str, Any]]:
+    """Return explicit action contracts with transform fields verified against actions."""
+    raw_contracts = snapshot.get("action_contracts") or []
+    if not isinstance(raw_contracts, list):
+        raise WarmStartIncompatible(f"{label} task revision action_contracts must be a list")
+    validated: list[dict[str, Any]] = []
+    for index, raw in enumerate(raw_contracts):
+        if not isinstance(raw, dict):
             raise WarmStartIncompatible(
-                f"incompatible checkpoint observation terms in {role_key} contract: "
-                f"missing fields {missing}, extra fields {extra}"
+                f"{label} task revision action_contracts[{index}] must be an object"
             )
-        raise WarmStartIncompatible(
-            f"incompatible checkpoint observation terms in {role_key} contract: "
-            f"field order changed {prior_names} -> {target_names}"
+        try:
+            declared = ActionContract.model_validate(raw)
+        except Exception as exc:  # pydantic ValidationError
+            raise WarmStartIncompatible(
+                f"{label} task revision action_contracts[{index}] is invalid: {exc}"
+            ) from exc
+        expected = derive_action_contract(
+            policy_id=declared.policy_id,
+            actions=list(task.actions),
+            dimension=int(action_dim or 0),
         )
-
-    prior_semantics = prior_contract.get("_joint_pos_semantics") or {}
-    target_semantics = target_contract.get("_joint_pos_semantics") or {}
-    for index, name in enumerate(prior_names):
-        prior_field = prior_fields[index]
-        target_field = target_fields[index]
-        prior_type = semantic_type(str(prior_field.get("component_type") or ""))
-        target_type = semantic_type(str(target_field.get("component_type") or ""))
-        if prior_type != target_type:
+        problems: list[str] = []
+        if declared.dimension != expected.dimension:
+            problems.append(f"dimension {declared.dimension} vs actions {expected.dimension}")
+        if declared.semantic != expected.semantic:
+            problems.append(f"semantic {declared.semantic!r} vs actions {expected.semantic!r}")
+        declared_map = [(item.joint, item.actuator) for item in declared.joint_actuator_mapping]
+        expected_map = [(item.joint, item.actuator) for item in expected.joint_actuator_mapping]
+        if declared_map != expected_map:
+            problems.append("joint_actuator_mapping disagrees with actions")
+        mismatched = action_contract_transform_mismatches(declared, expected)
+        if mismatched:
+            problems.append("transform(s) disagree with actions: " + ", ".join(mismatched))
+        if problems:
             raise WarmStartIncompatible(
-                f"incompatible checkpoint observation field {name!r} in {role_key} contract: "
-                f"component_type {prior_type!r} vs {target_type!r}"
+                f"stale/mismatched explicit action_contracts[{index}] in {label} task revision "
+                f"(policy {declared.policy_id!r}): {'; '.join(problems)}"
             )
-        prior_params = _canonical_params(semantic_params(prior_field.get("params")))
-        target_params = _canonical_params(semantic_params(target_field.get("params")))
-        if prior_params != target_params:
-            keys = sorted(set(prior_params) | set(target_params))
-            differing = [key for key in keys if prior_params.get(key) != target_params.get(key)]
-            raise WarmStartIncompatible(
-                f"incompatible checkpoint observation field {name!r} in {role_key} contract: "
-                f"params differ for {', '.join(differing) or 'params'} "
-                f"(source={prior_params!r}, target={target_params!r})"
-            )
-        problem = sensor_mismatch(prior_field, target_field)
-        if problem is not None:
-            raise WarmStartIncompatible(
-                f"incompatible checkpoint observation field {name!r} in {role_key} contract: "
-                f"sensor history/error mismatch ({problem})"
-            )
-        if prior_type == "joint_pos":
-            prior_field_semantics = _canonical_params(prior_semantics.get(name))
-            target_field_semantics = _canonical_params(target_semantics.get(name))
-            if prior_field_semantics != target_field_semantics:
-                raise WarmStartIncompatible(
-                    f"incompatible checkpoint observation field {name!r} in {role_key} contract: "
-                    "joint_pos semantics/HOME differ "
-                    f"(source={prior_field_semantics!r}, target={target_field_semantics!r})"
-                )
-        if prior_dims is not None and target_dims is not None:
-            prior_dim = prior_dims.get(name)
-            target_dim = target_dims.get(name)
-            if prior_dim is not None and target_dim is not None and prior_dim != target_dim:
-                raise WarmStartIncompatible(
-                    f"incompatible checkpoint observation field {name!r} in {role_key} contract: "
-                    f"dimension {prior_dim} vs {target_dim}"
-                )
+        cleaned = dict(raw)
+        for field in ALLOWED_ACTION_CONTRACT_TRANSFORM_FIELDS:
+            cleaned.pop(field, None)
+        validated.append(cleaned)
+    return validated
 
 
-def _compare_observation_contracts(
-    prior_contracts: dict[str, dict[str, Any]],
-    target_contracts: dict[str, dict[str, Any]],
+def _strip_actions(
+    prior_snapshot: dict[str, Any],
+    target_snapshot: dict[str, Any],
     *,
-    prior_field_dims: dict[str, dict[str, int]] | None,
-    target_field_dims: dict[str, dict[str, int]] | None,
-) -> None:
-    for role_key in ("actor", "critic"):
-        prior_contract = prior_contracts[role_key]
-        target_contract = target_contracts.get(role_key)
-        if target_contract is None:
-            raise WarmStartIncompatible(
-                f"incompatible checkpoint observation contract {role_key!r}: missing on target task"
-            )
-        _compare_observation_contract(
-            role_key,
-            prior_contract,
-            target_contract,
-            prior_dims=_dims_for(
-                role_key, prior_contract, prior_field_dims, prior_contracts["actor"]
-            ),
-            target_dims=_dims_for(
-                role_key, target_contract, target_field_dims, target_contracts["actor"]
-            ),
-        )
-
-
-def _task_action_contract(task: TaskRevision, action_dim: int | None) -> ActionContract:
-    for item in task.action_contracts:
-        if item.policy_id == "student":
-            return item
-    if len(task.action_contracts) == 1:
-        return task.action_contracts[0]
-    return derive_action_contract(
-        policy_id="student",
-        actions=list(task.actions),
-        dimension=int(action_dim or 0),
-    )
-
-
-def _action_semantic_params(params: dict[str, Any]) -> Any:
-    cleaned = {
-        key: value
-        for key, value in params.items()
-        if key not in _ACTION_TRANSFORM_PARAM_KEYS
-    }
-    return _canonical_params(cleaned)
-
-
-def _compare_action_structure(
     prior_task: TaskRevision,
     target_task: TaskRevision,
-    prior_action: ActionContract,
-    target_action: ActionContract,
-) -> None:
-    if prior_action.dimension != target_action.dimension:
-        raise WarmStartIncompatible(
-            "incompatible checkpoint action dimension: "
-            f"{prior_action.dimension} vs {target_action.dimension} (action_dim)"
-        )
-    if prior_action.semantic != target_action.semantic:
-        raise WarmStartIncompatible(
-            "incompatible checkpoint action semantic: "
-            f"{prior_action.semantic!r} vs {target_action.semantic!r}"
-        )
-    prior_mapping = [(item.joint, item.actuator) for item in prior_action.joint_actuator_mapping]
-    target_mapping = [(item.joint, item.actuator) for item in target_action.joint_actuator_mapping]
-    if prior_mapping != target_mapping:
-        if sorted(prior_mapping) == sorted(target_mapping):
-            raise WarmStartIncompatible(
-                "incompatible checkpoint action joints/order: mapping order changed "
-                f"{[joint for joint, _ in prior_mapping]} -> "
-                f"{[joint for joint, _ in target_mapping]}"
-            )
-        missing = [pair for pair in prior_mapping if pair not in target_mapping]
-        extra = [pair for pair in target_mapping if pair not in prior_mapping]
-        raise WarmStartIncompatible(
-            "incompatible checkpoint action joints/order: "
-            f"missing {missing}, extra {extra}"
-        )
-    prior_actions = list(prior_task.actions)
-    target_actions = list(target_task.actions)
+    prior_action_dim: int | None,
+    target_action_dim: int | None,
+) -> list[dict[str, Any]]:
+    prior_actions = prior_snapshot.get("actions")
+    target_actions = target_snapshot.get("actions")
+    if not isinstance(prior_actions, list) or not isinstance(target_actions, list):
+        raise WarmStartIncompatible("incompatible checkpoint actions: actions must be lists")
     if len(prior_actions) != len(target_actions):
         raise WarmStartIncompatible(
             "incompatible checkpoint actions: action count "
             f"{len(prior_actions)} vs {len(target_actions)}"
         )
-    for index, (old_action, new_action) in enumerate(zip(prior_actions, target_actions)):
-        label = old_action.name or new_action.name or f"actions[{index}]"
-        if old_action.component_type != new_action.component_type:
-            raise WarmStartIncompatible(
-                f"incompatible checkpoint action {label!r} (actions[{index}]): component_type "
-                f"{old_action.component_type!r} vs {new_action.component_type!r}"
-            )
-        old_params = _action_semantic_params(old_action.params)
-        new_params = _action_semantic_params(new_action.params)
-        if old_params != new_params:
-            keys = sorted(set(old_params) | set(new_params))
-            differing = [key for key in keys if old_params.get(key) != new_params.get(key)]
-            raise WarmStartIncompatible(
-                f"incompatible checkpoint action {label!r} (actions[{index}]): params differ for "
-                f"{', '.join(differing) or 'params'}"
-            )
-
-
-def _action_transform_differences(
-    prior_action: ActionContract,
-    target_action: ActionContract,
-) -> list[dict[str, Any]]:
-    mismatched = set(action_contract_transform_mismatches(prior_action, target_action))
     differences: list[dict[str, Any]] = []
-    recorded: set[str] = set()
-    for field in ACTION_TRANSFORM_FIELDS:
-        old_value = getattr(prior_action, field)
-        new_value = getattr(target_action, field)
-        if _canonical_params(old_value) == _canonical_params(new_value):
-            continue
-        if mismatched and field not in mismatched:
-            continue
-        differences.append({"field": field, "source": old_value, "target": new_value})
-        recorded.add(field)
-    for field in sorted(mismatched - recorded):
-        differences.append(
-            {
-                "field": field,
-                "source": getattr(prior_action, field),
-                "target": getattr(target_action, field),
-            }
-        )
+    prior_cleaned: list[Any] = []
+    target_cleaned: list[Any] = []
+    for index, (old_action, new_action) in enumerate(zip(prior_actions, target_actions)):
+        if not isinstance(old_action, dict) or not isinstance(new_action, dict):
+            raise WarmStartIncompatible(
+                f"incompatible checkpoint actions[{index}]: action entries must be objects"
+            )
+        old_type = str(old_action.get("component_type") or "")
+        new_type = str(new_action.get("component_type") or "")
+        if old_type != new_type:
+            raise WarmStartIncompatible(
+                f"incompatible checkpoint action {old_action.get('name') or f'actions[{index}]'!r} "
+                f"(actions[{index}]): component_type {old_type!r} vs {new_type!r}"
+            )
+        old_copy = copy.deepcopy(old_action)
+        new_copy = copy.deepcopy(new_action)
+        if old_type == "joint_position":
+            old_params = dict(old_copy.get("params") or {})
+            new_params = dict(new_copy.get("params") or {})
+            for key in ALLOWED_ACTION_TRANSFER_PARAMS:
+                old_value = old_params.pop(key, None)
+                new_value = new_params.pop(key, None)
+                if _json_canonical(old_value) != _json_canonical(new_value):
+                    differences.append(
+                        {
+                            "action": str(
+                                old_action.get("name")
+                                or new_action.get("name")
+                                or f"actions[{index}]"
+                            ),
+                            "field": key,
+                            "source": old_value,
+                            "target": new_value,
+                        }
+                    )
+            old_copy["params"] = old_params
+            new_copy["params"] = new_params
+        prior_cleaned.append(old_copy)
+        target_cleaned.append(new_copy)
+    prior_snapshot["actions"] = prior_cleaned
+    target_snapshot["actions"] = target_cleaned
+    prior_snapshot["action_contracts"] = _validate_explicit_action_contracts(
+        prior_snapshot, prior_task, prior_action_dim, label="source"
+    )
+    target_snapshot["action_contracts"] = _validate_explicit_action_contracts(
+        target_snapshot, target_task, target_action_dim, label="target"
+    )
     return differences
+
+
+def _strip_scene_actuator_dr(
+    prior_snapshot: dict[str, Any],
+    target_snapshot: dict[str, Any],
+) -> None:
+    prior_scene = prior_snapshot.get("scene")
+    target_scene = target_snapshot.get("scene")
+    if not isinstance(prior_scene, dict) or not isinstance(target_scene, dict):
+        return
+    prior_models = prior_scene.get("actuator_models")
+    target_models = target_scene.get("actuator_models")
+    if not isinstance(prior_models, list) or not isinstance(target_models, list):
+        return
+    if len(prior_models) != len(target_models):
+        return
+    if not all(isinstance(item, dict) for item in prior_models + target_models):
+        return
+    for old_model, new_model in zip(prior_models, target_models):
+        for key in ALLOWED_SCENE_ACTUATOR_MODEL_KEYS:
+            old_model.pop(key, None)
+            new_model.pop(key, None)
 
 
 def check_warm_start_task_compatibility(
     *,
+    prior_snapshot: dict[str, Any],
+    target_snapshot: dict[str, Any],
     prior_task: TaskRevision,
     target_task: TaskRevision,
-    prior_field_dims: dict[str, dict[str, int]] | None,
-    target_field_dims: dict[str, dict[str, int]] | None,
     prior_action_dim: int | None,
     target_action_dim: int | None,
 ) -> dict[str, Any]:
-    """Validate cross-revision transfer and return the compatibility record."""
-    prior_contracts = _network_observation_contracts(prior_task)
-    target_contracts = _network_observation_contracts(target_task)
-    _compare_observation_contracts(
-        prior_contracts,
-        target_contracts,
-        prior_field_dims=prior_field_dims,
-        target_field_dims=target_field_dims,
+    """Fail-closed snapshot comparison; returns the compatibility record."""
+    source = copy.deepcopy(prior_snapshot)
+    target = copy.deepcopy(target_snapshot)
+    action_differences = _strip_actions(
+        source,
+        target,
+        prior_task=prior_task,
+        target_task=target_task,
+        prior_action_dim=prior_action_dim,
+        target_action_dim=target_action_dim,
     )
-    prior_action = _task_action_contract(prior_task, prior_action_dim)
-    target_action = _task_action_contract(target_task, target_action_dim)
-    _compare_action_structure(prior_task, target_task, prior_action, target_action)
-    differences = _action_transform_differences(prior_action, target_action)
+    _strip_scene_actuator_dr(source, target)
+    for snapshot in (source, target):
+        for key in _REVISION_METADATA_KEYS:
+            snapshot.pop(key, None)
+        for section in ALLOWED_DIFF_SECTIONS:
+            snapshot.pop(section, None)
+    difference = _first_difference(source, target, "")
+    if difference is not None:
+        raise WarmStartIncompatible(
+            f"incompatible checkpoint task revision snapshot at {difference}"
+        )
     return {
-        "source_task_revision_id": prior_task.id,
-        "target_task_revision_id": target_task.id,
-        "task_revision_changed": prior_task.id != target_task.id,
-        "observation_terms": {
-            "actor": [
-                str(field.get("name") or "")
-                for field in prior_contracts["actor"].get("fields") or []
-            ],
-            "critic": [
-                str(field.get("name") or "")
-                for field in prior_contracts["critic"].get("fields") or []
-            ],
-        },
-        "action_joints": [item.joint for item in prior_action.joint_actuator_mapping],
-        "action_transform_differences": differences,
+        "source_task_revision_id": prior_snapshot.get("id"),
+        "target_task_revision_id": target_snapshot.get("id"),
+        "task_revision_changed": prior_snapshot != target_snapshot,
+        "action_transform_differences": action_differences,
     }

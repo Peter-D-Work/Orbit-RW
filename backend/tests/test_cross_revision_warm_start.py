@@ -1,4 +1,4 @@
-"""PET-205: cross-task-revision warm start (two-stage training, second stage)."""
+"""PET-205: fail-closed cross-task-revision warm start (two-stage training)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-import mujoco
 import pytest
 
 from orbit_backend.db.engine import session_scope
@@ -21,8 +20,7 @@ from orbit_backend.domain import (
     TaskRevision,
 )
 from orbit_backend.ids import new_id
-from orbit_backend.mjcf.structure import extract_structure
-from orbit_backend.tasks.validate import validate_task_against_model
+from orbit_backend.training.service import task_revision_snapshot
 from orbit_backend.training.warm_start_compat import (
     WarmStartIncompatible,
     check_warm_start_task_compatibility,
@@ -31,14 +29,9 @@ from test_training_api import _install_fake_worker, _seed_model_and_task
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="process control tests need Linux")
 
-FIXTURE_ARM = Path(__file__).parent / "fixtures" / "mjcf" / "arm" / "robot.xml"
 SHA_A = "a" * 64
 SHA_B = "b" * 64
-
-
-def _structure() -> dict[str, Any]:
-    spec = mujoco.MjSpec.from_file(str(FIXTURE_ARM))
-    return extract_structure(spec, model=spec.compile())
+_TASK_ID = new_id("tsk")
 
 
 def _field(name: str, component_type: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -65,15 +58,41 @@ def _contract(contract_id: str, role: str, fields: list[dict[str, Any]]) -> dict
     }
 
 
+def _action_contract(
+    *,
+    action_clip: dict[str, list[float]] | None = None,
+    runtime_scale_range: list[float] | None = None,
+    joint_target_limits: dict[str, list[float]] | None = None,
+    mapping: list[tuple[str, str]] | None = None,
+    semantic: str = "joint_position",
+) -> ActionContract:
+    pairs = mapping or [("shoulder_motor", "shoulder_motor"), ("elbow_motor", "elbow_motor")]
+    return ActionContract(
+        policy_id="student",
+        dimension=len(pairs),
+        semantic=semantic,
+        joint_actuator_mapping=[
+            ActionJointActuatorMap(joint=joint, actuator=actuator) for joint, actuator in pairs
+        ],
+        action_clip=action_clip,
+        runtime_scale_range=runtime_scale_range,
+        joint_target_limits=joint_target_limits,
+    )
+
+
 def _arm_task(
     *,
     revision: int = 1,
-    task_id: str | None = None,
     student_fields: list[dict[str, Any]] | None = None,
     critic_fields: list[dict[str, Any]] | None = None,
-    action_params: dict[str, Any] | None = None,
-    action_contract: ActionContract | None = None,
-    reward_weight: float = 1.0,
+    commands: list[TaskComponentRef] | None = None,
+    actions: list[TaskComponentRef] | None = None,
+    action_contracts: list[ActionContract] | None = None,
+    rewards: list[TaskComponentRef] | None = None,
+    events: list[TaskComponentRef] | None = None,
+    randomization: list[TaskComponentRef] | None = None,
+    curriculum: list[TaskComponentRef] | None = None,
+    role_binding: dict[str, Any] | None = None,
     scene: dict[str, Any] | None = None,
     content_sha256: str = SHA_A,
 ) -> TaskRevision:
@@ -82,46 +101,51 @@ def _arm_task(
         _field("qd", "joint_vel", {"joint_names": ["shoulder", "elbow"], "scale": 1.0}),
     ]
     critic = critic_fields or copy.deepcopy(fields)
-    params: dict[str, Any] = {
-        "actuator_names": ["shoulder_motor", "elbow_motor"],
-        "scale": 0.5,
-        "use_default_offset": True,
-    }
-    params.update(action_params or {})
-    if action_contract is None:
-        action_contract = _action_contract()
-    return TaskRevision(
-        task_id=task_id or new_id("tsk"),
-        revision_number=revision,
-        control_dt=0.02,
-        decimation=4,
-        observations=[TaskComponentRef.model_validate(item) for item in fields],
-        observation_contracts=[_contract("student", "student", fields), _contract("critic", "critic", critic)],
-        observation_mappings=[],
-        action_contracts=[action_contract],
-        actions=[
+    if action_contracts is None:
+        action_contracts = [_action_contract()]
+    if actions is None:
+        actions = [
             TaskComponentRef(
                 name="act",
                 component_type="joint_position",
-                params=params,
+                params={
+                    "actuator_names": ["shoulder_motor", "elbow_motor"],
+                    "scale": 0.5,
+                    "use_default_offset": True,
+                },
             )
-        ],
-        rewards=[
-            TaskComponentRef(
-                name="alive",
-                component_type="constant_reward",
-                params={"value": 1.0},
-                weight=reward_weight,
-            )
-        ],
+        ]
+    return TaskRevision(
+        task_id=_TASK_ID,
+        revision_number=revision,
+        control_dt=0.02,
+        decimation=4,
+        commands=list(commands or []),
+        observations=[TaskComponentRef.model_validate(item) for item in fields],
+        observation_contracts=[_contract("student", "student", fields), _contract("critic", "critic", critic)],
+        observation_mappings=[],
+        action_contracts=list(action_contracts),
+        actions=list(actions),
+        rewards=list(
+            rewards
+            or [
+                TaskComponentRef(
+                    name="alive",
+                    component_type="constant_reward",
+                    params={"value": 1.0},
+                    weight=1.0,
+                )
+            ]
+        ),
         terminations=[
             TaskComponentRef(name="timeout", component_type="time_out", params={"max_episode_steps": 100})
         ],
-        events=[],
-        randomization=[],
-        curriculum=[],
+        events=list(events or []),
+        randomization=list(randomization or []),
+        curriculum=list(curriculum or []),
         scene=scene,
-        role_binding={
+        role_binding=role_binding
+        or {
             "base_body": "base",
             "controlled_joints": ["shoulder", "elbow"],
             "actuators": ["shoulder_motor", "elbow_motor"],
@@ -133,201 +157,381 @@ def _arm_task(
     )
 
 
-def _action_contract(
-    *,
-    runtime_scale_range: list[float] | None = None,
-    joint_target_limits: dict[str, list[float]] | None = None,
-    mapping: list[tuple[str, str]] | None = None,
-) -> ActionContract:
-    pairs = mapping or [("shoulder", "shoulder_motor"), ("elbow", "elbow_motor")]
-    return ActionContract(
-        policy_id="student",
-        dimension=len(pairs),
-        semantic="joint_position",
-        joint_actuator_mapping=[
-            ActionJointActuatorMap(joint=joint, actuator=actuator) for joint, actuator in pairs
-        ],
-        runtime_scale_range=runtime_scale_range,
-        joint_target_limits=joint_target_limits,
-    )
-
-
-def _validate(task: TaskRevision, structure: dict[str, Any] | None = None):
-    result = validate_task_against_model(task, structure or _structure())
-    assert result.status == "valid", result.diagnostics
-    return result
+def _snapshot(task: TaskRevision) -> dict[str, Any]:
+    return json.loads(json.dumps(task_revision_snapshot(task)))
 
 
 def _compat(
-    prior: TaskRevision,
-    target: TaskRevision,
+    prior_snapshot: dict[str, Any],
+    target_snapshot: dict[str, Any],
     *,
-    structure: dict[str, Any] | None = None,
-    prior_field_dims: dict[str, dict[str, int]] | None = None,
-    target_field_dims: dict[str, dict[str, int]] | None = None,
+    prior_task: TaskRevision | None = None,
+    target_task: TaskRevision | None = None,
 ) -> dict[str, Any]:
-    shared = structure or _structure()
-    prior_result = _validate(prior, shared)
-    target_result = _validate(target, shared)
+    task = prior_task or _arm_task()
     return check_warm_start_task_compatibility(
-        prior_task=prior,
-        target_task=target,
-        prior_field_dims=prior_field_dims or prior_result.observation_field_dims,
-        target_field_dims=target_field_dims or target_result.observation_field_dims,
-        prior_action_dim=prior_result.action_dim,
-        target_action_dim=target_result.action_dim,
+        prior_snapshot=prior_snapshot,
+        target_snapshot=target_snapshot,
+        prior_task=task,
+        target_task=target_task or task,
+        prior_action_dim=2,
+        target_action_dim=2,
     )
 
 
-def test_cross_revision_warm_start_accepts_reward_and_action_transform_changes() -> None:
-    structure = _structure()
-    prior = _arm_task(revision=1, content_sha256=SHA_A)
-    target = _arm_task(
+def _mutated(snapshot: dict[str, Any], mutate) -> dict[str, Any]:  # type: ignore[no-untyped-def]
+    target = copy.deepcopy(snapshot)
+    mutate(target)
+    return target
+
+
+def test_cross_revision_warm_start_accepts_allowlisted_differences_only() -> None:
+    prior_task = _arm_task()
+    prior_snapshot = _snapshot(prior_task)
+    prior_snapshot["scene"]["actuator_models"] = [
+        {
+            "name": "actuator",
+            "kind": "parametric_servo",
+            "stiffness": 1.0,
+            "supply_voltage_range": [7.4, 8.0],
+            "voltage_sag_gain_range": [0.0, 0.2],
+            "voltage_floor": 7.0,
+        }
+    ]
+    target_task = _arm_task(
         revision=2,
         content_sha256=SHA_B,
-        reward_weight=5.0,
-        action_params={
-            "runtime_scale_range": [0.88, 1.02],
-            "joint_target_limits": {"shoulder": [-0.5, 0.5]},
-        },
-        action_contract=_action_contract(
-            runtime_scale_range=[0.88, 1.02],
-            joint_target_limits={"shoulder": [-0.5, 0.5]},
+        actions=[
+            TaskComponentRef(
+                name="act",
+                component_type="joint_position",
+                params={
+                    "actuator_names": ["shoulder_motor", "elbow_motor"],
+                    "scale": 0.5,
+                    "use_default_offset": True,
+                    "clip": [-0.6, 0.6],
+                    "runtime_scale_range": [0.88, 1.02],
+                    "joint_target_limits": {"shoulder": [-1.2, 1.2]},
+                },
+            )
+        ],
+        action_contracts=[
+            _action_contract(
+                action_clip={".*": [-0.6, 0.6]},
+                runtime_scale_range=[0.88, 1.02],
+                joint_target_limits={"shoulder": [-1.2, 1.2]},
+            )
+        ],
+        rewards=[
+            TaskComponentRef(
+                name="alive", component_type="constant_reward", params={"value": 1.0}, weight=2.0
+            ),
+            TaskComponentRef(
+                name="over", component_type="constant_reward", params={"value": 0.0}, weight=-0.5
+            ),
+        ],
+        events=[
+            TaskComponentRef(
+                name="mass", component_type="body_mass_inertia_randomize", params={"body_names": ["link1"]}
+            )
+        ],
+        randomization=[
+            TaskComponentRef(
+                name="friction",
+                component_type="joint_friction_randomize",
+                params={"joint_names": ["shoulder"], "friction_scale": [0.8, 1.2]},
+            )
+        ],
+        curriculum=[
+            TaskComponentRef(
+                name="alive_weight",
+                component_type="reward_weight_curriculum",
+                params={
+                    "target_name": "alive",
+                    "start_weight": 1.0,
+                    "end_weight": 2.0,
+                    "start_iteration": 0,
+                    "end_iteration": 10,
+                },
+            )
+        ],
+    )
+    target_snapshot = _snapshot(target_task)
+    target_snapshot["terminations"] = [
+        {"name": "timeout", "component_type": "time_out", "params": {"max_episode_steps": 200}, "weight": 1.0}
+    ]
+    target_snapshot["scene"]["actuator_models"] = [
+        {
+            "name": "actuator",
+            "kind": "parametric_servo",
+            "stiffness": 1.0,
+            "supply_voltage_range": [6.8, 8.0],
+            "voltage_sag_gain_range": [0.0, 0.25],
+            "voltage_floor": 6.6,
+        }
+    ]
+    record = _compat(
+        prior_snapshot,
+        target_snapshot,
+        prior_task=prior_task,
+        target_task=target_task,
+    )
+    assert record["task_revision_changed"] is True
+    assert record["source_task_revision_id"] == prior_snapshot["id"]
+    assert record["target_task_revision_id"] == target_snapshot["id"]
+    differences = {(item["action"], item["field"]): item for item in record["action_transform_differences"]}
+    assert set(differences) == {
+        ("act", "clip"),
+        ("act", "runtime_scale_range"),
+        ("act", "joint_target_limits"),
+    }
+    assert differences[("act", "clip")]["source"] is None
+    assert differences[("act", "clip")]["target"] == [-0.6, 0.6]
+    assert differences[("act", "runtime_scale_range")]["target"] == [0.88, 1.02]
+    assert differences[("act", "joint_target_limits")]["target"] == {"shoulder": [-1.2, 1.2]}
+
+
+def test_scene_actuator_models_allow_exactly_supply_voltage_dr_fields() -> None:
+    prior_task = _arm_task()
+    prior_snapshot = _snapshot(prior_task)
+    prior_snapshot["scene"]["actuator_models"] = [
+        {
+            "name": "actuator",
+            "kind": "parametric_servo",
+            "stiffness": 1.0,
+            "supply_voltage_range": [7.4, 8.0],
+            "voltage_sag_gain_range": [0.0, 0.2],
+            "voltage_floor": 7.0,
+        }
+    ]
+    for field, value in (
+        ("supply_voltage_range", [6.8, 8.0]),
+        ("voltage_sag_gain_range", [0.0, 0.25]),
+        ("voltage_floor", 6.6),
+    ):
+        target = _mutated(prior_snapshot, lambda snap: snap["scene"]["actuator_models"][0].__setitem__(field, value))
+        assert _compat(prior_snapshot, target)["task_revision_changed"] is True
+    other = _mutated(
+        prior_snapshot,
+        lambda snap: snap["scene"]["actuator_models"][0].__setitem__("stiffness", 1.1),
+    )
+    with pytest.raises(WarmStartIncompatible, match=r"scene\.actuator_models\[0\]\.stiffness"):
+        _compat(prior_snapshot, other)
+    reordered = _mutated(
+        prior_snapshot,
+        lambda snap: snap["scene"]["actuator_models"][0].__setitem__("name", "other"),
+    )
+    with pytest.raises(WarmStartIncompatible, match=r"scene\.actuator_models\[0\]\.name"):
+        _compat(prior_snapshot, reordered)
+
+
+def test_fail_closed_rejects_observation_changes_and_defaults() -> None:
+    base = _snapshot(_arm_task())
+    cases = [
+        (
+            "biased",
+            lambda snap: (
+                snap["observations"][0]["params"].__setitem__("biased", True),
+                snap["observation_contracts"][0]["fields"][0]["params"].__setitem__("biased", True),
+            ),
+            r"observation_contracts\[0\]\.fields\[0\]\.params\.biased",
+        ),
+        (
+            "delay",
+            lambda snap: (
+                snap["observations"][1]["params"].__setitem__("delay", {"min_lag": 1, "max_lag": 1}),
+                snap["observation_contracts"][0]["fields"][1]["params"].__setitem__(
+                    "delay", {"min_lag": 1, "max_lag": 1}
+                ),
+            ),
+            r"observation_contracts\[0\]\.fields\[1\]\.params\.delay",
+        ),
+        (
+            "imu_ang_vel",
+            lambda snap: (
+                snap["observations"][0].__setitem__("component_type", "imu_ang_vel"),
+                snap["observation_contracts"][0]["fields"][0].__setitem__(
+                    "component_type", "imu_ang_vel"
+                ),
+            ),
+            r"observation_contracts\[0\]\.fields\[0\]\.component_type",
+        ),
+        (
+            "scale",
+            lambda snap: snap["observations"][0]["params"].__setitem__("scale", 2.0),
+            r"observations\[0\]\.params\.scale",
+        ),
+    ]
+    for _name, mutate, pattern in cases:
+        with pytest.raises(WarmStartIncompatible, match=pattern):
+            _compat(base, _mutated(base, mutate))
+
+
+def test_fail_closed_rejects_observation_contract_duplicate_role_and_foot_sensor_order() -> None:
+    base = _snapshot(_arm_task())
+    duplicate = _mutated(base, lambda snap: snap["observation_contracts"].append(copy.deepcopy(snap["observation_contracts"][0])))
+    with pytest.raises(WarmStartIncompatible, match=r"observation_contracts: length 2 vs 3"):
+        _compat(base, duplicate)
+    duplicate_changed = _mutated(
+        base,
+        lambda snap: snap["observation_contracts"].append(
+            {**copy.deepcopy(snap["observation_contracts"][0]), "contract_id": "student_2"}
         ),
     )
-    record = _compat(prior, target, structure=structure)
-    assert record["task_revision_changed"] is True
-    assert record["source_task_revision_id"] == prior.id
-    assert record["target_task_revision_id"] == target.id
-    assert record["observation_terms"] == {"actor": ["q", "qd"], "critic": ["q", "qd"]}
-    assert record["action_joints"] == ["shoulder", "elbow"]
-    differences = {item["field"]: item for item in record["action_transform_differences"]}
-    assert set(differences) == {"runtime_scale_range", "joint_target_limits"}
-    assert differences["runtime_scale_range"]["source"] is None
-    assert differences["runtime_scale_range"]["target"] == [0.88, 1.02]
-    assert differences["joint_target_limits"]["target"] == {"shoulder": [-0.5, 0.5]}
-
-
-def test_cross_revision_warm_start_rejects_observation_term_name_order_and_scale() -> None:
-    prior = _arm_task()
-    structure = _structure()
-
-    renamed = _arm_task(
-        revision=2,
-        student_fields=[
-            _field("q_renamed", "joint_pos", {"joint_names": ["shoulder", "elbow"], "scale": 1.0}),
-            _field("qd", "joint_vel", {"joint_names": ["shoulder", "elbow"], "scale": 1.0}),
-        ],
+    with pytest.raises(WarmStartIncompatible, match=r"observation_contracts: length 2 vs 3"):
+        _compat(base, duplicate_changed)
+    # A duplicate-role contract list is compared strictly even when both sides have two.
+    two = _mutated(
+        base,
+        lambda snap: snap["observation_contracts"].append(
+            {**copy.deepcopy(snap["observation_contracts"][0]), "contract_id": "student_2"}
+        ),
     )
-    with pytest.raises(WarmStartIncompatible, match=r"missing fields \['q'\], extra fields \['q_renamed'\]"):
-        _compat(prior, renamed, structure=structure)
-
-    reordered = _arm_task(
-        revision=2,
-        student_fields=[
-            _field("qd", "joint_vel", {"joint_names": ["shoulder", "elbow"], "scale": 1.0}),
-            _field("q", "joint_pos", {"joint_names": ["shoulder", "elbow"], "scale": 1.0}),
-        ],
+    two_changed = _mutated(
+        two,
+        lambda snap: snap["observation_contracts"][2]["fields"][0]["params"].__setitem__("scale", 3.0),
     )
-    with pytest.raises(WarmStartIncompatible, match=r"field order changed.*\['q', 'qd'\] -> \['qd', 'q'\]"):
-        _compat(prior, reordered, structure=structure)
+    with pytest.raises(WarmStartIncompatible, match=r"observation_contracts\[2\]\.fields\[0\]\.params\.scale"):
+        _compat(two, two_changed)
 
-    rescaled = _arm_task(
-        revision=2,
-        student_fields=[
-            _field("q", "joint_pos", {"joint_names": ["shoulder", "elbow"], "scale": 2.0}),
-            _field("qd", "joint_vel", {"joint_names": ["shoulder", "elbow"], "scale": 1.0}),
-        ],
+    foot_base = _mutated(
+        base,
+        lambda snap: snap["scene"].__setitem__(
+            "sensors", {"feet_contact": {"geom_names": ["link1_col", "link2_col"]}}
+        ),
     )
-    with pytest.raises(WarmStartIncompatible, match=r"field 'q'.*params differ for scale"):
-        _compat(prior, rescaled, structure=structure)
-
-    retyped = _arm_task(
-        revision=2,
-        student_fields=[
-            _field("q", "joint_vel", {"joint_names": ["shoulder", "elbow"], "scale": 1.0}),
-            _field("qd", "joint_vel", {"joint_names": ["shoulder", "elbow"], "scale": 1.0}),
-        ],
+    foot_reordered = _mutated(
+        foot_base,
+        lambda snap: snap["scene"]["sensors"]["feet_contact"].__setitem__(
+            "geom_names", ["link2_col", "link1_col"]
+        ),
     )
-    with pytest.raises(WarmStartIncompatible, match=r"field 'q'.*component_type"):
-        _compat(prior, retyped, structure=structure)
+    with pytest.raises(WarmStartIncompatible, match=r"scene\.sensors\.feet_contact\.geom_names\[0\]"):
+        _compat(foot_base, foot_reordered)
 
 
-def test_cross_revision_warm_start_rejects_observation_dimension_and_history_mismatch() -> None:
-    prior = _arm_task()
-    structure = _structure()
-    prior_result = _validate(prior, structure)
-    target = _arm_task(revision=2)
-    target_result = _validate(target, structure)
-
-    # Simulate a resolved engine layout whose field width changed without a
-    # visible param difference (e.g. wildcard expansion / sensor width).
-    changed_dims = copy.deepcopy(prior_result.observation_field_dims)
-    assert changed_dims is not None
-    changed_dims["student"]["q"] = 3
-    with pytest.raises(WarmStartIncompatible, match=r"field 'q'.*dimension 3 vs 2"):
-        _compat(
-            prior,
-            target,
-            structure=structure,
-            prior_field_dims=changed_dims,
-            target_field_dims=target_result.observation_field_dims,
-        )
-
-    # A lag/history the weights were trained with cannot silently change.
-    delayed_fields = [
-        _field("q", "joint_pos", {"joint_names": ["shoulder", "elbow"], "scale": 1.0}),
-        _field(
-            "qd",
-            "joint_vel",
-            {
-                "joint_names": ["shoulder", "elbow"],
-                "scale": 1.0,
-                "delay": {"min_lag": 1, "max_lag": 1},
+def test_fail_closed_rejects_command_order_role_binding_order_and_timing() -> None:
+    commands = [
+        TaskComponentRef(
+            name="head_cmd",
+            component_type="uniform_vector",
+            params={
+                "dimension": 1,
+                "low": [0.0],
+                "high": [1.0],
+                "resampling_time_range": [2.0, 5.0],
+                "zero_command_prob": 0.0,
+            },
+        ),
+        TaskComponentRef(
+            name="body_cmd",
+            component_type="uniform_vector",
+            params={
+                "dimension": 1,
+                "low": [0.0],
+                "high": [1.0],
+                "resampling_time_range": [2.0, 5.0],
+                "zero_command_prob": 0.0,
             },
         ),
     ]
-    delayed_prior = _arm_task(student_fields=delayed_fields, critic_fields=[
-        _field("q", "joint_pos", {"joint_names": ["shoulder", "elbow"], "scale": 1.0}),
-        _field("qd", "joint_vel", {"joint_names": ["shoulder", "elbow"], "scale": 1.0}),
-    ])
-    undelayed_target = _arm_task(revision=2)
-    with pytest.raises(WarmStartIncompatible, match=r"field 'qd'.*sensor history/error mismatch.*delay"):
-        _compat(delayed_prior, undelayed_target, structure=structure)
+    with_commands = _snapshot(_arm_task(commands=commands))
+    swapped = _mutated(with_commands, lambda snap: snap.__setitem__("commands", list(reversed(snap["commands"]))))
+    with pytest.raises(WarmStartIncompatible, match=r"commands\[0\]\.name"):
+        _compat(with_commands, swapped)
 
-
-def test_cross_revision_warm_start_rejects_action_joint_order_and_semantic_changes() -> None:
-    prior = _arm_task()
-    structure = _structure()
-
-    reordered = _arm_task(
-        revision=2,
-        action_params={"actuator_names": ["elbow_motor", "shoulder_motor"]},
-        action_contract=_action_contract(
-            mapping=[("elbow", "elbow_motor"), ("shoulder", "shoulder_motor")]
-        ),
+    base = _snapshot(_arm_task())
+    role = _mutated(
+        base,
+        lambda snap: snap["role_binding"].__setitem__("controlled_joints", ["elbow", "shoulder"]),
     )
-    with pytest.raises(WarmStartIncompatible, match=r"action joints/order.*shoulder.*elbow"):
-        _compat(prior, reordered, structure=structure)
+    with pytest.raises(WarmStartIncompatible, match=r"role_binding\.controlled_joints\[0\]"):
+        _compat(base, role)
+    control_dt = _mutated(base, lambda snap: snap.__setitem__("control_dt", 0.01))
+    with pytest.raises(WarmStartIncompatible, match=r"control_dt"):
+        _compat(base, control_dt)
+    decimation = _mutated(base, lambda snap: snap.__setitem__("decimation", 8))
+    with pytest.raises(WarmStartIncompatible, match=r"decimation"):
+        _compat(base, decimation)
+    task_id = _mutated(base, lambda snap: snap.__setitem__("task_id", new_id("tsk")))
+    with pytest.raises(WarmStartIncompatible, match=r"task_id"):
+        _compat(base, task_id)
 
-    rescaled = _arm_task(revision=2, action_params={"scale": 0.25})
-    with pytest.raises(WarmStartIncompatible, match=r"action 'act'.*params differ for scale"):
-        _compat(prior, rescaled, structure=structure)
 
-    different_semantic = _arm_task(
+def test_fail_closed_rejects_action_semantic_order_and_non_joint_position_transforms() -> None:
+    base = _snapshot(_arm_task())
+    rescaled = _mutated(base, lambda snap: snap["actions"][0]["params"].__setitem__("scale", 0.25))
+    with pytest.raises(WarmStartIncompatible, match=r"actions\[0\]\.params\.scale"):
+        _compat(base, rescaled)
+
+    target_task = _arm_task(
         revision=2,
-        action_contract=ActionContract(
-            policy_id="student",
-            dimension=2,
-            semantic="joint_velocity",
-            joint_actuator_mapping=[
-                ActionJointActuatorMap(joint="shoulder", actuator="shoulder_motor"),
-                ActionJointActuatorMap(joint="elbow", actuator="elbow_motor"),
-            ],
-        ),
+        actions=[
+            TaskComponentRef(
+                name="act",
+                component_type="joint_position",
+                params={"actuator_names": ["elbow_motor", "shoulder_motor"], "scale": 0.5, "use_default_offset": True},
+            )
+        ],
+        action_contracts=[
+            _action_contract(mapping=[("elbow_motor", "elbow_motor"), ("shoulder_motor", "shoulder_motor")])
+        ],
     )
-    with pytest.raises(WarmStartIncompatible, match=r"action semantic"):
-        _compat(prior, different_semantic, structure=structure)
+    with pytest.raises(WarmStartIncompatible, match=r"action_contracts\[0\]\.joint_actuator_mapping"):
+        _compat(base, _snapshot(target_task), target_task=target_task)
+
+    effort_task = _arm_task(
+        actions=[
+            TaskComponentRef(
+                name="act",
+                component_type="joint_effort",
+                params={"actuator_names": ["shoulder_motor", "elbow_motor"], "scale": 1.0},
+            )
+        ],
+        action_contracts=[],
+    )
+    effort_base = _snapshot(effort_task)
+    effort_clip = _mutated(effort_base, lambda snap: snap["actions"][0]["params"].__setitem__("clip", [-1.0, 1.0]))
+    with pytest.raises(WarmStartIncompatible, match=r"actions\[0\]\.params\.clip"):
+        _compat(effort_base, effort_clip, prior_task=effort_task, target_task=effort_task)
+
+
+def test_action_clip_with_inherited_contract_is_rejected_when_stale() -> None:
+    prior_task = _arm_task()
+    prior_snapshot = _snapshot(prior_task)
+    # Child revision updates actions.clip but inherits the parent's action contract.
+    stale_task = _arm_task(
+        revision=2,
+        actions=[
+            TaskComponentRef(
+                name="act",
+                component_type="joint_position",
+                params={
+                    "actuator_names": ["shoulder_motor", "elbow_motor"],
+                    "scale": 0.5,
+                    "use_default_offset": True,
+                    "clip": [-0.5, 0.5],
+                },
+            )
+        ],
+        action_contracts=[_action_contract()],
+    )
+    with pytest.raises(
+        WarmStartIncompatible,
+        match=r"stale/mismatched explicit action_contracts\[0\].*transform\(s\) disagree with actions: action_clip",
+    ):
+        _compat(prior_snapshot, _snapshot(stale_task), target_task=stale_task)
+
+    # Contract declaring a transform that actions do not have is stale in the other direction.
+    stale_contract_task = _arm_task(
+        revision=2,
+        action_contracts=[_action_contract(action_clip={".*": [-0.5, 0.5]})],
+    )
+    with pytest.raises(
+        WarmStartIncompatible,
+        match=r"stale/mismatched explicit action_contracts\[0\].*action_clip",
+    ):
+        _compat(prior_snapshot, _snapshot(stale_contract_task), target_task=stale_contract_task)
 
 
 def _wait_status(client, run_id: str, wanted: str, attempts: int = 120) -> dict:  # type: ignore[no-untyped-def]
@@ -475,10 +679,15 @@ def test_api_cross_revision_warm_start_records_transform_differences(client, set
         assert transfer["source_task_revision_id"] == ids["task_revision_id"]
         assert transfer["target_task_revision_id"] == stage2_revision_id
         assert transfer["task_revision_changed"] is True
-        differences = {item["field"]: item for item in transfer["action_transform_differences"]}
-        assert set(differences) == {"runtime_scale_range", "joint_target_limits"}
-        assert differences["runtime_scale_range"]["source"] is None
-        assert differences["runtime_scale_range"]["target"] == [0.88, 1.02]
+        differences = {
+            (item["action"], item["field"]): item
+            for item in transfer["action_transform_differences"]
+        }
+        assert set(differences) == {
+            ("a", "runtime_scale_range"),
+            ("a", "joint_target_limits"),
+        }
+        assert differences[("a", "runtime_scale_range")]["target"] == [0.88, 1.02]
         _wait_status(client, body["id"], "completed")
         smoke_spec = Path(body["spec_snapshot"]["output_dir"]) / "smoke_spec.json"
         payload = json.loads(smoke_spec.read_text(encoding="utf-8"))
@@ -502,7 +711,7 @@ def test_api_cross_revision_warm_start_records_transform_differences(client, set
         training_service.ExperimentService._build_engine_argv = original  # type: ignore[method-assign]
 
 
-def test_api_cross_revision_warm_start_rejects_semantic_differences(client, settings, tmp_path):  # type: ignore[no-untyped-def]
+def test_api_cross_revision_warm_start_rejects_non_allowlisted_differences(client, settings, tmp_path):  # type: ignore[no-untyped-def]
     from orbit_backend.training import service as training_service
 
     ids = _seed_model_and_task(client, settings.workspace)
@@ -521,7 +730,7 @@ def test_api_cross_revision_warm_start_rejects_semantic_differences(client, sett
                         )
                     ]
                 },
-                "field 'q' in actor contract: params differ for scale",
+                "observations[0].params.scale",
                 2,
             ),
             (
@@ -535,35 +744,38 @@ def test_api_cross_revision_warm_start_rejects_semantic_differences(client, sett
                         )
                     ]
                 },
-                "missing fields ['q'], extra fields ['q_renamed']",
+                "observations[0].name",
                 3,
             ),
             (
-                "reordered-action",
+                "stale-action-contract",
                 {
                     "actions": [
                         TaskComponentRef(
                             name="a",
                             component_type="joint_position",
-                            params={"actuator_names": ["hip_motor"]},
+                            params={
+                                "actuator_names": ["hip_motor"],
+                                "clip": [-0.5, 0.5],
+                            },
                         )
                     ],
                     "action_contracts": [
                         ActionContract(
                             policy_id="student",
                             dimension=1,
-                            semantic="joint_velocity",
+                            semantic="joint_position",
                             joint_actuator_mapping=[
-                                ActionJointActuatorMap(joint="hip", actuator="hip_motor")
+                                ActionJointActuatorMap(joint="hip_motor", actuator="hip_motor")
                             ],
                         )
                     ],
                 },
-                "action semantic",
+                "stale/mismatched explicit action_contracts",
                 4,
             ),
         ]
-        for name, overrides, pattern, number in cases:
+        for name, overrides, needle, number in cases:
             revision_id = _add_stage2_revision(client, ids, revision_number=number, **overrides)
             experiment = _create_experiment(
                 client, ids, name=name, task_revision_id=revision_id
@@ -578,6 +790,6 @@ def test_api_cross_revision_warm_start_rejects_semantic_differences(client, sett
             )
             assert rejected.status_code == 409, rejected.text
             message = rejected.json()["error"]["message"]
-            assert pattern in message, message
+            assert needle in message, message
     finally:
         training_service.ExperimentService._build_engine_argv = original  # type: ignore[method-assign]
