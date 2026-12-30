@@ -66,6 +66,19 @@ ORBIT code ported from microduck-replica (ORW-84)
     stage semantics re-implemented from reward_weight, standing_envs_curriculum,
     push_curriculum, com_range_curriculum and pose_command_range_curriculum
 
+ORBIT code ported from microduck-replica (PET-204)
+  engine-mjlab/src/orbit_engine_mjlab/action_terms.py
+    HardwareAlignedJointPositionActionCfg, HardwareAlignedJointPositionAction
+                                 from HardwareAlignedJointPositionActionCfg and
+                                 HardwareAlignedJointPositionAction
+    action_over_limit_penalty    from action_over_limit_penalty
+  engine-mjlab/src/orbit_engine_mjlab/mdp_terms.py
+    event_param_curriculum staged kp_scale_range / friction_scale_range
+                                 from event_param_curriculum param_stages
+  The hardware joint limits are task parameters (no bundled robot hardware contract) and
+  the default runtime_scale_range is the identity (1.0, 1.0); the action name is a task
+  parameter. The penalty keeps the Replica formula and returns a non-negative cost.
+
 Changes made for ORBIT
   Joint names and command names are task parameters instead of fixed neck joints.
   Passive backlash joints are not read, and the optional fine_std term is omitted.

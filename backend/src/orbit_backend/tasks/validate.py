@@ -79,6 +79,7 @@ _RANGE_PAIR_PARAMS: dict[tuple[str, str], bool] = {
     ("joint_friction_randomize", "friction_scale"): True,
     ("actuator_gain_randomize", "gain_scale"): True,
     ("action_scale_randomize", "scale_range"): False,
+    ("joint_position", "runtime_scale_range"): False,
     ("actuator_dynamics_randomize", "kp_scale_range"): True,
     ("actuator_dynamics_randomize", "kd_scale_range"): True,
     ("actuator_dynamics_randomize", "voltage_range"): True,
@@ -241,10 +242,29 @@ def validate_task_against_model(
                     target=f"{target}.params.clip",
                     diagnostics=diagnostics,
                 )
+            if (
+                resolved.component_type == "joint_position"
+                and params.get("joint_target_limits") is not None
+            ):
+                _validate_action_clip(
+                    params["joint_target_limits"],
+                    catalog=catalog,
+                    actuator_names=resolved_refs.get("actuator_names", []),
+                    target=f"{target}.params.joint_target_limits",
+                    diagnostics=diagnostics,
+                )
             if resolved.component_type == "action_scale_randomize":
                 _validate_action_scale_randomize(
                     params,
                     action_names=[item.name for item in task.actions],
+                    actions=list(task.actions),
+                    target=target,
+                    diagnostics=diagnostics,
+                )
+            if resolved.component_type == "action_over_limit":
+                _validate_action_over_limit(
+                    params,
+                    actions=list(task.actions),
                     target=target,
                     diagnostics=diagnostics,
                 )
@@ -892,6 +912,13 @@ def _event_items(task: TaskRevision) -> list[dict[str, Any]]:
     ]
 
 
+def _randomization_items(task: TaskRevision) -> list[dict[str, Any]]:
+    return [
+        {"name": item.name, "component_type": item.component_type, "params": dict(item.params)}
+        for item in task.randomization
+    ]
+
+
 def _validate_recovery_event_graph(
     task: TaskRevision,
     *,
@@ -930,7 +957,11 @@ def _validate_recovery_component(
     base) and several (robot plus free props) are rejected here. That the single free joint belongs
     to the task's root body is checked by the engine, which reads the MJCF.
     """
-    for issue in check_recovery_component(component_type, params, events=_event_items(task)):
+    for issue in check_recovery_component(
+        component_type,
+        params,
+        events=_event_items(task) + _randomization_items(task),
+    ):
         diagnostics.append(
             ValidationItem(
                 level="ERROR",
@@ -1568,6 +1599,7 @@ def _validate_action_scale_randomize(
     params: dict[str, Any],
     *,
     action_names: list[str],
+    actions: list[TaskComponentRef] | None = None,
     target: str,
     diagnostics: list[ValidationItem],
 ) -> None:
@@ -1591,6 +1623,26 @@ def _validate_action_scale_randomize(
                 target=f"{target}.params.action_name",
             )
         )
+    if actions:
+        resolved_name = action_name if isinstance(action_name, str) and action_name else actions[0].name
+        for item in actions:
+            if (
+                item.name == resolved_name
+                and item.component_type == "joint_position"
+                and (item.params or {}).get("runtime_scale_range") is not None
+            ):
+                diagnostics.append(
+                    ValidationItem(
+                        level="ERROR",
+                        code="invalid_randomization",
+                        message=(
+                            f"action_scale_randomize cannot target action {resolved_name!r}: "
+                            "it declares runtime_scale_range (use one per-episode action scale source)"
+                        ),
+                        target=f"{target}.params.action_name",
+                    )
+                )
+                break
     scale_range = params.get("scale_range")
     if (
         isinstance(scale_range, list)
@@ -1607,6 +1659,92 @@ def _validate_action_scale_randomize(
                 target=f"{target}.params.scale_range",
             )
         )
+
+
+def _validate_action_over_limit(
+    params: dict[str, Any],
+    *,
+    actions: list[TaskComponentRef],
+    target: str,
+    diagnostics: list[ValidationItem],
+) -> None:
+    action_names = [item.name for item in actions]
+    action_name = params.get("action_name")
+    resolved_name: str | None = None
+    if isinstance(action_name, str) and action_name:
+        if action_name not in action_names:
+            diagnostics.append(
+                ValidationItem(
+                    level="ERROR",
+                    code="unknown_action",
+                    message=f"action_name {action_name!r} does not match any task action",
+                    target=f"{target}.params.action_name",
+                )
+            )
+        else:
+            resolved_name = action_name
+    elif not action_names:
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code="unknown_action",
+                message="action_over_limit requires at least one task action",
+                target=f"{target}.params.action_name",
+            )
+        )
+    else:
+        resolved_name = action_names[0]
+    overshoot = params.get("overshoot")
+    if (
+        isinstance(overshoot, (int, float))
+        and not isinstance(overshoot, bool)
+        and _float_is_finite(overshoot)
+        and float(overshoot) < 0.0
+    ):
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code="param_out_of_range",
+                message=f"overshoot must be >= 0.0 (got {overshoot})",
+                target=f"{target}.params.overshoot",
+            )
+        )
+    target_action = next((item for item in actions if item.name == resolved_name), None)
+    if (
+        resolved_name is not None
+        and isinstance(target_action, TaskComponentRef)
+        and target_action.component_type != "joint_position"
+    ):
+        diagnostics.append(
+            ValidationItem(
+                level="ERROR",
+                code="invalid_action_over_limit",
+                message=(
+                    f"action_over_limit requires a joint_position action "
+                    f"(action {resolved_name!r} is {target_action.component_type!r})"
+                ),
+                target=f"{target}.params.action_name",
+            )
+        )
+    use_hardware_limits = params.get("use_hardware_limits")
+    if use_hardware_limits is True and resolved_name is not None:
+        declared = (
+            isinstance(target_action, TaskComponentRef)
+            and target_action.component_type == "joint_position"
+            and (target_action.params or {}).get("joint_target_limits") is not None
+        )
+        if not declared:
+            diagnostics.append(
+                ValidationItem(
+                    level="ERROR",
+                    code="invalid_action_over_limit",
+                    message=(
+                        f"use_hardware_limits requires action {resolved_name!r} to declare "
+                        "joint_target_limits"
+                    ),
+                    target=f"{target}.params.use_hardware_limits",
+                )
+            )
 
 
 def _float_is_finite(value: Any) -> bool:
@@ -1739,6 +1877,28 @@ def _validate_param_constraints(
                     level="ERROR",
                     code="param_out_of_range",
                     message=f"{key} must be > 0 (got {val})",
+                    target=param_target,
+                )
+            )
+
+        if (
+            ctype == "joint_position"
+            and key == "runtime_scale_range"
+            and isinstance(val, list)
+            and len(val) == 2
+            and all(
+                isinstance(item, (int, float))
+                and not isinstance(item, bool)
+                and _float_is_finite(item)
+                for item in val
+            )
+            and float(val[0]) <= 0.0
+        ):
+            diagnostics.append(
+                ValidationItem(
+                    level="ERROR",
+                    code="invalid_range",
+                    message=f"runtime_scale_range low ({float(val[0])}) must be > 0.0",
                     target=param_target,
                 )
             )

@@ -205,3 +205,29 @@ def test_fidelity_rollout_task_preparation(monkeypatch, disable_dr: bool) -> Non
         assert prepared["randomization"] == []
     else:
         assert set(dr_params.DR_EVENT_PARAMS) <= set(names) and "pose_range" in reset
+
+
+def test_evaluation_pins_joint_position_runtime_scale_and_keeps_limits() -> None:
+    task = {
+        "actions": [
+            {
+                "name": "act",
+                "component_type": "joint_position",
+                "params": {
+                    "scale": 1.0,
+                    "runtime_scale_range": [0.88, 1.02],
+                    "joint_target_limits": {"ankle": [-1.22, 1.22]},
+                },
+            }
+        ],
+        "scene": {"randomization": {"domain_randomization": False}},
+    }
+    nominal = dr_params.nominal_evaluation_task(task)
+    params = nominal["actions"][0]["params"]
+    assert params["runtime_scale_range"] == [1.0, 1.0]
+    assert params["joint_target_limits"] == {"ankle": [-1.22, 1.22]}
+    assert task["actions"][0]["params"]["runtime_scale_range"] == [0.88, 1.02]
+    opted = {**task, "scene": {"randomization": {"domain_randomization": True}}}
+    assert dr_params.nominal_evaluation_task(opted) == opted
+    legacy = {"actions": [{"name": "act", "component_type": "joint_position", "params": {"scale": 1.0}}]}
+    assert dr_params.nominal_evaluation_task(legacy) == legacy

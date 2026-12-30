@@ -287,3 +287,35 @@ def test_warm_start_with_student_obs_normalization_and_independent_teacher_passe
     run, started = _start(client, ids, monkeypatch, _body(ids, _rules(), warm_start_teacher_artifact_id=ids["walk_teacher_id"]))
     assert run["status"] != "failed", run["spec_snapshot"]
     assert started
+
+
+def test_warm_start_teacher_rejects_action_transform_mismatch(client, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """PET-204: clip / runtime scale range / hardware limits are not silently ignored."""
+    ids = _warm_ids(client)
+    base_action = {
+        "policy_id": "walk_teacher",
+        "dimension": 1,
+        "semantic": "joint_position",
+        "joint_actuator_mapping": [{"joint": "hip", "actuator": "hip_motor"}],
+    }
+
+    def attempt() -> dict[str, Any]:
+        run, started = _start(
+            client, ids, monkeypatch, _body(ids, _rules(), warm_start_teacher_artifact_id=ids["walk_teacher_id"])
+        )
+        assert run["status"] == "failed"
+        assert started == []
+        return run["spec_snapshot"]["error"]
+
+    for field, value in (
+        ("runtime_scale_range", [0.88, 1.02]),
+        ("joint_target_limits", {"hip": [-0.5, 0.5]}),
+        ("action_clip", {".*": [-1.0, 1.0]}),
+    ):
+        with session_scope(client.app.state.session_factory) as session:
+            Repository(session, PolicyArtifact).update(
+                ids["walk_teacher_id"], action_contract={**base_action, field: value}
+            )
+        error = attempt()
+        assert error["code"] in {"WARM_START_TEACHER_INCOMPATIBLE", "ACTION_CONTRACT_MISMATCH"}
+        assert field in error["message"]

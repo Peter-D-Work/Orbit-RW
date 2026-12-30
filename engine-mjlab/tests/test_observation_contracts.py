@@ -111,3 +111,21 @@ def test_mapping_missing_unit_is_rejected() -> None:
     with pytest.raises(SpecRejected) as excinfo:
         validate_observation_bundle(task)
     assert excinfo.value.code == "OBS_MAPPING_MISSING_UNIT"
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("action_clip", {".*": [-0.5, 0.5]}),
+        ("runtime_scale_range", [0.88, 1.02]),
+        ("joint_target_limits", {"hip": [-0.5, 0.5]}),
+    ],
+)
+def test_action_contract_transform_mismatch_is_rejected(field: str, value: object) -> None:
+    task = _hetero_task()
+    base = {"policy_id": "student", "dimension": 1, "semantic": "joint_position", "joint_actuator_mapping": []}
+    task["action_contracts"] = [base, {**base, "policy_id": "teacher", field: value}]
+    with pytest.raises(SpecRejected) as excinfo:
+        validate_observation_bundle(task)
+    assert excinfo.value.code == "ACTION_CONTRACT_MISMATCH"
+    assert excinfo.value.target == f"action_contracts[1].{field}"

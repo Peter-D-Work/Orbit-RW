@@ -65,11 +65,20 @@ def task_content_sha256(
         ]
     if action_contracts:
         payload["action_contracts"] = [
-            item.model_dump(mode="json", exclude={"action_clip"} if item.action_clip is None else None)
-            for item in action_contracts
+            _action_contract_hash_dict(item) for item in action_contracts
         ]
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _action_contract_hash_dict(item: ActionContract) -> dict[str, Any]:
+    """Optional action-transform fields stay out of the digest while unset."""
+    exclude = {
+        name
+        for name in ("action_clip", "runtime_scale_range", "joint_target_limits")
+        if getattr(item, name) is None
+    }
+    return item.model_dump(mode="json", exclude=exclude or None)
 
 
 def _component_dict(item: TaskComponentRef) -> dict[str, Any]:

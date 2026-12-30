@@ -8,7 +8,12 @@ from types import SimpleNamespace
 import pytest
 
 from orbit_engine_mjlab.smoke_spec import SpecRejected
-from orbit_engine_mjlab.translate_checks import parse_action_scale_randomize, resolve_action_clip
+from orbit_engine_mjlab.translate_checks import (
+    parse_action_over_limit,
+    parse_action_runtime_scale_range,
+    parse_action_scale_randomize,
+    resolve_action_clip,
+)
 
 JOINTS = ["fl_hip", "fl_knee", "fr_hip", "fr_knee"]
 
@@ -105,3 +110,43 @@ def test_action_clip_manifest_reports_resolved_bounds() -> None:
         get_term=lambda name: {"act": clipped, "other": plain}[name],
     )
     assert _action_clip_manifest(manager) == {"act": {"hip": [-0.5, 0.5]}}
+
+
+def test_action_runtime_scale_range_params() -> None:
+    assert parse_action_runtime_scale_range(None, field_name="a.b") is None
+    assert parse_action_runtime_scale_range([0.88, 1.02], field_name="a.b") == (0.88, 1.02)
+    assert parse_action_runtime_scale_range([1.0, 1.0], field_name="a.b") == (1.0, 1.0)
+    for bad in ([0.0, 1.0], [-0.1, 1.0], [1.1, 0.9], [0.5], [math.nan, 1.0], [0.5, math.inf], "wide", True):
+        with pytest.raises(SpecRejected):
+            parse_action_runtime_scale_range(bad, field_name="actions.act.runtime_scale_range")
+
+
+def test_action_over_limit_params() -> None:
+    parsed = parse_action_over_limit({}, field_name="rewards.over")
+    assert parsed.action_name is None
+    assert parsed.overshoot == pytest.approx(0.3)
+    assert parsed.use_hardware_limits is False
+    explicit = parse_action_over_limit(
+        {"action_name": "act", "overshoot": 0.15, "use_hardware_limits": True}, field_name="rewards.over"
+    )
+    assert explicit.action_name == "act" and explicit.overshoot == pytest.approx(0.15) and explicit.use_hardware_limits
+    for bad in (
+        {"overshoot": -0.1},
+        {"overshoot": math.nan},
+        {"overshoot": math.inf},
+        {"use_hardware_limits": "yes"},
+        {"action_name": ""},
+    ):
+        with pytest.raises(SpecRejected):
+            parse_action_over_limit(bad, field_name="rewards.over")
+
+
+def test_joint_target_limits_resolve_per_joint() -> None:
+    resolved = resolve_action_clip(
+        {"fl_hip": [-0.5, 0.5], "fr_knee": [-1.2, 1.2]},
+        joint_names=JOINTS,
+        field_name="actions.act.joint_target_limits",
+    )
+    assert resolved == {"fl_hip": (-0.5, 0.5), "fr_knee": (-1.2, 1.2)}
+    with pytest.raises(SpecRejected):
+        resolve_action_clip({"missing": [-1.0, 1.0]}, joint_names=JOINTS, field_name="actions.act.joint_target_limits")

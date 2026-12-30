@@ -245,9 +245,12 @@ def nominal_evaluation_task(task: dict[str, Any]) -> dict[str, Any]:
 
     The DR events are removed (model values, no encoder bias), and ``reset_root_state.pose_range``,
     ``supply_voltage_range`` and ``voltage_sag_gain_range`` collapse to their midpoints, which
-    keeps the nominal spawn height and supply model. ``scene.randomization.domain_randomization:
-    true`` keeps the task unchanged. Everything else (pushes, reset jitter, ``task.randomization``)
-    is untouched, and malformed values are left for the validators to reject.
+    keeps the nominal spawn height and supply model. ``joint_position.runtime_scale_range`` is
+    pinned to ``[1.0, 1.0]`` so evaluation/export apply the action scale exactly once; the
+    hardware ``joint_target_limits`` stay active. ``scene.randomization.domain_randomization:
+    true`` keeps the task unchanged. Everything else (pushes, reset jitter,
+    ``task.randomization``) is untouched, and malformed values are left for the validators to
+    reject.
     """
     task = nominal_commands_and_curricula(nominal_observations(task))
     scene = task.get("scene")
@@ -255,6 +258,16 @@ def nominal_evaluation_task(task: dict[str, Any]) -> dict[str, Any]:
     if isinstance(randomization, dict) and randomization.get("domain_randomization") is True:
         return task
     nominal = copy.deepcopy(task)
+    actions = nominal.get("actions")
+    for item in actions if isinstance(actions, list) else []:
+        params = item.get("params") if isinstance(item, dict) else None
+        if (
+            isinstance(item, dict)
+            and item.get("component_type") == "joint_position"
+            and isinstance(params, dict)
+            and params.get("runtime_scale_range") is not None
+        ):
+            params["runtime_scale_range"] = [1.0, 1.0]
     events = nominal.get("events")
     if isinstance(events, list):
         kept = []
