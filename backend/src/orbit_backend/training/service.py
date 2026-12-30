@@ -78,6 +78,10 @@ from orbit_backend.training.errors import (
 from orbit_backend.training.orchestrator import PAUSE_VRAM_WARNING_KEY, TrainingOrchestrator
 from orbit_backend.training.ownership import engine_alive_message
 from orbit_backend.training.teachers import TeacherStore
+from orbit_backend.training.warm_start_compat import (
+    WarmStartIncompatible,
+    check_warm_start_task_compatibility,
+)
 
 SMOKE_NUM_ENVS = 64
 SMOKE_MAX_ITERATIONS = 5
@@ -248,6 +252,7 @@ class ExperimentService:
     def _validate_resume_checkpoint(
         self, spec: ExperimentSpec, snapshot: dict[str, Any],
         checkpoint_id: str | None, parent_id: str | None,
+        *, context: dict[str, Any] | None = None,
     ) -> bytes | None:
         runs = Repository(self._session, ExperimentRun)
         if parent_id is not None:
@@ -269,12 +274,29 @@ class ExperimentService:
         )
         if alive is not None and snapshot.get("load_mode") == "resume":
             raise InvalidRunTransition(f"cannot resume run {source.id}: {alive}")
-        for key in ("project_id", "model_revision_id", "task_revision_id"):
+        is_warm_start = snapshot.get("load_mode") == "warm_start"
+        identity_keys = (
+            ("project_id", "model_revision_id")
+            if is_warm_start
+            else ("project_id", "model_revision_id", "task_revision_id")
+        )
+        for key in identity_keys:
             expected = getattr(spec, key)
             if getattr(original, key) != expected or prior.get(key) != expected or snapshot.get(key) != expected:
                 raise InvalidRunTransition(f"incompatible checkpoint {key}")
-        # Legacy runs lack dimensions. Require identical frozen task inputs as well.
-        if prior.get("task_revision") != snapshot["task_revision"]:
+        warm_start_transfer: dict[str, Any] | None = None
+        if is_warm_start:
+            warm_start_transfer = self._warm_start_transfer_record(
+                spec=spec,
+                snapshot=snapshot,
+                prior=prior,
+                source=source,
+                checkpoint=checkpoint,
+                original_task_revision_id=original.task_revision_id,
+                context=context,
+            )
+        elif prior.get("task_revision") != snapshot["task_revision"]:
+            # Legacy runs lack dimensions. Require identical frozen task inputs as well.
             raise InvalidRunTransition("checkpoint task snapshot changed")
         for key in ("observation_dim", "action_dim"):
             if prior.get(key, snapshot[key]) != snapshot[key]:
@@ -316,7 +338,97 @@ class ExperimentService:
             raise InvalidRunTransition("checkpoint digest mismatch")
         if self._teachers.is_teacher(checkpoint_id=checkpoint.id, sha256=artifact.sha256):
             raise InvalidRunTransition("teacher artifacts cannot be resumed")
+        if warm_start_transfer is not None:
+            snapshot["warm_start_transfer"] = warm_start_transfer
         return data
+
+    def _warm_start_transfer_record(
+        self,
+        *,
+        spec: ExperimentSpec,
+        snapshot: dict[str, Any],
+        prior: dict[str, Any],
+        source: ExperimentRun,
+        checkpoint: Checkpoint,
+        original_task_revision_id: str,
+        context: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Validate cross-task-revision warm start compatibility and build its snapshot record."""
+        prior_task_snapshot = prior.get("task_revision")
+        target_task_snapshot = snapshot.get("task_revision")
+        transfer: dict[str, Any] = {
+            "source_run_id": source.id,
+            "checkpoint_id": checkpoint.id,
+            "source_task_revision_id": original_task_revision_id,
+            "target_task_revision_id": spec.task_revision_id,
+            "task_revision_changed": (
+                prior.get("task_revision_id") != spec.task_revision_id
+                or prior_task_snapshot != target_task_snapshot
+            ),
+            "action_transform_differences": [],
+        }
+        if prior_task_snapshot == target_task_snapshot:
+            return transfer
+        try:
+            prior_task = TaskRevision.model_validate(prior_task_snapshot or {})
+            target_task = TaskRevision.model_validate(target_task_snapshot or {})
+        except ValidationError as exc:
+            raise InvalidRunTransition(f"incompatible checkpoint task snapshot: {exc}") from exc
+        model_structure = (context or {}).get("model_structure")
+        if not isinstance(model_structure, dict):
+            model_rev = Repository(self._session, ModelRevision).get(spec.model_revision_id)
+            if model_rev is None:
+                raise InvalidRunTransition("incompatible checkpoint model_revision_id")
+            importer = ModelImportService(self._session, self._store)
+            try:
+                validated_model = importer.validate_revision(
+                    model_id=model_rev.model_id,
+                    revision_id=model_rev.id,
+                    backend_id=spec.backend_id,
+                )
+            except (LookupError, InvalidMjcfPackage, OverrideError, OSError, ValueError) as exc:
+                raise InvalidRunTransition(f"cannot validate model for warm start: {exc}") from exc
+            model_structure = validated_model.get("structure")
+            if not isinstance(model_structure, dict):
+                raise InvalidRunTransition("cannot validate model for warm start: missing structure")
+        target_validation = (context or {}).get("task_validation")
+        if target_validation is None:
+            target_validation = validate_task_against_model(
+                target_task,
+                model_structure,
+                plugins_root=self._settings.plugins_root,
+            )
+        prior_validation = validate_task_against_model(
+            prior_task,
+            model_structure,
+            plugins_root=self._settings.plugins_root,
+        )
+        if prior_validation.status != "valid":
+            first = next(
+                (item for item in prior_validation.diagnostics if item.level == "ERROR"),
+                None,
+            )
+            detail = f"{first.code}: {first.message}" if first is not None else "validation failed"
+            raise InvalidRunTransition(
+                f"warm start source task revision {original_task_revision_id} is invalid: {detail}"
+            )
+        if target_validation.status != "valid":
+            raise InvalidRunTransition("warm start target task revision failed validation")
+        try:
+            compat = check_warm_start_task_compatibility(
+                prior_task=prior_task,
+                target_task=target_task,
+                prior_field_dims=prior_validation.observation_field_dims,
+                target_field_dims=target_validation.observation_field_dims,
+                prior_action_dim=prior_validation.action_dim,
+                target_action_dim=target_validation.action_dim,
+            )
+        except WarmStartIncompatible as exc:
+            raise InvalidRunTransition(str(exc)) from exc
+        changed = bool(transfer["task_revision_changed"])
+        transfer.update(compat)
+        transfer["task_revision_changed"] = changed or bool(compat.get("task_revision_changed"))
+        return transfer
 
     def import_teacher(self, checkpoint_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         """Teacher Import is owned by the Policy Artifact registry (PET-111)."""
@@ -425,6 +537,7 @@ class ExperimentService:
         if warm_start_teacher_artifact_id:
             snapshot["warm_start_teacher_artifact_id"] = warm_start_teacher_artifact_id
 
+        preflight_context: dict[str, Any] = {}
         rejection = self._validate_run_preflight(
             dimensions=snapshot,
             spec=spec,
@@ -439,6 +552,7 @@ class ExperimentService:
             resume_checkpoint_id=resume_checkpoint_id,
             warm_start_checkpoint_id=warm_start_checkpoint_id,
             warm_start_teacher_artifact_id=warm_start_teacher_artifact_id,
+            context=preflight_context,
         )
         if (
             rejection is None
@@ -479,7 +593,9 @@ class ExperimentService:
             needs_approval = created_by == "cli" and is_high_cost and not approve
 
         load_checkpoint_id = resume_checkpoint_id or warm_start_checkpoint_id
-        resume_data = self._validate_resume_checkpoint(spec, snapshot, load_checkpoint_id, parent_run_id)
+        resume_data = self._validate_resume_checkpoint(
+            spec, snapshot, load_checkpoint_id, parent_run_id, context=preflight_context
+        )
 
         if needs_approval:
             approval_token = secrets.token_urlsafe(24)
@@ -652,6 +768,7 @@ class ExperimentService:
                 algo_snap = algo.model_dump(mode="json")
                 snapshot["algorithm"] = algo_snap
         save_interval = snapshot.get("save_interval", spec.save_interval)
+        preflight_context: dict[str, Any] = {}
         rejection = self._validate_run_preflight(
             dimensions=snapshot,
             spec=spec,
@@ -666,6 +783,7 @@ class ExperimentService:
             resume_checkpoint_id=run.resume_checkpoint_id,
             warm_start_checkpoint_id=snapshot.get("warm_start_checkpoint_id"),
             warm_start_teacher_artifact_id=snapshot.get("warm_start_teacher_artifact_id"),
+            context=preflight_context,
         )
         if rejection is not None:
             snapshot["_approval"] = {**approval, "status": "preflight_failed"}
@@ -674,7 +792,9 @@ class ExperimentService:
             return Repository(self._session, ExperimentRun).update(run.id, spec_snapshot=snapshot)
 
         load_checkpoint_id = run.resume_checkpoint_id or snapshot.get("warm_start_checkpoint_id")
-        resume_data = self._validate_resume_checkpoint(spec, snapshot, load_checkpoint_id, run.parent_run_id)
+        resume_data = self._validate_resume_checkpoint(
+            spec, snapshot, load_checkpoint_id, run.parent_run_id, context=preflight_context
+        )
         approval.update(
             {
                 "status": "approved",
@@ -929,6 +1049,7 @@ class ExperimentService:
         resume_checkpoint_id: str | None = None,
         warm_start_checkpoint_id: str | None = None,
         warm_start_teacher_artifact_id: str | None = None,
+        context: dict[str, Any] | None = None,
     ) -> CapabilityRejection | None:
         """Unified Model + Task + Role Binding + Capability + Algorithm + Backend gate."""
         effective_backend = backend_id if backend_id is not None else spec.backend_id
@@ -1001,6 +1122,8 @@ class ExperimentService:
                 target="model_revision_id",
             )
         structure = validated_model["structure"]
+        if context is not None:
+            context["model_structure"] = structure
 
         # 3. Task ownership, schema integrity, and Task <-> Model static validation.
         if task_rev is None:
@@ -1032,6 +1155,8 @@ class ExperimentService:
             structure,
             plugins_root=self._settings.plugins_root,
         )
+        if context is not None:
+            context["task_validation"] = task_validation
         if task_validation.status != "valid":
             errors = [item for item in task_validation.diagnostics if item.level == "ERROR"]
             first_err = errors[0] if errors else None
