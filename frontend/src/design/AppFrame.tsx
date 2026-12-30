@@ -4,6 +4,7 @@ import { Settings } from "./Settings";
 import { Brand } from "./Orbit";
 import { useEffect, useState, type ComponentProps, type ReactNode } from "react";
 import { getProjectOverview, projectNameHint } from "../workspace/api";
+import { CloudWorkbenchBadge } from "../workspace/CloudWorkbenchBadge";
 
 export function ProjectNav({
   home,
@@ -59,6 +60,7 @@ export function StudioHeader({ children, ...props }: Navigation & { children?: R
   return (
     <header className="ws-bar studio-bar">
       <Brand />
+      <CloudWorkbenchBadge />
       {projectId && <ProjectLink key={projectId} projectId={projectId} />}
       {children}
       <ProjectNav {...props} />

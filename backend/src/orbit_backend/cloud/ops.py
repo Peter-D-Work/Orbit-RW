@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from orbit_backend.cloud.errors import CloudError
+from orbit_backend.cloud.frontend_build import inspect_frontend_build
 from orbit_backend.cloud.platform import COMPSHARE, CompsharePlatform
 from orbit_backend.cloud.ssh import (
     CommandResult,
@@ -357,7 +358,7 @@ def compute_deps_hash(repo_root: Path, platform: CompsharePlatform) -> str:
 
 
 def _is_ssh_failure(result: CommandResult) -> bool:
-    return result.returncode in (255, 124)
+    return result.returncode in (255, 124, 130)
 
 
 def _remote_python_command(state: InstanceState, script: str, *args: str) -> str:
@@ -388,6 +389,7 @@ def _build_start_command(state: InstanceState, remote_port: int) -> str:
         "ORBIT_FRONTEND_DIR": state.frontend_dist,
         "ORBIT_ENGINE_ROOT": state.engine_dir,
         "ORBIT_ENGINE_PYTHON": state.engine_python,
+        "ORBIT_CLOUD_WORKBENCH": "1",
         "MUJOCO_GL": "egl",
     }
     env_prefix = " ".join(f"{name}={q(value)}" for name, value in env_vars.items())
@@ -945,12 +947,9 @@ def cmd_up(
         # its startup recovery reconcile them.
 
         # 4a. Upload only git-tracked files plus frontend/dist.
-        if not (repo_root / "frontend" / "dist" / "index.html").is_file():
-            reporter(
-                "fail",
-                "upload code + frontend",
-                "frontend/dist/index.html is missing; build it first with: cd frontend && npm run build",
-            )
+        build_info = inspect_frontend_build(repo_root)
+        if build_info["status"] != "ok":
+            reporter("fail", "upload code + frontend", str(build_info["detail"]))
             return 1
         workspace_path = Path(
             os.environ.get("ORBIT_WORKSPACE") or (Path.home() / "orbit-workspace")

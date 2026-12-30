@@ -154,3 +154,95 @@
   .ws-status-grid .orbit-badge { min-width: 110px; font-size: 12px; }
   .orbit-form.ws-import-form > * { flex: 1 1 100%; }
 }
+
+/* Environment page: local host / cloud instance switch and cloud panel */
+.ws-tabs {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.ws-tab {
+  padding: 9px 18px;
+  border: 0;
+  border-radius: var(--radius);
+  background: var(--key);
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+}
+.ws-tab:hover { color: var(--paper); }
+.ws-tab[aria-selected="true"] {
+  background: var(--paper);
+  color: var(--ink);
+  font-weight: 600;
+}
+.ws-tab:focus-visible { outline: 2px solid var(--lime); outline-offset: 2px; }
+.cloud-panel {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 28px 4%;
+  align-items: start;
+  min-width: 0;
+}
+.cloud-panel > .ws-actions,
+.cloud-panel > .orbit-feedback,
+.cloud-panel > .cloud-workbench-banner { grid-column: 1 / -1; }
+.cloud-panel > .ws-panel { min-width: 0; }
+.cloud-form label,
+.cloud-advanced label { display: grid; gap: 6px; }
+.cloud-form p { font-size: var(--caption); }
+.cloud-advanced summary { cursor: pointer; color: var(--muted); }
+.cloud-advanced .cloud-port-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+.cloud-warning {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-block: var(--space-3);
+}
+.cloud-actions { margin-block: var(--space-3); }
+.cloud-confirm {
+  margin-block: var(--space-4);
+  padding-left: 14px;
+  border-left: 2px solid var(--lime);
+}
+.cloud-ack {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-block: var(--space-3);
+  color: var(--paper);
+}
+.cloud-ack input { width: 17px; height: 17px; margin: 2px 0 0; flex: none; }
+.cloud-fingerprint { overflow-wrap: anywhere; font-size: 13px; }
+.cloud-step-list {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.cloud-step-list li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  background: var(--plate);
+}
+.cloud-step-list li p { font-size: var(--caption); margin-top: 2px; }
+.cloud-notes { margin-top: var(--space-4); color: var(--muted); }
+.cloud-notes summary { cursor: pointer; }
+.cloud-notes ul { margin-top: var(--space-2); font-size: var(--caption); }
+@media (max-width: 800px) {
+  .cloud-panel { grid-template-columns: minmax(0, 1fr); }
+  .cloud-advanced .cloud-port-grid { grid-template-columns: minmax(0, 1fr); }
+}

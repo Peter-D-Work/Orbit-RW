@@ -14,6 +14,9 @@ Environment variables:
 - ``ORBIT_FRONTEND_DIR``: optional path to a built frontend directory (Vite
   ``dist/``). When set, the backend serves its static files and SPA fallback
   from the same origin. When unset (default) no frontend files are served.
+- ``ORBIT_CLOUD_WORKBENCH``: ``1`` when this backend runs on a rented cloud
+  instance (set by ``orbit-cloud up``). The UI then labels itself as the cloud
+  workbench and cloud instance management endpoints refuse to manage themselves.
 """
 
 from __future__ import annotations
@@ -54,6 +57,7 @@ class Settings:
     engine_root: Path | None = None
     engine_check_timeout_s: float = DEFAULT_ENGINE_CHECK_TIMEOUT_S
     frontend_dir: Path | None = None
+    cloud_workbench: bool = False
 
     def __post_init__(self) -> None:
         if not is_loopback(self.bind_host):
@@ -103,6 +107,7 @@ class Settings:
         engine_root_raw = (source.get("ORBIT_ENGINE_ROOT") or "").strip()
         timeout_raw = (source.get("ORBIT_ENGINE_CHECK_TIMEOUT_S") or "").strip()
         frontend_dir_raw = (source.get("ORBIT_FRONTEND_DIR") or "").strip()
+        cloud_workbench = (source.get("ORBIT_CLOUD_WORKBENCH") or "").strip().lower() in {"1", "true", "yes", "on"}
         timeout = DEFAULT_ENGINE_CHECK_TIMEOUT_S
         if timeout_raw:
             try:
@@ -123,4 +128,5 @@ class Settings:
             engine_root=Path(engine_root_raw).expanduser().resolve() if engine_root_raw else None,
             engine_check_timeout_s=timeout,
             frontend_dir=Path(frontend_dir_raw).expanduser().resolve() if frontend_dir_raw else None,
+            cloud_workbench=cloud_workbench,
         )
